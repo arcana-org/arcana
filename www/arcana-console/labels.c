@@ -10,19 +10,15 @@
  * description says and survives the host's reinstall.  labels.json in
  * the data directory, {"labels": {"server/interface": "text"}}, under
  * labels.lock while it is changed, served as arcana-console's labels
- * (cyang.c), changed through labels_apply(); an empty text takes one
+ * (cyang.c), changed through labels_save(); an empty text takes one
  * away.
  */
 
 #include <sys/param.h>
-#include <sys/file.h>
-
 #include <ctype.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <syslog.h>
-#include <unistd.h>
 
 #include "console.h"
 
@@ -48,31 +44,6 @@ obj_len(const ucl_object_t *o)
 	while ((e = ucl_object_iterate(o, &it, true)) != NULL)
 		n++;
 	return (n);
-}
-
-static int
-lock_take(void)
-{
-	char	path[MAXPATHLEN];
-	int	fd;
-
-	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, LABELS_LOCK);
-	if ((fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600)) == -1)
-		return (-1);
-	(void)flock(fd, LOCK_EX);
-	/* And of the cluster's other nodes, when it is one. */
-	(void)cluster_lock(LABELS_LOCK);
-	return (fd);
-}
-
-static void
-lock_give(int fd)
-{
-
-	if (fd != -1) {
-		cluster_unlock(LABELS_LOCK);
-		close(fd);
-	}
 }
 
 /* {"labels": {...}}, an empty one when there is none. */
@@ -159,18 +130,18 @@ seen_load(struct http_request *req)
 
 /*
  * The labels changed as set says, {"server/interface": "text"}, an empty
- * text taking one away, each checked before any is kept; the labels
- * then into *allp when asked.  0, or the HTTP status and why.
+ * text taking one away, each checked before any is kept. 0, or the
+ * HTTP status and why. Runs in a task.
  */
-static int
-labels_apply(const ucl_object_t *set, ucl_object_t **allp, char *why,
-    size_t len)
+int
+labels_save(const ucl_object_t *set, char *why, size_t len)
 {
 	ucl_object_t		*all, *labels;
 	const ucl_object_t	*v;
 	ucl_object_iter_t	 it;
 	const char		*label;
-	int			 fd, rc;
+	struct store_lock	 lock;
+	int			 rc;
 
 	it = NULL;
 	while ((v = ucl_object_iterate(set, &it, true)) != NULL)
@@ -179,8 +150,15 @@ labels_apply(const ucl_object_t *set, ucl_object_t **allp, char *why,
 			    "most, no control characters", LABEL_MAX);
 			return (400);
 		}
-	fd = lock_take();
-	all = all_load();
+	if (!store_lock_take(&lock, LABELS_LOCK)) {
+		snprintf(why, len, "could not lock the interface labels");
+		return (503);
+	}
+	if ((all = store_load_map(LABELS_FILE, "labels")) == NULL) {
+		store_lock_give(&lock);
+		snprintf(why, len, "cannot read the saved interface labels");
+		return (500);
+	}
 	labels = (ucl_object_t *)(uintptr_t)ucl_object_lookup(all, "labels");
 	it = NULL;
 	while ((v = ucl_object_iterate(set, &it, true)) != NULL) {
@@ -191,17 +169,17 @@ labels_apply(const ucl_object_t *set, ucl_object_t **allp, char *why,
 		}
 		if (ucl_object_lookup(labels, ucl_object_key(v)) == NULL &&
 		    obj_len(labels) >= LABELS_MAX) {
-			lock_give(fd);
+			store_lock_give(&lock);
 			ucl_object_unref(all);
 			snprintf(why, len, "%d labels at most", LABELS_MAX);
 			return (400);
 		}
 		put(labels, ucl_object_key(v), ucl_object_fromstring(label));
 	}
-	rc = store_save(LABELS_FILE, all);
-	lock_give(fd);
+	rc = store_lock_save(&lock, LABELS_FILE, all);
+	store_lock_give(&lock);
+	ucl_object_unref(all);
 	if (rc != 0) {
-		ucl_object_unref(all);
 		snprintf(why, len, "the labels could not be written");
 		return (500);
 	}
@@ -210,10 +188,6 @@ labels_apply(const ucl_object_t *set, ucl_object_t **allp, char *why,
 		log_msg(LOG_NOTICE, "label of %s %s", ucl_object_key(v),
 		    ucl_object_tostring(v)[0] != '\0' ? "set" : "taken away");
 	cyang_changed("labels");
-	if (allp != NULL)
-		*allp = all;
-	else
-		ucl_object_unref(all);
 	return (0);
 }
 
@@ -271,13 +245,12 @@ label_change(struct http_request *req, ucl_object_t *set,
 }
 
 /*
- * The labels changed from was to now, each of a host the request may
- * change, kept by labels_apply() at once.  0, or the HTTP status and
- * why.
+ * Prepare the changes on the loop, checking that each affected host
+ * is the request's to edit. On success the caller owns *setp.
  */
 int
-labels_yang_set(struct http_request *req, const ucl_object_t *was,
-    const ucl_object_t *now, char *why, size_t len)
+labels_yang_changes(struct http_request *req, const ucl_object_t *was,
+    const ucl_object_t *now, ucl_object_t **setp, char *why, size_t len)
 {
 	ucl_object_t		*set;
 	const ucl_object_t	*e, *o, *l;
@@ -313,8 +286,9 @@ labels_yang_set(struct http_request *req, const ucl_object_t *was,
 		if (l == NULL)
 			rc = label_change(req, set, o, "", why, len);
 	}
-	if (rc == 0 && set->len > 0)
-		rc = labels_apply(set, NULL, why, len);
-	ucl_object_unref(set);
+	if (rc == 0)
+		*setp = set;
+	else
+		ucl_object_unref(set);
 	return (rc);
 }

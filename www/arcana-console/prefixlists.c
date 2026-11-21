@@ -10,23 +10,20 @@
  * one, an SD-WAN zone's or list's prefixes.  prefix-lists.json in the
  * data directory, {"lists": {name: {"description", "prefixes": [...]}}},
  * under prefix-lists.lock while it is changed, served as
- * arcana-console's prefix-lists (cyang.c), changed through pfx_apply().
+ * arcana-console's prefix-lists (cyang.c), changed through pfxlists_save().
  */
 
 #include <sys/param.h>
-#include <sys/file.h>
 #include <sys/socket.h>
 
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
 #include <ctype.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <syslog.h>
-#include <unistd.h>
 
 #include "console.h"
 
@@ -53,31 +50,6 @@ obj_len(const ucl_object_t *o)
 	while ((e = ucl_object_iterate(o, &it, true)) != NULL)
 		n++;
 	return (n);
-}
-
-static int
-lock_take(void)
-{
-	char	path[MAXPATHLEN];
-	int	fd;
-
-	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, PFX_LOCK);
-	if ((fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600)) == -1)
-		return (-1);
-	(void)flock(fd, LOCK_EX);
-	/* And of the cluster's other nodes, when it is one. */
-	(void)cluster_lock(PFX_LOCK);
-	return (fd);
-}
-
-static void
-lock_give(int fd)
-{
-
-	if (fd != -1) {
-		cluster_unlock(PFX_LOCK);
-		close(fd);
-	}
 }
 
 static ucl_object_t *
@@ -191,18 +163,18 @@ prefix_list_get(const char *name)
 
 /*
  * The lists changed as set says, {name: list, or null to take it away},
- * each checked before any is kept; the lists then into *allp when asked.
- * 0, or the HTTP status and why.
+ * each checked before any is kept. 0, or the HTTP status and why.
+ * Runs in a task.
  */
-static int
-pfx_apply(const ucl_object_t *set, ucl_object_t **allp, char *why,
-    size_t len)
+int
+pfxlists_save(const ucl_object_t *set, char *why, size_t len)
 {
 	ucl_object_t		*all, *lists, *l;
 	const ucl_object_t	*v;
 	ucl_object_iter_t	 it;
 	const char		*e;
-	int			 fd, rc;
+	struct store_lock	 lock;
+	int			 rc;
 
 	it = NULL;
 	while ((v = ucl_object_iterate(set, &it, true)) != NULL) {
@@ -216,8 +188,15 @@ pfx_apply(const ucl_object_t *set, ucl_object_t **allp, char *why,
 			return (400);
 		}
 	}
-	fd = lock_take();
-	all = all_load();
+	if (!store_lock_take(&lock, PFX_LOCK)) {
+		snprintf(why, len, "could not lock the prefix lists");
+		return (503);
+	}
+	if ((all = store_load_map(PFX_FILE, "lists")) == NULL) {
+		store_lock_give(&lock);
+		snprintf(why, len, "cannot read the saved prefix lists");
+		return (500);
+	}
 	lists = (ucl_object_t *)(uintptr_t)ucl_object_lookup(all, "lists");
 	it = NULL;
 	while ((v = ucl_object_iterate(set, &it, true)) != NULL) {
@@ -227,7 +206,7 @@ pfx_apply(const ucl_object_t *set, ucl_object_t **allp, char *why,
 		}
 		if (ucl_object_lookup(lists, ucl_object_key(v)) == NULL &&
 		    obj_len(lists) >= PFX_LISTS_MAX) {
-			lock_give(fd);
+			store_lock_give(&lock);
 			ucl_object_unref(all);
 			snprintf(why, len, "%d lists at most", PFX_LISTS_MAX);
 			return (400);
@@ -240,10 +219,10 @@ pfx_apply(const ucl_object_t *set, ucl_object_t **allp, char *why,
 		    "prefixes")));
 		put(lists, ucl_object_key(v), l);
 	}
-	rc = store_save(PFX_FILE, all);
-	lock_give(fd);
+	rc = store_lock_save(&lock, PFX_FILE, all);
+	store_lock_give(&lock);
+	ucl_object_unref(all);
 	if (rc != 0) {
-		ucl_object_unref(all);
 		snprintf(why, len, "the prefix lists could not be written");
 		return (500);
 	}
@@ -252,10 +231,6 @@ pfx_apply(const ucl_object_t *set, ucl_object_t **allp, char *why,
 		log_msg(LOG_NOTICE, "prefix list %s %s", ucl_object_key(v),
 		    ucl_object_type(v) != UCL_NULL ? "kept" : "taken away");
 	cyang_changed("prefix-lists");
-	if (allp != NULL)
-		*allp = all;
-	else
-		ucl_object_unref(all);
 	return (0);
 }
 
@@ -290,18 +265,13 @@ pfxlists_yang(void)
 	return (o);
 }
 
-/*
- * The lists changed from was to now, kept by pfx_apply() at once: 0, or
- * the HTTP status and why.
- */
-int
-pfxlists_yang_set(const ucl_object_t *was, const ucl_object_t *now,
-    char *why, size_t len)
+/* The changes to keep, with null for the lists taken away. */
+ucl_object_t *
+pfxlists_yang_changes(const ucl_object_t *was, const ucl_object_t *now)
 {
 	ucl_object_t		*set, *l;
 	const ucl_object_t	*e, *o, *p;
 	ucl_object_iter_t	 it;
-	int			 rc;
 
 	set = ucl_object_typed_new(UCL_OBJECT);
 	it = NULL;
@@ -327,7 +297,5 @@ pfxlists_yang_set(const ucl_object_t *was, const ucl_object_t *now,
 		    ucl_str(o, "name")) == NULL)
 			put(set, ucl_str(o, "name"), ucl_object_typed_new(
 			    UCL_NULL));
-	rc = set->len > 0 ? pfx_apply(set, NULL, why, len) : 0;
-	ucl_object_unref(set);
-	return (rc);
+	return (set);
 }

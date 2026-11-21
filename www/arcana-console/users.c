@@ -41,8 +41,10 @@
  */
 
 #include <sys/param.h>
+#include <sys/stat.h>
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,6 +60,7 @@
 #include "console.h"
 
 #define	USERS_FILE	"users.json"
+#define	USERS_LOCK	"users.lock"
 #define	USERS_MAX	256
 #define	ROLES_MAX	64
 #define	GROUPS_MAX	64
@@ -65,9 +68,13 @@
 #define	INVITE_BYTES	24
 
 static ucl_object_t	*udoc;
+static ucl_object_t	*udisk;	/* the last saved, possibly before migration */
+static _Thread_local ucl_object_t *udraft;
+static TAILQ_HEAD(, users_turn) users_turns =
+    TAILQ_HEAD_INITIALIZER(users_turns);
 
 static const char	*pw_of(const char *);
-static int		 users_save(void);
+static int		 owners(void);
 static const ucl_object_t *acl_get(void);
 static void		 acl_put(const ucl_object_t *);
 
@@ -81,6 +88,8 @@ static void		 acl_put(const ucl_object_t *);
  */
 static pthread_mutex_t			 acl_lock = PTHREAD_MUTEX_INITIALIZER;
 static ucl_object_t			*acl;
+/* Durable account data underlying acl, protected by acl_lock. */
+static ucl_object_t			*acl_accounts;
 static _Thread_local const ucl_object_t	*acl_in;	/* judged by it */
 
 /* Base64url of bytes, without padding. */
@@ -121,18 +130,183 @@ list_of(const char *key)
 {
 
 	return ((ucl_object_t *)(uintptr_t)ucl_object_lookup(acl_in != NULL ?
-	    acl_in : udoc, key));
+	    acl_in : udraft != NULL ? udraft : udoc, key));
 }
 
-/* users.json written, and the threads told. */
-static int
-users_save(void)
+/* The last durable account document underlying the loop's ACL. */
+ucl_object_t *
+users_saved_base(void)
 {
-	int	rc;
 
-	rc = store_save(USERS_FILE, udoc);
+	return (udisk != NULL ? ucl_object_copy(udisk) : NULL);
+}
+
+static bool
+users_missing(void)
+{
+	char		path[MAXPATHLEN];
+	struct stat	 sb;
+
+	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, USERS_FILE);
+	return (lstat(path, &sb) == -1 && errno == ENOENT);
+}
+
+/* Compare and save under the same lock as the other account writers. */
+static int
+users_store(const ucl_object_t *base, const ucl_object_t *next,
+    const struct principal *actor, bool conditional, char *why, size_t len)
+{
+	struct store_lock	 lock;
+	ucl_object_t		*saved;
+	int			 status;
+
+	if (!store_lock_take(&lock, USERS_LOCK)) {
+		snprintf(why, len, "could not lock the users, roles and groups");
+		return (503);
+	}
+	saved = store_load(USERS_FILE);
+	if ((saved == NULL && !users_missing()) ||
+	    (saved != NULL && ucl_object_type(saved) != UCL_OBJECT)) {
+		snprintf(why, len, "could not read the users, roles and groups");
+		status = 500;
+	} else if (actor != NULL && principal_fleet_current(actor, &lock) !=
+	    CROLE_OWNER) {
+		snprintf(why, len, "the caller can no longer change accounts");
+		status = 403;
+	} else if (saved == NULL ? base != NULL :
+	    base == NULL || ucl_object_compare(saved, base) != 0) {
+		snprintf(why, len, "the users, roles and groups changed");
+		status = conditional ? 412 : 409;
+	} else if (store_lock_save(&lock, USERS_FILE, next) != 0) {
+		snprintf(why, len, "the users, roles and groups could not be "
+		    "written");
+		status = 500;
+	} else {
+		status = 0;
+	}
+	ucl_object_unref(saved);
+	store_lock_give(&lock);
+	return (status);
+}
+
+static void
+users_disk(const ucl_object_t *saved)
+{
+	ucl_object_t	*old;
+
+	old = udisk;
+	udisk = saved != NULL ? ucl_object_ref(saved) : NULL;
+	ucl_object_unref(old);
+}
+
+static void
+users_use(const ucl_object_t *next, const ucl_object_t *saved)
+{
+	ucl_object_t	*old;
+
+	old = udoc;
+	udoc = ucl_object_ref(next);
+	ucl_object_unref(old);
+	users_disk(saved);
 	acl_publish();
-	return (rc);
+}
+
+/* Only the request at the head can prepare and publish a local write. */
+bool
+users_enter(struct users_turn *turn, struct http_request *req)
+{
+
+	if (turn->req == NULL) {
+		turn->req = req;
+		TAILQ_INSERT_TAIL(&users_turns, turn, link);
+	}
+	if (TAILQ_FIRST(&users_turns) == turn)
+		return (true);
+	http_request_sleep(req);
+	return (false);
+}
+
+void
+users_leave(struct users_turn *turn)
+{
+	struct users_turn	*head;
+
+	if (turn->req == NULL)
+		return;
+	head = TAILQ_FIRST(&users_turns);
+	TAILQ_REMOVE(&users_turns, turn, link);
+	turn->req = NULL;
+	if (head == turn && (head = TAILQ_FIRST(&users_turns)) != NULL)
+		http_request_wakeup(head->req);
+}
+
+static ucl_object_t *
+users_take_draft(void)
+{
+	ucl_object_t	*next = udraft;
+
+	udraft = NULL;
+	return (next);
+}
+
+ucl_object_t *
+users_auth_change(ucl_object_t *next)
+{
+	ucl_object_t	*change;
+
+	change = ucl_object_typed_new(UCL_OBJECT);
+	put(change, "before", ucl_object_ref(udoc));
+	if (udisk != udoc)
+		put(change, "saved-before", udisk != NULL ? ucl_object_copy(udisk) :
+		    ucl_object_typed_new(UCL_NULL));
+	put(change, "after", next);
+	return (change);
+}
+
+static ucl_object_t *
+users_change(struct http_request *req)
+{
+	struct principal	 p;
+	ucl_object_t		*change;
+	const char		*match, *who;
+
+	change = users_auth_change(users_take_draft());
+	req_principal(req, &p);
+	put(change, "author", principal_record(&p));
+	if ((who = session_who(req)) != NULL)
+		put(change, "who", ucl_object_fromstring(who));
+	if (http_request_header(req, "if-match", &match) &&
+	    strcmp(match, "*") != 0)
+		put(change, "conditional", ucl_object_frombool(true));
+	return (change);
+}
+
+int
+users_save(const ucl_object_t *change, char *why, size_t len)
+{
+	const ucl_object_t	*author, *base;
+	struct principal	p;
+
+	author = ucl_object_lookup(change, "author");
+	if (author != NULL && !principal_of_record(author, &p)) {
+		snprintf(why, len, "the caller can no longer change accounts");
+		return (403);
+	}
+	base = ucl_object_lookup(change, "saved-before");
+	if (base == NULL)
+		base = ucl_object_lookup(change, "before");
+	else if (ucl_object_type(base) == UCL_NULL)
+		base = NULL;
+	return (users_store(base,
+	    ucl_object_lookup(change, "after"), author != NULL ? &p : NULL,
+	    ucl_flag(change, "conditional"), why, len));
+}
+
+static void
+users_stage(void)
+{
+
+	udraft = ucl_object_copy(udoc);
 }
 
 static const ucl_object_t *
@@ -852,23 +1026,189 @@ principal_reach(const struct principal *p, const char *uri, enum role need,
 	return (ok);
 }
 
+/* A host ID's permitted endpoint, copied from the same ACL snapshot. */
+bool
+principal_host_endpoint(const struct principal *p, const char *sid,
+    enum role need, char **urip, char **peerp)
+{
+	const ucl_object_t	*snap, *endpoint;
+	const char		*uri, *peer;
+
+	*urip = *peerp = NULL;
+	if ((snap = acl_get()) == NULL)
+		return (false);
+	if ((int)need < p->need)
+		need = (enum role)p->need;
+	endpoint = ucl_object_lookup(ucl_object_lookup(snap, "endpoints"), sid);
+	acl_in = snap;
+	if ((uri = ucl_str(endpoint, "uri")) != NULL && principal_may(p, sid,
+	    need)) {
+		*urip = xstrdup(uri);
+		if ((peer = ucl_str(endpoint, "peer")) != NULL)
+			*peerp = xstrdup(peer);
+	}
+	acl_in = NULL;
+	acl_put(snap);
+	return (*urip != NULL);
+}
+
 /* From any thread: may p have need on host sid, by what acl_publish()
  * last made? */
 bool
-principal_may_now(const struct principal *p, const char *sid, enum role need)
+principal_may_known_now(const struct principal *p, const char *sid,
+    enum role need, bool *known)
 {
 	const ucl_object_t	*snap;
+	const char		*tenant;
 	bool			 ok;
 
-	if (p->kind == P_CONSOLE)
+	if (p->kind == P_CONSOLE && known == NULL)
 		return (true);
+	if (known != NULL)
+		*known = false;
 	if ((snap = acl_get()) == NULL)
 		return (false);
 	acl_in = snap;
-	ok = principal_may(p, sid, need);
+	if (known != NULL)
+		*known = host_tenant(sid, &tenant);
+	ok = (known == NULL || *known) && principal_may(p, sid, need);
 	acl_in = NULL;
 	acl_put(snap);
 	return (ok);
+}
+
+bool
+principal_may_now(const struct principal *p, const char *sid, enum role need)
+{
+
+	return (principal_may_known_now(p, sid, need, NULL));
+}
+
+/*
+ * The saved accounts may have advanced while this worker waited for a
+ * lease. Only use the normalized ACL when it represents the current
+ * users, roles and groups. Invitations and unrelated metadata do not
+ * change what a user may do.
+ */
+static const ucl_object_t *
+acl_current_accounts(struct store_lock *lock)
+{
+	static const char *const lists[] = { "users", "roles", "groups" };
+	const ucl_object_t	*snap = NULL, *a, *b;
+	ucl_object_t		*saved;
+	uint8_t			 digest[ACCOUNT_STATE_LEN];
+	bool			 same;
+
+	if (store_read(USERS_FILE, &saved) != 0)
+		return (NULL);
+	pthread_mutex_lock(&acl_lock);
+	same = (saved == NULL) == (acl_accounts == NULL);
+	for (size_t i = 0; same && i < nitems(lists); i++) {
+		a = ucl_object_lookup(saved, lists[i]);
+		b = ucl_object_lookup(acl_accounts, lists[i]);
+		same = a == NULL || b == NULL ? a == b :
+		    ucl_object_compare(a, b) == 0;
+	}
+	if (same && acl != NULL)
+		snap = ucl_object_ref(acl);
+	pthread_mutex_unlock(&acl_lock);
+	if (snap != NULL && lock != NULL && cluster_on()) {
+		if (!accounts_digest(saved, digest) ||
+		    (lock->fence.has_accounts && memcmp(lock->fence.accounts,
+		    digest, sizeof(digest)) != 0)) {
+			acl_put(snap);
+			snap = NULL;
+		} else {
+			memcpy(lock->fence.accounts, digest, sizeof(digest));
+			lock->fence.has_accounts = true;
+		}
+	}
+	ucl_object_unref(saved);
+	return (snap);
+}
+
+/* Both peers hash the saved document, including its confirmed absence. */
+bool
+accounts_digest(const ucl_object_t *doc, uint8_t *digest)
+{
+	unsigned char	*json;
+	bool		 ok;
+
+	if (doc == NULL)
+		return (EVP_Digest("null", 4, digest, NULL, EVP_sha256(), NULL) == 1);
+	if ((json = ucl_object_emit(doc, UCL_EMIT_JSON_COMPACT)) == NULL)
+		return (false);
+	ok = EVP_Digest(json, strlen((char *)json), digest, NULL,
+	    EVP_sha256(), NULL) == 1;
+	free(json);
+	return (ok);
+}
+
+/* Recheck a user's role and saved identity before a task writes for them.
+ * In a cluster the caller holds the document lock, which has caught up
+ * with the writes that preceded it. */
+enum crole
+principal_console_current(const struct principal *p, struct store_lock *lock)
+{
+	const ucl_object_t	*snap;
+	enum crole		 role;
+
+	if (p->kind != P_USER || p->uid[0] == '\0' ||
+	    (snap = acl_current_accounts(lock)) == NULL)
+		return (CROLE_NONE);
+	acl_in = snap;
+	role = principal_user_alive(p) ? user_console(p->name) : CROLE_NONE;
+	acl_in = NULL;
+	acl_put(snap);
+	return (role);
+}
+
+/* A user or write token by the ACL snapshot and its kept identity. */
+static enum crole
+principal_writer_current(const struct principal *p, bool fleet,
+    struct store_lock *lock)
+{
+	struct principal	 user = { .kind = P_USER };
+	const ucl_object_t	*snap;
+	const char		*maker, *mid;
+	enum crole		 role = CROLE_NONE;
+
+	if ((snap = acl_current_accounts(lock)) == NULL)
+		return (CROLE_NONE);
+	acl_in = snap;
+	if (p->kind == P_USER) {
+		user = *p;
+	} else if (p->kind == P_WTOKEN &&
+	    token_now(p->name, &maker, &mid) == TOKEN_WRITE) {
+		if (maker[0] == '\0')
+			maker = ADMIN_USER;
+		(void)name_copy(user.name, sizeof(user.name), maker);
+		(void)name_copy(user.uid, sizeof(user.uid), mid[0] != '\0' ?
+		    mid : user_id(maker));
+	}
+	if (user.uid[0] != '\0' && principal_user_alive(&user) &&
+	    (!fleet || user_tenant(user.name)[0] == '\0'))
+		role = user_console(user.name);
+	acl_in = NULL;
+	acl_put(snap);
+	if (role != CROLE_NONE && p->kind == P_WTOKEN &&
+	    !token_write_kept(p->name))
+		return (CROLE_NONE);
+	return (role);
+}
+
+enum crole
+principal_console_writer(const struct principal *p, struct store_lock *lock)
+{
+
+	return (principal_writer_current(p, false, lock));
+}
+
+enum crole
+principal_fleet_current(const struct principal *p, struct store_lock *lock)
+{
+
+	return (principal_writer_current(p, true, lock));
 }
 
 /*
@@ -884,21 +1224,20 @@ acl_generation(void)
 	return (atomic_load(&acl_gen));
 }
 
-static void	acl_make(void);
-
 /* On the loop: what the threads judge by, made again, after a change. */
 void
 acl_publish(void)
 {
 
-	acl_make();
+	acl_refresh();
 	atomic_fetch_add(&acl_gen, 1);
 }
 
-static void
-acl_make(void)
+/* On the loop: advance the generation only when access changed. */
+void
+acl_refresh(void)
 {
-	ucl_object_t		*n, *t, *u;
+	ucl_object_t		*n, *t, *u, *endpoints, *endpoint;
 	const struct server	*s;
 	const char		*k[] = { "users", "roles", "groups" };
 	int			 i;
@@ -909,14 +1248,21 @@ acl_make(void)
 		    list_of(k[i])) : ucl_object_typed_new(UCL_ARRAY));
 	t = ucl_object_typed_new(UCL_OBJECT);
 	u = ucl_object_typed_new(UCL_OBJECT);
+	endpoints = ucl_object_typed_new(UCL_OBJECT);
 	for (i = 0; (s = server_at(i)) != NULL; i++) {
 		ucl_object_insert_key(t, ucl_object_fromstring(s->tenant !=
 		    NULL ? s->tenant : ""), s->id, 0, true);
 		ucl_object_insert_key(u, ucl_object_fromstring(s->id), s->uri,
 		    0, true);
+		endpoint = ucl_object_typed_new(UCL_OBJECT);
+		put(endpoint, "uri", ucl_object_fromstring(s->uri));
+		if (s->peer_name != NULL)
+			put(endpoint, "peer", ucl_object_fromstring(s->peer_name));
+		ucl_object_insert_key(endpoints, endpoint, s->id, 0, true);
 	}
 	put(n, "tenants", t);
 	put(n, "uris", u);
+	put(n, "endpoints", endpoints);
 	put(n, "tokens", tokens_acl());
 	pthread_mutex_lock(&acl_lock);
 	/* Another node's change, read again: a change all the same. */
@@ -925,6 +1271,10 @@ acl_make(void)
 	if (acl != NULL)
 		ucl_object_unref(acl);
 	acl = n;
+	if (acl_accounts != udisk) {
+		ucl_object_unref(acl_accounts);
+		acl_accounts = udisk != NULL ? ucl_object_ref(udisk) : NULL;
+	}
 	pthread_mutex_unlock(&acl_lock);
 }
 
@@ -935,7 +1285,7 @@ static void
 acl_tick(void *arg __unused, uint64_t now __unused)
 {
 
-	acl_make();
+	acl_refresh();
 }
 
 /* At the worker's start, once the servers are read. */
@@ -991,7 +1341,7 @@ hex_of(const uint8_t *b, size_t n, char *out)
  * An invitation given out: the token's hash kept with the user and
  * when it runs out; the token itself goes to the caller once.
  */
-static bool
+static void
 invite_make(const char *user, char *token, size_t len)
 {
 	ucl_object_t	*inv;
@@ -1009,13 +1359,12 @@ invite_make(const char *user, char *token, size_t len)
 	put(inv, "user", ucl_object_fromstring(user));
 	put(inv, "expires", ucl_object_fromint(time(NULL) + INVITE_LIFE));
 	ucl_array_append(list_of("invites"), inv);
-	return (users_save() == 0);
 }
 
 /*
  * Is token an invitation of this console's, in time, of a user there
  * is: its SHA-256 into h, the user into user.  Not spent: the key it
- * lets the user register spends it (invite_spend()).
+ * lets the user register spends it.
  */
 bool
 invite_check(const char *token, uint8_t *h, char *user, size_t len)
@@ -1047,16 +1396,16 @@ invite_check(const char *token, uint8_t *h, char *user, size_t len)
 	return (false);
 }
 
-/* The invitation whose SHA-256 is h, user's, spent: false when it is
- * not there any more, or ran out. */
-bool
-invite_spend(const uint8_t *h, const char *user)
+/* Prepare spending user's invitation with hash h, if it is still live. */
+ucl_object_t *
+invite_spend_changes(const uint8_t *h, const char *user)
 {
 	const ucl_object_t	*inv;
 	ucl_object_iter_t	 it;
 	char			 hex[65];
 
 	hex_of(h, 32, hex);
+	users_stage();
 	it = NULL;
 	while ((inv = ucl_object_iterate(list_of("invites"), &it, true)) !=
 	    NULL) {
@@ -1068,13 +1417,13 @@ invite_spend(const uint8_t *h, const char *user)
 		    time(NULL) || ucl_str(inv, "user") == NULL ||
 		    strcmp(ucl_str(inv, "user"), user) != 0 ||
 		    !user_exists(user))
-			return (false);
+			break;
 		ucl_object_unref(ucl_array_delete(list_of("invites"),
 		    (ucl_object_t *)(uintptr_t)inv));
-		(void)users_save();
-		return (true);
+		return (users_auth_change(users_take_draft()));
 	}
-	return (false);
+	ucl_object_unref(users_take_draft());
+	return (NULL);
 }
 
 /* Entries of a list taken away where match says: invitations run
@@ -1120,53 +1469,68 @@ role_new(const char *name, const char *console, const char *all)
 	return (r);
 }
 
-/* users.json, written by another node of the cluster: read again. */
-void
-users_reload(void)
-{
+static const char *const users_lists[] = { "users", "roles", "groups",
+    "invites" };
 
-	ucl_object_unref(udoc);
-	udoc = NULL;
-	users_init();
+static bool
+users_lists_valid(const ucl_object_t *doc)
+{
+	const ucl_object_t	*list;
+
+	if (ucl_object_type(doc) != UCL_OBJECT)
+		return (false);
+	for (size_t i = 0; i < nitems(users_lists); i++)
+		if ((list = ucl_object_lookup(doc, users_lists[i])) != NULL &&
+		    ucl_object_type(list) != UCL_ARRAY)
+			return (false);
+	return (true);
 }
 
-void
-users_init(void)
+static bool
+users_fill_lists(ucl_object_t *doc)
+{
+	bool	changed = false;
+
+	for (size_t i = 0; i < nitems(users_lists); i++)
+		if (ucl_object_lookup(doc, users_lists[i]) == NULL) {
+			put(doc, users_lists[i], ucl_object_typed_new(UCL_ARRAY));
+			changed = true;
+		}
+	return (changed);
+}
+
+/* Install startup defaults and migrate the supplied durable account data. */
+static bool
+users_install(const ucl_object_t *saved)
 {
 	ucl_object_t		*u, *roles;
 	const ucl_object_t	*e;
 	ucl_object_iter_t	 it;
-	bool			 changed;
+	bool			 changed, defaults;
 
-	if ((udoc = store_load(USERS_FILE)) == NULL || ucl_object_type(udoc) !=
-	    UCL_OBJECT) {
-		if (udoc != NULL)
-			ucl_object_unref(udoc);
-		udoc = ucl_object_typed_new(UCL_OBJECT);
+	ucl_object_unref(udoc);
+	udoc = saved == NULL ? ucl_object_typed_new(UCL_OBJECT) :
+	    ucl_object_copy(saved);
+	defaults = ucl_object_lookup(udoc, "roles") == NULL;
+	changed = users_fill_lists(udoc);
+	it = NULL;
+	while (!defaults && (e = ucl_object_iterate(list_of("users"), &it,
+	    true)) != NULL) {
+		if (ucl_object_lookup(e, "roles") == NULL)
+			defaults = true;
 	}
-	changed = false;
-	if (ucl_object_lookup(udoc, "users") == NULL)
-		put(udoc, "users", ucl_object_typed_new(UCL_ARRAY));
-	if (ucl_object_lookup(udoc, "invites") == NULL)
-		put(udoc, "invites", ucl_object_typed_new(UCL_ARRAY));
-	if (ucl_object_lookup(udoc, "groups") == NULL)
-		put(udoc, "groups", ucl_object_typed_new(UCL_ARRAY));
-	if (ucl_object_lookup(udoc, "roles") == NULL) {
-		put(udoc, "roles", ucl_object_typed_new(UCL_ARRAY));
-		changed = true;
-	}
-	/* The roles that come built in, when none of the name is there. */
-	if (by_name("roles", "owner") == NULL) {
+	/* Supply built-in roles for new accounts and the pre-role format. */
+	if (defaults && by_name("roles", "owner") == NULL) {
 		ucl_array_append(list_of("roles"), role_new("owner", "owner",
 		    "admin"));
 		changed = true;
 	}
-	if (by_name("roles", "operator") == NULL) {
+	if (defaults && by_name("roles", "operator") == NULL) {
 		ucl_array_append(list_of("roles"), role_new("operator", "operator",
 		    "operator"));
 		changed = true;
 	}
-	if (by_name("roles", "viewer") == NULL) {
+	if (defaults && by_name("roles", "viewer") == NULL) {
 		ucl_array_append(list_of("roles"), role_new("viewer", "member",
 		    "viewer"));
 		changed = true;
@@ -1204,8 +1568,11 @@ users_init(void)
 		(void)ucl_object_delete_key(u, "hosts");
 		changed = true;
 	}
-	/* The built-in owner: the keys from before users belong to it. */
-	if (by_name("users", ADMIN_USER) == NULL) {
+	/* Supply an initial owner when there are no owners or legacy admin. */
+	if (by_name("users", ADMIN_USER) == NULL && owners() == 0) {
+		if (by_name("roles", "owner") == NULL)
+			ucl_array_append(list_of("roles"), role_new("owner",
+			    "owner", "admin"));
 		u = ucl_object_typed_new(UCL_OBJECT);
 		put(u, "name", ucl_object_fromstring(ADMIN_USER));
 		roles = ucl_object_typed_new(UCL_ARRAY);
@@ -1235,8 +1602,49 @@ users_init(void)
 			    "owner of the console, which a tenant's user is not; "
 			    "an operator", ucl_str(u, "name"), ucl_str(u, "tenant"));
 	}
-	if (changed)
-		(void)users_save();
+	return (changed);
+}
+
+void
+users_init(void)
+{
+	ucl_object_t	*saved;
+	bool		 changed;
+
+	if (store_read(USERS_FILE, &saved) != 0 ||
+	    (saved != NULL && !users_lists_valid(saved)))
+		fatalx("arcana: cannot read the accounts in %s", USERS_FILE);
+	changed = users_install(saved);
+	/* A new cluster has no saved accounts until its first change. */
+	if (changed && (cluster_on() || store_save(USERS_FILE, udoc) != 0))
+		users_disk(saved);
+	else
+		users_disk(udoc);
+	ucl_object_unref(saved);
+}
+
+/* A peer's account document, or the initial unsaved view after pruning. */
+bool
+users_reload(void)
+{
+	ucl_object_t	*saved;
+
+	if (store_read(USERS_FILE, &saved) != 0)
+		return (false);
+	if (saved != NULL && !users_lists_valid(saved)) {
+		ucl_object_unref(saved);
+		return (false);
+	}
+	if (!cyang_same(saved, udisk)) {
+		(void)users_install(saved);
+		users_disk(saved);
+		acl_publish();
+		cyang_changed("users");
+		cyang_changed("roles");
+		cyang_changed("groups");
+	}
+	ucl_object_unref(saved);
+	return (true);
 }
 
 /* Whether a role names host sid itself, not by "*". */
@@ -1392,8 +1800,8 @@ roles_ldap_groups(const char **names, const char **groups, int max)
  * roles brought up to date, or, given none, taken away, so that the
  * sign-in is limited as before; one the owner made is left as it is.
  */
-void
-users_ldap_sync(const char *name, const char **roles, int nroles)
+ucl_object_t *
+users_ldap_changes(const char *name, const char **roles, int nroles)
 {
 	const ucl_object_t	*old;
 	ucl_object_t		*u, *ra;
@@ -1401,15 +1809,21 @@ users_ldap_sync(const char *name, const char **roles, int nroles)
 	int			 i;
 
 	if (!user_name_ok(name) || user_name_reserved(name))
-		return;
+		return (NULL);
 	old = by_name("users", name);
+	if (old == NULL && nroles == 0)
+		return (NULL);
+	if (old == NULL && (creds_user_pending(name) || cplug_store_pending(name)))
+		return (NULL);
 	if (old != NULL && (ucl_str(old, "source") == NULL || strcmp(ucl_str(
 	    old, "source"), "ldap") != 0))
-		return;
+		return (NULL);
 	/* The same user as before, its id kept. */
 	if (old == NULL || ucl_str(old, "id") == NULL || !name_copy(id,
 	    sizeof(id), ucl_str(old, "id")))
 		uid_new(id, sizeof(id));
+	users_stage();
+	old = by_name("users", name);
 	if (old != NULL)
 		ucl_object_unref(ucl_array_delete(list_of("users"), (ucl_object_t *)
 		    (uintptr_t)old));
@@ -1425,8 +1839,7 @@ users_ldap_sync(const char *name, const char **roles, int nroles)
 		put(u, "created", ucl_object_fromint(time(NULL)));
 		ucl_array_append(list_of("users"), u);
 	}
-	if (old != NULL || nroles > 0)
-		(void)users_save();
+	return (users_auth_change(users_take_draft()));
 }
 
 /* ---- Passwords ---------------------------------------------------- */
@@ -1581,7 +1994,7 @@ user_password_hash(const char *pw, char *out, size_t len)
  * taken away when it is "".  NULL when kept, or what is wrong.
  */
 const char *
-user_password_set(const char *name, const char *hash)
+user_password_change(const char *name, const char *hash, ucl_object_t **change)
 {
 	const ucl_object_t	*old;
 	ucl_object_t		*u;
@@ -1594,6 +2007,8 @@ user_password_set(const char *name, const char *hash)
 		    "directory's password");
 	if (hash[0] != '\0' && strncmp(hash, "$2b$", 4) != 0)
 		return ("crypt(3) made no bcrypt hash");
+	users_stage();
+	old = by_name("users", name);
 	u = ucl_object_copy(old);
 	if (hash[0] != '\0')
 		put(u, "password", ucl_object_fromstring(hash));
@@ -1602,57 +2017,25 @@ user_password_set(const char *name, const char *hash)
 	ucl_object_unref(ucl_array_delete(list_of("users"), (ucl_object_t *)
 	    (uintptr_t)old));
 	ucl_array_append(list_of("users"), u);
-	if (users_save() != 0)
-		return ("the users could not be written");
+	*change = users_auth_change(users_take_draft());
 	return (NULL);
 }
 
-/*
- * An owner of the console named name, made at its setup by password
- * (auth.c) when it is not the built-in admin: NULL when there is one,
- * or what is wrong.
- */
-const char *
-user_owner_add(const char *name)
+/* A proof of the old password is tied to the hash that was checked. */
+void
+user_password_version(const char *name, uint8_t out[32])
 {
-	ucl_object_t	*u, *roles;
+	const char	*pw;
 
-	if (!user_name_ok(name))
-		return ("a user name is 1 to 64 letters, digits and _ . @ -");
-	if (by_name("users", name) == NULL && user_name_reserved(name))
-		return ("that name is what a host is told the console or a "
-		    "read token is: no user's name");
-	if (by_name("users", name) != NULL)
-		return (user_console(name) == CROLE_OWNER ? NULL : "that user "
-		    "is no owner of the console");
-	if (ucl_array_size(list_of("users")) >= USERS_MAX)
-		return ("too many users");
-	u = ucl_object_typed_new(UCL_OBJECT);
-	put(u, "name", ucl_object_fromstring(name));
-	{
-		char	id[USER_ID_LEN];
-
-		uid_new(id, sizeof(id));
-		put(u, "id", ucl_object_fromstring(id));
-	}
-	roles = ucl_object_typed_new(UCL_ARRAY);
-	ucl_array_append(roles, ucl_object_fromstring("owner"));
-	put(u, "roles", roles);
-	put(u, "created", ucl_object_fromint(time(NULL)));
-	ucl_array_append(list_of("users"), u);
-	if (users_save() != 0) {
-		ucl_object_unref(ucl_array_delete(list_of("users"), u));
-		return ("the users could not be written");
-	}
-	return (NULL);
+	pw = pw_of(name);
+	if (pw == NULL)
+		pw = "";
+	(void)EVP_Digest(pw, strlen(pw), out, NULL, EVP_sha256(), NULL);
 }
 
-#ifdef ARCANA_CLUSTER
 /*
- * users.json as it is to be with name an owner whose password is hash
- * (user_password_hash()'s), made and not kept: the setup of a cluster's
- * console (auth.c), which the write of the log that spends the setup
- * token keeps on every node, or no node.  NULL, what is wrong in *errp.
+ * Build users.json for password setup. A cluster saves it with the log
+ * entry that spends the setup token.
  */
 ucl_object_t *
 user_owner_doc(const char *name, const char *hash, const char **errp)
@@ -1705,21 +2088,6 @@ user_owner_doc(const char *name, const char *hash, const char **errp)
 	put(u, "password", ucl_object_fromstring(hash));
 	ucl_array_append(users, u);
 	return (d);
-}
-#endif
-
-/* The owner user_owner_add() made, gone again: its password was not
- * kept.  It has no keys, sessions or invitations yet. */
-void
-user_owner_undo(const char *name)
-{
-	const ucl_object_t	*u;
-
-	if ((u = by_name("users", name)) == NULL)
-		return;
-	ucl_object_unref(ucl_array_delete(list_of("users"), (ucl_object_t *)
-	    (uintptr_t)u));
-	(void)users_save();
 }
 
 /* Is body a role that may be kept?  NULL, or what is wrong with it. */
@@ -1820,40 +2188,14 @@ refuse(struct uerr *e, int status, const char *code, const char *fmt, ...)
 	return (status);
 }
 
-/* users.json as it is kept, again: what was changed in udoc undone. */
-static void
-undo(void)
-{
-
-	ucl_object_unref(udoc);
-	udoc = NULL;
-	users_init();
-}
-
-/* users.json written: 0, or 500 and why.  arcana-console's users, roles
- * and groups (each says the others') changed. */
-static int
-keep(struct uerr *e, const char *what)
-{
-
-	if (users_save() != 0)
-		return (refuse(e, 500, "store", "the %s could not be written",
-		    what));
-	cyang_changed("users");
-	cyang_changed("roles");
-	cyang_changed("groups");
-	return (0);
-}
-
 /* A role kept, added or in place of the one of the name; body is taken.
  * 0, or the status and why. */
 static int
-role_keep(ucl_object_t *body, const char *who, struct uerr *err)
+role_keep(ucl_object_t *body, struct uerr *err)
 {
 	ucl_object_t		*r;
 	const ucl_object_t	*old;
 	const char		*e, *name;
-	char			 kept[USER_NAME_LEN];	/* the body's name */
 	bool			 was_owner;
 	int			 tenanted;
 
@@ -1868,7 +2210,6 @@ role_keep(ucl_object_t *body, const char *who, struct uerr *err)
 		ucl_object_unref(body);
 		return (400);
 	}
-	strlcpy(kept, name, sizeof(kept));
 	old = by_name("roles", name);
 	if (old == NULL && ucl_array_size(list_of("roles")) >= ROLES_MAX) {
 		ucl_object_unref(body);
@@ -1896,26 +2237,20 @@ role_keep(ucl_object_t *body, const char *who, struct uerr *err)
 		    (ucl_object_t *)(uintptr_t)old));
 	ucl_array_append(list_of("roles"), r);
 	if (was_owner && owners() == 0) {
-		undo();
 		return (refuse(err, 409, "last_owner", "the console keeps an "
 		    "owner: this role is what makes the last one"));
 	}
 	if (tenant_owners() > tenanted) {
-		undo();
 		return (refuse(err, 409, "tenant", "a tenant's user has this "
 		    "role: no tenant's user owns the console"));
 	}
-	if (keep(err, "roles") != 0)
-		return (500);
-	log_msg(LOG_NOTICE, "role %s %s by %s", kept, old != NULL ? "changed" :
-	    "added", who != NULL ? who : "?");
 	return (0);
 }
 
 /* A user kept, added or in place of the one of the name; body is taken.
  * 0, or the status and why. */
 static int
-user_keep(ucl_object_t *body, const char *who, struct uerr *err)
+user_keep(ucl_object_t *body, struct uerr *err)
 {
 	ucl_object_t		*u;
 	const ucl_object_t	*old;
@@ -1938,6 +2273,16 @@ user_keep(ucl_object_t *body, const char *who, struct uerr *err)
 	}
 	strlcpy(kept, name, sizeof(kept));
 	old = by_name("users", name);
+	if (old == NULL && creds_user_pending(name)) {
+		ucl_object_unref(body);
+		return (refuse(err, 409, "store", "user %s's former keys are "
+		    "still being removed", kept));
+	}
+	if (old == NULL && cplug_store_pending(name)) {
+		ucl_object_unref(body);
+		return (refuse(err, 409, "store", "user %s's former plugin "
+		    "stores are still being removed", kept));
+	}
 	if (old == NULL && user_name_reserved(name)) {
 		ucl_object_unref(body);
 		return (refuse(err, 400, "invalid", "%s is what a host is told "
@@ -1991,26 +2336,19 @@ user_keep(ucl_object_t *body, const char *who, struct uerr *err)
 	ucl_array_append(list_of("users"), u);
 	/* The last owner stays one. */
 	if (was_owner && owners() == 0) {
-		undo();
 		return (refuse(err, 409, "last_owner", "the console keeps an "
 		    "owner: make another one first"));
 	}
 	if (tenant_owners() > tenanted) {
-		undo();
 		return (refuse(err, 409, "tenant", "a tenant's user is no owner "
 		    "of the console"));
 	}
-	if (keep(err, "users") != 0)
-		return (500);
-	log_msg(LOG_NOTICE, "user %s %s by %s", kept, old != NULL ? "changed" :
-	    "added", who != NULL ? who : "?");
 	return (0);
 }
 
-/* User name gone, with its keys, invitations, sessions and console
- * plugins' stores: 0, or the status and why. */
+/* Remove the user and their invitations from the draft. */
 static int
-user_remove(const char *name, const char *who, struct uerr *err)
+user_remove(const char *name, struct uerr *err)
 {
 	const ucl_object_t	*u;
 
@@ -2022,19 +2360,12 @@ user_remove(const char *name, const char *who, struct uerr *err)
 	ucl_object_unref(ucl_array_delete(list_of("users"), (ucl_object_t *)
 	    (uintptr_t)u));
 	invites_drop(name);
-	if (keep(err, "users") != 0)
-		return (500);
-	creds_forget_user(name);
-	sessions_end_user(name);
-	cplug_store_forget(name);
-	log_msg(LOG_NOTICE, "user %s removed by %s", name, who != NULL ? who :
-	    "?");
 	return (0);
 }
 
 /* Role name gone, when no user has it and no group gives it. */
 static int
-role_remove(const char *name, const char *who, struct uerr *err)
+role_remove(const char *name, struct uerr *err)
 {
 	const ucl_object_t	*r;
 
@@ -2051,30 +2382,6 @@ role_remove(const char *name, const char *who, struct uerr *err)
 		    "s" : ""));
 	ucl_object_unref(ucl_array_delete(list_of("roles"), (ucl_object_t *)
 	    (uintptr_t)r));
-	if (keep(err, "roles") != 0)
-		return (500);
-	log_msg(LOG_NOTICE, "role %s removed by %s", name, who != NULL ? who :
-	    "?");
-	return (0);
-}
-
-/* An invitation for user name, said once into token, with when it runs
- * out: 0, or the status and why. */
-static int
-user_invite(const char *name, const char *who, char *token, size_t len,
-    time_t *expires, struct uerr *err)
-{
-
-	if (!user_exists(name))
-		return (refuse(err, 404, "not_found", "no such user"));
-	invites_drop(NULL);
-	if (!invite_make(name, token, len))
-		return (refuse(err, 500, "store", "the invitation could not be "
-		    "written"));
-	*expires = time(NULL) + INVITE_LIFE;
-	cyang_changed("users");
-	log_msg(LOG_NOTICE, "user %s invited by %s", name, who != NULL ? who :
-	    "?");
 	return (0);
 }
 
@@ -2138,12 +2445,10 @@ membership(const char *user, const char *group, bool in)
 		ucl_array_append(gs, ucl_object_fromstring(group));
 }
 
-/* Undone, as users.json still has it, with why: the last owner stays. */
 static int
-undo_owner(struct uerr *err)
+refuse_owner(struct uerr *err)
 {
 
-	undo();
 	return (refuse(err, 409, "last_owner", "the console keeps an owner: "
 	    "make another one first"));
 }
@@ -2154,13 +2459,12 @@ undo_owner(struct uerr *err)
  * why.
  */
 static int
-group_keep(ucl_object_t *body, const char *who, struct uerr *err)
+group_keep(ucl_object_t *body, struct uerr *err)
 {
 	ucl_object_t		*g;
 	const ucl_object_t	*old, *m, *u, *e;
 	ucl_object_iter_t	 it, mit;
 	const char		*bad, *name;
-	char			 kept[USER_NAME_LEN];	/* the body's name */
 	bool			 named;
 	int			 tenanted;
 
@@ -2176,7 +2480,6 @@ group_keep(ucl_object_t *body, const char *who, struct uerr *err)
 		ucl_object_unref(body);
 		return (400);
 	}
-	strlcpy(kept, name, sizeof(kept));
 	old = by_name("groups", name);
 	if (old == NULL && ucl_array_size(list_of("groups")) >= GROUPS_MAX) {
 		ucl_object_unref(body);
@@ -2210,22 +2513,17 @@ group_keep(ucl_object_t *body, const char *who, struct uerr *err)
 	ucl_object_unref(body);
 	/* The last owner stays one, whatever a group's roles became. */
 	if (owners() == 0)
-		return (undo_owner(err));
+		return (refuse_owner(err));
 	if (tenant_owners() > tenanted) {
-		undo();
 		return (refuse(err, 409, "tenant", "a tenant's user is in the "
 		    "group: no tenant's user owns the console"));
 	}
-	if (keep(err, "groups") != 0)
-		return (500);
-	log_msg(LOG_NOTICE, "group %s %s by %s", kept, old != NULL ? "changed" :
-	    "added", who != NULL ? who : "?");
 	return (0);
 }
 
 /* Group name gone, its users out of it. */
 static int
-group_remove(const char *name, const char *who, struct uerr *err)
+group_remove(const char *name, struct uerr *err)
 {
 	const ucl_object_t	*g, *u;
 	ucl_object_iter_t	 it;
@@ -2238,11 +2536,7 @@ group_remove(const char *name, const char *who, struct uerr *err)
 	ucl_object_unref(ucl_array_delete(list_of("groups"), (ucl_object_t *)
 	    (uintptr_t)g));
 	if (owners() == 0)
-		return (undo_owner(err));
-	if (keep(err, "groups") != 0)
-		return (500);
-	log_msg(LOG_NOTICE, "group %s removed by %s", name, who != NULL ? who :
-	    "?");
+		return (refuse_owner(err));
 	return (0);
 }
 
@@ -2439,17 +2733,90 @@ strings_of(const ucl_object_t *o, const char *key)
 	    UCL_ARRAY));
 }
 
+/* Compare the two committed documents before logging or removing data. */
+static void
+users_changed(const ucl_object_t *before, const ucl_object_t *after,
+    const char *who)
+{
+	static const struct {
+		const char *key, *kind;
+	} lists[] = {
+		{ "users", "user" }, { "roles", "role" }, { "groups", "group" }
+	};
+	const ucl_object_t	*old, *next, *e, *v;
+	ucl_object_iter_t	 it;
+	const char		*name;
+
+	if (who == NULL)
+		who = "?";
+	for (size_t i = 0; i < nitems(lists); i++) {
+		old = ucl_object_lookup(before, lists[i].key);
+		next = ucl_object_lookup(after, lists[i].key);
+		it = NULL;
+		while ((e = ucl_object_iterate(old, &it, true)) != NULL) {
+			if ((name = ucl_str(e, "name")) == NULL)
+				continue;
+			v = cyang_entry(next, "name", name);
+			if (v == NULL) {
+				if (i == 0) {
+					creds_forget_user(name, ucl_str(e, "id"));
+					if (!user_exists(name)) {
+						sessions_end_user(name);
+						cplug_store_forget(name);
+					}
+				}
+				log_msg(LOG_NOTICE, "%s %s removed by %s",
+				    lists[i].kind, name, who);
+			} else if (ucl_object_compare(e, v) != 0)
+				log_msg(LOG_NOTICE, "%s %s changed by %s",
+				    lists[i].kind, name, who);
+		}
+		it = NULL;
+		while ((e = ucl_object_iterate(next, &it, true)) != NULL)
+			if ((name = ucl_str(e, "name")) != NULL &&
+			    cyang_entry(old, "name", name) == NULL)
+				log_msg(LOG_NOTICE, "%s %s added by %s",
+				    lists[i].kind, name, who);
+		cyang_changed(lists[i].key);
+	}
+}
+
+/* Publish before admitting the next writer. A newer cluster view wins. */
+void
+users_saved(const ucl_object_t *change, bool saved)
+{
+	const ucl_object_t	*before, *after;
+	const char		*name, *who;
+
+	if (!saved)
+		return;
+	before = ucl_object_lookup(change, "before");
+	after = ucl_object_lookup(change, "after");
+	if (ucl_object_compare(udoc, before) == 0)
+		users_use(after, after);
+	else
+		acl_publish();
+	who = ucl_str(change, "who");
+	if (ucl_object_lookup(change, "author") == NULL)
+		cyang_changed("users");
+	else if ((name = ucl_str(change, "invite")) != NULL) {
+		cyang_changed("users");
+		log_msg(LOG_NOTICE, "user %s invited by %s", name,
+		    who != NULL ? who : "?");
+	} else
+		users_changed(before, after, who);
+}
+
 /*
  * arcana-console's users, roles and groups changed from was to now
  * (each the value of the three, as {"users": ..., "roles": ...,
  * "groups": ...}): each entry made or changed kept, each left out
- * removed, through the stores' setters.  All or nothing: what
- * was kept before a refusal undone (but a user's keys and sessions, a
- * user removed being last).  0, or the status and why.
+ * removed in the draft. Commit the whole document before applying
+ * changes to sessions, keys and plugin stores.
  */
 int
-users_yang_set(const ucl_object_t *was, const ucl_object_t *now,
-    const char *who, const char *tenant, char *why, size_t len)
+users_yang_changes(struct http_request *req, const ucl_object_t *was,
+    const ucl_object_t *now, ucl_object_t **changes, char *why, size_t len)
 {
 	static const char *const ukeys[] = { "tenant", "role", "group", NULL };
 	static const char *const rkeys[] = { "console", "host", "ldap-group",
@@ -2457,8 +2824,9 @@ users_yang_set(const ucl_object_t *was, const ucl_object_t *now,
 	static const char *const gkeys[] = { "role", "description", NULL };
 	const ucl_object_t	*e, *o, *h;
 	ucl_object_iter_t	 it, hit;
-	ucl_object_t		*body, *hs, *saved;
+	ucl_object_t		*body, *hs;
 	struct uerr		 err;
+	const char		*tenant = req_tenant(req);
 	int			 rc = 0;
 
 	/* Who is who, and of which tenant, is an untenanted owner's. */
@@ -2467,7 +2835,7 @@ users_yang_set(const ucl_object_t *was, const ucl_object_t *now,
 		    "an owner of no tenant");
 		return (403);
 	}
-	saved = ucl_object_copy(udoc);
+	users_stage();
 	/* The roles, the groups, then the users made or changed. */
 	it = NULL;
 	while (rc == 0 && (e = ucl_object_iterate(ucl_object_lookup_path(now,
@@ -2490,7 +2858,7 @@ users_yang_set(const ucl_object_t *was, const ucl_object_t *now,
 		if (ucl_str(e, "ldap-group") != NULL)
 			put(body, "ldap_group", ucl_object_fromstring(ucl_str(e,
 			    "ldap-group")));
-		rc = role_keep(body, who, &err);
+		rc = role_keep(body, &err);
 	}
 	it = NULL;
 	while (rc == 0 && (e = ucl_object_iterate(ucl_object_lookup_path(now,
@@ -2505,7 +2873,7 @@ users_yang_set(const ucl_object_t *was, const ucl_object_t *now,
 		if (ucl_str(e, "description") != NULL)
 			put(body, "description", ucl_object_fromstring(ucl_str(e,
 			    "description")));
-		rc = group_keep(body, who, &err);
+		rc = group_keep(body, &err);
 	}
 	it = NULL;
 	while (rc == 0 && (e = ucl_object_iterate(ucl_object_lookup_path(now,
@@ -2521,7 +2889,7 @@ users_yang_set(const ucl_object_t *was, const ucl_object_t *now,
 			    "tenant")));
 		put(body, "roles", strings_of(e, "role"));
 		put(body, "groups", strings_of(e, "group"));
-		rc = user_keep(body, who, &err);
+		rc = user_keep(body, &err);
 	}
 	/* Then those left out: the users, the groups, the roles. */
 	it = NULL;
@@ -2529,41 +2897,51 @@ users_yang_set(const ucl_object_t *was, const ucl_object_t *now,
 	    "users.user"), &it, true)) != NULL)
 		if (entry_of(ucl_object_lookup_path(now, "users.user"),
 		    ucl_str(o, "name")) == NULL)
-			rc = user_remove(ucl_str(o, "name"), who, &err);
+			rc = user_remove(ucl_str(o, "name"), &err);
 	it = NULL;
 	while (rc == 0 && (o = ucl_object_iterate(ucl_object_lookup_path(was,
 	    "groups.group"), &it, true)) != NULL)
 		if (entry_of(ucl_object_lookup_path(now, "groups.group"),
 		    ucl_str(o, "name")) == NULL)
-			rc = group_remove(ucl_str(o, "name"), who, &err);
+			rc = group_remove(ucl_str(o, "name"), &err);
 	it = NULL;
 	while (rc == 0 && (o = ucl_object_iterate(ucl_object_lookup_path(was,
 	    "roles.role"), &it, true)) != NULL)
 		if (entry_of(ucl_object_lookup_path(now, "roles.role"),
 		    ucl_str(o, "name")) == NULL)
-			rc = role_remove(ucl_str(o, "name"), who, &err);
+			rc = role_remove(ucl_str(o, "name"), &err);
 	if (rc != 0) {
 		snprintf(why, len, "%s", err.why);
-		ucl_object_unref(udoc);
-		udoc = saved;
-		(void)users_save();
+		ucl_object_unref(users_take_draft());
 		return (err.status);
 	}
-	ucl_object_unref(saved);
+	if (ucl_object_compare(udoc, udraft) == 0) {
+		ucl_object_unref(users_take_draft());
+		return (0);
+	}
+	*changes = users_change(req);
 	return (0);
 }
 
-/* The invite action: an invitation for user name, said once.  0, or the
- * status and why. */
+/* Prepare an invitation with an output that is sent only after its save. */
 int
-users_yang_invite(const char *name, const char *who, char *token,
-    size_t tlen, time_t *expires, char *why, size_t len)
+users_yang_invite(struct http_request *req, const char *name,
+    ucl_object_t **change, ucl_object_t **out, char *why, size_t len)
 {
-	struct uerr	err;
+	char	token[80];
 
-	if (user_invite(name, who, token, tlen, expires, &err) != 0) {
-		snprintf(why, len, "%s", err.why);
-		return (err.status);
+	if (!user_exists(name)) {
+		snprintf(why, len, "no such user");
+		return (404);
 	}
+	users_stage();
+	invites_drop(NULL);
+	invite_make(name, token, sizeof(token));
+	*change = users_change(req);
+	put(*change, "invite", ucl_object_fromstring(name));
+	*out = ucl_object_typed_new(UCL_OBJECT);
+	put(*out, "token", ucl_object_fromstring(token));
+	put(*out, "expires", yang_time((double)(time(NULL) + INVITE_LIFE)));
+	explicit_bzero(token, sizeof(token));
 	return (0);
 }

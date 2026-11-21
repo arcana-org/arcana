@@ -45,6 +45,9 @@ static struct {
 	char		 name[129];	/* the file, "" for messages */
 	char		 jail[256];	/* whose logs: "" the host's */
 	char		 text[129];	/* searched for on the host */
+	char		 tag[65];	/* syslog's tag asked for, or "" */
+	int		 sev;		/* this severity and graver, 0-7;
+					 * 0 is none asked (as 8) */
 	ucl_object_t	*lines;		/* an array, the oldest first */
 	ucl_object_t	*files;
 	long long	 position;	/* where the file ended */
@@ -58,6 +61,10 @@ static struct {
 	double		 fetched;
 	double		 asked;		/* when it was last read, or tried */
 } lg;
+
+/* ietf-syslog's severities, the gravest first. */
+static const char *const sev_names[] = { "emergency", "alert", "critical",
+    "error", "warning", "notice", "info", "debug" };
 
 static ucl_object_t	*event_line(const ucl_object_t *);
 
@@ -383,7 +390,8 @@ logs_read(struct server *s, bool follow)
 			ucl_object_unref(lg.files);
 		lg.files = NULL;
 		lg.error[0] = '\0';
-		lg.name[0] = lg.text[0] = lg.jail[0] = '\0';
+		lg.name[0] = lg.text[0] = lg.jail[0] = lg.tag[0] = '\0';
+		lg.sev = 0;
 		lg.want = LOGS_FIRST;
 		follow = false;
 	}
@@ -420,6 +428,13 @@ logs_read(struct server *s, bool follow)
 		h_strf(&u, ",\"filter\":%s", q);
 		free(q);
 	}
+	if (lg.tag[0] != '\0') {
+		q = json_quote(lg.tag);
+		h_strf(&u, ",\"tag\":%s", q);
+		free(q);
+	}
+	if (lg.sev >= 1 && lg.sev <= 8)
+		h_strf(&u, ",\"severity\":\"%s\"", sev_names[lg.sev - 1]);
 	if (follow)
 		h_strf(&u, ",\"position\":\"%lld\"", lg.position);
 	h_raw(&u, "}");
@@ -619,7 +634,26 @@ view_logs(struct html *h, struct server *s)
 	    "autocomplete=\"off\" placeholder=\"search the whole file: sshd, "
 	    "em0, denied\"");
 	h_attr(h, "value", lg.text);
-	h_raw(h, "><button class=\"ghost small\">Search</button></form>"
+	/* By program (syslog's tag) and by severity, as syslogd -v wrote
+	 * it with each line. */
+	h_raw(h, "><input name=\"tag\" class=\"lg-tag\" spellcheck=\"false\" "
+	    "autocomplete=\"off\" placeholder=\"program\" title=\"Only the "
+	    "lines of this program (syslog's tag): sshd, cron, kernel\"");
+	h_attr(h, "value", lg.tag);
+	h_raw(h, "><select name=\"severity\" title=\"Only lines of this "
+	    "severity or a graver one, by the level syslogd -v writes with "
+	    "each\"><option value=\"\">any severity</option>");
+	{
+		int	k;
+
+		for (k = 0; k < 8; k++) {
+			h_fmt(h, "<option value=\"%d\"%s>", k + 1, lg.sev == k +
+			    1 ? " selected" : "");
+			h_txt(h, sev_names[k]);
+			h_raw(h, k < 7 ? " and graver</option>" : " (all)</option>");
+		}
+	}
+	h_raw(h, "</select><button class=\"ghost small\">Search</button></form>"
 	    "<input class=\"filter\" id=\"filter\" data-input=\"filter\" "
 	    "placeholder=\"Filter rows\" autocomplete=\"off\" spellcheck=\""
 	    "false\"");
@@ -724,6 +758,14 @@ logs_form(const char *form, const ucl_object_t *f)
 		return (true);
 	}
 	snprintf(lg.text, sizeof(lg.text), "%s", v);
+	v = jstr(f, "tag") != NULL ? jstr(f, "tag") : "";
+	if (strlen(v) > 64 || strcspn(v, " \t[]:") != strlen(v)) {
+		toast(true, "A program is one word, as syslog's tag is");
+		return (true);
+	}
+	snprintf(lg.tag, sizeof(lg.tag), "%s", v);
+	v = jstr(f, "severity") != NULL ? jstr(f, "severity") : "";
+	lg.sev = v[0] >= '1' && v[0] <= '8' && v[1] == '\0' ? v[0] - '0' : 0;
 	lg.loading = false;
 	logs_read(s, false);
 	return (true);

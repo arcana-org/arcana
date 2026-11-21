@@ -2,7 +2,7 @@
   "ietf-sid-file:sid-file": {
     "module-name": "arcana-crashes",
     "module-revision": "2026-10-29",
-    "sid-file-version": 1,
+    "sid-file-version": 2,
     "description": "RFC 9595's experimental range, for now (share/yang/SIDS.md).",
     "dependency-revision": [
       {
@@ -141,6 +141,91 @@
         "namespace": "data",
         "identifier": "/arcana-crashes:crashes/read/output/jail",
         "sid": "85224"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-crashes:crashes/dumps",
+        "sid": "85225"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-crashes:crashes/dumps/input",
+        "sid": "85226"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-crashes:crashes/dumps/output",
+        "sid": "85227"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-crashes:crashes/dumps/output/bounds",
+        "sid": "85228"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-crashes:crashes/dumps/output/directory",
+        "sid": "85229"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-crashes:crashes/dumps/output/dump",
+        "sid": "85230"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-crashes:crashes/dumps/output/dump/dumped",
+        "sid": "85231"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-crashes:crashes/dumps/output/dump/file",
+        "sid": "85232"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-crashes:crashes/dumps/output/dump/info",
+        "sid": "85233"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-crashes:crashes/dumps/output/dump/number",
+        "sid": "85234"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-crashes:crashes/dumps/output/dump/panic",
+        "sid": "85235"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-crashes:crashes/dumps/output/dump/size",
+        "sid": "85236"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-crashes:crashes/dumps/output/dump/status",
+        "sid": "85237"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-crashes:crashes/dumps/output/dump/textdump",
+        "sid": "85238"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-crashes:crashes/dumps/output/dump/time",
+        "sid": "85239"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-crashes:crashes/dumps/output/dump/version",
+        "sid": "85240"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-crashes:crashes/dumps/output/note",
+        "sid": "85241"
       }
     ]
   }

@@ -21,6 +21,7 @@
 #include <sys/param.h>
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +35,9 @@
 #include "console.h"
 #include "ymodel.h"
 #include "ytrans.h"
+
+static pthread_once_t		 origin_once = PTHREAD_ONCE_INIT;
+static const struct cbl_yannot	*origin_annot;
 
 /* The state taken out of n and below: what running never has. */
 static void
@@ -81,24 +85,30 @@ same(const cbl_dtree *t, const cbl_dnode *c)
 	}
 }
 
+static void
+origin_find(void)
+{
+	const struct cbl_ymodule	*m;
+
+	for (uint32_t i = 0; i < ymodel_schema.nmod; i++) {
+		m = ymodel_schema.mod[i];
+		if (strcmp(m->name, "ietf-origin") == 0) {
+			origin_annot = cbl_ymodule_annot(m, "origin");
+			return;
+		}
+	}
+}
+
 /* n's origin: its annotation, or the nearest above it; "" none. */
 static const char *
 origin_of(const cbl_dnode *n)
 {
-	static const struct cbl_yannot	*an;
-	const void			*v;
+	const void	*v;
 
-	if (an == NULL) {
-		for (uint32_t i = 0; an == NULL && i < ymodel_schema.nmod; i++)
-			if (strcmp(ymodel_schema.mod[i]->name, "ietf-origin") ==
-			    0)
-				an = cbl_ymodule_annot(ymodel_schema.mod[i],
-				    "origin");
-		if (an == NULL)
-			return ("");
-	}
+	if (origin_annot == NULL)
+		return ("");
 	for (; n != NULL && cbl_dnode_schema(n) != NULL; n = cbl_dnode_parent(n))
-		if ((v = cbl_dnode_meta(n, an)) != NULL) {
+		if ((v = cbl_dnode_meta(n, origin_annot)) != NULL) {
 			const struct cbl_yident *id = cbl_yschema_ident(
 			    &ymodel_schema, *(const uint64_t *)v);
 
@@ -300,6 +310,7 @@ drift_read(cbl_conn *conn, ucl_object_t **out, ucl_object_t **warnings,
 
 	*out = NULL;
 	*warnings = NULL;
+	(void)pthread_once(&origin_once, origin_find);
 	arr = ucl_object_typed_new(UCL_ARRAY);
 	/* The top-level nodes that are configuration: what running has;
 	 * none of the console's own datastore, nor the SAP network, which

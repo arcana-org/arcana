@@ -350,7 +350,8 @@ dump(cbl_yarena *a, int fib, int af, yrib *rib)
 }
 
 int
-yrt_routing(struct ietf_routing *data, int fib, cbl_yarena *a)
+yrt_routing(struct ietf_routing *data, int fib, bool operational,
+    cbl_yarena *a)
 {
 	struct ietf_routing_routing *rt;
 	struct ietf_routing_routing_ribs *ribs;
@@ -372,7 +373,8 @@ yrt_routing(struct ietf_routing *data, int fib, cbl_yarena *a)
 	v[1].has_address_family = true;
 	v[1].address_family = ident("ietf-ipv6-unicast-routing",
 	    "ipv6-unicast");
-	for (int i = 0; i < 2; i++) {
+	/* Only the operational datastore needs the contents of the RIBs. */
+	for (int i = 0; operational && i < 2; i++) {
 		v[i].has_default_rib = true;
 		v[i].default_rib = true;
 		if ((error = dump(a, fib, i == 0 ? AF_INET : AF_INET6,

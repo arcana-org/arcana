@@ -450,3 +450,250 @@ view_traceroute(struct html *h)
 		    "yet.</p>");
 	h_raw(h, "</div>");
 }
+
+/*
+ * Beside it: ping from the host picked (From), or from one of its jails,
+ * arcana-troubleshoot's ping; and the DNS resolvers configured there,
+ * resolv.conf's and local-unbound's forwarders (its resolvers).
+ */
+enum pg_request { PG_PING = 1, PG_DNS };
+
+static struct {
+	char		 to[64];
+	char		 count[4];
+	char		 jail[64];
+	char		 sid[9];	/* whose answers these are */
+	char		 result_jail[64];
+	bool		 busy;
+	char		 error[300];
+	ucl_object_t	*ping;
+	ucl_object_t	*dns;
+} pg = { .count = "3" };
+
+static bool
+pg_scope(const struct server *s)
+{
+
+	return (s != NULL && strcmp(pg.sid, s->id) == 0 &&
+	    strcmp(pg.result_jail, pg.jail) == 0);
+}
+
+static void
+pg_cb(int status, const ucl_object_t *o, const char *err, void *arg)
+{
+	bool	dns = (uintptr_t)arg == PG_DNS;
+
+	pg.busy = false;
+	if (status != 200 || o == NULL) {
+		snprintf(pg.error, sizeof(pg.error), "%s", err != NULL ? err :
+		    "no answer");
+		render();
+		return;
+	}
+	pg.error[0] = '\0';
+	if (dns) {
+		if (pg.dns != NULL)
+			ucl_object_unref(pg.dns);
+		pg.dns = ucl_object_copy(o);
+	} else {
+		if (pg.ping != NULL)
+			ucl_object_unref(pg.ping);
+		pg.ping = ucl_object_copy(o);
+	}
+	render();
+}
+
+/* The strings of a leaf-list, joined by ", "; "—" for none. */
+static void
+pg_list(struct html *h, const ucl_object_t *o, const char *key)
+{
+	const ucl_object_t	*v;
+	ucl_object_iter_t	 it = NULL;
+	int			 n = 0;
+
+	while ((v = ucl_object_iterate(jget(o, key), &it, true)) != NULL) {
+		if (n++ > 0)
+			h_raw(h, ", ");
+		h_raw(h, "<code>");
+		h_txt(h, ucl_object_tostring_forced(v));
+		h_raw(h, "</code>");
+	}
+	if (n == 0)
+		h_raw(h, "<span class=\"dim\">—</span>");
+}
+
+void
+view_pingdns(struct html *h)
+{
+	const ucl_object_t	*r;
+	ucl_object_iter_t	 it;
+	struct server		*s;
+	bool			 same;
+
+	s = mt.from >= 0 && mt.from < app.nservers ? &app.servers[mt.from] :
+	    NULL;
+	same = pg_scope(s);
+	h_raw(h, "<section class=\"pingdns\"><h4>Ping and DNS</h4><div class="
+	    "\"toolbar mtr-form\"><label>Address<input data-input=\"pingdns-to\" "
+	    "spellcheck=\"false\" autocomplete=\"off\" placeholder=\"192.0.2.10 "
+	    "or 2001:db8::10\"");
+	h_attr(h, "value", pg.to);
+	h_raw(h, "></label><label>Count<input data-input=\"pingdns-count\" "
+	    "type=\"number\" min=\"1\" max=\"10\"");
+	h_attr(h, "value", pg.count);
+	h_raw(h, "></label><label>Jail<input data-input=\"pingdns-jail\" "
+	    "spellcheck=\"false\" autocomplete=\"off\" placeholder=\"the "
+	    "host\"");
+	h_attr(h, "value", pg.jail);
+	h_fmt(h, "></label><button class=\"primary small\" data-act=\""
+	    "pingdns-ping\"%s>Ping</button><button class=\"ghost small\" "
+	    "data-act=\"pingdns-dns\"%s>Resolvers</button></div>", pg.busy ||
+	    s == NULL ? " disabled" : "", pg.busy || s == NULL ? " disabled" :
+	    "");
+	if (same && pg.error[0] != '\0') {
+		h_raw(h, "<div class=\"notice bad\">");
+		h_txt(h, pg.error);
+		h_raw(h, "</div>");
+	}
+	if (same && pg.busy)
+		h_raw(h, "<div class=\"loader\"></div>");
+	if (!same) {
+		h_raw(h, "<p class=\"dim\">From the host picked above (or one of "
+		    "its jails): <code>ping</code>'s replies, and the resolvers "
+		    "its <code>resolv.conf</code> and local-unbound name.</p>"
+		    "</section>");
+		return;
+	}
+	if (pg.ping != NULL) {
+		h_fmt(h, "<p>%lld sent, %lld received, %.1f%% lost",
+		    (long long)jint(pg.ping, "transmitted", 0), (long long)jint(
+		    pg.ping, "received", 0), jnum(pg.ping, "loss", 0));
+		if (jget(pg.ping, "rtt-avg") != NULL)
+			h_fmt(h, "; %.3f / %.3f / %.3f ms (min / avg / max)",
+			    jnum(pg.ping, "rtt-min", 0), jnum(pg.ping, "rtt-avg",
+			    0), jnum(pg.ping, "rtt-max", 0));
+		h_raw(h, "</p>");
+		if (ucl_array_size(jget(pg.ping, "reply")) > 0) {
+			h_raw(h, "<table class=\"net\"><thead><tr><th class=\""
+			    "num\">Seq</th><th>From</th><th class=\"num\">Bytes"
+			    "</th><th class=\"num\">TTL</th><th class=\"num\">ms"
+			    "</th></tr></thead><tbody>");
+			it = NULL;
+			while ((r = ucl_object_iterate(jget(pg.ping, "reply"),
+			    &it, true)) != NULL) {
+				h_fmt(h, "<tr><td class=\"num\">%lld</td><td>",
+				    (long long)jint(r, "sequence", 0));
+				h_txt(h, jstr(r, "from"));
+				h_fmt(h, "</td><td class=\"num\">%lld</td><td "
+				    "class=\"num\">%lld</td><td class=\"num\">"
+				    "%.3f</td></tr>", (long long)jint(r, "bytes",
+				    0), (long long)jint(r, "ttl", 0), jnum(r,
+				    "rtt", 0));
+			}
+			h_raw(h, "</tbody></table>");
+		}
+		it = NULL;
+		while ((r = ucl_object_iterate(jget(pg.ping, "note"), &it,
+		    true)) != NULL) {
+			h_raw(h, "<div class=\"notice info\">");
+			h_txt(h, ucl_object_tostring_forced(r));
+			h_raw(h, "</div>");
+		}
+	}
+	if (pg.dns != NULL) {
+		h_raw(h, "<dl class=\"kv\"><dt>Name servers</dt><dd>");
+		pg_list(h, pg.dns, "nameserver");
+		h_raw(h, "</dd><dt>Search</dt><dd>");
+		pg_list(h, pg.dns, "search");
+		h_raw(h, "</dd><dt>Options</dt><dd>");
+		pg_list(h, pg.dns, "option");
+		h_raw(h, "</dd>");
+		if (jbool(pg.dns, "local-unbound")) {
+			h_raw(h, "<dt>local-unbound forwards to</dt><dd>");
+			pg_list(h, pg.dns, "forwarder");
+			if (jbool(pg.dns, "forward-tls"))
+				h_raw(h, " <span class=\"chip\">TLS</span>");
+			h_raw(h, "</dd>");
+		}
+		h_raw(h, "</dl>");
+		it = NULL;
+		while ((r = ucl_object_iterate(jget(pg.dns, "note"), &it,
+		    true)) != NULL) {
+			h_raw(h, "<div class=\"notice info\">");
+			h_txt(h, ucl_object_tostring_forced(r));
+			h_raw(h, "</div>");
+		}
+	}
+	h_raw(h, "</section>");
+}
+
+bool
+pingdns_action(const char *act, const char *arg, const char *value)
+{
+	struct server	*s;
+	struct html	 b;
+	char		*q;
+	bool		 dns;
+
+	(void)arg;
+	if (strncmp(act, "pingdns-", 8) != 0 && strncmp(act,
+	    "input:pingdns-", 14) != 0)
+		return (false);
+	if (strcmp(act, "input:pingdns-to") == 0) {
+		snprintf(pg.to, sizeof(pg.to), "%s", value != NULL ? value : "");
+		return (true);
+	}
+	if (strcmp(act, "input:pingdns-count") == 0) {
+		snprintf(pg.count, sizeof(pg.count), "%s", value != NULL ?
+		    value : "");
+		return (true);
+	}
+	if (strcmp(act, "input:pingdns-jail") == 0) {
+		snprintf(pg.jail, sizeof(pg.jail), "%s", value != NULL ? value :
+		    "");
+		return (true);
+	}
+	if (mt.from < 0 || mt.from >= app.nservers || pg.busy)
+		return (true);
+	s = &app.servers[mt.from];
+	dns = strcmp(act, "pingdns-dns") == 0;
+	if (!dns && strcmp(act, "pingdns-ping") != 0)
+		return (true);
+	if (!pg_scope(s)) {
+		if (pg.ping != NULL)
+			ucl_object_unref(pg.ping);
+		if (pg.dns != NULL)
+			ucl_object_unref(pg.dns);
+		pg.ping = pg.dns = NULL;
+		snprintf(pg.sid, sizeof(pg.sid), "%s", s->id);
+		snprintf(pg.result_jail, sizeof(pg.result_jail), "%s", pg.jail);
+	}
+	if (!dns && (pg.to[0] == '\0' || pg.to[strspn(pg.to,
+	    "0123456789abcdefABCDEF.:")] != '\0')) {
+		snprintf(pg.error, sizeof(pg.error), "An IPv4 or IPv6 address "
+		    "to ping");
+		return (true);
+	}
+	memset(&b, 0, sizeof(b));
+	h_raw(&b, "{");
+	if (!dns) {
+		q = json_quote(pg.to);
+		h_strf(&b, "\"address\":%s,\"count\":%d", q, atoi(pg.count) >= 1 &&
+		    atoi(pg.count) <= 10 ? atoi(pg.count) : 3);
+		free(q);
+	}
+	if (pg.jail[0] != '\0') {
+		q = json_quote(pg.jail);
+		h_strf(&b, "%s\"jail\":%s", dns ? "" : ",", q);
+		free(q);
+	}
+	h_raw(&b, "}");
+	pg.busy = true;
+	pg.error[0] = '\0';
+	/* Keep the callback after navigation so it can clear pg.busy. */
+	host_yread(s, dns ? "arcana-troubleshoot:troubleshoot/resolvers" :
+	    "arcana-troubleshoot:troubleshoot/ping", b.s, NULL, false, pg_cb,
+	    (void *)(uintptr_t)(dns ? PG_DNS : PG_PING));
+	free(b.s);
+	return (true);
+}

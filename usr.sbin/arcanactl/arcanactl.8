@@ -983,6 +983,27 @@ names, a regular file of one link, opened without a link; with
 .Fl j ,
 a running jail's, that directory beneath the jail's root.
 A core elsewhere, or a name that is no core's, is refused.
+.It Cm crashes dumps
+The kernel's dumps
+.Xr savecore 8
+saved in its directory
+.Po
+.Xr rc.conf 5 's
+.Va dumpdir ,
+.Pa /var/crash
+.Pc ,
+as JSON: each by its number with its files, their size, and what its
+.Pa info.N
+says (the panic's string, the kernel's version, when it dumped, the
+dump's status).
+The host's alone: refused with
+.Fl j .
+.It Cm crashes dump-delete Ar number
+Takes a kernel dump away, the crash job: its files in that directory
+alone, each a regular file of one link named as savecore names a
+dump's, and the
+.Pa .last
+links naming them.
 .It Cm clamav Cm mirrors Ar mirror ...
 ClamAV's
 .Xr freshclam 1 :
@@ -1262,8 +1283,16 @@ action.
 .It Cm cron replace Oo Cm crontab= Ns Ar user Oc Oo Cm comment= Ns Ar text Oc Ar old-line new-line
 .It Cm cron setvar Oo Cm crontab= Ns Ar user Oc Ar NAME Ns = Ns Ar value
 .It Cm cron unsetvar Oo Cm crontab= Ns Ar user Oc Ar NAME
+.It Cm cron run Ar file line Oo Ar expected-entry Oc
 An entry of Arcana's added, deleted or replaced, or a variable of
-Arcana's set or unset, a job.
+Arcana's set or unset, a job; with
+.Cm run ,
+any entry the read lists, by its file and line, run now as its user
+with the environment cron gives it, its output the job's.
+An optional
+.Ar expected-entry
+is the full cron entry as shown.
+The job refuses to run if its schedule, user or command changed.
 Arcana's entries are in a file of its own,
 .Pa /usr/local/etc/cron.d/arcana ,
 which cron reads by itself: its
@@ -1622,7 +1651,13 @@ arcana-speeder's
 action, printed as the JSON the speeder operation gave.
 .It Cm speeder conf Ar name Ns = Ns Ar value ...
 The relay's flags written to
-.Va arcana_relay_flags :
+.Pa /usr/local/etc/rc.conf.d/arcana_relay
+(mode 0600), as
+.Va arcana_relay_flags
+or the profile's flag variable.
+An existing flag assignment in
+.Pa /etc/rc.conf
+is moved when the flags are written.
 .Cm role Ns = Ns Cm client | server ,
 .Cm listen Ns = Ns Ar address : Ns Ar port ,
 .Cm remote Ns = Ns Ar address : Ns Ar port
@@ -1639,17 +1674,12 @@ which the rc script makes writable by the relay's user),
 .Cm key Ns = Ns Ar key
 (kept when not given;
 .Cm nokey
-takes it away; never in a trace; but speederv2 takes its key on its
-command line alone, so any local user who may see other users'
-processes reads it with
+takes it away.
+The read shows whether a key is set.
+Speederv2 takes the key on its command line, where users who may see
+the relay's arguments can read it with
 .Xr ps 1
-while the relay runs, and in
-.Pa /etc/rc.conf ,
-where
-.Xr sysrc 8
-writes the flags, unless that file is kept from them: the read's
-.Cm key
-says one is set, and so this),
+while it runs),
 .Cm extra Ns = Ns Ar words
 (options of speederv2's own, such as
 .Fl -jitter
@@ -2245,7 +2275,7 @@ the kernel's own processes or the agent; with
 only to a process of that jail.
 .It Cm renice Ar pid Ar nice
 Give the process another nice value, from -20 to 20, by a job.
-.It Cm log Oo Fl o Ar lines Oc Oo Fl f Ar position Oc Op Ar name Op Ar text
+.It Cm log Oo Fl o Ar lines Oc Oo Fl f Ar position Oc Oo Fl t Ar tag Oc Oo Fl s Ar severity Oc Op Ar name Op Ar text
 The end of a log in the host's log directory, or with
 .Fl j
 in the jail's own;
@@ -2260,7 +2290,16 @@ wrote it: each line with its time, host, tag, pid and text, the logs
 there are to read, and the position the file ended at.
 With
 .Ar text ,
-only the lines that have it in them, in either case.
+only the lines that have it in them, in either case;
+with
+.Fl t ,
+only those of that program (syslog's tag); with
+.Fl s ,
+only those of that severity
+.Pq Li emerg , alert , crit , err , warning , notice , info , debug
+or a graver one, by the level
+.Nm syslogd Fl v
+wrote with each, the lines with none left out and counted.
 .Fl o
 is how many lines to print at most, 200 when not given.
 With
@@ -3182,6 +3221,31 @@ into
 configuration, run by the base system's local-unbound; checked by
 local-unbound-checkconf first, started or started again, those not
 named stopped.
+.It Cm ping Oo Fl c Ar count Oc Oo Fl s Ar size Oc Oo Fl S Ar source Oc Oo Fl F Ar fib Oc Ar address
+.Xr ping 8
+of an IPv4 or IPv6 address, numeric,
+.Ar count
+requests (3, at most 10) of
+.Ar size
+bytes, each answered within a second or lost, from
+.Ar source
+and in routing table
+.Ar fib
+.Pq Xr setfib 1
+when given; with
+.Fl j ,
+from the jail, by its own ping.
+As JSON: each reply, and the statistics.
+.It Cm resolvers
+The DNS resolvers configured, of the host or with
+.Fl j
+of a jail, as JSON:
+.Xr resolv.conf 5 's
+name servers, search list and options, and where it names this host's
+loopback,
+.Xr local-unbound 8 's
+forwarders, from its
+.Pa forward.conf .
 .It Cm traceroute Ar address
 One round of
 .Xr traceroute 8 ,
@@ -3460,13 +3524,17 @@ nobody confirms.
 Safe mode is for what can be taken back: an address, an interface's
 state, MTU and description, an interface made, a route, a jail's
 address, a service's variables, a service started, stopped, enabled
-or disabled, a sysctl, whose value before (and its line in
+or disabled, NTP servers and router advertisements (the prior file,
+boot overrides and daemon state are restored), a sysctl, whose value
+before (and its line in
 .Pa sysctl.conf ,
 with
 .Fl p )
 is put back (one the kernel takes only once keeps the new value until it
-boots again, and the job says so), a route deleted without its gateway
-(put back as the kernel listed it; one of several ways is not deleted),
+boots again, and the job says so), a route deletion (the kernel must
+list exactly one path that matches the destination, gateway or
+interface, and metric; its metric, weight and source address are
+restored),
 and BIRD told something: a protocol enabled or disabled is put back as
 it was,
 .Cm configure

@@ -112,7 +112,8 @@ struct mailconf {
 
 /* A way's cases, from the JSON settings.c keeps (by type). */
 static void
-cases_load(struct mailconf *mc, int ch, const char *key)
+cases_load(struct mailconf *mc, const ucl_object_t *settings, int ch,
+    const char *key)
 {
 	struct ucl_parser	*p;
 	ucl_object_t		*o;
@@ -124,7 +125,7 @@ cases_load(struct mailconf *mc, int ch, const char *key)
 
 	mc->cases[ch] = NULL;
 	mc->ncases[ch] = 0;
-	text = settings_peek(key);
+	text = settings_peek_in(settings, key);
 	p = ucl_parser_new(UCL_PARSER_NO_IMPLICIT_ARRAYS |
 	    UCL_PARSER_DISABLE_MACRO | UCL_PARSER_NO_TIME);
 	o = text[0] != '\0' && ucl_parser_add_string(p, text, 0) ?
@@ -155,38 +156,41 @@ cases_load(struct mailconf *mc, int ch, const char *key)
 static void
 mc_load(struct mailconf *mc)
 {
-	char	*l;
-	long	 n;
+	ucl_object_t	*settings;
+	char		*l;
+	long		 n;
 
-	mc->to = settings_peek("mail_to");
-	mc->from = settings_peek("mail_from");
-	mc->faults = settings_peek("mail_faults");
-	mc->jobs = settings_peek("mail_jobs");
-	mc->runs = settings_peek("mail_runs");
-	l = settings_peek("mail_limits");
+	settings = settings_snapshot();
+	mc->to = settings_peek_in(settings, "mail_to");
+	mc->from = settings_peek_in(settings, "mail_from");
+	mc->faults = settings_peek_in(settings, "mail_faults");
+	mc->jobs = settings_peek_in(settings, "mail_jobs");
+	mc->runs = settings_peek_in(settings, "mail_runs");
+	l = settings_peek_in(settings, "mail_limits");
 	mc->limits = strcmp(l, "true") == 0;
 	free(l);
-	mc->tg_chats = settings_peek("telegram_chats");
-	mc->tg_token = settings_peek("telegram_token");
-	mc->tg_via = settings_peek("telegram_via");
-	mc->tg_faults = settings_peek("telegram_faults");
-	mc->tg_jobs = settings_peek("telegram_jobs");
-	mc->tg_runs = settings_peek("telegram_runs");
-	l = settings_peek("telegram_limits");
+	mc->tg_chats = settings_peek_in(settings, "telegram_chats");
+	mc->tg_token = settings_peek_in(settings, "telegram_token");
+	mc->tg_via = settings_peek_in(settings, "telegram_via");
+	mc->tg_faults = settings_peek_in(settings, "telegram_faults");
+	mc->tg_jobs = settings_peek_in(settings, "telegram_jobs");
+	mc->tg_runs = settings_peek_in(settings, "telegram_runs");
+	l = settings_peek_in(settings, "telegram_limits");
 	mc->tg_limits = strcmp(l, "true") == 0;
 	free(l);
-	mc->sen_to = settings_peek("mail_sen");
-	mc->san_to = settings_peek("mail_san");
-	mc->tg_sen = settings_peek("telegram_sen");
-	mc->tg_san = settings_peek("telegram_san");
-	l = settings_peek("notify_cooldown");
+	mc->sen_to = settings_peek_in(settings, "mail_sen");
+	mc->san_to = settings_peek_in(settings, "mail_san");
+	mc->tg_sen = settings_peek_in(settings, "telegram_sen");
+	mc->tg_san = settings_peek_in(settings, "telegram_san");
+	l = settings_peek_in(settings, "notify_cooldown");
 	n = l[0] != '\0' ? strtol(l, NULL, 10) : 30;
 	free(l);
 	if (n < 0 || n > 1440)
 		n = 30;
 	mc->cooldown = (time_t)n * cfg.cooldown_unit;
-	cases_load(mc, CH_MAIL, "mail_case");
-	cases_load(mc, CH_TELEGRAM, "telegram_case");
+	cases_load(mc, settings, CH_MAIL, "mail_case");
+	cases_load(mc, settings, CH_TELEGRAM, "telegram_case");
+	ucl_object_unref(settings);
 }
 
 static void
@@ -667,7 +671,8 @@ alert_send(const char *how, const char *subject, const char *text, char *err,
 			    "approval") != NULL ? "⏳" : "🔔", strncmp(subject,
 			    "Arcana: ", 8) == 0 ? subject + 8 : subject, text) == -1)
 				abort();
-			(void)tg_send(&mc, msg, one, sizeof(one));
+			if (tg_send(&mc, msg, one, sizeof(one)) != 0)
+				strlcpy(one, TELEGRAM_DELIVERY_ERROR, sizeof(one));
 			free(msg);
 		}
 		if (one[0] != '\0') {
@@ -1357,30 +1362,75 @@ mail_init(void)
 		(void)pthread_detach(tid);
 }
 
-/* arcana-console's settings/mail-test action: a mail to say mail goes
- * out. */
+struct mailtest {
+	struct task	task;
+	char		err[300];
+	char		to[1024];
+};
+
+static int
+mailtest_run(struct task *task)
+{
+	static const char body[] = "This mail says the console's mail "
+	    "reaches you.\n\nIt was sent by sendmail(8) on the console's host. "
+	    "Faults, limits crossed, jobs and workflow runs come the same "
+	    "way, as Settings, Notifications says.\n";
+	struct mailtest	*test = (struct mailtest *)task;
+	struct mailconf	 mc;
+	int		 rc;
+
+	if (principal_console_current(&task->who, NULL) < CROLE_OWNER)
+		return (403);
+	mc_load(&mc);
+	recipients(&mc, test->to, sizeof(test->to));
+	rc = send_with(&mc, "Arcana: a test", body, test->err,
+	    sizeof(test->err));
+	mc_free(&mc);
+	return (rc == 0 ? 0 : 502);
+}
+
+/* Wait for sendmail in a task, then reply with the recipients it used. */
 int
 api_mail_test(struct http_request *req)
 {
-	struct mailconf	 mc;
+	struct mailtest	*test = req->hdlr_extra;
 	ucl_object_t	*o;
-	char		 err[300], to[1024], body[600];
 
+	if (test != NULL && !task_finished(&test->task)) {
+		http_request_sleep(req);
+		return (WEB_RETRY);
+	}
 	if (!guard(req, true))
 		return (WEB_OK);
-	mc_load(&mc);
-	recipients(&mc, to, sizeof(to));
-	snprintf(body, sizeof(body), "This mail says the console's mail "
-	    "reaches you.\n\nIt was sent %s; faults, limits crossed, jobs and "
-	    "workflow runs come the same way, as Settings, Notifications "
-	    "says.\n", "by sendmail(8) on the console's host");
-	mc_free(&mc);
-	err[0] = '\0';
-	if (mail_send("Arcana: a test", body, err, sizeof(err)) != 0)
-		return (restconf_error(req, 502, err));
+	if (test == NULL) {
+		test = xcalloc(1, sizeof(*test));
+		req->hdlr_extra = test;
+		task_create(&test->task, mailtest_run);
+		task_bind_request(&test->task, req);
+		http_request_sleep(req);
+		task_run(&test->task);
+		return (WEB_RETRY);
+	}
+	if (test->task.result == 403)
+		return (restconf_error(req, 403, "access changed before sending "
+		    "the test mail"));
+	if (test->task.result != 0)
+		return (restconf_error(req, 502, test->err));
 	o = ucl_object_typed_new(UCL_OBJECT);
-	ucl_object_insert_key(o, ucl_object_fromstring(to), "to", 0, false);
+	ucl_object_insert_key(o, ucl_object_fromstring(test->to), "to", 0, false);
 	return (cyang_output(req, o));
+}
+
+void
+api_mail_test_free(struct http_request *req)
+{
+	struct mailtest	*test = req->hdlr_extra;
+
+	if (test == NULL || !task_finished(&test->task))
+		return;
+	task_destroy(&test->task);
+	free(test);
+	req->hdlr_extra = NULL;
 }
 
 /*

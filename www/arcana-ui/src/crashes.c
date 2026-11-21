@@ -16,6 +16,7 @@
  * crashes: the kernel's line for each.
  */
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,7 +28,27 @@ static struct {
 	struct res	 bt;		/* a core's backtrace */
 	char		 core[200];	/* whose: the core */
 	char		 jail[64];	/* and its jail, "" the host's */
+	struct res	 dumps;		/* the kernel's dumps (savecore) */
+	char		 info[16];	/* the dump whose info.N is shown */
 } cr;
+
+/* arcana-crashes' dumps as the page draws them. */
+static ucl_object_t *
+kd_conv(const ucl_object_t *o)
+{
+	static const char *const names[] = { "dump=dumps", "note=notes",
+	    NULL };
+
+	return (jflat(o, names));
+}
+
+static void
+kd_load(const char *sid)
+{
+
+	res_yread(&cr.dumps, sid, "arcana-crashes:crashes/dumps", "{}",
+	    kd_conv);
+}
 
 /* arcana-crashes' read as the page draws it: by its names. */
 static ucl_object_t *
@@ -55,6 +76,8 @@ refresh_crashes(struct server *s, bool again)
 		return;
 	if (again || strcmp(cr.r.sid, s->id) != 0)
 		cr_load(s->id);
+	if (again || strcmp(cr.dumps.sid, s->id) != 0)
+		kd_load(s->id);
 }
 
 /* The backtrace's read, as it is. */
@@ -113,6 +136,95 @@ in_coredir(const ucl_object_t *c)
 	return (w > n && strcmp(where + w - n, dir) == 0);
 }
 
+/*
+ * The kernel's dumps savecore(8) saved in its directory, each with what
+ * its info.N says; one taken away by the crash job's dump-delete.
+ */
+static void
+view_dumps(struct html *h, struct server *s)
+{
+	static const struct tcol cols[] = {
+		{ "Dump", "number", true }, { "Panic", "panic", false },
+		{ "Kernel", "version", false }, { "Dumped", "dumped", false },
+		{ "Status", "status", false }, { "Size", "size", true },
+	};
+	const ucl_object_t	**rows, *o, *f;
+	ucl_object_iter_t	 it, ft;
+	char			 buf[32], num[16];
+	int			 r;
+
+	h_raw(h, "<section class=\"kd\"><h4>Kernel dumps</h4>");
+	if (!res_shown(h, &cr.dumps, s->id, kd_load, "kdump-reload") ||
+	    cr.dumps.error[0] != '\0') {
+		h_raw(h, "</section>");
+		return;
+	}
+	h_raw(h, "<p class=\"dim\">What savecore(8) saved in <code>");
+	h_txt(h, jstr(cr.dumps.o, "directory"));
+	h_raw(h, "</code> (rc.conf's <code>dumpdir</code>) after a panic: "
+	    "each dump with its <code>info.N</code>.</p>");
+	it = NULL;
+	while ((o = ucl_object_iterate(jget(cr.dumps.o, "notes"), &it,
+	    true)) != NULL) {
+		h_raw(h, "<div class=\"notice info\">");
+		h_txt(h, ucl_object_tostring_forced(o));
+		h_raw(h, "</div>");
+	}
+	if (ucl_array_size(jget(cr.dumps.o, "dumps")) == 0) {
+		h_raw(h, "<div class=\"empty\"><h2>No kernel dumps</h2><p>The "
+		    "kernel has not panicked with a dump saved here.</p></div>"
+		    "</section>");
+		return;
+	}
+	h_raw(h, "<table class=\"net kdumps\">");
+	tbl_head(h, "kdumps", cols, 6, 1);
+	h_raw(h, "<tbody>");
+	rows = tbl_rows("kdumps", jget(cr.dumps.o, "dumps"), cols, 6,
+	    app.filter);
+	for (r = 0; (o = rows[r]) != NULL; r++) {
+		snprintf(num, sizeof(num), "%lld", (long long)jint(o, "number",
+		    0));
+		h_raw(h, "<tr><td><b>");
+		h_txt(h, num);
+		h_raw(h, "</b>");
+		if (jbool(o, "textdump"))
+			h_raw(h, " <span class=\"chip\">textdump</span>");
+		h_raw(h, "</td><td>");
+		h_txt(h, jstr(o, "panic"));
+		h_raw(h, "</td><td class=\"dim\">");
+		h_txt(h, jstr(o, "version"));
+		h_raw(h, "</td><td class=\"dim\">");
+		h_txt(h, jstr(o, "dumped"));
+		h_raw(h, "</td><td>");
+		h_txt(h, jstr(o, "status"));
+		h_raw(h, "</td><td>");
+		size(buf, sizeof(buf), jint(o, "size", 0));
+		h_txt(h, buf);
+		h_raw(h, "</td><td class=\"acts\"><button class=\"ghost small\" "
+		    "data-act=\"kdump-info\"");
+		h_attr(h, "data-arg", num);
+		h_raw(h, ">info</button><button class=\"ghost small danger\" "
+		    "data-act=\"kdump-delete\"");
+		h_attr(h, "data-arg", num);
+		h_raw(h, ">Delete</button></td></tr>");
+		if (strcmp(cr.info, num) == 0) {
+			h_raw(h, "<tr><td colspan=\"7\"><p class=\"dim\">");
+			ft = NULL;
+			while ((f = ucl_object_iterate(jget(o, "file"), &ft,
+			    true)) != NULL) {
+				h_raw(h, "<code>");
+				h_txt(h, ucl_object_tostring_forced(f));
+				h_raw(h, "</code> ");
+			}
+			h_raw(h, "</p><pre class=\"mono crbt\">");
+			h_txt(h, jstr(o, "info"));
+			h_raw(h, "</pre></td></tr>");
+		}
+	}
+	free(rows);
+	h_raw(h, "</tbody></table></section>");
+}
+
 void
 view_crashes(struct html *h, struct server *s)
 {
@@ -134,8 +246,11 @@ view_crashes(struct html *h, struct server *s)
 	h_attr(h, "value", app.filter);
 	h_raw(h, "><button class=\"ghost small\" data-act=\"crash-reload\">"
 	    "Read again</button></div>");
-	if (!res_shown(h, &cr.r, s->id, cr_load, "crash-reload"))
+	if (!res_shown(h, &cr.r, s->id, cr_load, "crash-reload") ||
+	    cr.r.error[0] != '\0') {
+		view_dumps(h, s);
 		return;
+	}
 	h_raw(h, "<p class=\"dim\">The cores the kernel dumped where <code>"
 	    "kern.corefile</code> (");
 	h_txt(h, jstr(cr.r.o, "corefile") != NULL ? jstr(cr.r.o, "corefile") :
@@ -156,6 +271,7 @@ view_crashes(struct html *h, struct server *s)
 		h_raw(h, "<div class=\"empty\"><h2>No cores</h2><p>No program "
 		    "of the host or its jails has dumped one where they are "
 		    "looked for.</p></div>");
+		view_dumps(h, s);
 		return;
 	}
 	h_raw(h, "<table class=\"net crashes\">");
@@ -206,6 +322,7 @@ view_crashes(struct html *h, struct server *s)
 	h_raw(h, "</tbody></table>");
 	if (shown == 0)
 		h_raw(h, "<p class=\"dim\">No core of that name.</p>");
+	view_dumps(h, s);
 	it = NULL;
 	if (ucl_array_size(jget(cr.r.o, "others")) > 0) {
 		h_raw(h, "<details class=\"cr-others\"><summary>Other files in "
@@ -282,12 +399,55 @@ core_ok(const char *s)
 	    strchr(s, '/') == NULL);
 }
 
+/* A dump's number as the list has one. */
+static bool
+dump_ok(const char *s)
+{
+	size_t	len;
+
+	if (s == NULL)
+		return (false);
+	len = strlen(s);
+	return (len > 0 && len <= 10 && strspn(s, "0123456789") == len &&
+	    strtoull(s, NULL, 10) <= UINT32_MAX);
+}
+
 bool
 crashes_action(const char *act, const char *arg, const char *value)
 {
 	struct server	*s;
 	char		 body[600];
 
+	/* The kernel's dumps: kdump-, a prefix of their own. */
+	if (strncmp(act, "kdump-", 6) == 0) {
+		if ((s = cur_server()) == NULL)
+			return (true);
+		if (strcmp(act, "kdump-reload") == 0)
+			kd_load(s->id);
+		else if (strcmp(act, "kdump-info") == 0 && dump_ok(arg))
+			snprintf(cr.info, sizeof(cr.info), "%s",
+			    strcmp(cr.info, arg) == 0 ? "" : arg);
+		else if (strcmp(act, "kdump-delete") == 0 && dump_ok(arg)) {
+			snprintf(body, sizeof(body), "Kernel dump %s and its "
+			    "info are deleted from %s's dump directory. It cannot "
+			    "be read again.", arg, s->name);
+			confirm("Delete the kernel dump", body, "Delete", true,
+			    NULL, "kdump-delete-yes", arg, "");
+		} else if (strcmp(act, "kdump-delete-yes") == 0 &&
+		    dump_ok(arg)) {
+			char	*q, *json, title[64];
+
+			q = json_quote(arg);
+			if (asprintf(&json, "{\"kind\":\"crash\",\"verb\":"
+			    "\"dump-delete\",\"args\":[%s]}", q) == -1)
+				abort();
+			free(q);
+			snprintf(title, sizeof(title), "kernel dump %s deleted",
+			    arg);
+			job_send_host(s, json, title, JOB_CRASHES, arg);
+		}
+		return (true);
+	}
 	/* crash-, not cr-: cron_action is asked first and takes every cr-. */
 	if (strncmp(act, "crash-", 6) != 0 && strcmp(act, "do-crash-delete") !=
 	    0)

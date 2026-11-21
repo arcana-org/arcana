@@ -43,6 +43,9 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
+#include <paths.h>
+#include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -101,14 +104,6 @@ rooted(struct work *w, const char *path)
 	if (w->jail != NULL)
 		return (path);
 	return (opts.root != NULL ? wfmt(w, "%s%s", opts.root, path) : path);
-}
-
-/* The file Arcana's entries are in, for a safe change. */
-const char *
-cron_path(struct work *w)
-{
-
-	return (rooted(w, CRON_FILE));
 }
 
 static void
@@ -443,17 +438,32 @@ cron_entries(struct work *w, ucl_object_t *list, ucl_object_t *vars,
 	}
 }
 
-/* A file of the host's or the jail's, whole; NULL with errno. */
+/* Require complete text before interpreting or editing a schedule. */
 static char *
-cron_slurp(struct work *w, const char *path)
+cron_file_read(struct work *w, const char *path, struct stat *sb)
 {
 	char	*buf;
 	size_t	 n;
 
-	if ((buf = scope_slurp(w, rooted(w, path), &n)) != NULL &&
-	    n > CRON_TEXT_MAX)
-		buf[CRON_TEXT_MAX] = '\0';
+	buf = scope_slurp_stat(w, path, &n, sb);
+	if (buf == NULL)
+		return (NULL);
+	if (n > CRON_TEXT_MAX) {
+		errno = EFBIG;
+		return (NULL);
+	}
+	if (memchr(buf, '\0', n) != NULL) {
+		errno = EINVAL;
+		return (NULL);
+	}
 	return (buf);
+}
+
+static char *
+cron_slurp(struct work *w, const char *path)
+{
+
+	return (cron_file_read(w, rooted(w, path), NULL));
 }
 
 static int
@@ -523,6 +533,15 @@ cron_tab_read(struct work *w, const char *user, const char **textp,
 	argv[4] = NULL;
 	if (run_read_max(w, scope_jexec(w, argv), &res, CRON_TEXT_MAX) == 0 &&
 	    res.status == 0) {
+		if (res.truncated) {
+			*errp = wfmt(w, "%s's crontab is too large", user);
+			return (-1);
+		}
+		if (res.out != NULL && memchr(res.out, '\0', res.outlen) !=
+		    NULL) {
+			*errp = wfmt(w, "%s's crontab contains a NUL byte", user);
+			return (-1);
+		}
 		*textp = res.out != NULL ? res.out : "";
 		*hadp = true;
 		return (0);
@@ -537,25 +556,24 @@ cron_tab_read(struct work *w, const char *user, const char **textp,
 
 /*
  * A user's crontab made text by crontab(1), the jail's own in a jail;
- * text NULL, or nothing but blank lines, has it removed (crontab -r
- * -f).  -1 and *errp.
+ * NULL removes it (crontab -r -f). Empty text installs an empty crontab.
  */
 static int
 cron_tab_write(struct work *w, const char *user, const char *text,
     const char **errp)
 {
 	struct execres	 res;
-	const char	*p;
 	char		*argv[6];
 	int		 rc;
 
-	for (p = text; p != NULL && *p != '\0' && strchr(" \t\r\n", *p) !=
-	    NULL; p++)
-		;
+	if (text != NULL && strlen(text) > CRON_TEXT_MAX) {
+		*errp = wfmt(w, "%s's crontab would be too large", user);
+		return (-1);
+	}
 	argv[0] = (char *)(uintptr_t)opts.crontab_bin;
 	argv[1] = (char *)(uintptr_t)"-u";
 	argv[2] = (char *)(uintptr_t)user;
-	if (p == NULL || *p == '\0') {
+	if (text == NULL) {
 		argv[3] = (char *)(uintptr_t)"-r";
 		argv[4] = (char *)(uintptr_t)"-f";
 		argv[5] = NULL;
@@ -586,7 +604,7 @@ cron_tab_write(struct work *w, const char *user, const char *text,
 /* rc.conf's cron, of the host or the jail: its own service(8) asked
  * there, through jexec. */
 static ucl_object_t *
-cron_daemon(struct work *w)
+cron_daemon(struct work *w, const char *flags)
 {
 	struct execres	 res;
 	ucl_object_t	*o;
@@ -611,9 +629,41 @@ cron_daemon(struct work *w)
 	    false);
 	ucl_object_insert_key(o, ucl_object_frombool(running), "running", 0,
 	    false);
-	/* sysrc, run with -j in a jail (scope_argv()). */
-	put_s(o, "flags", rc_get(w, "cron_flags"));
+	put_s(o, "flags", flags);
 	return (o);
+}
+
+/* FreeBSD's rc script appends -s when cron_dst is enabled. */
+static bool
+cron_dst(const char *setting, const char *flags)
+{
+	const char	*p, *end;
+	bool		 arg = false, dst = false;
+
+	for (p = flags != NULL ? flags : ""; *p != '\0'; p = end) {
+		p += strspn(p, " \t");
+		end = p + strcspn(p, " \t");
+		if (end == p)
+			break;
+		if (arg) {
+			arg = false;
+			continue;
+		}
+		if (p[0] != '-' || end - p == 1 ||
+		    (end - p == 2 && p[1] == '-'))
+			return (dst);
+		for (++p; p < end; p++) {
+			if (*p == 's' || *p == 'o')
+				dst = *p == 's';
+			else if (strchr("jJmx", *p) != NULL) {
+				arg = p + 1 == end;
+				break;
+			}
+		}
+	}
+	return (dst || (!arg && (setting == NULL ||
+	    strcasecmp(setting, "yes") == 0 || strcasecmp(setting, "true") == 0 ||
+	    strcasecmp(setting, "on") == 0 || strcmp(setting, "1") == 0)));
 }
 
 /* ---- When each entry runs next ---- */
@@ -621,6 +671,9 @@ cron_daemon(struct work *w)
 #define	CRON_NEXT	3		/* runs worked out of each entry */
 #define	CRON_NEXT_DAYS	3660		/* days looked at: ten years */
 #define	CRON_TZ_MAX	(256 * 1024)	/* of a time zone's file */
+#define	CRON_MINUTE	60
+#define	CRON_HOUR	3600
+#define	CRON_DAY	86400
 
 /* A schedule as the times it matches. */
 struct cbits {
@@ -631,6 +684,7 @@ struct cbits {
 	uint32_t	dow;		/* 0-6, Sunday 0 (7 is 0 too) */
 	bool		domstar;	/* the day of the month's field is *... */
 	bool		dowstar;	/* the day of the week's */
+	bool		every_second;
 };
 
 /* What the @ strings are as five fields; NULL, ones of no time. */
@@ -723,6 +777,10 @@ cron_parse(const char *sched, struct cbits *cb)
 	memset(cb, 0, sizeof(*cb));
 	p = sched + strspn(sched, " \t");
 	if (*p == '@') {
+		if (strcmp(p, "@every_second") == 0) {
+			cb->every_second = true;
+			return (true);
+		}
 		for (i = 0; i < nitems(cron_at_fields); i++)
 			if (strcmp(p, cron_at_fields[i][0]) == 0)
 				return (cron_parse(cron_at_fields[i][1], cb));
@@ -761,58 +819,208 @@ cron_parse(const char *sched, struct cbits *cb)
 	return (true);
 }
 
-/* The next runs after now, in this process's time zone: up to max of
- * them in out, how many returned. */
-static int
-cron_next(const struct cbits *cb, time_t now, time_t *out, int max)
-{
-	struct tm	 cur, day, t;
-	time_t		 tt;
-	int		 d, h, m, n;
-	bool		 domok, dowok;
+struct cshift {
+	time_t		at;
+	long		offset;
+};
 
-	if (localtime_r(&now, &cur) == NULL)
-		return (0);
-	n = 0;
-	for (d = 0; d < CRON_NEXT_DAYS && n < max; d++) {
-		memset(&day, 0, sizeof(day));
-		day.tm_year = cur.tm_year;
-		day.tm_mon = cur.tm_mon;
-		day.tm_mday = cur.tm_mday + d;
-		day.tm_hour = 12;
-		day.tm_isdst = -1;
-		if (mktime(&day) == -1)
+struct czone {
+	struct cshift	*shifts;
+	size_t		 n;
+	time_t		 end;
+};
+
+static bool
+cron_offset(time_t at, long *offset)
+{
+	struct tm	tm;
+
+	if (localtime_r(&at, &tm) == NULL)
+		return (false);
+	*offset = tm.tm_gmtoff;
+	return (true);
+}
+
+static bool
+cron_shift(struct czone *zone, time_t at, long offset)
+{
+	struct cshift	*shifts;
+
+	shifts = reallocarray(zone->shifts, zone->n + 1, sizeof(*shifts));
+	if (shifts == NULL)
+		return (false);
+	zone->shifts = shifts;
+	zone->shifts[zone->n++] = (struct cshift){ at, offset };
+	return (true);
+}
+
+/* Look up the zone once for all schedules. Refine an offset change to
+ * the minute where cron first sees it. Start early enough to reconstruct
+ * the state of a job whose transition window is still under way. */
+static bool
+cron_zone(struct czone *zone, time_t now)
+{
+	time_t	left, right, lo, hi, mid;
+	long	before, after, offset;
+
+	left = now - now % CRON_MINUTE - 2 * CRON_DAY;
+	zone->end = now - now % CRON_MINUTE +
+	    (time_t)CRON_NEXT_DAYS * CRON_DAY;
+	if (!cron_offset(left, &before) || !cron_shift(zone, left, before))
+		return (false);
+	for (right = left + CRON_HOUR; left < zone->end; right += CRON_HOUR) {
+		right = MIN(right, zone->end);
+		if (!cron_offset(right, &after))
+			return (false);
+		if (before != after) {
+			lo = left;
+			hi = right;
+			while (hi - lo > CRON_MINUTE) {
+				mid = lo + (hi - lo) / (2 * CRON_MINUTE) *
+				    CRON_MINUTE;
+				if (!cron_offset(mid, &offset))
+					return (false);
+				if (offset == before)
+					lo = mid;
+				else
+					hi = mid;
+			}
+			if (!cron_shift(zone, hi, after))
+				return (false);
+			before = after;
+		}
+		left = right;
+	}
+	return (true);
+}
+
+static bool
+cron_day(const struct cbits *cb, const struct tm *tm)
+{
+	bool	dom, dow;
+
+	if ((cb->mon & (UINT32_C(1) << (tm->tm_mon + 1))) == 0)
+		return (false);
+	dom = (cb->dom & (UINT32_C(1) << tm->tm_mday)) != 0;
+	dow = (cb->dow & (UINT32_C(1) << tm->tm_wday)) != 0;
+	return (cb->domstar || cb->dowstar ? dom && dow : dom || dow);
+}
+
+static bool
+cron_matches(const struct cbits *cb, time_t wall)
+{
+	struct tm	tm;
+
+	return (gmtime_r(&wall, &tm) != NULL && cron_day(cb, &tm) &&
+	    (cb->hour & (UINT32_C(1) << tm.tm_hour)) != 0 &&
+	    (cb->min & (UINT64_C(1) << tm.tm_min)) != 0);
+}
+
+struct cpredict {
+	time_t	 now;
+	time_t	 last;
+	time_t	*out;
+	int	 n;
+};
+
+static void
+cron_run_at(struct cpredict *p, time_t at)
+{
+
+	p->last = at;
+	if (at > p->now)
+		p->out[p->n++] = at;
+}
+
+/* Walk only matching days and minutes in a constant-offset interval. */
+static void
+cron_window(const struct cbits *cb, time_t from, time_t to, long offset,
+    struct cpredict *p)
+{
+	struct tm	tm;
+	time_t		wall, day, at;
+	int		h, m;
+
+	if (from >= to)
+		return;
+	wall = from + offset;
+	day = wall - (wall % CRON_DAY + CRON_DAY) % CRON_DAY;
+	for (; day < to + offset && p->n < CRON_NEXT; day += CRON_DAY) {
+		if (gmtime_r(&day, &tm) == NULL || !cron_day(cb, &tm))
 			continue;
-		if ((cb->mon & (UINT32_C(1) << (day.tm_mon + 1))) == 0)
-			continue;
-		domok = (cb->dom & (UINT32_C(1) << day.tm_mday)) != 0;
-		dowok = (cb->dow & (UINT32_C(1) << day.tm_wday)) != 0;
-		if (cb->domstar || cb->dowstar ? !(domok && dowok) :
-		    !(domok || dowok))
-			continue;
-		for (h = 0; h < 24 && n < max; h++) {
+		for (h = 0; h < 24 && p->n < CRON_NEXT; h++) {
 			if ((cb->hour & (UINT32_C(1) << h)) == 0)
 				continue;
-			for (m = 0; m < 60 && n < max; m++) {
+			for (m = 0; m < 60 && p->n < CRON_NEXT; m++) {
 				if ((cb->min & (UINT64_C(1) << m)) == 0)
 					continue;
-				t = day;
-				t.tm_hour = h;
-				t.tm_min = m;
-				t.tm_sec = 0;
-				t.tm_isdst = -1;
-				if ((tt = mktime(&t)) == -1 || tt <= now)
-					continue;
-				/* An hour the clock skips: no such time. */
-				if (t.tm_hour != h || t.tm_min != m)
-					continue;
-				if (n > 0 && tt <= out[n - 1])
-					continue;
-				out[n++] = tt;
+				at = day + h * CRON_HOUR + m * CRON_MINUTE -
+				    offset;
+				if (at >= from && at < to)
+					cron_run_at(p, at);
 			}
 		}
 	}
-	return (n);
+}
+
+/* cron -s compares the two wall clocks until the shift wears off. */
+static void
+cron_transition(const struct cbits *cb, time_t from, time_t to, long before,
+    long after, struct cpredict *p)
+{
+	time_t	at;
+	bool	run_at, not_until;
+
+	run_at = after > before && p->last < from - CRON_HOUR;
+	not_until = after < before;
+	for (at = from; at < to && p->n < CRON_NEXT; at += CRON_MINUTE) {
+		if (run_at || not_until) {
+			if (cron_matches(cb, at + before)) {
+				not_until = false;
+				if (run_at) {
+					run_at = false;
+					cron_run_at(p, at);
+					continue;
+				}
+			} else if (not_until)
+				continue;
+		}
+		if (cron_matches(cb, at + after)) {
+			run_at = false;
+			cron_run_at(p, at);
+		}
+	}
+}
+
+static int
+cron_next(const struct cbits *cb, const struct czone *zone, bool dst,
+    time_t now, time_t *out)
+{
+	struct cpredict		p = { .now = now, .last = INT64_MIN, .out = out };
+	const struct cshift	*shift;
+	time_t			 from, to, limit;
+	long			 offset;
+	size_t			 i;
+
+	if (cb->every_second) {
+		for (i = 0; i < CRON_NEXT; i++)
+			out[i] = now + (time_t)i + 1;
+		return (CRON_NEXT);
+	}
+	for (i = 0; i < zone->n && p.n < CRON_NEXT; i++) {
+		shift = &zone->shifts[i];
+		from = shift->at;
+		offset = shift->offset;
+		to = i + 1 < zone->n ? shift[1].at : zone->end;
+		if (dst && i != 0) {
+			limit = MIN(to, from + labs(offset - shift[-1].offset));
+			cron_transition(cb, from, limit, shift[-1].offset,
+			    offset, &p);
+			from = limit;
+		}
+		cron_window(cb, from, to, offset, &p);
+	}
+	return (p.n);
 }
 
 /* A time as RFC 3339 has it, in this process's time zone, its offset
@@ -836,7 +1044,7 @@ cron_fmt(time_t tt, char *buf, size_t len)
 /*
  * The helper's cron-next (scope_helper(), of the host's alone): the time
  * zone's file on its standard input (none: UTC, as cron has it with no
- * /etc/localtime), the schedules its words.  It prints "zone ABBR
+ * /etc/localtime), then -s or -o and the schedule words.  It prints "zone ABBR
  * +hh:mm", then for each schedule its index and its next runs, a space
  * between them.  The file is written to a file of its own for TZ, this
  * process's alone, and taken away again.
@@ -845,18 +1053,46 @@ int
 cron_next_helper(int argc, char **argv)
 {
 	struct cbits	 cb;
+	struct czone	 zone = { 0 };
 	struct tm	 tm;
 	time_t		 now, t[CRON_NEXT];
+	const char	*err;
 	char		*buf, path[PATH_MAX], when[40], abbr[16];
 	size_t		 len;
 	ssize_t		 r;
-	int		 fd, i, k, n;
+	int		 ch, fd, i, k, n;
+	bool		 dst = false;
 
+	now = time(NULL);
+	while ((ch = getopt(argc, argv, "ost:")) != -1) {
+		switch (ch) {
+		case 'o':
+		case 's':
+			dst = ch == 's';
+			break;
+		case 't':
+			now = (time_t)strtonum(optarg, 0, INT64_MAX -
+			    (CRON_NEXT_DAYS + 2LL) * CRON_DAY, &err);
+			if (err != NULL)
+				return (1);
+			break;
+		default:
+			return (1);
+		}
+	}
 	if ((buf = malloc(CRON_TZ_MAX)) == NULL)
 		return (1);
-	for (len = 0; len < CRON_TZ_MAX && (r = read(STDIN_FILENO, buf + len,
-	    CRON_TZ_MAX - len)) > 0; len += (size_t)r)
-		;
+	for (len = 0; len < CRON_TZ_MAX; len += (size_t)r) {
+		do {
+			r = read(STDIN_FILENO, buf + len, CRON_TZ_MAX - len);
+		} while (r == -1 && errno == EINTR);
+		if (r == 0)
+			break;
+		if (r == -1) {
+			free(buf);
+			return (1);
+		}
+	}
 	path[0] = '\0';
 	if (len > 0) {
 		snprintf(path, sizeof(path), "%s/arcana-tz.XXXXXX", tmp_dir());
@@ -867,6 +1103,7 @@ cron_next_helper(int argc, char **argv)
 				close(fd);
 				unlink(path);
 			}
+			free(buf);
 			return (1);
 		}
 		close(fd);
@@ -875,7 +1112,12 @@ cron_next_helper(int argc, char **argv)
 		setenv("TZ", "UTC0", 1);
 	free(buf);
 	tzset();
-	now = time(NULL);
+	if (!cron_zone(&zone, now)) {
+		free(zone.shifts);
+		if (path[0] != '\0')
+			unlink(path);
+		return (1);
+	}
 	if (localtime_r(&now, &tm) != NULL) {
 		if (strftime(abbr, sizeof(abbr), "%Z", &tm) == 0)
 			snprintf(abbr, sizeof(abbr), "UTC");
@@ -883,10 +1125,10 @@ cron_next_helper(int argc, char **argv)
 		printf("zone %s %s\n", abbr, strlen(when) > 19 ? when + 19 :
 		    "+00:00");
 	}
-	for (i = 1; i < argc; i++) {
-		n = cron_parse(argv[i], &cb) ? cron_next(&cb, now, t,
-		    CRON_NEXT) : 0;
-		printf("%d", i - 1);
+	for (i = optind; i < argc; i++) {
+		n = cron_parse(argv[i], &cb) ? cron_next(&cb, &zone, dst, now,
+		    t) : 0;
+		printf("%d", i - optind);
 		for (k = 0; k < n; k++) {
 			cron_fmt(t[k], when, sizeof(when));
 			printf(" %s", when);
@@ -895,6 +1137,7 @@ cron_next_helper(int argc, char **argv)
 	}
 	if (path[0] != '\0')
 		unlink(path);
+	free(zone.shifts);
 	return (fflush(stdout) == 0 ? 0 : 1);
 }
 
@@ -906,7 +1149,7 @@ cron_next_helper(int argc, char **argv)
  */
 static void
 cron_next_runs(struct work *w, ucl_object_t *top, ucl_object_t *list,
-    ucl_object_t *unread)
+    ucl_object_t *unread, const char *flags)
 {
 	struct execres		 res;
 	const ucl_object_t	*e;
@@ -932,14 +1175,17 @@ cron_next_runs(struct work *w, ucl_object_t *top, ucl_object_t *list,
 		if (k == nw)
 			words[nw++] = sched;
 	}
-	argv = wcalloc(w, nw + 5, sizeof(*argv));
+	argv = wcalloc(w, nw + 6, sizeof(*argv));
 	argv[0] = (char *)(uintptr_t)opts.helper_bin;
 	argv[1] = (char *)(uintptr_t)"--scope-helper";
 	argv[2] = (char *)(uintptr_t)"0";
 	argv[3] = (char *)(uintptr_t)"cron-next";
+	/* Read the setting in the same host or jail as the crontab. */
+	argv[4] = (char *)(uintptr_t)(cron_dst(rc_get(w, "cron_dst"), flags) ?
+	    "-s" : "-o");
 	for (k = 0; k < nw; k++)
-		argv[4 + k] = (char *)(uintptr_t)words[k];
-	argv[4 + nw] = NULL;
+		argv[5 + k] = (char *)(uintptr_t)words[k];
+	argv[5 + nw] = NULL;
 	errno = 0;
 	fd = scope_open_read(w, rooted(w, "/etc/localtime"));
 	if (fd == -1 && errno != ENOENT) {
@@ -997,7 +1243,7 @@ void
 do_cron(struct work *w, struct json_rsp *rsp)
 {
 	ucl_object_t	*top, *list, *unread, *vars;
-	const char	*tab, *path;
+	const char	*tab, *path, *flags;
 	char		*text, **names, *json;
 	size_t		 i, k, n;
 	bool		 had;
@@ -1009,7 +1255,8 @@ do_cron(struct work *w, struct json_rsp *rsp)
 	unread = ucl_object_typed_new(UCL_ARRAY);
 	vars = ucl_object_typed_new(UCL_ARRAY);
 	put_s(top, "jail", w->jail);
-	ucl_object_insert_key(top, cron_daemon(w), "daemon", 0, false);
+	flags = rc_get(w, "cron_flags");
+	ucl_object_insert_key(top, cron_daemon(w, flags), "daemon", 0, false);
 	/* The system crontab. */
 	if ((text = cron_slurp(w, CRON_SYSTAB)) != NULL)
 		cron_entries(w, list, vars, text, "system", CRON_SYSTAB, NULL,
@@ -1055,7 +1302,7 @@ do_cron(struct work *w, struct json_rsp *rsp)
 			    "%s/%s", CRON_TABS, names[k]), names[k], false,
 			    false);
 	}
-	cron_next_runs(w, top, list, unread);
+	cron_next_runs(w, top, list, unread, flags);
 	ucl_object_insert_key(top, list, "entry", 0, false);
 	ucl_object_insert_key(top, vars, "variable", 0, false);
 	if (ucl_array_size(unread) > 0)
@@ -1186,6 +1433,294 @@ cron_var_check(const char *text, bool set)
 	return (NULL);
 }
 
+/* ---- run now: an entry's command, as cron would run it ---- */
+
+static bool	cron_user_there(struct work *, const char *);
+
+#define	CRON_RUN_SEC	300		/* a command run, at most */
+#define	CRON_RUN_IN	4096		/* what its %'s give it to read */
+
+enum cron_table {
+	CT_INVALID,
+	CT_SYSTEM,
+	CT_USER
+};
+
+/* Only spool paths supply an owner. System tables name one per entry. */
+static enum cron_table
+cron_run_table(const char *path, const char **owner)
+{
+	const char	*b;
+	size_t		 i, n;
+
+	if (path == NULL)
+		return (CT_INVALID);
+	if (strcmp(path, CRON_SYSTAB) == 0)
+		return (CT_SYSTEM);
+	for (i = 0; i < nitems(cron_dirs); i++) {
+		n = strlen(cron_dirs[i]);
+		if (strncmp(path, cron_dirs[i], n) == 0 && path[n] == '/') {
+			b = path + n + 1;
+			return (b[0] != '\0' && b[0] != '.' && strchr(b, '/') ==
+			    NULL ? CT_SYSTEM : CT_INVALID);
+		}
+	}
+	n = strlen(CRON_TABS);
+	if (strncmp(path, CRON_TABS, n) == 0 && path[n] == '/' &&
+	    cron_user_ok(path + n + 1)) {
+		if (owner != NULL)
+			*owner = path + n + 1;
+		return (CT_USER);
+	}
+	return (CT_INVALID);
+}
+
+/*
+ * The run job: the entry at that file's line, read where the job works
+ * (the host's files, or a jail's beneath its root; a crontab by crontab
+ * -l -u), its command run now by the helper as its user, attached to
+ * the jail when there is one, with the environment cron gives it (HOME,
+ * LOGNAME, USER, SHELL, PATH, and the variables set above it in its
+ * file), within CRON_RUN_SEC; what it says is the job's step's.
+ */
+static int
+cron_run_job(struct work *w, const struct arc_job_spec *sp,
+    const char **errp)
+{
+	struct execres	 res;
+	struct centry	 e, expected;
+	const char	*file, *text, *p, *nl, *vname, *vvalue, *user;
+	const char	**words;
+	char		*line;
+	size_t		 nw, cap;
+	long		 want, n;
+	bool		 sys, had;
+	int		 rc;
+
+	file = sp->names.v[0];
+	want = strtol(sp->names.v[1], NULL, 10);
+	user = NULL;
+	sys = cron_run_table(file, &user) == CT_SYSTEM;
+	if (sys) {
+		errno = 0;
+		if ((text = cron_slurp(w, file)) == NULL) {
+			*errp = wfmt(w, "%s%s%s: %s", file, w->jail != NULL ?
+			    " in " : "", w->jail != NULL ? w->jail : "",
+			    strerror(errno));
+			return (-1);
+		}
+	} else {
+		if (cron_tab_read(w, user, &text, &had, errp) != 0)
+			return (-1);
+		if (!had) {
+			*errp = wfmt(w, "%s has no crontab", user);
+			return (-1);
+		}
+	}
+	cap = 16;
+	words = wcalloc(w, cap + 4, sizeof(*words));
+	nw = 1;				/* words[0]: the user, below */
+	e.command = NULL;
+	for (p = text, n = 1; *p != '\0' && n <= want; p = nl != NULL ? nl + 1 :
+	    p + strlen(p), n++) {
+		nl = strchr(p, '\n');
+		line = wstrndup(w, p, nl != NULL ? (size_t)(nl - p) :
+		    strlen(p));
+		if (n < want) {
+			/* The variables set above it, as cron reads them. */
+			if (cron_kind(line) == CL_VAR && cron_var(w, line,
+			    &vname, &vvalue)) {
+				if (nw + 2 >= cap) {
+					const char	**nv;
+
+					nv = wcalloc(w, cap * 2 + 4, sizeof(*nv));
+					memcpy(nv, words, nw * sizeof(*nv));
+					words = nv;
+					cap *= 2;
+				}
+				words[nw++] = wfmt(w, "%s=%s", vname, vvalue);
+			}
+			continue;
+		}
+		if (cron_kind(line) != CL_ENTRY || cron_split(w, line, sys,
+		    &e) != 0)
+			e.command = NULL;
+	}
+	if (e.command == NULL) {
+		*errp = wfmt(w, "%s has no entry at line %ld%s%s: read the "
+		    "entries again", file, want, w->jail != NULL ? " in " : "",
+		    w->jail != NULL ? w->jail : "");
+		return (-1);
+	}
+	if (sp->text != NULL &&
+	    (cron_split(w, sp->text, sys, &expected) != 0 ||
+	    strcmp(expected.schedule, e.schedule) != 0 ||
+	    (sys && strcmp(expected.user, e.user) != 0) ||
+	    strcmp(expected.command, e.command) != 0)) {
+		*errp = wfmt(w, "%s line %ld has changed. Read the cron "
+		    "entries again", file, want);
+		return (-1);
+	}
+	words[0] = sys ? e.user : user;
+	if (!cron_user_there(w, words[0])) {
+		*errp = wfmt(w, "no user %s%s%s: an entry runs as a user of "
+		    "passwd(5)", words[0], w->jail != NULL ? " in the jail " :
+		    "", w->jail != NULL ? w->jail : "");
+		return (-1);
+	}
+	words[nw++] = "--";
+	words[nw++] = e.command;
+	exec_set_limit(CRON_RUN_SEC);
+	rc = run_exec(w, helper_argv(w, "cron-run", nw, words), &res);
+	if (rc != 0 || res.status != 0) {
+		*errp = wtext(w, exec_error(w, &res, wfmt(w, "%s's command",
+		    words[0])));
+		return (-1);
+	}
+	return (0);
+}
+
+/*
+ * The helper's side of a run, attached to the jail when there is one:
+ * "cron-run user [NAME=value ...] -- command".  As cron(8) runs an
+ * entry (do_command.c): the user's groups, gid and uid, the
+ * environment it gives (HOME, LOGNAME, USER, SHELL /bin/sh, PATH
+ * _PATH_DEFPATH, then the file's variables), in the user's home, the
+ * command by SHELL -c, its first unescaped % ending it and what follows
+ * its standard input, each further % a newline.
+ */
+int
+cron_run_helper(int argc, char **argv)
+{
+	struct passwd	*pw;
+	const char	*command, *home, *shell;
+	char		*cmd, *in, *p, *q, **env;
+	size_t		 ne, nin;
+	int		 i, k, fd[2];
+	bool		 escaped, newline, mail, quiet;
+
+	if (argc < 4 || strcmp(argv[0], "cron-run") != 0)
+		return (2);
+	if ((pw = getpwnam(argv[1])) == NULL) {
+		fprintf(stderr, "no user %s\n", argv[1]);
+		return (1);
+	}
+	for (k = 2; k < argc && strcmp(argv[k], "--") != 0; k++)
+		;
+	if (k + 1 >= argc)
+		return (2);
+	command = argv[k + 1];
+	mail = quiet = false;
+	while (*command == '-') {
+		if (command[1] == 'n' && !mail)
+			mail = true;
+		else if (command[1] == 'q' && !quiet)
+			quiet = true;
+		else
+			return (2);
+		if (command[2] != ' ' && command[2] != '\t')
+			return (2);
+		command += 2 + strspn(command + 2, " \t");
+	}
+	if (*command == '\0')
+		return (2);
+	/* The command, and what its %'s give it to read. */
+	/* Reserve a byte for the newline appended to percent input. */
+	if ((cmd = malloc(strlen(command) + 2)) == NULL)
+		return (1);
+	strcpy(cmd, command);
+	in = NULL;
+	for (p = q = cmd; *p != '\0'; p++) {
+		if (*p == '\\' && (p[1] == '%' || p[1] == '\\')) {
+			*q++ = *++p;
+		} else if (*p == '%') {
+			*q = '\0';
+			in = p + 1;
+			break;
+		} else
+			*q++ = *p;
+	}
+	if (in == NULL)
+		*q = '\0';
+	nin = 0;
+	if (in != NULL) {
+		escaped = newline = false;
+		for (p = q = in; *p != '\0'; p++) {
+			if (escaped && *p != '%')
+				*q++ = '\\';
+			if (*p != '\\') {
+				*q++ = !escaped && *p == '%' ? '\n' : *p;
+				newline = q[-1] != '\n';
+			}
+			escaped = *p == '\\';
+		}
+		if (escaped)
+			*q++ = '\\';
+		if (newline)
+			*q++ = '\n';
+		*q = '\0';
+		if ((nin = (size_t)(q - in)) > CRON_RUN_IN) {
+			fprintf(stderr, "its input after %% is longer than %d "
+			    "bytes\n", CRON_RUN_IN);
+			return (1);
+		}
+	}
+	/* As the user: root's run as any; another runs as itself alone. */
+	if (getuid() != pw->pw_uid) {
+		if (setgid(pw->pw_gid) != 0 || initgroups(pw->pw_name,
+		    pw->pw_gid) != 0 || setuid(pw->pw_uid) != 0) {
+			fprintf(stderr, "cannot become %s: %s\n", pw->pw_name,
+			    strerror(errno));
+			return (1);
+		}
+	}
+	ne = 0;
+	if ((env = calloc((size_t)(k - 2) + 7, sizeof(*env))) == NULL)
+		return (1);
+	if (asprintf(&env[ne++], "HOME=%s", pw->pw_dir) == -1 ||
+	    asprintf(&env[ne++], "LOGNAME=%s", pw->pw_name) == -1 ||
+	    asprintf(&env[ne++], "USER=%s", pw->pw_name) == -1 ||
+	    asprintf(&env[ne++], "SHELL=%s", _PATH_BSHELL) == -1 ||
+	    asprintf(&env[ne++], "PATH=%s", _PATH_DEFPATH) == -1)
+		return (1);
+	home = pw->pw_dir;
+	shell = _PATH_BSHELL;
+	/* The file's own, in its order, over cron's. */
+	for (i = 2; i < k; i++) {
+		size_t	 l, j;
+
+		if ((p = strchr(argv[i], '=')) == NULL ||
+		    strncmp(argv[i], "LOGNAME=", 8) == 0 ||
+		    strncmp(argv[i], "USER=", 5) == 0)
+			continue;
+		l = (size_t)(p - argv[i]) + 1;
+		for (j = 0; j < ne && strncmp(env[j], argv[i], l) != 0; j++)
+			;
+		env[j] = argv[i];
+		if (j == ne)
+			ne++;
+		if (strncmp(argv[i], "HOME=", 5) == 0)
+			home = argv[i][5] != '\0' ? argv[i] + 5 : pw->pw_dir;
+		if (strncmp(argv[i], "SHELL=", 6) == 0)
+			shell = argv[i] + 6;
+	}
+	env[ne] = NULL;
+	if (chdir(home) != 0 && chdir("/") != 0)
+		return (1);
+	if (nin > 0) {
+		if (pipe(fd) != 0)
+			return (1);
+		/* Small, so that the pipe holds it before the command runs. */
+		(void)write(fd[1], in, nin);
+		close(fd[1]);
+		dup2(fd[0], STDIN_FILENO);
+		close(fd[0]);
+	}
+	execle(shell, shell, "-c", cmd, (char *)NULL, env);
+	fprintf(stderr, "%s: %s\n", shell, strerror(errno));
+	return (127);
+}
+
 const char *
 cron_check(const struct arc_job_spec *sp)
 {
@@ -1194,11 +1729,32 @@ cron_check(const struct arc_job_spec *sp)
 
 	if (sp->verb == NULL || (strcmp(sp->verb, "add") != 0 &&
 	    strcmp(sp->verb, "delete") != 0 && strcmp(sp->verb, "replace") !=
-	    0 && !cron_isvar(sp)))
-		return ("a cron job's verb is add, delete, replace, setvar or "
-		    "unsetvar");
+	    0 && strcmp(sp->verb, "run") != 0 && !cron_isvar(sp)))
+		return ("a cron job's verb is add, delete, replace, setvar, "
+		    "unsetvar or run");
 	if (sp->jail != NULL && sp->jail[0] != '\0' && !valid_jail(sp->jail))
 		return ("invalid jail name");
+	/* run: an entry as the read lists it, by its file and line. */
+	if (strcmp(sp->verb, "run") == 0) {
+		if (sp->safe)
+			return ("a command run is not taken back: not in safe "
+			    "mode");
+		if (sp->names.n != 2 ||
+		    cron_run_table(sp->names.v[0], NULL) == CT_INVALID ||
+		    sp->names.v[1][0] == '\0' || strlen(sp->names.v[1]) > 6 ||
+		    strspn(sp->names.v[1], "0123456789") !=
+		    strlen(sp->names.v[1]))
+			return ("a cron run names an entry as the read lists it: "
+			    "its file (/etc/crontab, a cron.d file, "
+			    "/var/cron/tabs/<user>) and its line");
+		if (sp->text != NULL && (sp->text[0] == '\0' ||
+		    strpbrk(sp->text, "\r\n") != NULL))
+			return ("the expected cron entry is a single line");
+		return (NULL);
+	}
+	if (sp->text == NULL)
+		return ("a cron add, delete, replace, setvar or unsetvar takes "
+		    "its line or variable as text");
 	sys = sp->user == NULL || sp->user[0] == '\0';
 	if (!sys && !cron_user_ok(sp->user))
 		return ("a crontab's user is a name of passwd(5): letters, "
@@ -1237,6 +1793,13 @@ cron_title(const struct arc_job_spec *sp)
 {
 	char	*t;
 
+	if (strcmp(sp->verb, "run") == 0) {
+		if (asprintf(&t, "cron run: %s, line %s", sp->names.n > 0 ?
+		    sp->names.v[0] : "?", sp->names.n > 1 ? sp->names.v[1] :
+		    "?") == -1)
+			return (NULL);
+		return (t);
+	}
 	if (asprintf(&t, "cron %s: %s%s%s", sp->verb, sp->text,
 	    sp->user != NULL && sp->user[0] != '\0' ? ", crontab of " : "",
 	    sp->user != NULL && sp->user[0] != '\0' ? sp->user : "") == -1)
@@ -1508,11 +2071,13 @@ cron_line_user(struct work *w, const char *line)
  * works in one, its directory made where it is not. */
 static int
 cron_file_job(struct work *w, const struct arc_job_spec *sp,
-    const char **errp)
+    struct cron_was *was, const char **errp)
 {
 	struct clines	 l;
-	const char	*path, *user, *text;
+	struct stat	 sb;
+	const char	*path, *user, *before, *text;
 	size_t		 lo, hi;
+	mode_t		 mode;
 	int		 step;
 
 	user = cron_isvar(sp) ? "" : cron_line_user(w, sp->text);
@@ -1523,14 +2088,16 @@ cron_file_job(struct work *w, const struct arc_job_spec *sp,
 		return (-1);
 	}
 	path = rooted(w, CRON_FILE);
-	errno = 0;
-	if ((text = cron_slurp(w, CRON_FILE)) == NULL && errno != ENOENT) {
+	before = cron_file_read(w, path, &sb);
+	if (before == NULL && errno != ENOENT) {
 		*errp = wfmt(w, "%s%s%s: %s", CRON_FILE, w->jail != NULL ?
 		    " in " : "", w->jail != NULL ? w->jail : "",
 		    strerror(errno));
 		return (-1);
 	}
-	cl_split(w, &l, text != NULL && text[0] != '\0' ? text : CRON_HEAD);
+	mode = before != NULL ? sb.st_mode & ALLPERMS : 0644;
+	cl_split(w, &l, before != NULL && before[0] != '\0' ?
+	    before : CRON_HEAD);
 	/* Its head left first. */
 	for (lo = 0; lo < l.n && cron_kind(l.v[lo]) == CL_COMMENT &&
 	    cron_ours(l.v[lo]); lo++)
@@ -1539,17 +2106,27 @@ cron_file_job(struct work *w, const struct arc_job_spec *sp,
 	if (cron_edit(w, sp, &l, lo, &hi, "Arcana's cron file", errp) != 0)
 		return (-1);
 	text = cl_join(w, &l);
+	if (strlen(text) > CRON_TEXT_MAX) {
+		*errp = wfmt(w, "%s would be too large", path);
+		return (-1);
+	}
 	step = step_begin(w, STEP_FILE, "write", "%s%s%s", CRON_FILE,
 	    w->jail != NULL ? " in " : "", w->jail != NULL ? w->jail : "");
 	if (work_dry(w, step))
 		return (0);
 	if (scope_mkdirs(w, rooted(w, "/usr/local/etc/cron.d")) != 0 ||
-	    scope_replace(w, path, text, strlen(text), 0644, NULL) != 0) {
+	    scope_replace(w, path, text, strlen(text), mode, NULL) != 0) {
 		*errp = wfmt(w, "%s%s%s: %s", CRON_FILE, w->jail != NULL ?
 		    " in " : "", w->jail != NULL ? w->jail : "",
 		    strerror(errno));
 		step_end(w, step, false, "%s", strerror(errno));
 		return (-1);
+	}
+	if (was != NULL) {
+		was->before = before;
+		was->after = text;
+		was->mode = mode;
+		was->attempted = true;
 	}
 	step_end(w, step, true, NULL);
 	return (0);
@@ -1558,10 +2135,10 @@ cron_file_job(struct work *w, const struct arc_job_spec *sp,
 /* A user's crontab changed between Arcana's markers, by crontab(1). */
 static int
 cron_tab_job(struct work *w, const struct arc_job_spec *sp,
-    const char **errp)
+    struct cron_was *was, const char **errp)
 {
 	struct clines	 l;
-	const char	*text, *line;
+	const char	*text, *line, *next;
 	ssize_t		 b, e;
 	size_t		 i, hi;
 	bool		 had;
@@ -1632,48 +2209,174 @@ cron_tab_job(struct work *w, const struct arc_job_spec *sp,
 		    CL_BLANK)
 			cl_cut(&l, (size_t)b - 1, 1);
 	}
-	return (cron_tab_write(w, sp->user, cl_join(w, &l), errp));
+	next = cl_join(w, &l);
+	if (next[strspn(next, " \t\r\n")] == '\0')
+		next = NULL;
+	if (was != NULL) {
+		was->before = had ? text : NULL;
+		was->after = next;
+		was->attempted = true;
+	}
+	return (cron_tab_write(w, sp->user, next, errp));
 }
 
 int
-do_cron_job(struct work *w, const struct arc_job_spec *sp, const char **errp)
+do_cron_job(struct work *w, const struct arc_job_spec *sp,
+    struct cron_was *was, const char **errp)
 {
 
 	if ((*errp = cron_check(sp)) != NULL)
 		return (-1);
+	if (strcmp(sp->verb, "run") == 0)
+		return (cron_run_job(w, sp, errp));
 	if (sp->user == NULL || sp->user[0] == '\0')
-		return (cron_file_job(w, sp, errp));
-	return (cron_tab_job(w, sp, errp));
+		return (cron_file_job(w, sp, was, errp));
+	return (cron_tab_job(w, sp, was, errp));
 }
 
-/*
- * For a safe change of a user's crontab: as it is, to be put back
- * (cron_undo()); Arcana's file is a file of the job's undo.  0, or -1
- * and *errp.
- */
-int
-cron_snap(struct work *w, const struct arc_job_spec *sp,
-    struct cron_was *was, const char **errp)
+static bool
+cron_text_equal(const char *a, const char *b)
 {
-	const char	*text;
 
-	memset(was, 0, sizeof(*was));
-	if (cron_tab_read(w, sp->user, &text, &was->had, errp) != 0)
-		return (-1);
-	was->text = wstrdup(w, text);
-	was->taken = true;
-	return (0);
+	return (a == b || (a != NULL && b != NULL && strcmp(a, b) == 0));
 }
 
-/* The user's crontab as it was: written again by crontab(1), or
- * removed where there was none. */
+/* Cron rereads its managed file after the original contents are restored. */
+static int
+cron_file_undo(struct work *w, const struct cron_was *was, const char **errp)
+{
+	struct stat	 sb;
+	const char	*path, *current;
+	int		 error, step, rc;
+
+	path = rooted(w, CRON_FILE);
+	current = cron_file_read(w, path, &sb);
+	if (current == NULL && errno != ENOENT) {
+		*errp = wfmt(w, "%s: %s", path, strerror(errno));
+		return (-1);
+	}
+	if (current != NULL && (sb.st_mode & ALLPERMS) != was->mode)
+		goto changed;
+	if (cron_text_equal(current, was->before))
+		return (0);
+	if (!cron_text_equal(current, was->after))
+		goto changed;
+	step = step_begin(w, STEP_FILE, was->before != NULL ? "write" :
+	    "remove", "%s, as it was", path);
+	if (work_dry(w, step))
+		return (0);
+	rc = was->before != NULL ? scope_replace(w, path, was->before,
+	    strlen(was->before), was->mode, NULL) : scope_unlink(w, path);
+	if (rc == 0 || (was->before == NULL && errno == ENOENT)) {
+		step_end(w, step, true, NULL);
+		return (0);
+	}
+	error = errno;
+	*errp = wfmt(w, "%s: %s", path, strerror(error));
+	step_end(w, step, false, "%s", *errp);
+	undo_report(path, error, *errp);
+	return (-1);
+changed:
+	*errp = wfmt(w, "%s changed since the safe cron edit", path);
+	return (-1);
+}
+
+struct cron_region {
+	const char	*begin, *end;
+};
+
+/* Find at most one complete Arcana block, including both markers. */
+static bool
+cron_tab_region(const char *text, struct cron_region *region)
+{
+	const char	*line, *next, *mark;
+
+	memset(region, 0, sizeof(*region));
+	for (line = text; line != NULL && *line != '\0'; line = next) {
+		next = line + strcspn(line, "\n");
+		if (*next == '\n')
+			next++;
+		mark = line + strspn(line, " \t");
+		if (strncmp(mark, CRON_BEGIN, strlen(CRON_BEGIN)) == 0) {
+			if (region->begin != NULL)
+				return (false);
+			region->begin = line;
+		} else if (strncmp(mark, CRON_END, strlen(CRON_END)) == 0) {
+			if (region->begin == NULL || region->end != NULL)
+				return (false);
+			region->end = next;
+		}
+	}
+	return (region->begin == NULL || region->end != NULL);
+}
+
+static bool
+cron_region_equal(const struct cron_region *a, const struct cron_region *b)
+{
+	size_t	len;
+
+	if (a->begin == NULL || b->begin == NULL)
+		return (a->begin == b->begin);
+	len = (size_t)(a->end - a->begin);
+	return ((size_t)(b->end - b->begin) == len &&
+	    memcmp(a->begin, b->begin, len) == 0);
+}
+
+/* Keep the user's surrounding lines if the installed block is intact. */
+static bool
+cron_tab_merge(struct work *w, const struct cron_was *was, const char *text,
+    const char **restored)
+{
+	struct cron_region	before, after, current;
+
+	if (!cron_tab_region(text, &current) ||
+	    !cron_tab_region(was->before, &before))
+		return (false);
+	if (cron_region_equal(&current, &before)) {
+		*restored = text;
+		return (true);
+	}
+	if (!cron_tab_region(was->after, &after) || after.begin == NULL ||
+	    !cron_region_equal(&current, &after))
+		return (false);
+	*restored = wfmt(w, "%.*s%.*s%s", (int)(current.begin - text), text,
+	    before.begin != NULL ? (int)(before.end - before.begin) : 0,
+	    before.begin != NULL ? before.begin : "", current.end);
+	return (true);
+}
+
 int
 cron_undo(struct work *w, const struct arc_job_spec *sp,
     const struct cron_was *was, const char **errp)
 {
+	struct jinfo	 ji;
+	const char	*current, *restored;
+	bool		 had;
 
-	if (!was->taken)
+	if (!was->attempted)
 		return (0);
-	return (cron_tab_write(w, sp->user, was->had ? was->text : NULL,
-	    errp));
+	if (w->jail != NULL && (jail_named(w, w->jail, &ji) < 0 ||
+	    ji.jid != w->jid || strcmp(ji.path, w->jroot) != 0)) {
+		*errp = wfmt(w, "jail %s changed during the safe cron job",
+		    w->jail);
+		return (-1);
+	}
+	if (sp->user == NULL || sp->user[0] == '\0')
+		return (cron_file_undo(w, was, errp));
+	if (cron_tab_read(w, sp->user, &current, &had, errp) != 0)
+		return (-1);
+	if (!had)
+		current = NULL;
+	if (cron_text_equal(current, was->before))
+		return (0);
+	if (cron_text_equal(current, was->after))
+		return (cron_tab_write(w, sp->user, was->before, errp));
+	if (!cron_tab_merge(w, was, current, &restored)) {
+		*errp = wfmt(w, "%s's crontab changed since the safe cron edit",
+		    sp->user);
+		return (-1);
+	}
+	if (restored == current)
+		return (0);
+	return (cron_tab_write(w, sp->user, restored, errp));
 }

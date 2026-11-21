@@ -95,7 +95,9 @@
 #include "jobs_table.h"
 
 #define	WF_FILE		"workflows.json"
+#define	WF_STORE_LOCK	"workflow-store.lock"
 #define	RUNS_FILE	"runs.json"
+#define	RUNS_LOCK	"runs.lock"
 #define	RUNS_DIR	"runs"
 #define	WF_LOCK		"workflows.lock"
 #define	WF_MAX		64
@@ -119,8 +121,15 @@ static pthread_mutex_t	ref_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct hostref	refs[256];
 static int		nrefs;
 
-static pthread_mutex_t	wf_lock = PTHREAD_MUTEX_INITIALIZER;
 static int		lockfd = -1;
+
+/* The loop's view, kept together with its RESTCONF revision. */
+static struct {
+	ucl_object_t	*doc;
+	struct stat	 sb;
+	int		 present;
+	bool		 seen;
+} wf_view;
 
 static void
 put(ucl_object_t *o, const char *key, ucl_object_t *v)
@@ -146,27 +155,13 @@ ref_get(const char *sid, struct hostref *out)
 	return (false);
 }
 
-/* In the worker: the servers as they are, for the threads. */
+/* The servers as they are, for the threads. */
 static void
 refs_copy(void)
 {
-	const struct server	*s;
-	struct hostref		 v[256];
-	int			 n;
 
-	n = 0;
-	for (int i = 0; (s = server_at(i)) != NULL && n < 256; i++) {
-		memset(&v[n], 0, sizeof(v[n]));
-		snprintf(v[n].id, sizeof(v[n].id), "%s", s->id);
-		snprintf(v[n].name, sizeof(v[n].name), "%s", s->name);
-		snprintf(v[n].uri, sizeof(v[n].uri), "%s", s->uri);
-		snprintf(v[n].peer, sizeof(v[n].peer), "%s", s->peer_name !=
-		    NULL ? s->peer_name : "");
-		n++;
-	}
 	pthread_mutex_lock(&ref_lock);
-	memcpy(refs, v, sizeof(v[0]) * (size_t)n);
-	nrefs = n;
+	nrefs = servers_refs(refs, nitems(refs));
 	pthread_mutex_unlock(&ref_lock);
 }
 
@@ -186,7 +181,7 @@ host_refs_get(struct hostref *out, int max)
 	return (n);
 }
 
-/* In the worker, before a thread of another part looks at the servers. */
+/* Refresh the copied registry before looking up hosts by reference. */
 void
 host_refs(void)
 {
@@ -917,16 +912,87 @@ wf_check(const ucl_object_t *in, const char **whyp)
 	return (w);
 }
 
+/* The file is present, absent, or inaccessible. */
+static int
+doc_stat(const char *name, struct stat *sb)
+{
+	char	path[MAXPATHLEN];
+
+	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, name);
+	if (stat(path, sb) == 0)
+		return (1);
+	if (errno == ENOENT && lstat(path, sb) == -1 && errno == ENOENT)
+		return (0);
+	return (-1);
+}
+
+static ucl_object_t *
+doc_read(const char *name, const char *key, int present, const struct stat *sb)
+{
+	ucl_object_t		*top;
+	const ucl_object_t	*list;
+
+	if (present == -1 || (present == 1 && !S_ISREG(sb->st_mode)))
+		return (NULL);
+	top = present == 1 ? store_load(name) :
+	    ucl_object_typed_new(UCL_OBJECT);
+	if (top == NULL)
+		return (NULL);
+	list = ucl_object_lookup(top, key);
+	if (ucl_object_type(top) != UCL_OBJECT ||
+	    (list != NULL && ucl_object_type(list) != UCL_ARRAY)) {
+		ucl_object_unref(top);
+		return (NULL);
+	}
+	if (list == NULL)
+		put(top, key, ucl_object_typed_new(UCL_ARRAY));
+	return (top);
+}
+
+/* Definitions are replaced atomically. Readers do not take a write lock. */
 static ucl_object_t *
 wf_load(void)
 {
-	ucl_object_t	*top;
+	struct stat	sb;
+	int		present;
 
-	if ((top = store_load(WF_FILE)) == NULL)
-		top = ucl_object_typed_new(UCL_OBJECT);
-	if (ucl_object_lookup(top, "workflows") == NULL)
-		put(top, "workflows", ucl_object_typed_new(UCL_ARRAY));
-	return (top);
+	present = doc_stat(WF_FILE, &sb);
+	return (doc_read(WF_FILE, "workflows", present, &sb));
+}
+
+static ucl_object_t *
+runs_load(void)
+{
+	struct stat	sb;
+	int		present;
+
+	present = doc_stat(RUNS_FILE, &sb);
+	return (doc_read(RUNS_FILE, "runs", present, &sb));
+}
+
+/* Read the same saved definition for the ETag and the RESTCONF tree. */
+void
+workflows_refresh(void)
+{
+	struct stat	sb;
+	int		present;
+
+	present = doc_stat(WF_FILE, &sb);
+	if (present != 1)
+		memset(&sb, 0, sizeof(sb));
+	if (wf_view.seen && present == wf_view.present &&
+	    sb.st_dev == wf_view.sb.st_dev && sb.st_ino == wf_view.sb.st_ino &&
+	    sb.st_size == wf_view.sb.st_size &&
+	    sb.st_mtim.tv_sec == wf_view.sb.st_mtim.tv_sec &&
+	    sb.st_mtim.tv_nsec == wf_view.sb.st_mtim.tv_nsec)
+		return;
+	ucl_object_unref(wf_view.doc);
+	wf_view.doc = doc_read(WF_FILE, "workflows", present, &sb);
+	if (wf_view.seen)
+		cyang_changed("workflows");
+	wf_view.seen = true;
+	wf_view.present = present;
+	wf_view.sb = sb;
 }
 
 /* The workflow of that id, a copy; NULL when none. */
@@ -937,9 +1003,7 @@ wf_find(const char *id)
 	const ucl_object_t	*e;
 	ucl_object_iter_t	 it;
 
-	pthread_mutex_lock(&wf_lock);
 	top = wf_load();
-	pthread_mutex_unlock(&wf_lock);
 	w = NULL;
 	it = NULL;
 	while ((e = ucl_object_iterate(ucl_object_lookup(top, "workflows"),
@@ -1102,16 +1166,16 @@ wf_readable(const struct principal *p, const ucl_object_t *w)
  * need more than a viewer's, act on it (stop it, approve a step). */
 static bool
 run_readable(const struct principal *p, const ucl_object_t *r,
-    enum role need)
+    enum role need, bool tenant_user)
 {
 	const ucl_object_t	*h;
 	ucl_object_iter_t	 it = NULL;
 
 	if (ucl_array_size(ucl_object_lookup(r, "hosts")) == 0)
-		return (p->kind != P_USER || user_tenant(p->name)[0] == '\0');
+		return (!tenant_user);
 	while ((h = ucl_object_iterate(ucl_object_lookup(r, "hosts"), &it,
 	    true)) != NULL)
-		if (ucl_str(h, "id") == NULL || !principal_may(p, ucl_str(h,
+		if (ucl_str(h, "id") == NULL || !principal_may_now(p, ucl_str(h,
 		    "id"), need))
 			return (false);
 	return (true);
@@ -1157,6 +1221,9 @@ struct run {
 	int		 nhosts;
 	struct hostrun	 hosts[RUN_HOSTS_MAX];
 	int		 nsteps;
+	int		 slot;
+	uint64_t	 generation;
+	bool		 saved;
 	bool		 cancel;
 	ucl_object_t	*approved;	/* steps approved: {step, by, at} */
 	time_t		 looked;	/* runs.json, for a stop or an approval */
@@ -1301,67 +1368,141 @@ run_file(uint32_t id, char *buf, size_t len)
 	return (buf);
 }
 
-/*
- * The run written into runs.json, in its place or as the newest, and
- * with its traces into its own file; a stop asked of another worker is
- * read back.  Called with r->lock held.
- */
-static void
-run_save(struct run *r)
+static ucl_object_t *
+run_entry(ucl_object_t *top, uint32_t id)
 {
-	ucl_object_t		*top, *keep, *mine, *full;
-	const ucl_object_t	*e;
-	ucl_object_iter_t	 it;
-	size_t			 n;
-	char			 file[64], path[MAXPATHLEN];
-	bool			 found;
+	ucl_object_iter_t	 it = NULL;
+	ucl_object_t		*e;
 
-	pthread_mutex_lock(&wf_lock);
-	if ((top = store_load(RUNS_FILE)) == NULL)
-		top = ucl_object_typed_new(UCL_OBJECT);
+	while ((e = (ucl_object_t *)(uintptr_t)ucl_object_iterate(
+	    ucl_object_lookup(top, "runs"), &it, true)) != NULL)
+		if (ucl_object_toint(ucl_object_lookup(e, "id")) == id)
+			return (e);
+	return (NULL);
+}
+
+static bool
+run_active(const ucl_object_t *e)
+{
+	const char	*state;
+
+	return ((state = ucl_str(e, "state")) != NULL &&
+	    strcmp(state, "running") == 0);
+}
+
+/* Keep every active run. Only the oldest finished records can expire. */
+static void
+run_prune(ucl_object_t *top, ucl_object_t *removed)
+{
+	const ucl_object_t	*list, *e;
+	ucl_object_t		*keep;
+	ucl_object_iter_t	 it = NULL;
+	size_t			 n;
+
+	list = ucl_object_lookup(top, "runs");
+	if ((n = ucl_array_size(list)) <= RUNS_KEEP)
+		return;
 	keep = ucl_object_typed_new(UCL_ARRAY);
-	full = run_object(r, true);
-	(void)store_save(run_file(r->id, file, sizeof(file)), full);
-	ucl_object_unref(full);
-	mine = run_object(r, false);
-	found = false;
-	n = 0;
-	it = NULL;
-	while ((e = ucl_object_iterate(ucl_object_lookup(top, "runs"), &it,
-	    true)) != NULL) {
-		if ((uint32_t)ucl_object_toint(ucl_object_lookup(e, "id")) ==
-		    r->id) {
-			if (run_take(r, e)) {
-				ucl_object_unref(mine);
-				mine = run_object(r, false);
-			}
-			ucl_array_append(keep, ucl_object_ref(mine));
-			found = true;
+	while ((e = ucl_object_iterate(list, &it, true)) != NULL) {
+		if (n > RUNS_KEEP && !run_active(e)) {
+			ucl_array_append(removed, ucl_object_fromint(
+			    ucl_object_toint(ucl_object_lookup(e, "id"))));
+			n--;
 		} else
 			ucl_array_append(keep, ucl_object_copy(e));
-		n++;
 	}
-	if (!found) {
-		ucl_array_append(keep, ucl_object_ref(mine));
-		n++;
-	}
-	while (n > RUNS_KEEP) {
-		ucl_object_t	*old = ucl_array_pop_first(keep);
-
-		/* Its traces go with it. */
-		snprintf(path, sizeof(path), "%s/%s", cfg.datadir, run_file(
-		    (uint32_t)ucl_object_toint(ucl_object_lookup(old, "id")),
-		    file, sizeof(file)));
-		(void)unlink(path);
-		ucl_object_unref(old);
-		n--;
-	}
-	ucl_object_unref(mine);
 	put(top, "runs", keep);
-	(void)store_save(RUNS_FILE, top);
+}
+
+/* Only call after the index no longer references these traces. */
+static void
+run_remove_traces(const struct store_lock *lock, const ucl_object_t *ids)
+{
+	const ucl_object_t	*id;
+	ucl_object_iter_t	 it = NULL;
+	char			 file[64];
+
+	while ((id = ucl_object_iterate(ids, &it, true)) != NULL)
+		if (store_lock_remove(lock, run_file((uint32_t)
+		    ucl_object_toint(id), file, sizeof(file))) != 0)
+			thread_log(LOG_WARNING, "could not remove %s", file);
+}
+
+static int
+run_begin_allowed(const struct run *r, struct store_lock *lock)
+{
+	ucl_object_t	*w;
+	bool		 same;
+
+	if (r->generation == 0)
+		return (0);
+	if (principal_console_writer(&r->who, lock) < CROLE_OPERATOR)
+		return (403);
+	w = wf_find(ucl_str(r->wf, "id"));
+	same = w != NULL && ucl_object_compare(w, r->wf) == 0;
+	ucl_object_unref(w);
+	return (same && r->generation == acl_generation() ? 0 : 409);
+}
+
+/* Save both views after taking any queued approval or stop. r's lock held. */
+static int
+run_save(struct run *r)
+{
+	struct store_lock	 lock;
+	ucl_object_t		*top, *keep, *full, *removed;
+	const ucl_object_t	*list, *e;
+	ucl_object_iter_t	 it;
+	char			 file[64];
+	int			 status = 500;
+
+	if (!store_lock_take(&lock, RUNS_LOCK))
+		return (503);
+	removed = NULL;
+	top = runs_load();
+	if (top == NULL)
+		goto out;
+	if (r->saved) {
+		if ((e = run_entry(top, r->id)) == NULL || !run_active(e))
+			goto out;
+		(void)run_take(r, e);
+	} else {
+		if ((status = run_begin_allowed(r, &lock)) != 0)
+			goto out;
+		do {
+			r->id = arc4random() & 0x7fffffffU;
+		} while (r->id == 0 || run_entry(top, r->id) != NULL);
+	}
+	full = run_object(r, true);
+	status = store_lock_save(&lock, run_file(r->id, file, sizeof(file)),
+	    full) == 0 ? 0 : 500;
+	ucl_object_unref(full);
+	if (status != 0)
+		goto out;
+	keep = ucl_object_typed_new(UCL_ARRAY);
+	list = ucl_object_lookup(top, "runs");
+	it = NULL;
+	while ((e = ucl_object_iterate(list, &it, true)) != NULL)
+		ucl_array_append(keep, ucl_object_toint(ucl_object_lookup(e,
+		    "id")) == r->id ? run_object(r, false) :
+		    ucl_object_copy(e));
+	if (!r->saved)
+		ucl_array_append(keep, run_object(r, false));
+	put(top, "runs", keep);
+	removed = ucl_object_typed_new(UCL_ARRAY);
+	run_prune(top, removed);
+	if (store_lock_save(&lock, RUNS_FILE, top) == 0) {
+		r->saved = true;
+		cyang_changed("runs");
+		run_remove_traces(&lock, removed);
+	} else
+		status = 500;
+out:
 	ucl_object_unref(top);
-	pthread_mutex_unlock(&wf_lock);
-	cyang_changed("runs");
+	ucl_object_unref(removed);
+	store_lock_give(&lock);
+	if (status != 0 && r->saved)
+		thread_log(LOG_WARNING, "run %u: could not save progress", r->id);
+	return (status);
 }
 
 static void
@@ -1402,9 +1543,7 @@ run_look(struct run *r)
 	if (time(NULL) - r->looked < 2)
 		return;
 	r->looked = time(NULL);
-	pthread_mutex_lock(&wf_lock);
-	top = store_load(RUNS_FILE);
-	pthread_mutex_unlock(&wf_lock);
+	top = runs_load();
 	it = NULL;
 	while (top != NULL && (e = ucl_object_iterate(ucl_object_lookup(top,
 	    "runs"), &it, true)) != NULL)
@@ -2126,11 +2265,7 @@ run_main(void *arg)
 	    ucl_str(r->wf, "name"), r->id, r->state);
 	mail_run(ucl_str(r->wf, "name"), r->id, r->state);
 	pthread_mutex_lock(&running_lock);
-	for (k = 0; k < 64; k++)
-		if (strcmp(running_wf[k], ucl_str(r->wf, "id")) == 0) {
-			running_wf[k][0] = '\0';
-			break;
-		}
+	running_wf[r->slot][0] = '\0';
 	nrunning--;
 	pthread_mutex_unlock(&running_lock);
 	for (i = 0; i < r->nhosts; i++) {
@@ -2172,15 +2307,18 @@ wf_running(const char *id)
 static uint32_t
 run_start(const ucl_object_t *wf, const ucl_object_t *hosts,
     const ucl_object_t *params, const ucl_object_t *event,
-    const char *trigger, const struct principal *who, const char **whyp)
+    const char *trigger, const struct principal *who, uint64_t generation,
+    int *statusp, const char **whyp)
 {
 	struct run		*r;
 	const ucl_object_t	*v, *p;
 	ucl_object_iter_t	 it;
 	pthread_t		 tid;
 	uint32_t		 id;
-	int			 k;
+	int			 k, status;
 
+	if (statusp != NULL)
+		*statusp = 409;
 	if (hosts == NULL || ucl_array_size(hosts) == 0)
 		hosts = ucl_object_lookup(wf, "hosts");
 	if (ucl_array_size(hosts) == 0) {
@@ -2192,6 +2330,8 @@ run_start(const ucl_object_t *wf, const ucl_object_t *hosts,
 		return (0);
 	}
 	pthread_mutex_init(&r->lock, NULL);
+	r->generation = generation;
+	r->slot = -1;
 	r->wf = ucl_object_copy(wf);
 	r->nsteps = (int)ucl_array_size(ucl_object_lookup(wf, "steps"));
 	/* The parameters: what was given, else each one's default. */
@@ -2218,8 +2358,6 @@ run_start(const ucl_object_t *wf, const ucl_object_t *hosts,
 		clock_gettime(CLOCK_REALTIME, &ts);
 		r->began = ts.tv_sec + ts.tv_nsec / 1e9;
 	}
-	arc4random_buf(&r->id, sizeof(r->id));
-	r->id &= 0x7fffffff;
 	it = NULL;
 	while ((v = ucl_object_iterate(hosts, &it, true)) != NULL &&
 	    r->nhosts < RUN_HOSTS_MAX) {
@@ -2236,13 +2374,8 @@ run_start(const ucl_object_t *wf, const ucl_object_t *hosts,
 		r->nhosts++;
 	}
 	if (r->nhosts == 0) {
-		ucl_object_unref(r->wf);
-		ucl_object_unref(r->params);
-		if (r->event != NULL)
-			ucl_object_unref(r->event);
-		free(r);
 		*whyp = "none of its hosts is a server now";
-		return (0);
+		goto fail;
 	}
 	pthread_mutex_lock(&running_lock);
 	if (nrunning >= 64) {
@@ -2255,30 +2388,50 @@ run_start(const ucl_object_t *wf, const ucl_object_t *hosts,
 		if (running_wf[k][0] == '\0') {
 			snprintf(running_wf[k], sizeof(running_wf[k]), "%s",
 			    ucl_str(wf, "id"));
+			r->slot = k;
 			break;
 		}
 	pthread_mutex_unlock(&running_lock);
 	pthread_mutex_lock(&r->lock);
-	run_save(r);
+	status = run_save(r);
 	pthread_mutex_unlock(&r->lock);
+	if (status != 0) {
+		if (statusp != NULL)
+			*statusp = status;
+		*whyp = status == 409 ? "the workflow or its access changed" :
+		    status == 403 ? "the caller can no longer run workflows" :
+		    "could not save the run";
+		goto fail;
+	}
 	/* Taken before the thread runs: it frees r when it is done. */
 	id = r->id;
 	if (hosts_thread_as(&tid, run_main, r, &r->who) != 0) {
 		*whyp = "no thread for it";
-		pthread_mutex_lock(&running_lock);
-		nrunning--;
-		pthread_mutex_unlock(&running_lock);
+		if (statusp != NULL)
+			*statusp = 500;
+		pthread_mutex_lock(&r->lock);
+		strlcpy(r->state, "failed", sizeof(r->state));
+		r->ended = time(NULL);
+		(void)run_save(r);
+		pthread_mutex_unlock(&r->lock);
 		goto fail;
 	}
 	(void)pthread_detach(tid);
 	return (id);
 fail:
+	if (r->slot != -1) {
+		pthread_mutex_lock(&running_lock);
+		running_wf[r->slot][0] = '\0';
+		nrunning--;
+		pthread_mutex_unlock(&running_lock);
+	}
 	for (k = 0; k < r->nhosts; k++)
 		ucl_object_unref(r->hosts[k].answers);
 	ucl_object_unref(r->wf);
 	ucl_object_unref(r->params);
 	if (r->event != NULL)
 		ucl_object_unref(r->event);
+	pthread_mutex_destroy(&r->lock);
 	free(r);
 	return (0);
 }
@@ -2402,7 +2555,8 @@ fire(const ucl_object_t *wfs, const char *sid, const char *kind,
 			put(ev, "host", ucl_object_fromstring(sid));
 			snprintf(trig, sizeof(trig), "event %s", kind);
 			wf_author(w, &who);
-			(void)run_start(w, hosts, NULL, ev, trig, &who, &why);
+			(void)run_start(w, hosts, NULL, ev, trig, &who, 0,
+			    NULL, &why);
 			ucl_object_unref(hosts);
 			ucl_object_unref(ev);
 			break;
@@ -2416,9 +2570,7 @@ sub_fire(struct watched *x, const char *kind, const ucl_object_t *data)
 {
 	ucl_object_t	*top;
 
-	pthread_mutex_lock(&wf_lock);
 	top = wf_load();
-	pthread_mutex_unlock(&wf_lock);
 	fire(ucl_object_lookup(top, "workflows"), x->sid, kind, data);
 	ucl_object_unref(top);
 }
@@ -2671,7 +2823,7 @@ static void *
 scheduler(void *arg __unused)
 {
 	ucl_object_t		*top;
-	const ucl_object_t	*w, *h;
+	const ucl_object_t	*list, *w, *h;
 	ucl_object_iter_t	 it, hit;
 	struct {
 		char	id[9];
@@ -2691,14 +2843,22 @@ scheduler(void *arg __unused)
 		/* Of a cluster, the leader's alone. */
 		if (!cluster_leads())
 			continue;
-		pthread_mutex_lock(&wf_lock);
-		top = wf_load();
-		pthread_mutex_unlock(&wf_lock);
+		if ((top = wf_load()) == NULL)
+			continue;
+		list = ucl_object_lookup(top, "workflows");
+		/* Reclaim slots before admitting workflows from this snapshot. */
+		k = 0;
+		for (i = 0; i < ndue; i++) {
+			w = wf_entry(list, due[i].id);
+			if (w != NULL && ucl_object_toint(ucl_object_lookup(w,
+			    "every")) > 0)
+				due[k++] = due[i];
+		}
+		ndue = k;
 		now = time(NULL);
 		nsids = 0;
 		it = NULL;
-		while ((w = ucl_object_iterate(ucl_object_lookup(top,
-		    "workflows"), &it, true)) != NULL) {
+		while ((w = ucl_object_iterate(list, &it, true)) != NULL) {
 			int64_t	every;
 
 			every = ucl_object_toint(ucl_object_lookup(w, "every"));
@@ -2725,7 +2885,7 @@ scheduler(void *arg __unused)
 					every_ran(due[k].id, now);
 					wf_author(w, &who);
 					(void)run_start(w, NULL, NULL, NULL,
-					    "every", &who, &why);
+					    "every", &who, 0, NULL, &why);
 				}
 			}
 			/* The hosts whose events it waits for. */
@@ -2833,6 +2993,7 @@ workflows_kinds_check(void)
 void
 workflows_init(void)
 {
+	struct store_lock	 lock;
 	ucl_object_t		*top;
 	ucl_object_t		*o;
 	ucl_object_iter_t	 it;
@@ -2854,7 +3015,8 @@ workflows_init(void)
 	}
 	/* This worker is the one: what a restart cut was cut.  Not of a
 	 * cluster's node, whose runs may be another node's, running. */
-	if (!cluster_on() && (top = store_load(RUNS_FILE)) != NULL) {
+	if (!cluster_on() && store_lock_take(&lock, RUNS_LOCK)) {
+		top = runs_load();
 		changed = false;
 		it = NULL;
 		while ((o = (ucl_object_t *)(uintptr_t)ucl_object_iterate(
@@ -2866,12 +3028,14 @@ workflows_init(void)
 				run_cut(o);
 				changed = true;
 			}
-		if (changed)
-			(void)store_save(RUNS_FILE, top);
+		if (changed && store_lock_save(&lock, RUNS_FILE, top) != 0)
+			log_msg(LOG_WARNING, "could not mark interrupted runs");
 		ucl_object_unref(top);
+		store_lock_give(&lock);
 	}
-	/* An author named before ids: the user of the name now, once. */
-	if ((top = store_load(WF_FILE)) != NULL) {
+	/* A standalone store's legacy authors, bound before serving. */
+	if (!cluster_on() && store_lock_take(&lock, WF_STORE_LOCK)) {
+		top = wf_load();
 		changed = false;
 		it = NULL;
 		while ((o = (ucl_object_t *)(uintptr_t)ucl_object_iterate(
@@ -2884,8 +3048,9 @@ workflows_init(void)
 				changed = true;
 			}
 		if (changed)
-			(void)store_save(WF_FILE, top);
+			(void)store_lock_save(&lock, WF_FILE, top);
 		ucl_object_unref(top);
+		store_lock_give(&lock);
 	}
 	if (pthread_create(&tid, NULL, scheduler, NULL) == 0)
 		(void)pthread_detach(tid);
@@ -2893,129 +3058,24 @@ workflows_init(void)
 
 /* ---- The API --------------------------------------------------------- */
 
-/* Workflow id deleted: 0, or 404. */
+/* Validate the workflow and the selected hosts on the request loop. */
 static int
-wf_delete(const char *wid)
-{
-	ucl_object_t		*top, *keep;
-	const ucl_object_t	*e;
-	ucl_object_iter_t	 it;
-	bool			 found;
-
-	pthread_mutex_lock(&wf_lock);
-	top = wf_load();
-	keep = ucl_object_typed_new(UCL_ARRAY);
-	found = false;
-	it = NULL;
-	while ((e = ucl_object_iterate(ucl_object_lookup(top, "workflows"),
-	    &it, true)) != NULL)
-		if (strcmp(ucl_str(e, "id"), wid) == 0) {
-			found = true;
-			/* Said in the log, as a server removed is. */
-			log_msg(LOG_NOTICE, "workflow %s deleted: %s", wid,
-			    ucl_str(e, "name") != NULL ? ucl_str(e, "name") :
-			    "");
-		} else
-			ucl_array_append(keep, ucl_object_copy(e));
-	put(top, "workflows", keep);
-	if (found)
-		(void)store_save(WF_FILE, top);
-	pthread_mutex_unlock(&wf_lock);
-	ucl_object_unref(top);
-	if (!found)
-		return (404);
-	cyang_changed("workflows");
-	return (0);
-}
-
-/*
- * Workflow in checked and kept, in its place or as the newest: *kept
- * the one kept (its id made where it had none); 0, or the HTTP status
- * and why.
- */
-static int
-wf_keep(const ucl_object_t *in, const struct principal *author,
-    ucl_object_t **kept, char *why, size_t len)
-{
-	ucl_object_t		*w, *top, *keep;
-	const ucl_object_t	*e;
-	ucl_object_iter_t	 it;
-	const char		*bad, *id;
-	bool			 found;
-	int			 rc;
-
-	if ((w = wf_check(in, &bad)) == NULL) {
-		snprintf(why, len, "%s", bad);
-		return (400);
-	}
-	/* Who saved it is whom it runs for by itself, and may: each of its
-	 * hosts theirs to change. */
-	wf_author_set(w, author);
-	if ((rc = wf_may(author, w, NULL, why, len)) != 0) {
-		ucl_object_unref(w);
-		return (rc);
-	}
-	/* In its place, or as the newest. */
-	pthread_mutex_lock(&wf_lock);
-	top = wf_load();
-	keep = ucl_object_typed_new(UCL_ARRAY);
-	found = false;
-	id = ucl_str(w, "id");
-	it = NULL;
-	while ((e = ucl_object_iterate(ucl_object_lookup(top, "workflows"),
-	    &it, true)) != NULL) {
-		if (strcmp(ucl_str(e, "id"), id) == 0) {
-			ucl_array_append(keep, ucl_object_ref(w));
-			found = true;
-		} else
-			ucl_array_append(keep, ucl_object_copy(e));
-	}
-	if (!found && ucl_array_size(keep) >= WF_MAX) {
-		pthread_mutex_unlock(&wf_lock);
-		ucl_object_unref(keep);
-		ucl_object_unref(top);
-		ucl_object_unref(w);
-		snprintf(why, len, "%d workflows at most", WF_MAX);
-		return (409);
-	}
-	if (!found)
-		ucl_array_append(keep, ucl_object_ref(w));
-	put(top, "workflows", keep);
-	(void)store_save(WF_FILE, top);
-	log_msg(LOG_NOTICE, "workflow %s %s: %s", ucl_str(w, "id") != NULL ?
-	    ucl_str(w, "id") : "", found ? "changed" : "made", ucl_str(w,
-	    "name") != NULL ? ucl_str(w, "name") : "");
-	pthread_mutex_unlock(&wf_lock);
-	ucl_object_unref(top);
-	cyang_changed("workflows");
-	*kept = w;
-	return (0);
-}
-
-/*
- * Workflow wid run by hand on hosts (NULL: its own) with params, for
- * the request's user, who may on each (wf_may()): *n its run; 0, or the
- * HTTP status and why.  Without a reply.
- */
-static int
-wf_run(struct http_request *req, const char *wid, const ucl_object_t *hosts,
-    const ucl_object_t *params, uint32_t *n, char *why, size_t len)
+wf_prepare_run(struct http_request *req, const char *wid,
+    const ucl_object_t *hosts, ucl_object_t *params, ucl_object_t **changes,
+    char *why, size_t len)
 {
 	ucl_object_t		*w;
 	const ucl_object_t	*e;
-	ucl_object_iter_t	 it;
+	ucl_object_iter_t	 it = NULL;
 	struct principal	 p;
-	const char		*bad;
 	int			 rc;
 
 	req_principal(req, &p);
 	if ((w = wf_find(wid)) == NULL || !wf_readable(&p, w)) {
-		if (w != NULL)
-			ucl_object_unref(w);
+		ucl_object_unref(w);
 		snprintf(why, len, "no such workflow");
 		return (404);
 	}
-	it = NULL;
 	while ((e = ucl_object_iterate(hosts, &it, true)) != NULL) {
 		struct hostref	h;
 
@@ -3029,189 +3089,222 @@ wf_run(struct http_request *req, const char *wid, const ucl_object_t *hosts,
 		ucl_object_unref(w);
 		return (rc);
 	}
-	*n = run_start(w, hosts, params, NULL, "hand", &p, &bad);
-	ucl_object_unref(w);
-	if (*n == 0) {
-		snprintf(why, len, "%s", bad);
+	*changes = ucl_object_typed_new(UCL_OBJECT);
+	put(*changes, "workflow", w);
+	put(*changes, "params", ucl_object_ref(params));
+	if (hosts != NULL)
+		put(*changes, "hosts", ucl_object_copy(hosts));
+	put(*changes, "acl", ucl_object_fromint((int64_t)acl_generation()));
+	return (0);
+}
+
+static int
+runs_commit(const struct store_lock *lock, const ucl_object_t *top,
+    uint64_t generation, char *why, size_t len)
+{
+
+	if (generation != acl_generation()) {
+		snprintf(why, len, "access changed while checking the runs");
 		return (409);
+	}
+	if (store_lock_save(lock, RUNS_FILE, top) != 0) {
+		snprintf(why, len, "%s could not be written", RUNS_FILE);
+		return (500);
 	}
 	cyang_changed("runs");
 	return (0);
 }
 
-/*
- * The runs that ended forgotten, of workflow wid alone unless NULL,
- * out of runs.json with their traces' files; a run going on stays, its
- * threads writing it still.  How many.
- */
+/* Save the new index before removing any trace files. */
 static int
-runs_forget(const struct principal *p, const char *wid, const char *who)
+runs_forget(const struct store_lock *lock, ucl_object_t *top,
+    const struct principal *p, const ucl_object_t *changes, uint64_t generation,
+    ucl_object_t **out, char *why, size_t len)
 {
-	ucl_object_t		*top, *keep;
+	ucl_object_t		*keep, *removed;
 	const ucl_object_t	*e;
-	ucl_object_iter_t	 it;
-	char			 file[64], path[MAXPATHLEN];
-	int			 n = 0;
+	const char		*wid, *id;
+	ucl_object_iter_t	 it = NULL;
+	size_t			 n;
+	int			 status = 0;
+	bool			 tenant_user;
 
-	pthread_mutex_lock(&wf_lock);
-	if ((top = store_load(RUNS_FILE)) == NULL)
-		top = ucl_object_typed_new(UCL_OBJECT);
+	wid = ucl_str(changes, "workflow");
+	tenant_user = ucl_flag(changes, "tenant-user");
 	keep = ucl_object_typed_new(UCL_ARRAY);
-	it = NULL;
-	while ((e = ucl_object_iterate(ucl_object_lookup(top, "runs"), &it,
-	    true)) != NULL) {
-		if ((ucl_str(e, "state") != NULL && strcmp(ucl_str(e, "state"),
-		    "running") == 0) || (wid != NULL && (ucl_str(e, "workflow") ==
-		    NULL || strcmp(ucl_str(e, "workflow"), wid) != 0)) ||
-		    !run_readable(p, e, ROLE_OPERATOR)) {
+	removed = ucl_object_typed_new(UCL_ARRAY);
+	while ((e = ucl_object_iterate(ucl_object_lookup(top, "runs"),
+	    &it, true)) != NULL) {
+		id = ucl_str(e, "workflow");
+		if (run_active(e) || (wid != NULL && (id == NULL ||
+		    strcmp(id, wid) != 0)) ||
+		    !run_readable(p, e, ROLE_OPERATOR, tenant_user))
 			ucl_array_append(keep, ucl_object_copy(e));
-			continue;
-		}
-		snprintf(path, sizeof(path), "%s/%s", cfg.datadir, run_file(
-		    (uint32_t)ucl_object_toint(ucl_object_lookup(e, "id")), file,
-		    sizeof(file)));
-		(void)unlink(path);
-		n++;
+		else
+			ucl_array_append(removed, ucl_object_fromint(
+			    ucl_object_toint(ucl_object_lookup(e, "id"))));
 	}
-	put(top, "runs", keep);
-	(void)store_save(RUNS_FILE, top);
-	pthread_mutex_unlock(&wf_lock);
-	ucl_object_unref(top);
-	log_msg(LOG_NOTICE, "runs: %d cleared%s%s by %s", n, wid != NULL ?
-	    " of workflow " : "", wid != NULL ? wid : "", who != NULL ? who :
-	    "a token");
-	cyang_changed("runs");
-	return (n);
+	if ((n = ucl_array_size(removed)) != 0) {
+		put(top, "runs", keep);
+		status = runs_commit(lock, top, generation, why, len);
+		if (status == 0)
+			run_remove_traces(lock, removed);
+	} else
+		ucl_object_unref(keep);
+	ucl_object_unref(removed);
+	if (status == 0) {
+		*out = ucl_object_typed_new(UCL_OBJECT);
+		put(*out, "cleared", ucl_object_fromint((int64_t)n));
+		log_msg(LOG_NOTICE, "runs: %zu cleared%s%s by %s", n,
+		    wid != NULL ? " of workflow " : "",
+		    wid != NULL ? wid : "", ucl_str(changes, "who"));
+	}
+	return (status);
 }
 
-/*
- * Of run n, step id approved by who (on any of its hosts: the run's
- * threads see it when they look next), or, id NULL, the run stopped
- * (when they write next).  0, or the HTTP status and why.
- */
-static int
-run_mark(const struct principal *p, uint32_t n, const char *id,
-    const char *who, char *why, size_t len)
+static bool
+run_waits(const ucl_object_t *run, const char *id)
 {
-	ucl_object_t		*top, *one, *e, *a, *ap, *wfs;
-	const ucl_object_t	*h, *st, *w;
-	ucl_object_iter_t	 it, hit, sit;
-	enum role		 need;
-	bool			 waits;
+	const ucl_object_t	*h, *st;
+	ucl_object_iter_t	 hit = NULL, sit;
 
-	need = ROLE_OPERATOR;
-	pthread_mutex_lock(&wf_lock);
-	wfs = wf_load();
-	top = store_load(RUNS_FILE);
-	one = NULL;
-	it = NULL;
-	while (top != NULL && (e = (ucl_object_t *)(uintptr_t)
-	    ucl_object_iterate(ucl_object_lookup(top, "runs"), &it, true)) !=
-	    NULL)
-		if ((uint32_t)ucl_object_toint(ucl_object_lookup(e, "id")) == n)
-			one = e;
-	if (one != NULL && ucl_str(one, "workflow") != NULL && (w =
-	    wf_entry(ucl_object_lookup(wfs, "workflows"), ucl_str(one,
-	    "workflow"))) != NULL)
-		need = wf_need(w);
-	ucl_object_unref(wfs);
-	if (one == NULL || !run_readable(p, one, ROLE_VIEWER)) {
-		pthread_mutex_unlock(&wf_lock);
-		if (top != NULL)
-			ucl_object_unref(top);
+	while ((h = ucl_object_iterate(ucl_object_lookup(run, "hosts"),
+	    &hit, true)) != NULL) {
+		sit = NULL;
+		while ((st = ucl_object_iterate(ucl_object_lookup(h,
+		    "steps"), &sit, true)) != NULL)
+			if (ucl_str(st, "id") != NULL &&
+			    strcmp(ucl_str(st, "id"), id) == 0 &&
+			    ucl_str(st, "state") != NULL &&
+			    strcmp(ucl_str(st, "state"), "waiting") == 0)
+				return (true);
+	}
+	return (false);
+}
+
+/* Apply an approval or stop to the latest saved run. */
+static int
+run_mark(const struct store_lock *lock, ucl_object_t *top,
+    const struct principal *p, const ucl_object_t *changes, uint64_t generation,
+    char *why, size_t len)
+{
+	ucl_object_t		*one, *a, *ap, *wfs;
+	const ucl_object_t	*w;
+	const char		*wid, *id, *who;
+	uint32_t		 n;
+	enum role		 need = ROLE_OPERATOR;
+	int			 status;
+	bool			 tenant_user;
+
+	n = (uint32_t)ucl_object_toint(ucl_object_lookup(changes, "run"));
+	id = ucl_str(changes, "step");
+	who = ucl_str(changes, "who");
+	tenant_user = ucl_flag(changes, "tenant-user");
+	one = run_entry(top, n);
+	if (one == NULL || !run_readable(p, one, ROLE_VIEWER, tenant_user)) {
 		snprintf(why, len, "no such run");
 		return (404);
 	}
-	/* A stop or an approval is a change on each of its hosts, as its
-	 * run is (wf_need()). */
-	if (!run_readable(p, one, need)) {
-		pthread_mutex_unlock(&wf_lock);
-		ucl_object_unref(top);
+	wfs = wf_load();
+	if ((wid = ucl_str(one, "workflow")) != NULL && (w = wf_entry(
+	    ucl_object_lookup(wfs, "workflows"), wid)) != NULL)
+		need = wf_need(w);
+	ucl_object_unref(wfs);
+	if (!run_readable(p, one, need, tenant_user)) {
 		snprintf(why, len, "a run is %s by an operator of each of its "
 		    "hosts", id == NULL ? "stopped" : "approved");
 		return (403);
 	}
 	if (id == NULL) {
-		if (strcmp(ucl_str(one, "state"), "running") != 0) {
-			pthread_mutex_unlock(&wf_lock);
-			ucl_object_unref(top);
+		if (!run_active(one)) {
 			snprintf(why, len, "it ended");
 			return (409);
 		}
+		if (ucl_flag(one, "cancel"))
+			return (0);
 		put(one, "cancel", ucl_object_frombool(true));
-	} else {
-		waits = false;
-		hit = NULL;
-		while ((h = ucl_object_iterate(ucl_object_lookup(one, "hosts"),
-		    &hit, true)) != NULL) {
-			sit = NULL;
-			while ((st = ucl_object_iterate(ucl_object_lookup(h,
-			    "steps"), &sit, true)) != NULL)
-				waits = waits || (ucl_str(st, "id") != NULL &&
-				    strcmp(ucl_str(st, "id"), id) == 0 &&
-				    ucl_str(st, "state") != NULL && strcmp(
-				    ucl_str(st, "state"), "waiting") == 0);
-		}
-		if (strcmp(ucl_str(one, "state"), "running") != 0 || !waits) {
-			pthread_mutex_unlock(&wf_lock);
-			ucl_object_unref(top);
-			snprintf(why, len, "no step %s waits for an approval",
-			    id);
-			return (409);
-		}
-		if ((a = (ucl_object_t *)(uintptr_t)ucl_object_lookup(one,
-		    "approved")) == NULL) {
-			a = ucl_object_typed_new(UCL_ARRAY);
-			put(one, "approved", a);
-		}
-		ap = ucl_object_typed_new(UCL_OBJECT);
-		put(ap, "step", ucl_object_fromstring(id));
-		put(ap, "by", ucl_object_fromstring(who != NULL ? who : "?"));
-		put(ap, "at", ucl_object_fromint(time(NULL)));
-		ucl_array_append(a, ap);
-		log_msg(LOG_NOTICE, "run %u: step %s approved by %s", n, id,
-		    ucl_str(ap, "by"));
+		return (runs_commit(lock, top, generation, why, len));
 	}
-	(void)store_save(RUNS_FILE, top);
-	pthread_mutex_unlock(&wf_lock);
-	ucl_object_unref(top);
-	cyang_changed("runs");
-	return (0);
+	if (!run_active(one) || !run_waits(one, id)) {
+		snprintf(why, len, "no step %s waits for an approval", id);
+		return (409);
+	}
+	a = (ucl_object_t *)(uintptr_t)ucl_object_lookup(one, "approved");
+	if (cyang_entry(a, "step", id) != NULL)
+		return (0);
+	if (a == NULL) {
+		a = ucl_object_typed_new(UCL_ARRAY);
+		put(one, "approved", a);
+	}
+	ap = ucl_object_typed_new(UCL_OBJECT);
+	put(ap, "step", ucl_object_fromstring(id));
+	put(ap, "by", ucl_object_fromstring(who));
+	put(ap, "at", ucl_object_fromint(time(NULL)));
+	ucl_array_append(a, ap);
+	status = runs_commit(lock, top, generation, why, len);
+	if (status == 0)
+		log_msg(LOG_NOTICE, "run %u: step %s approved by %s", n, id, who);
+	return (status);
 }
 
-/* Run n with its traces, from its own file; its state as the list has
- * it, which a restart may have made interrupted.  NULL: none. */
-static ucl_object_t *
-run_full(uint32_t n)
+int
+runs_save(const ucl_object_t *changes, ucl_object_t **out, char *why, size_t len)
 {
-	ucl_object_t		*top, *one, *full;
-	const ucl_object_t	*e;
-	ucl_object_iter_t	 it;
+	struct store_lock	 lock;
+	struct principal	 p;
+	ucl_object_t		*top = NULL;
+	uint64_t		 generation;
+	int			 status;
+
+	if (!store_lock_take(&lock, RUNS_LOCK)) {
+		snprintf(why, len, "could not lock the runs");
+		return (503);
+	}
+	hosts_acting(&p);
+	generation = (uint64_t)ucl_object_toint(ucl_object_lookup(changes, "acl"));
+	if (principal_console_writer(&p, &lock) < CROLE_OPERATOR) {
+		snprintf(why, len, "the caller can no longer change runs");
+		status = 403;
+	} else if (generation != acl_generation()) {
+		snprintf(why, len, "access changed while checking the runs");
+		status = 409;
+	} else if ((top = runs_load()) == NULL) {
+		snprintf(why, len, "cannot read %s", RUNS_FILE);
+		status = 500;
+	} else if (ucl_flag(changes, "clear")) {
+		status = runs_forget(&lock, top, &p, changes, generation, out,
+		    why, len);
+	} else
+		status = run_mark(&lock, top, &p, changes, generation, why, len);
+	ucl_object_unref(top);
+	store_lock_give(&lock);
+	return (status);
+}
+
+/* The index is authoritative for controls and the run's overall state. */
+static ucl_object_t *
+run_full(const ucl_object_t *one, uint32_t n)
+{
+	static const char *const keys[] = { "state", "ended", "cancel",
+	    "approved" };
+	ucl_object_t		*full;
+	const ucl_object_t	*v;
+	const char		*state;
 	char			 file[64];
 
-	pthread_mutex_lock(&wf_lock);
-	top = store_load(RUNS_FILE);
-	one = NULL;
-	it = NULL;
-	while (top != NULL && (e = ucl_object_iterate(ucl_object_lookup(top,
-	    "runs"), &it, true)) != NULL)
-		if ((uint32_t)ucl_object_toint(ucl_object_lookup(e, "id")) == n)
-			one = (ucl_object_t *)(uintptr_t)e;
-	if (one != NULL) {
-		if ((full = store_load(run_file(n, file, sizeof(file)))) !=
-		    NULL) {
-			put(full, "state", ucl_object_copy(ucl_object_lookup(
-			    one, "state")));
-			if (strcmp(ucl_str(full, "state"), "interrupted") == 0)
-				run_cut(full);
-			one = full;
-		} else
-			one = ucl_object_ref(one);
+	if ((full = store_load(run_file(n, file, sizeof(file)))) == NULL)
+		return (NULL);
+	for (size_t i = 0; i < nitems(keys); i++) {
+		v = ucl_object_lookup(one, keys[i]);
+		if (v != NULL)
+			put(full, keys[i], ucl_object_copy(v));
+		else
+			(void)ucl_object_delete_key(full, keys[i]);
 	}
-	pthread_mutex_unlock(&wf_lock);
-	if (top != NULL)
-		ucl_object_unref(top);
-	return (one);
+	if ((state = ucl_str(full, "state")) != NULL &&
+	    strcmp(state, "interrupted") == 0)
+		run_cut(full);
+	return (full);
 }
 
 /* ---- arcana-console's workflows and runs (cyang.c) ------------------- */
@@ -3437,26 +3530,22 @@ wf_yang(const ucl_object_t *w)
 	return (o);
 }
 
-/* arcana-console:workflows's value: those the request may read. */
+/* The refreshed definitions that the request may read. */
 ucl_object_t *
 workflows_yang(struct http_request *req)
 {
-	ucl_object_t		*top, *o, *l;
+	ucl_object_t		*o, *l;
 	const ucl_object_t	*w;
 	ucl_object_iter_t	 it;
 	struct principal	 p;
 
 	req_principal(req, &p);
-	pthread_mutex_lock(&wf_lock);
-	top = wf_load();
-	pthread_mutex_unlock(&wf_lock);
 	l = ucl_object_typed_new(UCL_ARRAY);
 	it = NULL;
-	while ((w = ucl_object_iterate(ucl_object_lookup(top, "workflows"),
-	    &it, true)) != NULL)
+	while ((w = ucl_object_iterate(ucl_object_lookup(wf_view.doc,
+	    "workflows"), &it, true)) != NULL)
 		if (ucl_str(w, "id") != NULL && wf_readable(&p, w))
 			ucl_array_append(l, wf_yang(w));
-	ucl_object_unref(top);
 	o = ucl_object_typed_new(UCL_OBJECT);
 	put(o, "workflow", l);
 	return (o);
@@ -3639,35 +3728,75 @@ wf_entry(const ucl_object_t *list, const char *id)
 	return (NULL);
 }
 
-/*
- * The workflows changed from was to now: each made or changed kept by
- * the workflows' check, its author the request's, each left out
- * deleted by one who may change each of its hosts.  Those the request
- * may not read are in neither and stay.  All or nothing: the
- * workflows kept before put back on a refusal.  0, or the HTTP status
- * and why.
- */
-int
-workflows_yang_set(struct http_request *req, const ucl_object_t *was,
-    const ucl_object_t *now, char *why, size_t len)
+/* Check both the workflow being replaced and the one taking its place. */
+static int
+wf_stage(const struct principal *p, ucl_object_t *edits, const char *id,
+    bool existing, const ucl_object_t *y, char *why, size_t len)
 {
-	ucl_object_t		*saved, *in, *a, *b, *kept, *w;
-	const ucl_object_t	*e, *o;
+	const ucl_object_t	*old;
+	const char		*bad;
+	ucl_object_t		*edit, *in, *next = NULL;
+	int			 status;
+
+	old = wf_entry(ucl_object_lookup(wf_view.doc, "workflows"), id);
+	if (existing != (old != NULL)) {
+		snprintf(why, len, "the workflow id is already in use or "
+		    "the entry changed: read the workflows again");
+		return (409);
+	}
+	if (old != NULL && (status = wf_may(p, old, NULL, why, len)) != 0)
+		return (status);
+	if (y != NULL) {
+		if ((in = wf_of_yang(y, why, len)) == NULL)
+			return (400);
+		next = wf_check(in, &bad);
+		ucl_object_unref(in);
+		if (next == NULL) {
+			snprintf(why, len, "%s", bad);
+			return (400);
+		}
+		if ((status = wf_may(p, next, NULL, why, len)) != 0) {
+			ucl_object_unref(next);
+			return (status);
+		}
+		wf_author_set(next, p);
+	}
+	edit = ucl_object_typed_new(UCL_OBJECT);
+	if (old != NULL)
+		put(edit, "before", ucl_object_copy(old));
+	if (next != NULL)
+		put(edit, "after", next);
+	put(edits, id, edit);
+	return (0);
+}
+
+/* Stage the whole batch on the loop, including the entries it was based on. */
+int
+workflows_yang_changes(struct http_request *req, const ucl_object_t *was,
+    const ucl_object_t *now, ucl_object_t **changes, char *why, size_t len)
+{
+	const ucl_object_t	*wl, *nl, *e, *o;
+	ucl_object_t		*edits, *a, *b;
 	ucl_object_iter_t	 it;
 	struct principal	 p;
-	int			 rc = 0;
+	const char		*id, *match;
+	int			 status = 0;
 	bool			 same;
 
+	if (wf_view.doc == NULL) {
+		snprintf(why, len, "cannot read %s", WF_FILE);
+		return (500);
+	}
 	req_principal(req, &p);
+	acl_refresh();
 	refs_copy();
-	pthread_mutex_lock(&wf_lock);
-	saved = wf_load();
-	pthread_mutex_unlock(&wf_lock);
+	wl = ucl_object_lookup(was, "workflow");
+	nl = ucl_object_lookup(now, "workflow");
+	edits = ucl_object_typed_new(UCL_OBJECT);
 	it = NULL;
-	while (rc == 0 && (e = ucl_object_iterate(ucl_object_lookup(now,
-	    "workflow"), &it, true)) != NULL) {
-		if ((o = wf_entry(ucl_object_lookup(was, "workflow"), ucl_str(e,
-		    "id"))) != NULL) {
+	while (status == 0 && (e = ucl_object_iterate(nl, &it, true)) != NULL) {
+		id = ucl_str(e, "id");
+		if ((o = wf_entry(wl, id)) != NULL) {
 			a = wf_config(o);
 			b = wf_config(e);
 			same = ucl_object_compare(a, b) == 0;
@@ -3676,48 +3805,140 @@ workflows_yang_set(struct http_request *req, const ucl_object_t *was,
 			if (same)
 				continue;
 		}
-		if ((in = wf_of_yang(e, why, len)) == NULL) {
-			rc = 400;
-			break;
-		}
-		if ((rc = wf_keep(in, &p, &kept, why, len)) == 0)
-			ucl_object_unref(kept);
-		ucl_object_unref(in);
+		status = wf_stage(&p, edits, id, o != NULL, e, why, len);
 	}
 	it = NULL;
-	while (rc == 0 && (o = ucl_object_iterate(ucl_object_lookup(was,
-	    "workflow"), &it, true)) != NULL) {
-		if (wf_entry(ucl_object_lookup(now, "workflow"), ucl_str(o,
-		    "id")) != NULL)
-			continue;
-		if ((w = wf_find(ucl_str(o, "id"))) != NULL) {
-			rc = wf_may(&p, w, NULL, why, len);
-			ucl_object_unref(w);
-			if (rc != 0)
-				break;
-		}
-		(void)wf_delete(ucl_str(o, "id"));
+	while (status == 0 && (o = ucl_object_iterate(wl, &it, true)) != NULL) {
+		id = ucl_str(o, "id");
+		if (wf_entry(nl, id) == NULL)
+			status = wf_stage(&p, edits, id, true, NULL, why, len);
 	}
-	if (rc != 0) {
-		pthread_mutex_lock(&wf_lock);
-		(void)store_save(WF_FILE, saved);
-		pthread_mutex_unlock(&wf_lock);
-		cyang_changed("workflows");
+	if (status != 0 || edits->len == 0) {
+		ucl_object_unref(edits);
+		return (status);
 	}
-	ucl_object_unref(saved);
-	return (rc);
+	*changes = ucl_object_typed_new(UCL_OBJECT);
+	put(*changes, "author", principal_record(&p));
+	put(*changes, "acl", ucl_object_fromint((int64_t)acl_generation()));
+	put(*changes, "edits", edits);
+	if (http_request_header(req, "if-match", &match) &&
+	    strcmp(match, "*") != 0)
+		put(*changes, "expected", ucl_object_copy(wf_view.doc));
+	return (0);
 }
 
-/* The run action of workflow wid, input its input: *n the run. */
+/* Keep each unaffected entry and check the limit on the finished list. */
+static int
+wf_merge(ucl_object_t *top, const ucl_object_t *edits, char *why, size_t len)
+{
+	const ucl_object_t	*list, *e, *edit, *old, *next;
+	ucl_object_t		*keep;
+	ucl_object_iter_t	 it = NULL;
+	const char		*id;
+
+	list = ucl_object_lookup(top, "workflows");
+	while ((edit = ucl_object_iterate(edits, &it, true)) != NULL) {
+		old = ucl_object_lookup(edit, "before");
+		e = wf_entry(list, ucl_object_key(edit));
+		if ((old == NULL) != (e == NULL) || (e != NULL &&
+		    ucl_object_compare(old, e) != 0)) {
+			snprintf(why, len, "a workflow changed while checking "
+			    "the edit: read the workflows again");
+			return (409);
+		}
+	}
+	keep = ucl_object_typed_new(UCL_ARRAY);
+	it = NULL;
+	while ((e = ucl_object_iterate(list, &it, true)) != NULL) {
+		id = ucl_str(e, "id");
+		edit = id != NULL ? ucl_object_lookup(edits, id) : NULL;
+		next = edit != NULL ? ucl_object_lookup(edit, "after") : e;
+		if (next != NULL)
+			ucl_array_append(keep, ucl_object_copy(next));
+	}
+	it = NULL;
+	while ((edit = ucl_object_iterate(edits, &it, true)) != NULL)
+		if (ucl_object_lookup(edit, "before") == NULL && (next =
+		    ucl_object_lookup(edit, "after")) != NULL)
+			ucl_array_append(keep, ucl_object_copy(next));
+	if (ucl_array_size(keep) > WF_MAX) {
+		ucl_object_unref(keep);
+		snprintf(why, len, "%d workflows at most", WF_MAX);
+		return (409);
+	}
+	put(top, "workflows", keep);
+	return (0);
+}
+
 int
-workflows_yang_run(struct http_request *req, const char *wid,
-    const ucl_object_t *input, uint32_t *n, char *why, size_t len)
+workflows_save(const ucl_object_t *changes, char *why, size_t len)
+{
+	struct store_lock	 lock;
+	struct principal	 p;
+	ucl_object_t		*top;
+	const ucl_object_t	*edits, *expected, *edit, *w;
+	ucl_object_iter_t	 it = NULL;
+	const char		*verb, *name;
+	uint64_t		 generation;
+	int			 status;
+
+	if (!store_lock_take(&lock, WF_STORE_LOCK)) {
+		snprintf(why, len, "could not lock the workflows");
+		return (503);
+	}
+	top = NULL;
+	edits = ucl_object_lookup(changes, "edits");
+	expected = ucl_object_lookup(changes, "expected");
+	generation = (uint64_t)ucl_object_toint(ucl_object_lookup(changes,
+	    "acl"));
+	if (!principal_of_record(ucl_object_lookup(changes, "author"), &p) ||
+	    principal_console_writer(&p, &lock) < CROLE_OPERATOR) {
+		snprintf(why, len, "the caller can no longer change workflows");
+		status = 403;
+	} else if ((top = wf_load()) == NULL) {
+		snprintf(why, len, "cannot read %s", WF_FILE);
+		status = 500;
+	} else if (expected != NULL && ucl_object_compare(expected, top) != 0) {
+		snprintf(why, len, "the workflows changed since the given tag");
+		status = 412;
+	} else if ((status = wf_merge(top, edits, why, len)) == 0) {
+		if (generation != acl_generation()) {
+			snprintf(why, len, "access changed while checking "
+			    "the workflows");
+			status = 409;
+		} else if (store_lock_save(&lock, WF_FILE, top) != 0) {
+			snprintf(why, len, "%s could not be written", WF_FILE);
+			status = 500;
+		}
+	}
+	ucl_object_unref(top);
+	store_lock_give(&lock);
+	while (status == 0 && (edit = ucl_object_iterate(edits, &it, true)) !=
+	    NULL) {
+		verb = ucl_object_lookup(edit, "before") != NULL ?
+		    "changed" : "made";
+		if ((w = ucl_object_lookup(edit, "after")) == NULL) {
+			w = ucl_object_lookup(edit, "before");
+			verb = "deleted";
+		}
+		name = ucl_str(w, "name");
+		log_msg(LOG_NOTICE, "workflow %s %s: %s", ucl_object_key(edit),
+		    verb, name != NULL ? name : "");
+	}
+	return (status);
+}
+
+/* Prepare a manual run for the task that records and launches it. */
+int
+workflows_run_changes(struct http_request *req, const char *wid,
+    const ucl_object_t *input, ucl_object_t **changes, char *why, size_t len)
 {
 	ucl_object_t		*params;
 	const ucl_object_t	*p;
 	ucl_object_iter_t	 it = NULL;
 	int			 rc;
 
+	acl_refresh();
 	refs_copy();
 	params = ucl_object_typed_new(UCL_OBJECT);
 	while ((p = ucl_object_iterate(ucl_object_lookup(input, "param"), &it,
@@ -3726,10 +3947,33 @@ workflows_yang_run(struct http_request *req, const char *wid,
 			put(params, ucl_str(p, "name"), ucl_object_fromstring(
 			    ucl_str(p, "value") != NULL ? ucl_str(p, "value") :
 			    ""));
-	rc = wf_run(req, wid, ucl_object_lookup(input, "host"), params, n,
-	    why, len);
+	rc = wf_prepare_run(req, wid, ucl_object_lookup(input, "host"), params,
+	    changes, why, len);
 	ucl_object_unref(params);
 	return (rc);
+}
+
+int
+workflows_run_save(const ucl_object_t *changes, ucl_object_t **out, char *why,
+    size_t len)
+{
+	struct principal	 p;
+	const char		*bad;
+	uint32_t		 n;
+	int			 status;
+
+	hosts_acting(&p);
+	n = run_start(ucl_object_lookup(changes, "workflow"),
+	    ucl_object_lookup(changes, "hosts"), ucl_object_lookup(changes,
+	    "params"), NULL, "hand", &p, (uint64_t)ucl_object_toint(
+	    ucl_object_lookup(changes, "acl")), &status, &bad);
+	if (n == 0) {
+		snprintf(why, len, "%s", bad);
+		return (status);
+	}
+	*out = ucl_object_typed_new(UCL_OBJECT);
+	put(*out, "run", ucl_object_fromint(n));
+	return (0);
 }
 
 /* A time of runs.json's (seconds, a fraction of one maybe) as a leaf. */
@@ -3741,6 +3985,48 @@ time_into(ucl_object_t *o, const char *key, const ucl_object_t *v)
 		put(o, key, yang_time(ucl_object_todouble(v)));
 }
 
+/* Older runs may have kept the sender, chat and agent's reply in an error. */
+static const char *
+run_error(const char *error, char *buf, size_t len)
+{
+	static const char tg[] = "Telegram: ";
+	static const char after_mail[] = "; Telegram: ";
+	const char	*detail;
+
+	if (error == NULL)
+		return (NULL);
+	if (strncmp(error, tg, sizeof(tg) - 1) == 0)
+		detail = error + sizeof(tg) - 1;
+	else if (strncmp(error, "mail: ", 6) == 0 &&
+	    (detail = strstr(error, after_mail)) != NULL)
+		detail += sizeof(after_mail) - 1;
+	else
+		return (error);
+	if (strncmp(detail, "chat ", 5) != 0 &&
+	    strncmp(detail, "no host ", 8) != 0)
+		return (error);
+	snprintf(buf, len, "%.*s%s", (int)(detail - error), error,
+	    TELEGRAM_DELIVERY_ERROR);
+	return (buf);
+}
+
+static ucl_object_t *
+run_trace(const ucl_object_t *trace)
+{
+	ucl_object_t	*copy, *out;
+	const char	*error;
+	char		 buf[600];
+
+	error = run_error(ucl_str(trace, "not_sent"), buf, sizeof(buf));
+	if (error != buf || ucl_str(trace, "via") == NULL)
+		return (json_text(trace));
+	copy = ucl_object_copy(trace);
+	put(copy, "not_sent", ucl_object_fromstring(error));
+	out = json_text(copy);
+	ucl_object_unref(copy);
+	return (out);
+}
+
 /* A run as its entry of arcana-console's run list, its traces when it
  * has them. */
 static ucl_object_t *
@@ -3748,12 +4034,12 @@ run_yang(const ucl_object_t *r)
 {
 	static const char *const strs[] = { "workflow", "name", "trigger",
 	    "state" };
-	static const char *const sstrs[] = { "state", "title", "error",
-	    "detail" };
+	static const char *const sstrs[] = { "state", "title", "detail" };
 	ucl_object_t		*o, *l, *e, *hl, *sl, *s;
 	const ucl_object_t	*v, *h, *st, *x;
+	const char		*error;
 	ucl_object_iter_t	 it, hit, sit;
-	char			 num[24];
+	char			 num[24], buf[600];
 
 	o = ucl_object_typed_new(UCL_OBJECT);
 	put(o, "id", ucl_object_fromint(ucl_object_toint(ucl_object_lookup(r,
@@ -3826,6 +4112,10 @@ run_yang(const ucl_object_t *r)
 				if (ucl_str(st, sstrs[i]) != NULL)
 					put(s, sstrs[i], ucl_object_fromstring(
 					    ucl_str(st, sstrs[i])));
+			error = run_error(ucl_str(st, "error"), buf,
+			    sizeof(buf));
+			if (error != NULL)
+				put(s, "error", ucl_object_fromstring(error));
 			if ((x = ucl_object_lookup(st, "job")) != NULL) {
 				/* uint64: a string, RFC 7951's. */
 				snprintf(num, sizeof(num), "%ju",
@@ -3836,7 +4126,7 @@ run_yang(const ucl_object_t *r)
 			    "started"));
 			time_into(s, "ended", ucl_object_lookup(st, "ended"));
 			if ((x = ucl_object_lookup(st, "trace")) != NULL)
-				put(s, "trace", json_text(x));
+				put(s, "trace", run_trace(x));
 			ucl_array_append(sl, s);
 		}
 		put_list(e, "step", sl);
@@ -3855,19 +4145,19 @@ runs_yang(struct http_request *req, uint32_t one)
 	const ucl_object_t	*r;
 	ucl_object_iter_t	 it;
 	struct principal	 p;
+	bool			 tenant_user;
 
 	req_principal(req, &p);
-	pthread_mutex_lock(&wf_lock);
-	top = store_load(RUNS_FILE);
-	pthread_mutex_unlock(&wf_lock);
+	tenant_user = p.kind == P_USER && user_tenant(p.name)[0] != '\0';
+	top = runs_load();
 	l = ucl_object_typed_new(UCL_ARRAY);
 	it = NULL;
 	while (top != NULL && (r = ucl_object_iterate(ucl_object_lookup(top,
 	    "runs"), &it, true)) != NULL) {
-		if (!run_readable(&p, r, ROLE_VIEWER))
+		if (!run_readable(&p, r, ROLE_VIEWER, tenant_user))
 			continue;
 		if (one != 0 && (uint32_t)ucl_object_toint(ucl_object_lookup(r,
-		    "id")) == one && (full = run_full(one)) != NULL) {
+		    "id")) == one && (full = run_full(r, one)) != NULL) {
 			ucl_array_append(l, run_yang(full));
 			ucl_object_unref(full);
 		} else
@@ -3878,28 +4168,4 @@ runs_yang(struct http_request *req, uint32_t one)
 	o = ucl_object_typed_new(UCL_OBJECT);
 	put(o, "run", l);
 	return (o);
-}
-
-/* The approve (step not NULL) and stop actions of run n, as the
- * request's user. */
-int
-runs_yang_mark(struct http_request *req, uint32_t n, const char *step,
-    const char *who, char *why, size_t len)
-{
-	struct principal	p;
-
-	req_principal(req, &p);
-	return (run_mark(&p, n, step, step != NULL ? (who != NULL ? who : "?") :
-	    NULL, why, len));
-}
-
-/* The clear action: how many forgotten, of those the request may
- * change each host of. */
-int
-runs_yang_clear(struct http_request *req, const char *wid, const char *who)
-{
-	struct principal	p;
-
-	req_principal(req, &p);
-	return (runs_forget(&p, wid, who));
 }

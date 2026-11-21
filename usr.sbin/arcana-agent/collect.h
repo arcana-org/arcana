@@ -13,6 +13,8 @@
  * family serves them (invidia/yserve.c).
  */
 
+#include <sys/stat.h>
+
 #include <cblink.h>
 
 #include "ymodel.h"
@@ -33,7 +35,8 @@ int	yip_interfaces(struct ietf_interfaces_interfaces_interface *v,
  * ietf-routing (RFC 8349): /routing/ribs of FIB fib, its IPv4 and IPv6
  * routes, with v4ur's and v6ur's leaves (invidia/yrt.c).
  */
-int	yrt_routing(struct ietf_routing *data, int fib, cbl_yarena *a);
+int	yrt_routing(struct ietf_routing *data, int fib, bool operational,
+	    cbl_yarena *a);
 /*
  * A route's source-protocol, the identity's SID, by its netlink(4)
  * origin (rtm_protocol), whether it has a gateway, and its family.
@@ -111,6 +114,9 @@ struct rca_was {
 	size_t		 len;
 	mode_t		 mode;
 	bool		 there;
+	char		*target;
+	struct stat	 before, after;
+	bool		 attempted, observed, after_there;
 };
 
 struct rca_seen {
@@ -141,11 +147,13 @@ struct rca {
 	/* A dry run's: rca_write() checks and writes nothing, what else
 	 * it would write said in err. */
 	bool		 dry;
+	bool		 guarded;
 };
 
 int	rca_open(struct rca *x, const char *svc, char *err, size_t errlen);
 int	rca_write(struct rca *x, cbl_req *req, char *err, size_t errlen);
 int	rca_undo(struct rca *x);
+int	rca_undo_detail(struct rca *x, char *err, size_t errlen);
 /* What rc(8) would have for name: Arcana's file's, else the last of the
  * user's files that sets it; NULL, none.  rca_set(): name's value in
  * Arcana's file ("" ends a list of aliases, as rc(8) reads it). */

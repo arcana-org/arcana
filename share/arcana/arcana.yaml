@@ -169,8 +169,14 @@ definitions:
           nat64clat, nptv6, pipe, queue or sched, with names what ipfw
           takes after that word (T46 add 10.0.0.1; 1 config if em0;
           1 delete), does it now, and with persist writes the same
-          words as a line at the head of the kept rules.  jail is the
-          vnet jail whose firewall it is: ipfw is run in the jail.
+          words as a line at the head of the kept rules.  In safe mode,
+          a table's entry added (one key, its value) or deleted (one
+          key), or a table made: the host takes it back unless
+          job-confirm comes, by deleting the entry, adding it back with
+          the value ipfw listed for it, or destroying the table, the
+          kept file as it was; only the table named is touched.  jail
+          is the vnet jail whose firewall it is: ipfw is run in the
+          jail.
       - name: bridge
         doc: |
           if_bridge(4).  interface is the bridge, names the verb's
@@ -332,8 +338,12 @@ definitions:
           preshared_key is the vhid's key, never on a command line.
           With persist the address is kept as an ifconfig_<if>_alias
           line with the vhid's words, its key too, and carp in kld_list.
-          Only add is taken back in safe mode.  In jail's network when
-          jail names one.
+          In safe mode add is taken back by taking the address off;
+          set and remove by the vhid's words and key as they were,
+          read by the helper before the change (a set that would make
+          a vhid is refused), the address put under it again for
+          remove, and with persist rc.conf's alias lines as they were.
+          In jail's network when jail names one.
       - name: poudriere
         doc: |
           poudriere(8), the host's package builder, a plugin: verb and
@@ -561,7 +571,13 @@ definitions:
           entries' environment (SHELL=, MAILTO=, PATH=) at the top of
           Arcana's file, or of its part of the user's crontab, before
           its entries.  Undone in safe mode: the file or the crontab as
-          it was.
+          it was.  run (args: an entry's file and line, as the cron
+          read lists them: /etc/crontab, a cron.d file or
+          /var/cron/tabs/<user>) runs that entry's command now, as its
+          user, with the environment cron gives it and the variables
+          set above it in its file, its % lines its standard input, in
+          the jail when jail names one; what it says is the job's.
+          Never in safe mode.
       - name: crash
         doc: |
           A core the kernel dumped taken away: verb delete, args the
@@ -570,8 +586,13 @@ definitions:
           a link; with jail, a running jail's, the directory beneath
           the jail's root.  Refused for anything else: a name that is
           no core's, a core elsewhere (/, /tmp, a home), a corefile
-          pattern that names no directory of its own.  Not undone, so
-          never in safe mode.
+          pattern that names no directory of its own.  verb dump-delete,
+          args a kernel dump's number as the dumps read lists it: its
+          files in savecore's directory (rc.conf's dumpdir, /var/crash),
+          vmcore.N, info.N, textdump.tar.N and the like, each a regular
+          file of one link, and the .last links naming them; nothing
+          else, and never for a jail.  Not undone, so never in safe
+          mode.
       - name: pkg-audit-fetch
         doc: |
           pkg audit -F on the host or in a running jail: the

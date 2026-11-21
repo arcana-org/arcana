@@ -1,0 +1,687 @@
+module: arcana-console
+  +--rw settings
+  |  +--rw rp-name?                  string
+  |  +--rw update-check?             boolean
+  |  +--rw update-url?               string
+  |  +--rw agent-binary?             string
+  |  +--rw agent-source?             string
+  |  +--rw agent-ref?                string
+  |  +--rw agent-ssh-key?            string
+  |  +--rw session-idle?             uint16
+  |  +--rw session-max?              uint16
+  |  +--rw hsts-days?                uint16
+  |  +--rw mail-to?                  string
+  |  +--rw mail-from?                string
+  |  +--rw mail-faults?              severity
+  |  +--rw mail-jobs?                which
+  |  +--rw mail-runs?                which
+  |  +--rw mail-limits?              boolean
+  |  +--rw mail-case* [type]
+  |  |  +--rw type        string
+  |  |  +--rw include?    boolean
+  |  |  +--rw cooldown?   uint16
+  |  +--rw telegram-chats?           string
+  |  +--rw telegram-token?           string
+  |  +--ro telegram-token-set?       boolean
+  |  +--rw telegram-via?             string
+  |  +--rw telegram-faults?          severity
+  |  +--rw telegram-jobs?            which
+  |  +--rw telegram-runs?            which
+  |  +--rw telegram-limits?          boolean
+  |  +--rw telegram-case* [type]
+  |  |  +--rw type        string
+  |  |  +--rw include?    boolean
+  |  |  +--rw cooldown?   uint16
+  |  +--rw mail-sen?                 string
+  |  +--rw mail-san?                 string
+  |  +--rw telegram-sen?             string
+  |  +--rw telegram-san?             string
+  |  +--rw feeds-allow-private?      string
+  |  +--rw ldap-url?                 string
+  |  +--rw ldap-ca?                  string
+  |  +--rw ldap-base?                string
+  |  +--rw ldap-user-attr?           string
+  |  +--rw ldap-group?               string
+  |  +--rw ldap-bind-dn?             string
+  |  +--rw ldap-bind-password?       string
+  |  +--ro ldap-bind-password-set?   boolean
+  |  +--rw nacm-exec-default?        enumeration
+  |  +--rw safe-wait?                uint16
+  |  +--rw notify-cooldown?          uint16
+  |  +--ro source* [name]
+  |  |  +--ro name          string
+  |  |  +--ro overridden?   boolean
+  |  |  +--ro web-conf?     string
+  |  |  +--ro label?        string
+  |  |  +--ro help?         string
+  |  +--ro fixed
+  |  |  +--ro relying-party?        string
+  |  |  +--ro origin?               string
+  |  |  +--ro data-directory?       string
+  |  |  +--ro cookie-secure?        boolean
+  |  |  +--ro agent-certificates?   string
+  |  +---x mail-test
+  |  |  +--ro output
+  |  |     +--ro to?   string
+  |  +---x telegram-test
+  |     +--ro output
+  |        +--ro to?   string
+  +--rw tokens
+  |  +--rw token* [id]
+  |  |  +--rw id           string
+  |  |  +--rw name         string
+  |  |  +--rw kind?        enumeration
+  |  |  +--ro created?     yang:date-and-time
+  |  |  +--ro last-used?   yang:date-and-time
+  |  +---x create
+  |     +---w input
+  |     |  +---w name    string
+  |     |  +---w kind?   enumeration
+  |     +--ro output
+  |        +--ro id?      string
+  |        +--ro token?   string
+  +--rw users
+  |  +--rw user* [name]
+  |     +--rw name              name
+  |     +--rw tenant?           name
+  |     +--rw role*             -> /arcc:roles/arcc:role/arcc:name
+  |     +--rw group*            -> /arcc:groups/arcc:group/arcc:name
+  |     +--ro created?          yang:date-and-time
+  |     +--ro console-role?     enumeration
+  |     +--ro keys?             uint32
+  |     +--ro invitations?      uint32
+  |     +--ro has-password?     boolean
+  |     +--ro from-directory?   boolean
+  |     +---x invite
+  |        +--ro output
+  |           +--ro token?     string
+  |           +--ro expires?   yang:date-and-time
+  +--rw roles
+  |  +--rw role* [name]
+  |     +--rw name          name
+  |     +--rw console?      enumeration
+  |     +--rw host* [id]
+  |     |  +--rw id      string
+  |     |  +--rw role    enumeration
+  |     +--rw ldap-group?   string
+  |     +--ro created?      yang:date-and-time
+  |     +--ro users?        uint32
+  |     +--ro groups?       uint32
+  +--rw groups
+  |  +--rw group* [name]
+  |     +--rw name           name
+  |     +--rw role*          -> /arcc:roles/arcc:role/arcc:name
+  |     +--rw description?   string
+  |     +--ro member*        string
+  +--ro enrolment
+  |  +--ro enabled?        boolean
+  |  +---x create-token
+  |     +---w input
+  |     |  +---w name    string
+  |     |  +---w host    inet:host
+  |     |  +---w port?   inet:port-number
+  |     +--ro output
+  |        +--ro token?     string
+  |        +--ro expires?   yang:date-and-time
+  |        +--ro command?   string
+  +--rw workflows
+  |  +--rw workflow* [id]
+  |     +--rw id             string
+  |     +--rw name           string
+  |     +--rw host*          host-id
+  |     +--rw serial?        boolean
+  |     +--rw param* [name]
+  |     |  +--rw name       string
+  |     |  +--rw default?   string
+  |     +--rw step* [id]
+  |     |  +--rw id          string
+  |     |  +--rw name?       string
+  |     |  +--rw (does)
+  |     |  |  +--:(job)
+  |     |  |  |  +--rw job
+  |     |  |  |     +--rw kind    string
+  |     |  |  |     +--rw field* [name]
+  |     |  |  |        +--rw name       string
+  |     |  |  |        +--rw (value)
+  |     |  |  |           +--:(text)
+  |     |  |  |           |  +--rw text?   string
+  |     |  |  |           +--:(number)
+  |     |  |  |           |  +--rw number?   int64
+  |     |  |  |           +--:(flag)
+  |     |  |  |           |  +--rw flag?   boolean
+  |     |  |  |           +--:(json)
+  |     |  |  |              +--rw json?   string
+  |     |  |  +--:(read)
+  |     |  |  |  +--rw read?   read
+  |     |  |  +--:(notify)
+  |     |  |  |  +--rw notify
+  |     |  |  |     +--rw via     notify-via
+  |     |  |  |     +--rw text    string
+  |     |  |  +--:(approval)
+  |     |  |  |  +--rw approval
+  |     |  |  |     +--rw text       string
+  |     |  |  |     +--rw via?       notify-via
+  |     |  |  |     +--rw timeout?   uint32
+  |     |  |  +--:(arcana)
+  |     |  |     +--rw arcana?   enumeration
+  |     |  +--rw when!
+  |     |  |  +--rw (of)
+  |     |  |  |  +--:(read)
+  |     |  |  |  |  +--rw read?   read
+  |     |  |  |  +--:(step)
+  |     |  |  |     +--rw step?   string
+  |     |  |  +--rw path?    string
+  |     |  |  +--rw op       enumeration
+  |     |  |  +--rw value?   string
+  |     |  +--rw on-fail?    string
+  |     |  +--ro destroys?   boolean
+  |     +--rw every?         uint32
+  |     +--rw on* [index]
+  |     |  +--rw index    uint8
+  |     |  +--rw event    string
+  |     |  +--rw match* [name]
+  |     |     +--rw name    string
+  |     |     +--rw (is)
+  |     |        +--:(value)
+  |     |        |  +--rw value?   string
+  |     |        +--:(number)
+  |     |        |  +--rw number?   int64
+  |     |        +--:(flag)
+  |     |        |  +--rw flag?   boolean
+  |     |        +--:(json)
+  |     |           +--rw json?   string
+  |     +--rw destructive?   boolean
+  |     +--ro changed?       yang:date-and-time
+  |     +---x run
+  |        +---w input
+  |        |  +---w host*   host-id
+  |        |  +---w param* [name]
+  |        |     +---w name     string
+  |        |     +---w value?   string
+  |        +--ro output
+  |           +--ro run?   uint32
+  +--ro runs
+  |  +--ro run* [id]
+  |  |  +--ro id            uint32
+  |  |  +--ro workflow?     string
+  |  |  +--ro name?         string
+  |  |  +--ro trigger?      string
+  |  |  +--ro started-by?   string
+  |  |  +--ro state?        string
+  |  |  +--ro started?      yang:date-and-time
+  |  |  +--ro ended?        yang:date-and-time
+  |  |  +--ro param* [name]
+  |  |  |  +--ro name     string
+  |  |  |  +--ro value?   string
+  |  |  +--ro event?        string
+  |  |  +--ro cancel?       boolean
+  |  |  +--ro approved* [step]
+  |  |  |  +--ro step    string
+  |  |  |  +--ro by?     string
+  |  |  |  +--ro at?     yang:date-and-time
+  |  |  +--ro host* [id]
+  |  |  |  +--ro id       string
+  |  |  |  +--ro name?    string
+  |  |  |  +--ro state?   string
+  |  |  |  +--ro step* [id]
+  |  |  |     +--ro id         string
+  |  |  |     +--ro state?     string
+  |  |  |     +--ro job?       uint64
+  |  |  |     +--ro title?     string
+  |  |  |     +--ro error?     string
+  |  |  |     +--ro started?   yang:date-and-time
+  |  |  |     +--ro ended?     yang:date-and-time
+  |  |  |     +--ro trace?     string
+  |  |  |     +--ro detail?    string
+  |  |  +---x approve
+  |  |  |  +---w input
+  |  |  |     +---w step    string
+  |  |  +---x stop
+  |  +---x clear
+  |     +---w input
+  |     |  +---w workflow?   string
+  |     +--ro output
+  |        +--ro cleared?   uint32
+  +--rw templates
+  |  +--rw template* [name]
+  |     +--rw name           string
+  |     +--rw description?   string
+  |     +--rw from?          string
+  |     +--rw file* [path]
+  |     |  +--rw path     string
+  |     |  +--rw mode     string
+  |     |  +--rw owner    string
+  |     |  +--rw group    string
+  |     |  +--rw text     string
+  |     +--rw package* [name]
+  |     |  +--rw name       string
+  |     |  +--rw origin?    string
+  |     |  +--rw version?   string
+  |     +--rw facts?         string
+  |     +--rw variable* [name]
+  |     |  +--rw name           string
+  |     |  +--rw description?   string
+  |     |  +--rw default?       string
+  |     +--ro placeholder*   string
+  |     +--ro updated?       yang:date-and-time
+  +--rw labels
+  |  +--rw label* [host interface]
+  |     +--rw host         string
+  |     +--rw interface    string
+  |     +--rw text         string
+  +--rw prefix-lists
+  |  +--rw prefix-list* [name]
+  |     +--rw name           string
+  |     +--rw description?   string
+  |     +--rw prefix*        inet:ip-prefix
+  +--rw threat-feeds
+  |  +--ro floor?         uint16
+  |  +--ro max-entries?   uint32
+  |  +--ro preset* [id]
+  |  |  +--ro id           string
+  |  |  +--ro name?        string
+  |  |  +--ro url?         string
+  |  |  +--ro format?      feed-format
+  |  |  +--ro what?        string
+  |  |  +--ro terms?       string
+  |  |  +--ro terms-url?   string
+  |  |  +--ro interval?    uint16
+  |  |  +--ro bogons?      boolean
+  |  +--rw feed* [id]
+  |     +--rw id                  string
+  |     +--rw name?               string
+  |     +--rw url?                string
+  |     +--rw format?             feed-format
+  |     +--rw interval?           uint16
+  |     +--rw enabled?            boolean
+  |     +--rw table?              string
+  |     +--rw bogons?             boolean
+  |     +--rw preset?             string
+  |     +--rw host*               string
+  |     +--ro hosts-hidden?       uint32
+  |     +--ro fetched-at?         yang:date-and-time
+  |     +--ro tried-at?           yang:date-and-time
+  |     +--ro changed-at?         yang:date-and-time
+  |     +--ro count?              uint32
+  |     +--ro dropped-count?      uint32
+  |     +--ro covered?            uint32
+  |     +--ro failures?           uint32
+  |     +--ro error?              string
+  |     +--ro alarm!
+  |     |  +--ro since?   yang:date-and-time
+  |     |  +--ro text?    string
+  |     +--ro held!
+  |     |  +--ro at?      yang:date-and-time
+  |     |  +--ro count?   uint32
+  |     |  +--ro was?     uint32
+  |     |  +--ro text?    string
+  |     +--ro delivered* [host]
+  |     |  +--ro host        string
+  |     |  +--ro name?       string
+  |     |  +--ro table?      string
+  |     |  +--ro at?         yang:date-and-time
+  |     |  +--ro tried-at?   yang:date-and-time
+  |     |  +--ro count?      uint32
+  |     |  +--ro added?      uint32
+  |     |  +--ro removed?    uint32
+  |     |  +--ro set?        uint32
+  |     |  +--ro left-out?   uint32
+  |     |  +--ro error?      string
+  |     +--ro delivered-hidden?   uint32
+  |     +--ro last-fetch
+  |     |  +--ro dropped* [index]
+  |     |  |  +--ro index     uint32
+  |     |  |  +--ro entry?    string
+  |     |  |  +--ro reason?   string
+  |     |  |  +--ro detail?   string
+  |     |  +--ro protected-hidden?   uint32
+  |     +--ro event* [index]
+  |     |  +--ro index    uint32
+  |     |  +--ro at?      yang:date-and-time
+  |     |  +--ro count?   uint32
+  |     |  +--ro was?     uint32
+  |     +--ro last-preview!
+  |     |  +--ro at?                 yang:date-and-time
+  |     |  +--ro error?              string
+  |     |  +--ro count?              uint32
+  |     |  +--ro dropped-count?      uint32
+  |     |  +--ro covered?            uint32
+  |     |  +--ro dropped* [index]
+  |     |  |  +--ro index     uint32
+  |     |  |  +--ro entry?    string
+  |     |  |  +--ro reason?   string
+  |     |  |  +--ro detail?   string
+  |     |  +--ro protected-hidden?   uint32
+  |     |  +--ro host* [host]
+  |     |  |  +--ro host        string
+  |     |  |  +--ro name?       string
+  |     |  |  +--ro table?      string
+  |     |  |  +--ro at?         yang:date-and-time
+  |     |  |  +--ro tried-at?   yang:date-and-time
+  |     |  |  +--ro count?      uint32
+  |     |  |  +--ro added?      uint32
+  |     |  |  +--ro removed?    uint32
+  |     |  |  +--ro set?        uint32
+  |     |  |  +--ro left-out?   uint32
+  |     |  |  +--ro error?      string
+  |     |  +--ro hosts-hidden?       uint32
+  |     +--ro sample*             string
+  |     +---x fetch
+  |     +---x preview
+  |     +---x take
+  +--ro transfers
+  |  +--ro transfer* [id]
+  |  |  +--ro id           uint32
+  |  |  +--ro from?        string
+  |  |  +--ro snapshot?    string
+  |  |  +--ro since?       string
+  |  |  +--ro recursive?   boolean
+  |  |  +--ro to?          string
+  |  |  +--ro dataset?     string
+  |  |  +--ro state?       enumeration
+  |  |  +--ro bytes?       uint64
+  |  |  +--ro error?       string
+  |  |  +--ro started?     yang:date-and-time
+  |  |  +--ro ended?       yang:date-and-time
+  |  |  +--ro cancel?      boolean
+  |  |  +---x stop
+  |  +---x start
+  |     +---w input
+  |     |  +---w from         string
+  |     |  +---w snapshot     string
+  |     |  +---w since?       string
+  |     |  +---w recursive?   boolean
+  |     |  +---w to           string
+  |     |  +---w dataset      string
+  |     +--ro output
+  |        +--ro id?   uint32
+  +--rw push
+  |  +--ro public-key?   string
+  |  +--rw subscription* [endpoint]
+  |  |  +--rw endpoint    string
+  |  |  +--rw name?       string
+  |  |  +--rw p256dh?     string
+  |  |  +--rw auth?       string
+  |  |  +--ro service?    string
+  |  |  +--ro added?      yang:date-and-time
+  |  +---x send
+  |     +---w input
+  |     |  +---w title?    string
+  |     |  +---w body?     string
+  |     |  +---w except?   string
+  |     +--ro output
+  |        +--ro sent?     uint32
+  |        +--ro gone?     uint32
+  |        +--ro failed?   uint32
+  |        +--ro result* [index]
+  |           +--ro index      uint32
+  |           +--ro service?   string
+  |           +--ro status?    int32
+  |           +--ro said?      string
+  +--rw hosts
+  |  +--ro local?         enumeration
+  |  +--ro local-agent?   string
+  |  +--rw host* [id]
+  |     +--rw id                        host-id
+  |     +--rw name                      string
+  |     +--rw uri                       string
+  |     +--rw peer-name?                string
+  |     +--rw tenant?                   name
+  |     +--rw safe-wait?                uint32
+  |     +--rw pkg-repos* [jail]
+  |     |  +--rw jail       string
+  |     |  +--rw upgrade?   string
+  |     |  +--rw install?   string
+  |     |  +--rw base?      string
+  |     +--ro local?                    boolean
+  |     +--ro notification-token-set?   boolean
+  |     +--ro role?                     enumeration
+  |     +--ro drift?                    anydata
+  |     +--ro watch?                    anydata
+  |     +--ro notifications?            anydata
+  |     +--ro subscription?             anydata
+  |     +--ro tls?                      anydata
+  |     +--ro transport?                anydata
+  |     +--ro configuration?            anydata
+  |     +--rw notify-mute*              enumeration
+  |     +--ro sampled?                  boolean
+  |     +--rw terminal-prompt?          enumeration
+  |     +--rw terminal-login* [jail user]
+  |     |  +--rw jail       string
+  |     |  +--rw user       string
+  |     |  +--rw account    string
+  |     |  +--ro author?    string
+  |     |  +--ro changed?   yang:date-and-time
+  |     +--ro pending-commit?           anydata
+  |     +---x move
+  |     |  +---w input
+  |     |  |  +---w uri    string
+  |     |  +--ro output
+  |     |     +--ro result?   anydata
+  |     +---x renew-tls
+  |     |  +--ro output
+  |     |     +--ro result?   anydata
+  |     +---x inspection-ca
+  |     |  +---w input
+  |     |  |  +---w renew?   boolean
+  |     |  |  +---w jail?    string
+  |     |  +--ro output
+  |     |     +--ro result?   anydata
+  |     +---x listen
+  |     |  +---w input
+  |     |  |  +---w retry?       boolean
+  |     |  |  +---w sctp-also?   string
+  |     |  +--ro output
+  |     |     +--ro result?   anydata
+  |     +---x switch-transport
+  |     |  +---w input
+  |     |  |  +---w transport    enumeration
+  |     |  +--ro output
+  |     |     +--ro result?   anydata
+  |     +---x nacm-sync
+  |     |  +--ro output
+  |     |     +--ro result?   anydata
+  |     +---x agent-build
+  |     |  +---w input
+  |     |  |  +---w host-keys?   string
+  |     |  +--ro output
+  |     |     +--ro result?   anydata
+  |     +---x agent-update
+  |     |  +---w input
+  |     |  |  +---w restart?     boolean
+  |     |  |  +---w downgrade?   boolean
+  |     |  +--ro output
+  |     |     +--ro result?   anydata
+  |     +---x console-update
+  |     |  +---w input
+  |     |  |  +---w host-keys?   string
+  |     |  +--ro output
+  |     |     +--ro result?   anydata
+  |     +---x export-configuration
+  |     |  +---w input
+  |     |  |  +---w secrets?   boolean
+  |     |  +--ro output
+  |     |     +--ro result?   anydata
+  |     +---x apply-configuration
+  |     |  +---w input
+  |     |  |  +---w bundle?     anydata
+  |     |  |  +---w from?       host-id
+  |     |  |  +---w template?   string
+  |     |  |  +---w values?     anydata
+  |     |  |  +---w hostname?   string
+  |     |  |  +---w dry-run?    boolean
+  |     |  |  +---w anyway?     boolean
+  |     |  +--ro output
+  |     |     +--ro result?   anydata
+  |     +---x capture
+  |     |  +---w input
+  |     |  |  +---w source?    string
+  |     |  |  +---w filter?    string
+  |     |  |  +---w packets?   uint32
+  |     |  |  +---w seconds?   uint32
+  |     |  +--ro output
+  |     |     +--ro result?   anydata
+  |     +---x dataset-key
+  |     |  +---w input
+  |     |  |  +---w dataset    string
+  |     |  |  +---w key?       string
+  |     |  |  +---w new-key?   string
+  |     |  +--ro output
+  |     |     +--ro result?   anydata
+  |     +---x subscription-token
+  |     |  +--ro output
+  |     |     +--ro result?   anydata
+  |     +---x keep-commit
+  |     |  +--ro output
+  |     |     +--ro result?   anydata
+  |     +---x undo-commit
+  |        +--ro output
+  |           +--ro result?   anydata
+  +--rw sdwan
+  |  +--rw document?          anydata
+  |  +--ro plan?              anydata
+  |  +--ro ledger?            anydata
+  |  +--ro apply-state?       anydata
+  |  +--ro steering?          anydata
+  |  +--ro rekeys?            anydata
+  |  +--rw lists?             anydata
+  |  +--ro identities?        anydata
+  |  +--ro audit?             anydata
+  |  +--ro sen?               anydata
+  |  +--ro san?               anydata
+  |  +--ro record?            anydata
+  |  +--ro alt-marking?       anydata
+  |  +---x check
+  |  |  +---w input
+  |  |  |  +---w document    anydata
+  |  |  +--ro output
+  |  |     +--ro result?   anydata
+  |  +---x apply
+  |  |  +---w input
+  |  |  |  +---w fresh?    boolean
+  |  |  |  +---w accept*   string
+  |  |  |  +---w edges*    string
+  |  |  +--ro output
+  |  |     +--ro result?   anydata
+  |  +---x pin
+  |  |  +---w input
+  |  |  |  +---w edge         string
+  |  |  |  +---w table        string
+  |  |  |  +---w prefix       string
+  |  |  |  +---w candidate?   string
+  |  |  +--ro output
+  |  |     +--ro result?   anydata
+  |  +---x rekey
+  |  |  +---w input
+  |  |  |  +---w tunnel    string
+  |  |  +--ro output
+  |  |     +--ro result?   anydata
+  |  +---x fetch-lists
+  |  |  +---w input
+  |  |  |  +---w name?   string
+  |  |  +--ro output
+  |  |     +--ro result?   anydata
+  |  +---x issue-identity
+  |  |  +---w input
+  |  |  |  +---w swvc         string
+  |  |  |  +---w end-point    string
+  |  |  |  +---w name         string
+  |  |  |  +---w zone?        string
+  |  |  |  +---w group?       string
+  |  |  |  +---w user?        boolean
+  |  |  +--ro output
+  |  |     +--ro result?   anydata
+  |  +---x revoke-identity
+  |  |  +---w input
+  |  |  |  +---w swvc         string
+  |  |  |  +---w end-point    string
+  |  |  |  +---w name         string
+  |  |  +--ro output
+  |  |     +--ro result?   anydata
+  |  +---x attach
+  |     +---w input
+  |     |  +---w vpn-id         string
+  |     |  +---w vpn-node-id    string
+  |     |  +---w sap-id?        string
+  |     |  +---w access?        anydata
+  |     +--ro output
+  |        +--ro result?   anydata
+  +--ro update?         anydata
+  +--ro update-notes?   anydata
+  +--ro cluster?        anydata
+  +--rw ca
+  |  +--ro state?     anydata
+  |  +---x make
+  |  |  +---w input
+  |  |  |  +---w cn?   string
+  |  |  +--ro output
+  |  |     +--ro result?   anydata
+  |  +---x request
+  |  |  +---w input
+  |  |  |  +---w cn?   string
+  |  |  +--ro output
+  |  |     +--ro result?   anydata
+  |  +---x import
+  |  |  +---w input
+  |  |  |  +---w cert    string
+  |  |  |  +---w key?    string
+  |  |  +--ro output
+  |  |     +--ro result?   anydata
+  |  +---x discard
+  |  |  +--ro output
+  |  |     +--ro result?   anydata
+  |  +---x rollout
+  |  |  +---w input
+  |  |  |  +---w force?   boolean
+  |  |  +--ro output
+  |  |     +--ro result?   anydata
+  |  +---x finish
+  |     +---w input
+  |     |  +---w force?   boolean
+  |     +--ro output
+  |        +--ro result?   anydata
+  +--rw plugins
+  |  +--ro directory?   string
+  |  +--rw plugin* [id]
+  |     +--rw id              string
+  |     +--rw enabled?        boolean
+  |     +--ro name?           string
+  |     +--ro version?        string
+  |     +--ro arcana?         string
+  |     +--ro description?    string
+  |     +--ro author?         string
+  |     +--ro provides*       string
+  |     +--ro error?          string
+  |     +--ro file* [path]
+  |     |  +--ro path         string
+  |     |  +--ro kind?        enumeration
+  |     |  +--ro size?        uint64
+  |     |  +--ro integrity?   string
+  |     +--rw store?          anydata
+  |     +--rw shared-store?   anydata
+  +--rw credentials
+     +--rw credential* [id]
+        +--rw id            string
+        +--rw name?         string
+        +--ro user?         string
+        +--ro alg?          int32
+        +--ro created?      yang:date-and-time
+        +--ro last-used?    yang:date-and-time
+        +--ro sign-count?   uint32
+        +--ro transports*   string
+
+  rpcs:
+    +---x trace-path
+    |  +---w input
+    |  |  +---w src       inet:ip-address-no-zone
+    |  |  +---w dst       inet:ip-address-no-zone
+    |  |  +---w proto?    enumeration
+    |  |  +---w port?     inet:port-number
+    |  |  +---w places*
+    |  |     +---w server?   host-id
+    |  |     +---w jail?     string
+    |  +--ro output
+    |     +--ro result?   anydata
+    +---x wireguard-keypair
+       +--ro output
+          +--ro result?   anydata

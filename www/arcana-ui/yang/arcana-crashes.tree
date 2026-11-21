@@ -1,25 +1,41 @@
 module: arcana-crashes
   +--ro crashes
      +---x read
-        +---w input
-        |  +---w backtrace?   string
-        |  +---w program?     string
-        |  +---w jail?        string
+     |  +---w input
+     |  |  +---w backtrace?   string
+     |  |  +---w program?     string
+     |  |  +---w jail?        string
+     |  +--ro output
+     |     +--ro corefile?    string
+     |     +--ro directory?   string
+     |     +--ro other*       string
+     |     +--ro core-file* [directory name]
+     |     |  +--ro directory    string
+     |     |  +--ro name         string
+     |     |  +--ro program?     string
+     |     |  +--ro pid?         uint32
+     |     |  +--ro size?        uint64
+     |     |  +--ro time?        yang:date-and-time
+     |     |  +--ro jail?        string
+     |     +--ro note*        string
+     |     +--ro core?        string
+     |     +--ro program?     string
+     |     +--ro backtrace?   string
+     |     +--ro truncated?   boolean
+     |     +--ro jail?        string
+     +---x dumps
         +--ro output
-           +--ro corefile?    string
            +--ro directory?   string
-           +--ro other*       string
-           +--ro core-file* [directory name]
-           |  +--ro directory    string
-           |  +--ro name         string
-           |  +--ro program?     string
-           |  +--ro pid?         uint32
-           |  +--ro size?        uint64
-           |  +--ro time?        yang:date-and-time
-           |  +--ro jail?        string
+           +--ro bounds?      uint32
+           +--ro dump* [number]
+           |  +--ro number      uint32
+           |  +--ro file*       string
+           |  +--ro size?       uint64
+           |  +--ro time?       yang:date-and-time
+           |  +--ro panic?      string
+           |  +--ro version?    string
+           |  +--ro dumped?     string
+           |  +--ro status?     string
+           |  +--ro textdump?   boolean
+           |  +--ro info?       string
            +--ro note*        string
-           +--ro core?        string
-           +--ro program?     string
-           +--ro backtrace?   string
-           +--ro truncated?   boolean
-           +--ro jail?        string

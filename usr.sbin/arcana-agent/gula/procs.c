@@ -553,12 +553,16 @@ do_proc_job(struct work *w, const struct arc_job_spec *sp, const char **errp)
 		step = step_begin(w, STEP_LIB, "kill(2)",
 		    "SIG%s to %d (%s)", sys_signame[sig], (int)pid,
 		    kp.ki_comm);
+		if (work_dry(w, step))
+			return (0);
 		rc = kill(pid, sig);
 	} else {
 		(void)nice_of(sp->names.v[1], &n);
 		step = step_begin(w, STEP_LIB, "setpriority(2)",
 		    "%d (%s) from %d to %d", (int)pid, kp.ki_comm,
 		    kp.ki_nice - NZERO, n);
+		if (work_dry(w, step))
+			return (0);
 		rc = setpriority(PRIO_PROCESS, pid, n);
 	}
 	if (rc == -1) {

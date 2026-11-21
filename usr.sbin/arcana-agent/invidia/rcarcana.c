@@ -65,6 +65,47 @@ rooted(char *buf, size_t len, const char *path)
 	return (buf);
 }
 
+static bool
+same_version(const struct stat *a, const struct stat *b)
+{
+
+	return (a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+	    a->st_size == b->st_size && a->st_mode == b->st_mode &&
+	    timespeccmp(&a->st_mtim, &b->st_mtim, ==) &&
+	    timespeccmp(&a->st_ctim, &b->st_ctim, ==));
+}
+
+/* Resolve a supported link, keeping a dangling link distinct from absence. */
+static int
+file_version(const char *path, char *target, struct stat *sb, bool *there)
+{
+	int	error;
+
+	*there = false;
+	if (realpath(path, target) == NULL) {
+		error = errno;
+		if (error == ENOENT && lstat(path, sb) == -1 && errno == ENOENT)
+			return (0);
+		return (error);
+	}
+	if (lstat(target, sb) == -1)
+		return (errno);
+	if (!S_ISREG(sb->st_mode))
+		return (EFTYPE);
+	*there = true;
+	return (0);
+}
+
+static struct rca_was *
+kept_file(struct rca *x, const char *path)
+{
+
+	for (size_t i = 0; i < x->nwas; i++)
+		if (strcmp(x->was[i].path, path) == 0)
+			return (&x->was[i]);
+	return (NULL);
+}
+
 /*
  * A file as it was, to put back: its text and mode, or that it is not
  * there (ENOENT alone).  Any other failure to read it whole fails the
@@ -75,14 +116,15 @@ static int
 keep(struct rca *x, const char *path)
 {
 	struct rca_was	*w;
-	struct stat	 sb;
+	struct stat	 sb, current;
+	char		 target[MAXPATHLEN];
 	ssize_t		 n;
 	size_t		 off;
 	int		 fd, e;
+	bool		 there;
 
-	for (size_t i = 0; i < x->nwas; i++)
-		if (strcmp(x->was[i].path, path) == 0)
-			return (0);
+	if (kept_file(x, path) != NULL)
+		return (0);
 	if ((w = reallocarray(x->was, x->nwas + 1, sizeof(*w))) == NULL)
 		return (ENOMEM);
 	x->was = w;
@@ -91,6 +133,11 @@ keep(struct rca *x, const char *path)
 	if ((fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)) == -1) {
 		if (errno != ENOENT)
 			return (errno);
+		if (x->guarded) {
+			e = file_version(path, target, &current, &there);
+			if (e != 0 || there)
+				return (e != 0 ? e : EBUSY);
+		}
 	} else {
 		e = 0;
 		if (fstat(fd, &sb) == -1)
@@ -105,6 +152,13 @@ keep(struct rca *x, const char *path)
 			if ((n = read(fd, w->text + off, (size_t)sb.st_size -
 			    off)) <= 0)
 				e = n == 0 ? EIO : errno;
+		if (e == 0 && x->guarded) {
+			e = file_version(path, target, &current, &there);
+			if (e == 0 && (!there || !same_version(&sb, &current)))
+				e = EBUSY;
+			if (e == 0 && (w->target = strdup(target)) == NULL)
+				e = ENOMEM;
+		}
 		close(fd);
 		if (e != 0) {
 			free(w->text);
@@ -114,8 +168,10 @@ keep(struct rca *x, const char *path)
 		w->there = true;
 		w->len = (size_t)sb.st_size;
 		w->mode = sb.st_mode & 07777;
+		w->before = sb;
 	}
 	if ((w->path = strdup(path)) == NULL) {
+		free(w->target);
 		free(w->text);
 		return (ENOMEM);
 	}
@@ -315,17 +371,118 @@ rca_unset(struct rca *x, const char *name, char *err, size_t errlen)
 	return (0);
 }
 
+/* Verify the bytes from vc_write(), including an install followed by EIO. */
+static bool
+installed_text(const char *path, const struct stat *version,
+    const struct vc_file *f)
+{
+	struct stat	sb;
+	char		buf[8192];
+	size_t		off;
+	ssize_t		n;
+	int		fd;
+	bool		match;
+
+	if ((uintmax_t)version->st_size != f->len ||
+	    (fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)) == -1)
+		return (false);
+	for (off = 0; off < f->len; off += (size_t)n) {
+		do {
+			n = read(fd, buf, MIN(sizeof(buf), f->len - off));
+		} while (n == -1 && errno == EINTR);
+		if (n <= 0 || memcmp(buf, f->text + off, (size_t)n) != 0)
+			break;
+	}
+	match = off == f->len && fstat(fd, &sb) == 0 && same_version(&sb, version);
+	explicit_bzero(buf, sizeof(buf));
+	close(fd);
+	return (match);
+}
+
+static int
+record_write(struct rca_was *w, bool expected, const struct vc_file *f)
+{
+	struct stat	 sb, link;
+	char		 target[MAXPATHLEN];
+	int		 e;
+	bool		 there;
+
+	e = file_version(w->path, target, &sb, &there);
+	if (e != 0)
+		return (e);
+	if (there != expected)
+		return (EBUSY);
+	if (there) {
+		if (w->target != NULL && strcmp(w->target, target) != 0)
+			return (EBUSY);
+		if (f != NULL && !installed_text(target, &sb, f))
+			return (EBUSY);
+		if (w->target == NULL) {
+			if (lstat(w->path, &link) != 0 || !same_version(&link, &sb))
+				return (EBUSY);
+			if ((w->target = strdup(target)) == NULL)
+				return (ENOMEM);
+		}
+		w->after = sb;
+	}
+	w->after_there = there;
+	w->observed = true;
+	return (0);
+}
+
 int
 rca_put(struct rca *x, const struct vc_file *f, const char *path, char *err,
     size_t errlen)
 {
-	int	error;
+	struct rca_was	*w;
+	int		 error, observed;
 
 	if ((error = keep(x, path)) != 0)
 		return (error);
-	if (vc_write(f, path, 0644, err, errlen) == -1)
-		return (errno != 0 ? errno : EIO);
-	return (0);
+	w = x->guarded ? kept_file(x, path) : NULL;
+	if (w != NULL)
+		w->attempted = true;
+	if (vc_write(f, path, 0644, err, errlen) != 0)
+		error = errno != 0 ? errno : EIO;
+	if (w != NULL && (observed = record_write(w, true, f)) != 0 &&
+	    error == 0) {
+		(void)snprintf(err, errlen, "%s: installed file could not be "
+		    "verified (%s)", path, strerror(observed));
+		error = observed;
+	}
+	return (error);
+}
+
+static int
+put_ledger(struct rca *x, const struct cf_ledger *ledger, char *err,
+    size_t errlen)
+{
+	struct rca_was	*w;
+	struct stat	 sb;
+	char		 path[MAXPATHLEN];
+	int		 error;
+
+	cf_ledger_path(path, sizeof(path));
+	if ((error = keep(x, path)) != 0)
+		return (error);
+	w = x->guarded ? kept_file(x, path) : NULL;
+	if (w != NULL) {
+		/* Unlike vc_write(), the ledger writer replaces the link. */
+		if (lstat(path, &sb) == 0 && S_ISLNK(sb.st_mode)) {
+			(void)snprintf(err, errlen, "%s: safe edits require a "
+			    "regular ledger file", path);
+			return (ELOOP);
+		}
+		w->attempted = true;
+	}
+	error = cf_ledger_write(ledger, err, errlen);
+	if (error == 0 && w != NULL) {
+		error = record_write(w, ledger->n != 0, NULL);
+		if (error != 0)
+			(void)snprintf(err, errlen, "%s: installed ledger "
+			    "could not be verified (%s)", path, strerror(error));
+	}
+	return (error);
 }
 
 void
@@ -356,6 +513,9 @@ rca_close(struct rca *x)
 	free(x->seen);
 	for (size_t i = 0; i < x->nwas; i++) {
 		free(x->was[i].path);
+		free(x->was[i].target);
+		if (x->was[i].text != NULL)
+			explicit_bzero(x->was[i].text, x->was[i].len);
 		free(x->was[i].text);
 	}
 	free(x->was);
@@ -369,33 +529,80 @@ rca_close(struct rca *x)
  * logged and told (undo_report()), and the rest put back all the same;
  * 0, or the first error.
  */
-int
-rca_undo(struct rca *x)
+static int
+undo_version(const struct rca_was *w, bool *needed)
 {
-	char	why[256];
-	int	error, e;
+	struct stat	 sb, link;
+	char		 target[MAXPATHLEN];
+	int		 e;
+	bool		 there;
+
+	*needed = false;
+	if (!w->attempted)
+		return (0);
+	e = file_version(w->path, target, &sb, &there);
+	if (e != 0)
+		return (e);
+	if (there && (w->target == NULL || strcmp(w->target, target) != 0))
+		return (EBUSY);
+	if (there == w->there && (!there || same_version(&w->before, &sb)))
+		return (0);
+	if (!w->observed || there != w->after_there ||
+	    (there && !same_version(&w->after, &sb)))
+		return (EBUSY);
+	/* An initially absent file must not be a symlink when removed. */
+	if (!w->there && (lstat(w->path, &link) != 0 || !same_version(&link, &sb)))
+		return (EBUSY);
+	*needed = true;
+	return (0);
+}
+
+int
+rca_undo_detail(struct rca *x, char *err, size_t errlen)
+{
+	char		 why[256];
+	const char	*target;
+	int		 error, e;
+	bool		 needed;
 
 	error = 0;
 	for (size_t i = x->nwas; i-- > 0; ) {
 		struct rca_was *w = &x->was[i];
 
-		e = 0;
-		if (!w->there) {
-			if (unlink(w->path) == -1 && errno != ENOENT)
+		needed = true;
+		e = x->guarded ? undo_version(w, &needed) : 0;
+		target = w->target != NULL ? w->target : w->path;
+		if (e == 0 && needed) {
+			if (!w->there) {
+				if (unlink(w->path) == -1 && errno != ENOENT)
+					e = errno;
+			} else if (file_replace(target, w->text != NULL ? w->text :
+			    "", w->len, w->mode != 0 ? w->mode : 0644) == -1)
 				e = errno;
-		} else if (file_replace(w->path, w->text != NULL ? w->text :
-		    "", w->len, w->mode != 0 ? w->mode : 0644) == -1)
-			e = errno;
+		}
 		if (e == 0)
 			continue;
-		(void)snprintf(why, sizeof(why), "%s: %s", w->there ? "not put "
-		    "back as it was" : "not taken away, as it was not there",
-		    strerror(e));
+		if (e == EBUSY && x->guarded)
+			(void)snprintf(why, sizeof(why), "changed since the service edit");
+		else
+			(void)snprintf(why, sizeof(why), "%s: %s", w->there ?
+			    "not put back as it was" : "not taken away, as it was "
+			    "not there", strerror(e));
 		undo_report(w->path, e, why);
-		if (error == 0)
+		if (error == 0) {
 			error = e;
+			if (err != NULL)
+				(void)snprintf(err, errlen, "%s %s", w->path, why);
+		}
 	}
 	return (error);
+}
+
+int
+rca_undo(struct rca *x)
+{
+
+	return (rca_undo_detail(x, NULL, 0));
 }
 
 /* Whether list, rc_conf_files' words, names path. */
@@ -957,20 +1164,18 @@ rca_write(struct rca *x, cbl_req *req, char *err, size_t errlen)
 		if (asprintf(&nl, "%s %s", list, RC_ARCANA) == -1)
 			error = ENOMEM;
 		else {
-			if ((error = keep(x, path)) == 0 && (vc_set(&rc,
-			    "rc_conf_files", nl, err, errlen) == -1 ||
-			    vc_write(&rc, path, 0644, err, errlen) == -1))
+			if (vc_set(&rc, "rc_conf_files", nl, err, errlen) != 0)
 				error = errno != 0 ? errno : EIO;
+			else
+				error = rca_put(x, &rc, path, err, errlen);
 			free(nl);
 		}
 	}
 	for (size_t i = 0; error == 0 && i < x->nuser; i++)
-		if (ufc[i] && ((error = keep(x, x->user[i])) != 0 ||
-		    vc_write(&uf[i], x->user[i], 0644, err, errlen) == -1))
-			error = error != 0 ? error : errno != 0 ? errno : EIO;
-	if (error == 0 && rcnew_used && ((error = keep(x, path)) != 0 ||
-	    vc_write(&rcnew, path, 0644, err, errlen) == -1))
-		error = error != 0 ? error : errno != 0 ? errno : EIO;
+		if (ufc[i])
+			error = rca_put(x, &uf[i], x->user[i], err, errlen);
+	if (error == 0 && rcnew_used)
+		error = rca_put(x, &rcnew, path, err, errlen);
 	if (error == 0 && !x->sys) {
 		char	dir[MAXPATHLEN], *slash;
 
@@ -979,13 +1184,10 @@ rca_write(struct rca *x, cbl_req *req, char *err, size_t errlen)
 			*slash = '\0';
 			(void)mkdir_mode(dir, 0755);
 		}
-		if ((error = keep(x, x->path)) == 0 && vc_write(x->f, x->path,
-		    0644, err, errlen) == -1)
-			error = errno != 0 ? errno : EIO;
+		error = rca_put(x, x->f, x->path, err, errlen);
 	}
-	if (error == 0 && ledc && (error = keep(x, cf_ledger_path(lpath,
-	    sizeof(lpath)))) == 0)
-		error = cf_ledger_write(&led, err, errlen);
+	if (error == 0 && ledc)
+		error = put_ledger(x, &led, err, errlen);
 out:
 	for (size_t j = 0; j < nops; j++) {
 		free(ops[j].name);
@@ -1004,8 +1206,19 @@ out:
 	if (rcnew_used)
 		vc_free(&rcnew);
 	cf_ledger_free(&led);
-	if (error != 0 && error != EEXIST)
-		rca_undo(x);
+	if (error != 0 && (error != EEXIST || x->guarded)) {
+		char	rollback[512];
+		size_t	n;
+
+		if (rca_undo_detail(x, rollback, sizeof(rollback)) != 0 &&
+		    x->guarded && err != NULL && errlen != 0) {
+			if (err[0] == '\0')
+				(void)snprintf(err, errlen, "%s", strerror(error));
+			n = strnlen(err, errlen);
+			(void)snprintf(err + n, errlen - n, ". Rollback failed (%s)",
+			    rollback);
+		}
+	}
 	return (error);
 }
 

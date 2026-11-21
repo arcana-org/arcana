@@ -961,11 +961,8 @@ uarch_form(struct html *h, const struct uhost *u)
 	    "%d\"><small class=\"help\">1 to %d: the most the archive takes "
 	    "on the disk. Over it the oldest day of any class is unlinked "
 	    "first; a class whose day alone is over it stops until the next "
-	    "day. A day's file is read whole at the agent's start (64 MiB at "
-	    "most), so a budget far above %d with many probe targets at a "
-	    "10 s step can leave a day too big to be taken up again.</small>"
-	    "</label>", u->arch.on ? " checked" : "", ARC_BUDGET_MAX,
-	    u->arch.budget, ARC_BUDGET_MAX, ARC_BUDGET_DEF);
+	    "day.</small></label>", u->arch.on ? " checked" : "",
+	    ARC_BUDGET_MAX, u->arch.budget, ARC_BUDGET_MAX);
 	for (c = 0; c < AC; c++) {
 		h_fmt(h, "<fieldset class=\"uarch-class\"><legend>%s</legend>"
 		    "<label>A point every, s<input name=\"step-%s\" type=\""

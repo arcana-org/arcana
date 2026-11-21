@@ -243,11 +243,14 @@ module: arcana-sdwan
      |  |  +--rw resolver?   boolean
      |  |  +--rw icap?       boolean
      |  |  +--rw zones* [name]
-     |  |  |  +--rw name        string
-     |  |  |  +--rw default?    boolean
-     |  |  |  +--rw prefixes*   string
-     |  |  |  +--rw dnf*        string
-     |  |  |  +--rw dnf-id?     string
+     |  |  |  +--rw name          string
+     |  |  |  +--rw default?      boolean
+     |  |  |  +--rw prefixes*     string
+     |  |  |  +--rw dnf*          string
+     |  |  |  +--rw dnf-id?       string
+     |  |  |  +--rw dnf-report
+     |  |  |  |  +--rw quarantine*   string
+     |  |  |  |  +--rw notify*       sfp-list
      |  |  |  +--rw urlf!
      |  |  |  |  +--rw no-match?     allow-block
      |  |  |  |  +--rw notify*       sfp-list
@@ -594,11 +597,14 @@ module: arcana-sdwan
      |  |  |  +--rw resolver?   boolean
      |  |  |  +--rw icap?       boolean
      |  |  |  +--rw zones* [name]
-     |  |  |  |  +--rw name        string
-     |  |  |  |  +--rw default?    boolean
-     |  |  |  |  +--rw prefixes*   string
-     |  |  |  |  +--rw dnf*        string
-     |  |  |  |  +--rw dnf-id?     string
+     |  |  |  |  +--rw name          string
+     |  |  |  |  +--rw default?      boolean
+     |  |  |  |  +--rw prefixes*     string
+     |  |  |  |  +--rw dnf*          string
+     |  |  |  |  +--rw dnf-id?       string
+     |  |  |  |  +--rw dnf-report
+     |  |  |  |  |  +--rw quarantine*   string
+     |  |  |  |  |  +--rw notify*       sfp-list
      |  |  |  |  +--rw urlf!
      |  |  |  |  |  +--rw no-match?     allow-block
      |  |  |  |  |  +--rw notify*       sfp-list

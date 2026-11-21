@@ -93,6 +93,266 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.1, console 0.495.1
+
+- Cron Run Now handles percent input, command options and HOME the same
+  way as the scheduler. The entry runs with its account's LOGNAME and USER.
+  The console also checks that the entry at the selected line still
+  matches what was shown at confirmation.
+- Safe IPFW table edits preserve existing entries and undo a live change
+  when the rules file cannot be updated.
+- Deleting a live and saved IPFW rule restores the live rule if saving
+  fails. Renumbering stops before touching live rules if the saved file
+  cannot be read.
+- IPFW rule replacement publishes the saved rules in one write and
+  restores both live rule numbers if saving fails.
+- IPFW renumbering saves the entire batch at once and reverses completed
+  live moves if a later move or the save fails.
+- IPFW edits reject truncated live rule lists. Saving the first rule
+  requires a complete live ruleset.
+- IPFW rejects a non-regular kept rules file without waiting for a writer.
+- The agent retries interrupted file reads and rejects snapshots when the
+  file changes during the read.
+- A safe sysctl job restores the live value if it cannot save the new
+  value in the host's or vnet jail's `sysctl.conf`. The job reports a
+  rollback refusal from the kernel.
+- Safe `rc.conf` and `periodic.conf` jobs roll back completed writes
+  when a later setting fails. An unreadable `rc.conf` value stops a
+  safe batch before it writes.
+- A system-file job saves the backup of an existing file before putting
+  its replacement in place. If the daemon refuses a newly created file,
+  the job removes it and reports any failure to restore the previous
+  state.
+- NTP and router-advertisement jobs restore the previous daemon file
+  and boot settings when a save or service action fails. If the job
+  already attempted to restart or stop the daemon, it also restores
+  whether the daemon was running. Router-advertisement rollback uses
+  the selected vnet jail's file, boot settings and service.
+- Kernel module keep and forget jobs preserve the boot list when it
+  cannot be read. Forget reports a failed attempt to remove the last
+  entry.
+- Safe kernel-module jobs put back the original boot list, including
+  its order and spelling, unless it was edited after the job wrote it.
+  Forgetting the last module leaves an empty override so its original
+  definition can be put back in place. A failed boot save takes back a
+  completed live load or unload.
+- Releasing a drag on the network map applies any queued pointer
+  movement before saving the new position.
+- The console handles CA file reads and writes in worker tasks, so
+  waiting for certificate storage leaves other requests responsive.
+- The audit trail publishes its signing key only after the key is
+  complete. If an existing trail's key is missing or unreadable, the
+  console shows the trail as unverified and leaves its records alone.
+- Audit appends and verification run off the console's request loop.
+  HTTP changes still wait for their audit append before replying.
+- Template, interface-label and prefix-list saves run in worker tasks.
+  RESTCONF requests for the same document run in order and unrelated
+  requests continue while its save waits. Template batches save together
+  and apply the template limit to the final count.
+- Plugin-store writes wait for disk and the store lock in a worker task.
+  A waiting edit rechecks the caller and its ETag before saving.
+- User deletion cleans up the former user's plugin stores in a worker
+  before replying. Other requests can continue during cleanup.
+- Settings saves run in a worker and merge with the latest saved
+  overrides. The Console applies the saved settings before replying.
+- A safe WireGuard job rolls back completed stages after a later failure.
+  Rollback covers the live interface, its `wg-quick` file, and the boot
+  settings handled by the job, including clone aliases.
+- Safe interface deletion checks that it can read the live inventory
+  before proceeding. It restores all clone aliases on rollback and
+  attempts to restore boot settings even if live recreation fails.
+  Live recreation supports tunnels with unset endpoints and restores
+  point-to-point destinations before applying the saved up or down state.
+- A safe route job rolls back failed boot writes and restores earlier
+  route definitions as written. Timeout rollback keeps a live route
+  that was already present before the job.
+- Safe multipath route additions roll back each gateway in the job's
+  routing table. The agent refuses an add if a matching path already
+  exists and reports any path it cannot distinguish during rollback.
+- A safe route deletion restores the selected path's metric, weight and
+  source address. The agent requires a complete listing that identifies
+  exactly one path in the selected address family and routing table.
+- Safe interface alias changes restore the live prefix and point-to-point
+  destination, along with affected boot settings in their original slots.
+  An address that is already live can be saved without recreating it.
+- Safe jail address jobs restore the original address order and jail.conf
+  contents, including files reached through an include. Later edits to
+  either the live list or the file are preserved and reported.
+- Safe jail permission changes restore the saved file when a live update
+  fails. File and live rollback run independently. Live rollback checks
+  the jail ID and leaves a replacement jail's permissions alone.
+- A safe interface up or down job requires a readable current state
+  before changing the interface.
+- Failed or cancelled interface creation restores only the boot settings
+  the job wrote, including when the kernel assigned the unit number.
+  Boot settings are restored even if the live clone cannot be removed.
+  A failed epair assignment to a jail also preserves prior clone
+  settings.
+- A failed IPsec edit restores the affected connection files and peer
+  key before retrying the daemon reload. For a safe connection removal,
+  Arcana sends its explicit IKE termination command after confirmation.
+- A safe bridge addition restores membership, the member's prior up or
+  down state, and boot settings if the job fails or times out. Safe
+  bridge jobs leave VLAN filtering and member flags alone when they
+  already match the requested values. A safe Geneve creation removes
+  its new tunnel if configuration fails.
+- File replacement stages the backup before replacing its previous copy.
+  Host and jail IPFW edits use the same replacement path and keep backups
+  named after their respective rules files.
+- CARP removal verifies the address's VHID, and CARP add refuses duplicate
+  addresses. Safe CARP rollback restores the live prefix, original key,
+  previous VHID settings, and rc.conf entries.
+- Dump deletion tidies matching savecore links only. Dump listing skips
+  non-regular metadata files.
+- The console loads kernel dumps independently of process cores and reuses
+  an in-flight dump request during a redraw.
+- Ping preserves IPv6 reply addresses ending in `::`. Resolver diagnostics
+  read the value of `forward-tls-upstream` without its comments.
+  The console sends diagnostic requests over HTTP and displays results
+  for the selected host and jail. Ping completes even after the user
+  opens another host while a reply is pending. Viewers can use Ping and
+  Resolvers on hosts they can access.
+- An SD-WAN rules edit refused during validation leaves the existing
+  firewall and flow-export graph alone.
+- SD-WAN enables flow-export rules only after their graph is ready.
+- SD-WAN stops a reload if IPFW cannot disable or clear the old rule set.
+- SD-WAN stages the complete firewall script before changing the live
+  firewall.
+- Background SD-WAN polling and key-rotation status updates preserve the
+  record of completed applies.
+- A failed SD-WAN BIRD poll preserves that instance's BGP alarms. The
+  agent still clears alarms for removed instances and for neighbours
+  confirmed absent by other instances.
+- The OpenSMTPD watcher tracks alarms for every eligible jail, including
+  jails that share the host network and jails beyond the statistics
+  cache limit. It clears a jail's alarms when that jail stops.
+- SD-WAN checks the plan against the current applied state after taking
+  the apply lock. An apply can wait briefly for a state publication to
+  finish. If the applied state changed, the console asks for a new plan.
+- SD-WAN background maintenance uses the policy from the last successful
+  full apply, including after a later apply rolls back.
+- The cluster leader checks the SD-WAN apply lease and token before it
+  records progress. A background thread renews the lease while the worker
+  waits for agent replies. If the lease is lost, the worker stops at its
+  next lease check and leaves the next apply's records alone. Update
+  cluster nodes together so every node can accept lease-protected writes.
+- Manual and scheduled SD-WAN key rotation use the apply lease. Background
+  steering checks that its observations still match the current apply
+  before it sends changes or records them.
+- Console edits to labels, prefix lists, templates, threat feeds, plugin
+  stores and inspection roots require their store lock. The cluster leader
+  verifies the lock token before accepting a write. A feed request is
+  processed once its removal from the shared queue is committed.
+- A clustered write authorized against saved account permissions carries
+  the account state checked by the writer. The leader refuses the write
+  if that state differs from its own or an earlier account proposal is pending.
+- Cluster snapshots carry the committed leases and their fencing tokens.
+  A replica retains them after restarting and can enforce them after
+  election. Let active cluster operations finish before updating the nodes
+  together.
+- A replica with a failed document write reports that it is behind and
+  retries the committed change in order. A leader with a failed write
+  yields leadership so healthy replicas can continue.
+- Cluster snapshot transfers require every replicated document to be
+  readable. A replica with an interrupted installation retains the
+  complete stage, resumes after restart, and resumes serving data once
+  the snapshot is durable and the console has reloaded its stores.
+- A Raft log rewrite switches the log, base, and lease checkpoint
+  together. On restart the console trims an incomplete append before
+  adding new log records. Use an updated console to reopen a cluster
+  data directory after its first log rewrite in this format.
+- Configuration commits can proceed even when a live routing table is
+  too large to read. Running and candidate routing reads keep the RIB
+  definitions and configured static routes without dumping the live table.
+- Console account and host-registry saves run in worker tasks. Account
+  deletions survive restarts and cluster reloads. A lagging Console
+  acknowledges a host edit after the leader commits it and warns until
+  the local copy catches up.
+- Cluster host-registry edits use conditional replacement. Update all
+  Console nodes together to enable host-registry writes across the cluster.
+- Transport-status reads queued during a move use the host's published
+  address and recheck access when the worker starts.
+- L3NM and SD-WAN document saves run in workers. L3NM RESTCONF ETags now
+  identify the saved version, including on other Console nodes.
+- SD-WAN identity issuance and revocation run in workers. Concurrent
+  edits use the latest saved identities and recheck the caller's access.
+- SD-WAN Apply plans and starts in a worker. Status and steering reads
+  can return the previous saved state while the next save waits.
+- Manual SD-WAN rekey waits for the lease in a worker and checks access
+  to both tunnel edges again before starting the rotation.
+- SD-WAN lists can be edited while a fetch is in progress. Results from
+  an old source cannot overwrite a newer edit.
+- Steering pin and unpin no longer hold the Console request loop while
+  waiting for the Agent.
+- The SD-WAN plan and ledger build in Console workers, so a slow Agent
+  read no longer holds the request loop.
+- Virtual-network reads and computations also use Console workers. The
+  RESTCONF data root uses the same saved L3NM snapshot for its L3NM and
+  virtual-network entries.
+- The SD-WAN security record, alternate-marking and identity views
+  collect Agent replies in Console workers.
+- A threat-feed refresh that cannot save its entries reports the error
+  and leaves the previous list on the Console and Agents.
+- Threat-feed responses that finish after their definition is replaced
+  are discarded. A new source is fetched without the old source's
+  validator.
+- A recreated threat feed keeps its saved entries and any Agent table
+  still requested by the current configuration.
+- A threat-feed table rename keeps the previous Agent table until the
+  replacement loads. The Console retries failed cleanup of the old table.
+- When the Agent cannot save new threat-feed entries, it closes the
+  temporary file and keeps the previous entries and live table.
+- The Agent stages each jail.conf validation in its own file. A failed
+  write closes the temporary descriptor and leaves the saved file in place.
+- The kernel dump list keeps the 64 highest-numbered dumps and reports
+  when it omits older entries. The list and its actions accept the full
+  dump number range defined in YANG.
+- Cluster setup-token replication and file writes run off the Console
+  request loop, so bootstrap can wait for Raft while requests continue.
+- The Console collects cluster reload notifications without waiting
+  on Raft disk writes. A replica finishing a snapshot waits for its
+  host registry to reload before serving requests again. A snapshot
+  without a registry clears the replica's saved view of its hosts.
+- RESTCONF preserves `with-origin` when it follows `depth` or `fields`.
+  It checks the numeric depth range before narrowing the value.
+- Release-note fetches run off the Console request loop. The cache
+  follows the selected host and repository settings.
+- Changing or disabling the Console release feed clears its cached status.
+  Concurrent requests share a fetch for the configured feed.
+- The Console reuses scheduler slots freed by removed or disabled interval
+  workflows, so replacements can run while the Console stays up.
+- The Console reads the Agent build hash and version off the request loop.
+- A failed Agent build publication keeps the previous program. The
+  Console uses each saved binary's hash to look up its version.
+- The Agent watches pidfiles in jails for services started by hand and
+  checks the process is in the expected jail before refreshing status.
+- Settings has a Schema panel for the Console's YANG model.
+- The Console reads SD-WAN notification history off the request loop.
+  It keeps only the 500 newest matching records in memory.
+
+### More dry runs, ipfw tables and carp safe, run now, dumps, ping; agent 0.352.0, console 0.495.0
+
+- The agent runs more jobs dry (arcanactl -n, arcana-jobs dry-run):
+  process, crash, cron, smtpd, zfs rollback/clone/create/set, nfs,
+  jail-conf, jail-allow, if-set, wireguard, carp and ipfw table
+  add/delete/create.  Each runs the job's own checks and its read-only
+  programs, and shows every write, signal and other program without
+  doing it; jail-conf alone writes a hidden check file beside its target
+  for `jail -e` and removes it at once.
+- In safe mode, ipfw table add/delete/create (one entry per job) and
+  carp set/remove are now undone by the host if not confirmed: the entry
+  deleted or added back with its old value, the table destroyed, the
+  vhid's words and key set back and its address put back, the kept file
+  and rc.conf alias lines restored.  carp-set with no key now keeps the
+  vhid's key instead of clearing it.
+- New: the cron job's run verb (a listed entry run now as its user, in
+  its jail); the crash job's dump-delete and the crashes/dumps read of
+  savecore's directory; tag and severity inputs on arcana-log's read;
+  troubleshoot/ping and troubleshoot/resolvers; the agent's TLS
+  certificate expiry in arcana-host (agent/tls-not-after,
+  tls-days-left), shown in the host's header.
+- Update the agent and the console together.
+
 ### Refusals say where, job progress, a commit waiting to be kept; agent 0.351.0, console 0.494.0
 
 - arcana-history's rule now requires limit (1 to 999999999999999), its

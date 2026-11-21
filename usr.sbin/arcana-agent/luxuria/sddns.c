@@ -707,7 +707,7 @@ dns_apply(struct work *w, const char *json, const char **errp)
 			specs[k] = ucl_object_lookup(in, "spec");
 		}
 		sdblock_watch_jail(SDB_UNBOUND, jail, jail[0] != '\0' ?
-		    w->jroot : NULL, n, names, paths, specs);
+		    w->jroot : NULL, n, names, paths, specs, NULL);
 	}
 	pthread_mutex_unlock(&lock);
 	for (k = 0; k < n; k++)

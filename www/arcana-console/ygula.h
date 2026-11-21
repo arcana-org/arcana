@@ -29,11 +29,14 @@ int	ygula_processes(cbl_conn *conn, const char *jail, uint32_t pid,
  * ygula_log(): arcana-log's read of log name (messages where NULL),
  * @dmesg or @audit, of jail's log directory where it is not NULL: the
  * last lines (200 where 0) with filter in them, or those after
- * position; {"name", "files", "lines", "size", "position", "rotated"}.
+ * position; with tag, that program's alone, with severity (0 emerg to 7
+ * debug, -1 none) that one's and graver ones alone; {"name", "files",
+ * "lines", "size", "position", "rotated", "unleveled"}.
  */
 int	ygula_log(cbl_conn *conn, const char *name, const char *filter,
 	    bool has_position, uint64_t position, uint32_t lines,
-	    const char *jail, ucl_object_t **data, char *err, size_t errlen);
+	    const char *jail, const char *tag, int severity,
+	    ucl_object_t **data, char *err, size_t errlen);
 /*
  * ygula_history(): arcana-history's read, the samples after after
  * (seconds since the Epoch) where has_after, with how they are taken

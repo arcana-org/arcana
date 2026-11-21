@@ -23,6 +23,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,46 +39,105 @@
 
 #define	AUDIT_FILE	"sdwan-audit.jsonl"
 #define	AUDIT_KEY	"sdwan-audit.key"
+#define	AUDIT_KEY_LEN	32
 #define	AUDIT_READ	500		/* events in a read, newest */
 #define	AUDIT_LINE	4096
 
-/* The key, made once, readable by the console's user alone. */
 static int
-audit_key(uint8_t key[32])
+audit_key_read(const char *path, uint8_t key[AUDIT_KEY_LEN])
+{
+	size_t	 off;
+	ssize_t	 n;
+	int	 fd, error;
+
+	if ((fd = open(path, O_RDONLY | O_CLOEXEC)) == -1)
+		return (-1);
+	for (off = 0; off < AUDIT_KEY_LEN; off += (size_t)n) {
+		do {
+			n = read(fd, key + off, AUDIT_KEY_LEN - off);
+		} while (n == -1 && errno == EINTR);
+		if (n <= 0)
+			break;
+	}
+	error = n == 0 ? EIO : errno;
+	(void)close(fd);
+	errno = error;
+	return (off == AUDIT_KEY_LEN ? 0 : -1);
+}
+
+/* Publish a complete key without replacing one that won the race. */
+static int
+audit_key_create(const char *path, uint8_t key[AUDIT_KEY_LEN])
+{
+	char	 tmp[MAXPATHLEN];
+	size_t	 off;
+	ssize_t	 n;
+	int	 fd, error, rc;
+
+	if (snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path) >= (int)sizeof(tmp)) {
+		errno = ENAMETOOLONG;
+		return (-1);
+	}
+	if ((fd = mkostemp(tmp, O_CLOEXEC)) == -1)
+		return (-1);
+	arc4random_buf(key, AUDIT_KEY_LEN);
+	for (off = 0; off < AUDIT_KEY_LEN; off += (size_t)n) {
+		do {
+			n = write(fd, key + off, AUDIT_KEY_LEN - off);
+		} while (n == -1 && errno == EINTR);
+		if (n == 0)
+			errno = EIO;
+		if (n <= 0)
+			break;
+	}
+	rc = off == AUDIT_KEY_LEN ? fsync(fd) : -1;
+	error = errno;
+	if (close(fd) == -1 && rc == 0) {
+		error = errno;
+		rc = -1;
+	}
+	if (rc == 0) {
+		rc = link(tmp, path);
+		if (rc == -1 && errno == EEXIST)
+			rc = audit_key_read(path, key);
+		error = errno;
+	}
+	(void)unlink(tmp);
+	errno = error;
+	return (rc);
+}
+
+/* Only an empty trail may start with a new key. The trail is locked. */
+static int
+audit_key(uint8_t key[AUDIT_KEY_LEN], bool create)
 {
 	char	path[MAXPATHLEN];
-	int	fd;
-	ssize_t	n;
+	int	fd, error, rc;
 
-	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, AUDIT_KEY);
-	if ((fd = open(path, O_RDONLY | O_CLOEXEC)) != -1) {
-		n = read(fd, key, 32);
-		close(fd);
-		return (n == 32 ? 0 : -1);
-	}
-	if (errno != ENOENT)
-		return (-1);
-	arc4random_buf(key, 32);
-	if ((fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600)) ==
-	    -1) {
-		/* Another worker made it first: its, then. */
-		if (errno == EEXIST && (fd = open(path, O_RDONLY | O_CLOEXEC)) !=
-		    -1) {
-			n = read(fd, key, 32);
-			close(fd);
-			return (n == 32 ? 0 : -1);
-		}
+	if (snprintf(path, sizeof(path), "%s/%s", cfg.datadir, AUDIT_KEY) >=
+	    (int)sizeof(path)) {
+		errno = ENAMETOOLONG;
 		return (-1);
 	}
-	n = write(fd, key, 32);
-	(void)fsync(fd);
-	close(fd);
-	return (n == 32 ? 0 : -1);
+	if (audit_key_read(path, key) == -1 && (!create || errno != ENOENT ||
+	    audit_key_create(path, key) == -1))
+		return (-1);
+	if (!create)
+		return (0);
+	/* Keep the directory entry before the first event can be synced. */
+	if ((fd = open(cfg.datadir, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) == -1)
+		return (-1);
+	rc = fsync(fd);
+	error = errno;
+	(void)close(fd);
+	errno = error;
+	return (rc);
 }
 
 /* HMAC-SHA256 of the one before's and a line's text, in hex. */
 static void
-mac(const uint8_t key[32], const char *prev, const char *body, char out[65])
+mac(const uint8_t key[AUDIT_KEY_LEN], const char *prev, const char *body,
+    char out[65])
 {
 	uint8_t		 md[EVP_MAX_MD_SIZE];
 	unsigned int	 len;
@@ -89,8 +149,8 @@ mac(const uint8_t key[32], const char *prev, const char *body, char out[65])
 		return;
 	}
 	len = 0;
-	(void)HMAC(EVP_sha256(), key, 32, (const uint8_t *)both, strlen(both),
-	    md, &len);
+	(void)HMAC(EVP_sha256(), key, AUDIT_KEY_LEN, (const uint8_t *)both,
+	    strlen(both), md, &len);
 	free(both);
 	for (i = 0; i < 32 && (unsigned int)i < len; i++)
 		snprintf(out + 2 * i, 3, "%02x", md[i]);
@@ -138,49 +198,176 @@ last_of(int fd, int64_t *seqp, char hash[65])
 		snprintf(hash, 65, "%.64s", h + 9);
 }
 
+struct audit_entry {
+	STAILQ_ENTRY(audit_entry) next;
+	struct buf	*fields;
+	time_t		 when;
+	uint64_t	 ticket;
+};
+
+static pthread_mutex_t audit_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t audit_cond = PTHREAD_COND_INITIALIZER;
+static STAILQ_HEAD(, audit_entry) audit_queue =
+    STAILQ_HEAD_INITIALIZER(audit_queue);
+static pthread_t audit_thread;
+static uint64_t audit_submitted;
+static _Atomic uint64_t audit_written;
+static bool audit_stopping;
+
+bool
+audit_done(uint64_t ticket)
+{
+
+	return (atomic_load(&audit_written) >= ticket);
+}
+
+static uint64_t
+audit_latest(void)
+{
+	uint64_t ticket;
+
+	pthread_mutex_lock(&audit_lock);
+	ticket = audit_submitted;
+	pthread_mutex_unlock(&audit_lock);
+	return (ticket);
+}
+
+static void
+audit_wait(uint64_t ticket)
+{
+
+	pthread_mutex_lock(&audit_lock);
+	while (!audit_done(ticket))
+		pthread_cond_wait(&audit_cond, &audit_lock);
+	pthread_mutex_unlock(&audit_lock);
+}
+
+/* Append one event, in queue order. Other console processes use flock. */
+static void
+audit_write(const struct audit_entry *entry)
+{
+	struct buf	*b;
+	struct stat	 st;
+	struct tm	 tm;
+	uint8_t		 key[AUDIT_KEY_LEN];
+	char		 path[MAXPATHLEN], prev[65], hash[65], *body;
+	char		 when[32];
+	int64_t		 seq;
+	int		 fd;
+
+	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, AUDIT_FILE);
+	if ((fd = open(path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0600)) ==
+	    -1) {
+		log_msg(LOG_ERR, "audit: %s: %s", path, strerror(errno));
+		return;
+	}
+	if (flock(fd, LOCK_EX) == -1 || fstat(fd, &st) == -1) {
+		log_msg(LOG_ERR, "audit: %s: %s", path, strerror(errno));
+		close(fd);
+		return;
+	}
+	if (audit_key(key, st.st_size == 0) == -1) {
+		log_msg(LOG_ERR, "audit: no key: %s", strerror(errno));
+		close(fd);
+		explicit_bzero(key, sizeof(key));
+		return;
+	}
+	last_of(fd, &seq, prev);
+	gmtime_r(&entry->when, &tm);
+	strftime(when, sizeof(when), "%Y-%m-%dT%H:%M:%SZ", &tm);
+	b = buf_alloc(512);
+	buf_appendf(b, "{\"seq\":%jd,\"t\":%jd,\"when\":\"%s\"",
+	    (intmax_t)seq + 1, (intmax_t)entry->when, when);
+	buf_append(b, entry->fields->data, entry->fields->offset);
+	buf_appendf(b, ",\"prev\":\"%s\"", prev);
+	/* What the hash covers, then the line with it. */
+	if ((body = strndup((char *)b->data, b->offset)) == NULL) {
+		log_msg(LOG_ERR, "audit: out of memory");
+		goto out;
+	}
+	mac(key, prev, body, hash);
+	free(body);
+	buf_appendf(b, ",\"hash\":\"%s\"}\n", hash);
+	if (write(fd, b->data, b->offset) != (ssize_t)b->offset)
+		log_msg(LOG_ERR, "audit: %s: %s", path, strerror(errno));
+	if (fsync(fd) == -1)
+		log_msg(LOG_ERR, "audit: sync %s: %s", path, strerror(errno));
+out:
+	(void)flock(fd, LOCK_UN);
+	close(fd);
+	buf_free(b);
+	explicit_bzero(key, sizeof(key));
+}
+
+static void *
+audit_writer(void *arg)
+{
+	struct audit_entry *entry;
+
+	(void)arg;
+	pthread_mutex_lock(&audit_lock);
+	for (;;) {
+		while ((entry = STAILQ_FIRST(&audit_queue)) == NULL &&
+		    !audit_stopping)
+			pthread_cond_wait(&audit_cond, &audit_lock);
+		if (entry == NULL)
+			break;
+		STAILQ_REMOVE_HEAD(&audit_queue, next);
+		pthread_mutex_unlock(&audit_lock);
+		audit_write(entry);
+		pthread_mutex_lock(&audit_lock);
+		atomic_store(&audit_written, entry->ticket);
+		buf_free(entry->fields);
+		free(entry);
+		pthread_cond_broadcast(&audit_cond);
+		pthread_mutex_unlock(&audit_lock);
+		web_wake();
+		pthread_mutex_lock(&audit_lock);
+	}
+	pthread_mutex_unlock(&audit_lock);
+	return (NULL);
+}
+
+int
+audit_init(void)
+{
+
+	return (pthread_create(&audit_thread, NULL, audit_writer, NULL));
+}
+
+void
+audit_quiesce(void)
+{
+
+	pthread_mutex_lock(&audit_lock);
+	audit_stopping = true;
+	pthread_cond_broadcast(&audit_cond);
+	pthread_mutex_unlock(&audit_lock);
+	(void)pthread_join(audit_thread, NULL);
+}
+
 /*
- * An Audit Event: event names what happened (identity-issued,
- * identity-revoked, reauthorisation-due, policies-changed,
- * policies-applied); action the Policy Action (Allow, Block) or, for
- * what the System Administrator changes, Administer; policy, how,
- * where, who and why as [R65] has them.
+ * Copy the caller's event before queueing it. HTTP replies wait for the
+ * append on the loop. Other threads can wait here as they did for fsync.
  */
 void
 audit_add(const char *event, const char *action, const char *policy,
     const char *how, const char *where, const char *who, const char *fmt, ...)
 {
-	struct buf	*b;
-	va_list		 ap;
-	uint8_t		 key[32];
-	char		 path[MAXPATHLEN], prev[65], hash[65], *why, *body;
-	char		 when[32];
-	int64_t		 seq;
-	time_t		 now;
-	int		 fd;
+	struct audit_entry	*entry;
+	struct buf		*b;
+	va_list			 ap;
+	char			*why;
+	uint64_t		 ticket;
 
-	if (audit_key(key) == -1) {
-		log_msg(LOG_ERR, "audit: no key: %s", strerror(errno));
-		return;
-	}
+	entry = xcalloc(1, sizeof(*entry));
+	entry->when = time(NULL);
+	entry->fields = b = buf_alloc(512);
 	va_start(ap, fmt);
 	if (vasprintf(&why, fmt, ap) == -1)
 		why = NULL;
 	va_end(ap);
-	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, AUDIT_FILE);
-	if ((fd = open(path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0600)) ==
-	    -1) {
-		log_msg(LOG_ERR, "audit: %s: %s", path, strerror(errno));
-		free(why);
-		explicit_bzero(key, sizeof(key));
-		return;
-	}
-	(void)flock(fd, LOCK_EX);
-	last_of(fd, &seq, prev);
-	now = time(NULL);
-	strftime(when, sizeof(when), "%Y-%m-%dT%H:%M:%SZ", gmtime(&now));
-	b = buf_alloc(512);
-	buf_appendf(b, "{\"seq\":%jd,\"t\":%jd,\"when\":\"%s\",\"event\":\"",
-	    (intmax_t)seq + 1, (intmax_t)now, when);
+	buf_appendf(b, ",\"event\":\"");
 	jesc(b, event);
 	buf_appendf(b, "\",\"action\":\"");
 	jesc(b, action);
@@ -199,24 +386,21 @@ audit_add(const char *event, const char *action, const char *policy,
 		buf_appendf(b, "\",\"node\":\"");
 		jesc(b, cluster_self());
 	}
-	buf_appendf(b, "\",\"prev\":\"%s\"", prev);
-	/* What the hash covers, then the line with it. */
-	if ((body = strndup((char *)b->data, b->offset)) == NULL) {
-		log_msg(LOG_ERR, "audit: out of memory");
-		goto out;
-	}
-	mac(key, prev, body, hash);
-	free(body);
-	buf_appendf(b, ",\"hash\":\"%s\"}\n", hash);
-	if (write(fd, b->data, b->offset) != (ssize_t)b->offset)
-		log_msg(LOG_ERR, "audit: %s: %s", path, strerror(errno));
-	(void)fsync(fd);
-out:
-	(void)flock(fd, LOCK_UN);
-	close(fd);
-	buf_free(b);
+	buf_appendf(b, "\"");
 	free(why);
-	explicit_bzero(key, sizeof(key));
+	pthread_mutex_lock(&audit_lock);
+	if (audit_stopping) {
+		pthread_mutex_unlock(&audit_lock);
+		buf_free(b);
+		free(entry);
+		return;
+	}
+	ticket = entry->ticket = ++audit_submitted;
+	STAILQ_INSERT_TAIL(&audit_queue, entry, next);
+	pthread_cond_broadcast(&audit_cond);
+	pthread_mutex_unlock(&audit_lock);
+	if (!web_audit_defer(ticket))
+		audit_wait(ticket);
 }
 
 /*
@@ -230,8 +414,9 @@ audit_read(const char *filter, bool *intactp, int64_t *brokenp,
 {
 	struct ucl_parser	*p;
 	ucl_object_t		*all, *o, *out;
+	struct stat		 st;
 	FILE			*fp;
-	uint8_t			 key[32];
+	uint8_t			 key[AUDIT_KEY_LEN];
 	char			 path[MAXPATHLEN], prev[65], want[65], *line;
 	char			*h, *body;
 	size_t			 cap;
@@ -243,12 +428,21 @@ audit_read(const char *filter, bool *intactp, int64_t *brokenp,
 	*countp = 0;
 	all = ucl_object_typed_new(UCL_ARRAY);
 	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, AUDIT_FILE);
-	if ((fp = fopen(path, "r")) == NULL || audit_key(key) == -1) {
-		if (fp != NULL)
-			fclose(fp);
+	if ((fp = fopen(path, "r")) == NULL) {
+		*intactp = errno == ENOENT;
 		return (all);
 	}
-	(void)flock(fileno(fp), LOCK_SH);
+	if (flock(fileno(fp), LOCK_SH) == -1 || fstat(fileno(fp), &st) == -1) {
+		*intactp = false;
+		fclose(fp);
+		return (all);
+	}
+	if (st.st_size == 0) {
+		fclose(fp);
+		return (all);
+	}
+	if (audit_key(key, false) == -1)
+		*intactp = false;
 	snprintf(prev, sizeof(prev), "%s", "");
 	line = NULL;
 	cap = 0;
@@ -292,6 +486,8 @@ audit_read(const char *filter, bool *intactp, int64_t *brokenp,
 		}
 		ucl_parser_free(p);
 	}
+	if (ferror(fp))
+		*intactp = false;
 	free(line);
 	(void)flock(fileno(fp), LOCK_UN);
 	fclose(fp);
@@ -306,6 +502,26 @@ audit_read(const char *filter, bool *intactp, int64_t *brokenp,
 	return (out);
 }
 
+struct audit_view {
+	struct task	 task;
+	char		*filter;
+	ucl_object_t	*events;
+	uint64_t	 ticket;
+	int64_t		 broken, count;
+	bool		 intact, csv;
+};
+
+static int
+audit_view_run(struct task *task)
+{
+	struct audit_view *view = (struct audit_view *)task;
+
+	audit_wait(view->ticket);
+	view->events = audit_read(view->filter, &view->intact, &view->broken,
+	    &view->count);
+	return (WEB_OK);
+}
+
 /*
  * GET arcana-console's sdwan/audit[?q=]: the audit trail, newest first,
  * with whether its chain is intact and where it broke; q keeps the
@@ -314,35 +530,50 @@ audit_read(const char *filter, bool *intactp, int64_t *brokenp,
 int
 api_sdwan_audit(struct http_request *req)
 {
-	ucl_object_t		*events, *out;
+	struct audit_view	*view;
+	ucl_object_t		*out;
 	const ucl_object_t	*e;
 	ucl_object_iter_t	 it;
 	struct buf		*b;
 	char			*q;
-	int64_t			 broken, count;
-	bool			 intact, csv;
 
 	if (!guard(req, false))
 		return (WEB_OK);
-	csv = want_csv(req);
-	q = NULL;
-	(void)http_argument_get_string(req, "q", &q);
-	events = audit_read(q, &intact, &broken, &count);
-	if (!csv) {
+	if ((view = req->hdlr_extra) == NULL) {
+		view = xcalloc(1, sizeof(*view));
+		req->hdlr_extra = view;
+		q = NULL;
+		if (http_argument_get_string(req, "q", &q) && q != NULL)
+			view->filter = xstrdup(q);
+		view->csv = want_csv(req);
+		view->ticket = audit_latest();
+		task_create(&view->task, audit_view_run);
+		task_bind_request(&view->task, req);
+		http_request_sleep(req);
+		task_run(&view->task);
+		return (WEB_RETRY);
+	}
+	if (!task_finished(&view->task)) {
+		http_request_sleep(req);
+		return (WEB_RETRY);
+	}
+	if (!view->csv) {
 		out = ucl_object_typed_new(UCL_OBJECT);
-		ucl_object_insert_key(out, ucl_object_frombool(intact), "intact", 0,
-		    false);
-		ucl_object_insert_key(out, broken > 0 ? ucl_object_fromint(broken) :
+		ucl_object_insert_key(out, ucl_object_frombool(view->intact),
+		    "intact", 0, false);
+		ucl_object_insert_key(out, view->broken > 0 ?
+		    ucl_object_fromint(view->broken) :
 		    ucl_object_typed_new(UCL_NULL), "broken_at", 0, false);
-		ucl_object_insert_key(out, ucl_object_fromint(count), "count", 0,
-		    false);
-		ucl_object_insert_key(out, events, "events", 0, false);
+		ucl_object_insert_key(out, ucl_object_fromint(view->count),
+		    "count", 0, false);
+		ucl_object_insert_key(out, ucl_object_ref(view->events),
+		    "events", 0, false);
 		return (reply_json(req, 200, out));
 	}
 	b = buf_alloc(4096);
 	buf_appendf(b, "seq,when,event,action,policy,how,where,who,why\n");
 	it = NULL;
-	while ((e = ucl_object_iterate(events, &it, true)) != NULL) {
+	while ((e = ucl_object_iterate(view->events, &it, true)) != NULL) {
 		static const char *const k[] = { "when", "event", "action",
 		    "policy", "how", "where", "who", "why" };
 		const char	*v;
@@ -365,11 +596,24 @@ api_sdwan_audit(struct http_request *req)
 		}
 		buf_appendf(b, "\n");
 	}
-	ucl_object_unref(events);
 	http_response_header(req, "content-type", "text/csv; charset=utf-8");
 	http_response_header(req, "content-disposition", "attachment; "
 	    "filename=\"sdwan-audit.csv\"");
 	http_response(req, 200, b->data, b->offset);
 	buf_free(b);
 	return (WEB_OK);
+}
+
+void
+api_sdwan_audit_free(struct http_request *req)
+{
+	struct audit_view *view = req->hdlr_extra;
+
+	if (view == NULL || !task_finished(&view->task))
+		return;
+	task_destroy(&view->task);
+	ucl_object_unref(view->events);
+	free(view->filter);
+	free(view);
+	req->hdlr_extra = NULL;
 }

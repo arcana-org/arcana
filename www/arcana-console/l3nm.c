@@ -31,17 +31,14 @@
  */
 
 #include <sys/param.h>
-#include <sys/file.h>
+#include <sys/stat.h>
 
 #include <errno.h>
-#include <fcntl.h>
-#include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <unistd.h>
 
 #include <cblink.h>
 #include <cbl_schema.h>
@@ -54,24 +51,21 @@
 #include "ytrans.h"
 
 #define	L3NM_FILE	"l3nm.json"
-#define	L3NM_PATH	"/restconf/data/ietf-l3vpn-ntw:l3vpn-ntw"
-#define	L3NM_MEMBER	"ietf-l3vpn-ntw:l3vpn-ntw"
-#define	L3NM_URI	"console:l3nm"	/* its entity-tags' */
+#define	L3NM_LOCK	"l3nm.lock"
 #define	MEF_FILE	"sdwan.json"	/* the document, before */
 #define	MEF_BACKUP	"sdwan-mef.json"
-#define	MEF_LOCK	"l3nm.lock"
 
-static pthread_mutex_t	l3nm_lock = PTHREAD_MUTEX_INITIALIZER;
+struct l3nm_request {
+	struct task	 task;
+	struct rcreq	*r;
+	char		*json;
+	struct l3nm_tag	 tag;
+	uint64_t	 acl;
+	int		 status;
+	bool		 changed;
+};
 
-/* Whether path is below the L3NM's top-level node. */
-bool
-l3nm_path(const char *path)
-{
-	size_t	n = sizeof(L3NM_PATH) - 1;
-
-	return (strncmp(path, L3NM_PATH, n) == 0 && (path[n] == '\0' ||
-	    path[n] == '/'));
-}
+static bool	migrate(struct store_lock *);
 
 /* A module of the console's own datastore, which no agent has: not
  * ietf-vpn-common, whose identities the agents' SAPs use too. */
@@ -101,13 +95,25 @@ l3nm_top(void)
 	return (NULL);
 }
 
-/* The tree kept, its strings in a; NULL and why: it cannot be read. */
+/* A missing store is empty. An unreadable one must not be replaced. */
+static bool
+load_kept(ucl_object_t **kept)
+{
+	struct stat	 sb;
+	char		 path[MAXPATHLEN];
+
+	if ((*kept = store_load(L3NM_FILE)) != NULL)
+		return (ucl_object_type(*kept) == UCL_OBJECT);
+	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, L3NM_FILE);
+	return (lstat(path, &sb) == -1 && errno == ENOENT);
+}
+
+/* The tree of a saved document, its strings in a. */
 static cbl_dtree *
-l3nm_load(cbl_yarena *a, char *why, size_t len)
+l3nm_tree(const ucl_object_t *o, cbl_yarena *a, char *why, size_t len)
 {
 	const struct cbl_ynode	*n;
 	const ucl_object_t	*v;
-	ucl_object_t		*o;
 	cbl_dtree		*t;
 
 	if ((n = l3nm_top()) == NULL || (t = cbl_dtree_new(&ymodel_schema)) ==
@@ -115,14 +121,12 @@ l3nm_load(cbl_yarena *a, char *why, size_t len)
 		snprintf(why, len, "out of memory");
 		return (NULL);
 	}
-	o = store_load(L3NM_FILE);
 	if ((v = ucl_object_lookup(o, L3NM_MEMBER)) != NULL &&
 	    yjson_member(t, n, v, a, why, len) != 0) {
 		thread_log(LOG_ERR, "%s: %s", L3NM_FILE, why);
 		cbl_dtree_free(t);
 		t = NULL;
 	}
-	ucl_object_unref(o);
 	return (t);
 }
 
@@ -148,7 +152,7 @@ tree_json(const cbl_dtree *t)
 }
 
 /*
- * Tree t kept, as RFC 7951's JSON, its version one more than the kept
+ * Document o kept, its version one more than the kept
  * one's and than floor, with who made it (who, NULL the console's own
  * change), for the audit.  Where tell says, each Security Function
  * Policy whose values it changes a SAN (MEF 138 R31, sen.c): here,
@@ -158,20 +162,18 @@ tree_json(const cbl_dtree *t)
  * the words of the request the thread runs for.
  */
 static int
-l3nm_save(const cbl_dtree *t, int64_t floor, const struct principal *who,
+l3nm_save(const struct store_lock *lock, ucl_object_t *o,
+    const ucl_object_t *kept, int64_t floor, const struct principal *who,
     bool tell)
 {
-	ucl_object_t	*o, *kept, *before, *after;
+	ucl_object_t	*before, *after;
 	int64_t		 v;
 	int		 rc;
 	char		 words[256], from[80];
 
-	if ((o = tree_json(t)) == NULL)
-		return (-1);
-	kept = store_load(L3NM_FILE);
 	v = ucl_object_toint(ucl_object_lookup(kept, "version"));
-	before = tell ? mef_export(ucl_object_lookup(kept, L3NM_MEMBER)) : NULL;
-	ucl_object_unref(kept);
+	if (MAX(v, floor) == INT64_MAX)
+		return (-1);
 	ucl_object_insert_key(o, ucl_object_fromint(MAX(v, floor) + 1),
 	    "version", 0, false);
 	ucl_object_insert_key(o, ucl_object_fromint(time(NULL)), "changed", 0,
@@ -179,17 +181,16 @@ l3nm_save(const cbl_dtree *t, int64_t floor, const struct principal *who,
 	if (who != NULL)
 		ucl_object_insert_key(o, principal_record(who), "author", 0,
 		    false);
-	rc = store_save(L3NM_FILE, o);
+	rc = store_lock_save(lock, L3NM_FILE, o);
 	if (rc == 0 && tell) {
+		before = mef_export(ucl_object_lookup(kept, L3NM_MEMBER));
 		after = mef_export(ucl_object_lookup(o, L3NM_MEMBER));
 		web_acting_words(words, sizeof(words), from, sizeof(from));
 		san_changes(before, after, from, words[0] != '\0' ? words :
 		    "the console");
+		ucl_object_unref(before);
 		ucl_object_unref(after);
 	}
-	if (before != NULL)
-		ucl_object_unref(before);
-	ucl_object_unref(o);
 	return (rc);
 }
 
@@ -521,52 +522,169 @@ writer(struct principal *p)
 	return (p->kind == P_CONSOLE ? NULL : p);
 }
 
-/* /restconf/data's: the L3NM kept, its top-level node into top, where
- * the user may read it. */
-void
-l3nm_into(struct http_request *req, ucl_object_t *top)
+static void
+snapshot_tag(struct l3nm_tag *tag, const ucl_object_t *o)
 {
-	ucl_object_t		*o;
-	const ucl_object_t	*v;
-	char			 why[300];
 
-	if (req_may_path(req, L3NM_PATH, false, NULL, why, sizeof(why)) != 0)
-		return;
-	pthread_mutex_lock(&l3nm_lock);
-	o = store_load(L3NM_FILE);
-	pthread_mutex_unlock(&l3nm_lock);
-	if ((v = ucl_object_lookup(o, L3NM_MEMBER)) != NULL)
-		ucl_object_insert_key(top, ucl_object_copy(v), L3NM_MEMBER, 0,
-		    false);
-	ucl_object_unref(o);
+	snprintf(tag->value, sizeof(tag->value), "\"l3nm-%jx\"", (uintmax_t)
+	    ucl_object_toint(ucl_object_lookup(o, "version")));
+	tag->at = (time_t)ucl_object_toint(ucl_object_lookup(o, "changed"));
+}
+
+static void
+run_request(struct l3nm_request *w, struct http_request *req,
+    struct store_lock *lock)
+{
+	const struct principal	*who;
+	struct principal	 p;
+	ucl_object_t		*was, *now;
+	cbl_dtree		*t;
+	cbl_yarena		*a;
+	char			 why[400];
+	const char		*error;
+	int			 status;
+
+	a = NULL;
+	t = NULL;
+	now = NULL;
+	if (!load_kept(&was)) {
+		status = 500;
+		error = "the services kept could not be read";
+		goto refuse;
+	}
+	snapshot_tag(&w->tag, was);
+	if ((w->status = restconf_precondition_at(req, w->r, w->tag.value,
+	    w->tag.at)) != 0)
+		goto out;
+	if ((a = cbl_yarena_new()) == NULL || (t = l3nm_tree(was, a, why,
+	    sizeof(why))) == NULL) {
+		status = 500;
+		error = "the services kept could not be read";
+		goto refuse;
+	}
+	restconf_run_own(w->r, t, a, &w->changed, &w->json, &w->status);
+	if (!w->changed)
+		goto out;
+	who = writer(&p);
+	if ((now = tree_json(t)) == NULL) {
+		status = 500;
+		error = "out of memory";
+		goto refuse;
+	}
+	if (!touch_ok(who, ucl_object_lookup(was, L3NM_MEMBER),
+	    ucl_object_lookup(now, L3NM_MEMBER), why, sizeof(why))) {
+		status = 403;
+		error = why;
+		goto refuse;
+	}
+	if (who != NULL && (principal_fleet_current(who, lock) <
+	    CROLE_OPERATOR || w->acl != acl_generation())) {
+		status = 403;
+		error = "access changed before the services could be kept";
+		goto refuse;
+	}
+	if (l3nm_save(lock, now, was, 0, who, true) != 0) {
+		status = 500;
+		error = "the services could not be kept";
+		goto refuse;
+	}
+	snapshot_tag(&w->tag, now);
+	goto out;
+
+refuse:
+	free(w->json);
+	w->json = restconf_errors(status, error);
+	w->status = status;
+	w->changed = false;
+out:
+	ucl_object_unref(now);
+	ucl_object_unref(was);
+	if (t != NULL)
+		cbl_dtree_free(t);
+	if (a != NULL)
+		cbl_yarena_free(a);
 }
 
 static int
-reply(struct http_request *req, struct rcreq *r, int status, char *json)
+write_request(struct task *task)
 {
+	struct l3nm_request	*w = (struct l3nm_request *)task;
+	struct store_lock	 lock;
+	bool			 ready;
 
+	ready = store_lock_take(&lock, L3NM_LOCK);
+	if (ready && migrate(&lock))
+		run_request(w, task->req, &lock);
+	else {
+		w->status = 500;
+		w->json = restconf_errors(500, "cannot prepare the services store");
+	}
+	if (ready)
+		store_lock_give(&lock);
+	if (w->changed)
+		audit_add("policies-changed", "Administer", "the services as "
+		    "L3NM", "a change of RFC 9182's model, checked first",
+		    "the console (the Policy Administration Point)", task->words,
+		    "%s %s", task->req->method == HTTP_METHOD_POST ? "POST" :
+		    task->req->method == HTTP_METHOD_PUT ? "PUT" :
+		    task->req->method == HTTP_METHOD_PATCH ? "PATCH" : "DELETE",
+		    task->req->path);
+	return (0);
+}
+
+void
+api_l3nm_free(struct http_request *req)
+{
+	struct l3nm_request *w = req->hdlr_extra;
+
+	if (w == NULL || !task_finished(&w->task))
+		return;
+	task_destroy(&w->task);
+	restconf_free(w->r);
+	free(w->json);
+	free(w);
+	req->hdlr_extra = NULL;
+}
+
+static int
+reply(struct http_request *req, struct l3nm_request *w)
+{
+	const char *json;
+
+	if (w->status == 304) {
+		restconf_headers_at(req, w->r, 304, w->tag.value, w->tag.at);
+		http_response(req, 304, NULL, 0);
+		return (WEB_OK);
+	}
+	if (w->status == 412 && w->json == NULL)
+		return (restconf_refuse(req, w->r, NULL, 412, NULL));
 	http_response_header(req, "content-type", "application/yang-data+json");
 	http_response_header(req, "cache-control", "no-store");
 	http_response_header(req, "x-content-type-options", "nosniff");
-	restconf_headers(req, r, L3NM_URI, status);
-	http_response(req, status, json, strlen(json));
-	free(json);
+	restconf_headers_at(req, w->r, w->status, w->tag.value, w->tag.at);
+	json = w->json != NULL ? w->json : "";
+	http_response(req, w->status, json, strlen(json));
 	return (WEB_OK);
 }
 
 int
 api_l3nm(struct http_request *req)
 {
+	struct l3nm_request	*w, reading = { 0 };
 	struct rcreq		*r;
-	struct principal	 p;
-	ucl_object_t		*body = NULL, *was, *now;
-	cbl_dtree		*t;
-	cbl_yarena		*a;
+	ucl_object_t		*body = NULL;
 	const char		*why = NULL, *ctype = NULL;
-	char			 err[256], refused[400], *json = NULL;
-	bool			 changed;
-	int			 st, status;
+	int			 st;
 
+	if ((w = req->hdlr_extra) != NULL) {
+		if (!task_finished(&w->task)) {
+			http_request_sleep(req);
+			return (WEB_RETRY);
+		}
+		return (reply(req, w));
+	}
+	if (req->method == HTTP_METHOD_OPTIONS)
+		return (api_restconf_data(req));
 	if (!guard(req, req->method != HTTP_METHOD_GET))
 		return (WEB_OK);
 	if (req->method != HTTP_METHOD_GET && req->method !=
@@ -583,69 +701,28 @@ api_l3nm(struct http_request *req)
 		ucl_object_unref(body);
 		return (restconf_error(req, 400, why));
 	}
-	if ((st = restconf_prepare(r, req->method, ctype, body, &why)) == 0)
-		st = restconf_precondition(req, r, L3NM_URI);
-	if (st != 0) {
-		(void)restconf_refuse(req, r, L3NM_URI, st, why);
+	if ((st = restconf_prepare(r, req->method, ctype, body, &why)) != 0) {
+		(void)restconf_refuse(req, r, NULL, st, why);
 		restconf_free(r);
 		return (WEB_OK);
 	}
-	if ((a = cbl_yarena_new()) == NULL) {
+	if (req->method == HTTP_METHOD_GET) {
+		reading.r = r;
+		run_request(&reading, req, NULL);
+		st = reply(req, &reading);
+		free(reading.json);
 		restconf_free(r);
-		return (restconf_error(req, 500, "out of memory"));
+		return (st);
 	}
-	pthread_mutex_lock(&l3nm_lock);
-	if ((t = l3nm_load(a, err, sizeof(err))) == NULL) {
-		pthread_mutex_unlock(&l3nm_lock);
-		cbl_yarena_free(a);
-		restconf_free(r);
-		return (restconf_error(req, 500, "the services kept could not "
-		    "be read"));
-	}
-	restconf_run_own(r, t, a, &changed, &json, &status);
-	/* Each edge the change reaches, at any depth, the writer's to
-	 * change (touch_ok()). */
-	if (changed) {
-		was = store_load(L3NM_FILE);
-		now = tree_json(t);
-		if (now == NULL || !touch_ok(writer(&p), ucl_object_lookup(was,
-		    L3NM_MEMBER), ucl_object_lookup(now, L3NM_MEMBER), refused,
-		    sizeof(refused))) {
-			free(json);
-			json = restconf_errors(now == NULL ? 500 : 403, now ==
-			    NULL ? "out of memory" : refused);
-			status = now == NULL ? 500 : 403;
-			changed = false;
-		}
-		if (was != NULL)
-			ucl_object_unref(was);
-		if (now != NULL)
-			ucl_object_unref(now);
-	}
-	if (changed && l3nm_save(t, 0, writer(&p), true) != 0) {
-		free(json);
-		json = restconf_errors(500, "the services could not be kept");
-		status = 500;
-		changed = false;
-	}
-	if (changed)
-		restconf_own_changed(L3NM_URI);
-	pthread_mutex_unlock(&l3nm_lock);
-	cbl_dtree_free(t);
-	cbl_yarena_free(a);
-	if (changed)
-		audit_add("policies-changed", "Administer", "the services as "
-		    "L3NM", "a change of RFC 9182's model, checked first",
-		    "the console (the Policy Administration Point)",
-		    session_who(req), "%s %s", req->method == HTTP_METHOD_POST ?
-		    "POST" : req->method == HTTP_METHOD_PUT ? "PUT" :
-		    req->method == HTTP_METHOD_PATCH ? "PATCH" : "DELETE",
-		    req->path);
-	if (json == NULL)
-		json = restconf_errors(500, "out of memory");
-	st = reply(req, r, status, json);
-	restconf_free(r);
-	return (st);
+	w = xcalloc(1, sizeof(*w));
+	w->r = r;
+	w->acl = acl_generation();
+	req->hdlr_extra = w;
+	task_create(&w->task, write_request);
+	task_bind_request(&w->task, req);
+	http_request_sleep(req);
+	task_run(&w->task);
+	return (WEB_RETRY);
 }
 
 /* ---- The SD-WAN document, a view of it -------------------------------- */
@@ -675,36 +752,40 @@ error_of(const char *json, char *why, size_t len)
 	ucl_parser_free(p);
 }
 
-/*
- * Document doc imported into the L3NM kept, run as a PUT of it, for who
- * (NULL: the console's own), each edge it changes theirs (touch_ok()):
- * 0, or the HTTP status and why.  expect, unless -1, the version it was
- * made from; floor, the least the version kept is before it; tell,
- * whether its changes of the function policies are SANs (not for the
- * import of a document kept before).  Under the lock.
- */
-static int
-put_doc(const ucl_object_t *doc, int64_t expect, int64_t floor,
-    const struct principal *who, bool tell, char *why, size_t len)
+/* The SD-WAN view and version of one saved L3NM snapshot. */
+static ucl_object_t *
+sdwan_of(const ucl_object_t *o)
 {
+	ucl_object_t		*doc;
+	const ucl_object_t	*v;
+
+	doc = mef_export(ucl_object_lookup(o, L3NM_MEMBER));
+	ucl_object_insert_key(doc, ucl_object_fromint(ucl_object_toint(
+	    ucl_object_lookup(o, "version"))), "version", 0, false);
+	if ((v = ucl_object_lookup(o, "changed")) != NULL)
+		ucl_object_insert_key(doc, ucl_object_copy(v), "changed", 0,
+		    false);
+	return (doc);
+}
+
+/* Import the view into snapshot o, validate and save it under the lock.
+ * A legacy import preserves its version floor and does not issue SANs. */
+static int
+put_doc(struct store_lock *lock, const ucl_object_t *o,
+    const ucl_object_t *doc, int64_t floor, bool tell, uint64_t acl,
+    ucl_object_t **saved, char *why, size_t len)
+{
+	const struct principal *who;
+	struct principal p;
 	struct rcreq	*r;
-	ucl_object_t	*o, *y, *body, *now;
+	ucl_object_t	*y, *body, *now;
 	cbl_dtree	*t;
 	cbl_yarena	*a;
 	const char	*w = NULL;
 	char		 err[256], *json = NULL;
-	int64_t		 have;
 	bool		 changed;
 	int		 status;
 
-	o = store_load(L3NM_FILE);
-	have = ucl_object_toint(ucl_object_lookup(o, "version"));
-	if (expect != -1 && expect != have) {
-		ucl_object_unref(o);
-		snprintf(why, len, "it was changed since: version %jd, not %jd",
-		    (intmax_t)have, (intmax_t)expect);
-		return (409);
-	}
 	y = ucl_object_lookup(o, L3NM_MEMBER) != NULL ? ucl_object_copy(
 	    ucl_object_lookup(o, L3NM_MEMBER)) : ucl_object_typed_new(
 	    UCL_OBJECT);
@@ -712,7 +793,6 @@ put_doc(const ucl_object_t *doc, int64_t expect, int64_t floor,
 	body = ucl_object_typed_new(UCL_OBJECT);
 	ucl_object_insert_key(body, y, L3NM_MEMBER, 0, false);
 	if ((r = restconf_parse_own(L3NM_PATH, NULL, &w)) == NULL) {
-		ucl_object_unref(o);
 		ucl_object_unref(body);
 		snprintf(why, len, "%s", w != NULL ? w : "out of memory");
 		return (500);
@@ -720,21 +800,20 @@ put_doc(const ucl_object_t *doc, int64_t expect, int64_t floor,
 	if ((status = restconf_prepare(r, HTTP_METHOD_PUT,
 	    "application/yang-data+json", body, &w)) != 0) {
 		snprintf(why, len, "as L3NM: %s", w != NULL ? w : "refused");
-		ucl_object_unref(o);
 		restconf_free(r);
 		return (status >= 500 ? 500 : 400);
 	}
 	t = NULL;
-	if ((a = cbl_yarena_new()) == NULL || (t = l3nm_load(a, err,
+	if ((a = cbl_yarena_new()) == NULL || (t = l3nm_tree(o, a, err,
 	    sizeof(err))) == NULL) {
 		if (a != NULL)
 			cbl_yarena_free(a);
-		ucl_object_unref(o);
 		restconf_free(r);
 		snprintf(why, len, "the services kept could not be read");
 		return (500);
 	}
 	restconf_run_own(r, t, a, &changed, &json, &status);
+	who = tell ? writer(&p) : NULL;
 	/* Judged as kept, both sides RESTCONF's own JSON of it. */
 	now = status < 300 ? tree_json(t) : NULL;
 	if (status >= 300) {
@@ -746,16 +825,20 @@ put_doc(const ucl_object_t *doc, int64_t expect, int64_t floor,
 	} else if (!touch_ok(who, ucl_object_lookup(o, L3NM_MEMBER),
 	    ucl_object_lookup(now, L3NM_MEMBER), why, len))
 		status = 403;
-	else if (l3nm_save(t, floor, who, tell) != 0) {
+	else if (who != NULL && (principal_fleet_current(who, lock) <
+	    CROLE_OPERATOR || acl != acl_generation())) {
+		snprintf(why, len, "access changed before the services could be kept");
+		status = 403;
+	} else if (l3nm_save(lock, now, o, floor, who, tell) != 0) {
 		snprintf(why, len, "the services could not be kept");
 		status = 500;
 	} else {
-		restconf_own_changed(L3NM_URI);
+		if (saved != NULL)
+			*saved = sdwan_of(now);
 		status = 0;
 	}
 	if (now != NULL)
 		ucl_object_unref(now);
-	ucl_object_unref(o);
 	free(json);
 	cbl_dtree_free(t);
 	cbl_yarena_free(a);
@@ -769,42 +852,60 @@ put_doc(const ucl_object_t *doc, int64_t expect, int64_t floor,
  * already (another node of the cluster imported it), kept and taken
  * away alone.
  */
-void
-l3nm_sdwan_migrate(void)
+static bool
+legacy_file(void)
 {
-	ucl_object_t	*old, *o;
-	char		 path[MAXPATHLEN], why[300];
-	int		 fd, rc;
-	bool		 done;
+	struct stat	 sb;
+	char		 path[MAXPATHLEN];
 
 	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, MEF_FILE);
-	if (access(path, F_OK) == -1)
-		return;
-	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, MEF_LOCK);
-	if ((fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600)) == -1)
-		return;
-	(void)flock(fd, LOCK_EX);
-	pthread_mutex_lock(&l3nm_lock);
-	if ((old = store_load(MEF_FILE)) == NULL) {
-		pthread_mutex_unlock(&l3nm_lock);
-		close(fd);
-		return;
+	return (lstat(path, &sb) == 0 || errno != ENOENT);
+}
+
+static bool
+migrate(struct store_lock *lock)
+{
+	ucl_object_t	*old, *o;
+	char		 why[300];
+	int64_t		 version;
+	int		 rc;
+	bool		 done, ok;
+
+	if (!legacy_file())
+		return (true);
+	if ((old = store_load(MEF_FILE)) == NULL)
+		return (false);
+	if (!load_kept(&o)) {
+		ucl_object_unref(o);
+		ucl_object_unref(old);
+		return (false);
 	}
-	o = store_load(L3NM_FILE);
 	done = mef_has_sdwan(ucl_object_lookup(o, L3NM_MEMBER));
+	version = ucl_object_toint(ucl_object_lookup(old, "version"));
+	rc = done ? 0 : put_doc(lock, o, old, MAX(version, 1) - 1, false,
+	    0, NULL, why, sizeof(why));
 	ucl_object_unref(o);
-	rc = done ? 0 : put_doc(old, -1, ucl_object_toint(ucl_object_lookup(
-	    old, "version")) - 1, NULL, false, why, sizeof(why));
-	if (rc == 0 && store_save(MEF_BACKUP, old) == 0 &&
-	    store_remove(MEF_FILE) == 0)
+	ok = rc == 0 && store_lock_save(lock, MEF_BACKUP, old) == 0 &&
+	    store_lock_remove(lock, MEF_FILE) == 0;
+	if (ok)
 		thread_log(LOG_NOTICE, "%s: %s as L3NM, kept as %s", MEF_FILE,
 		    done ? "imported before" : "imported", MEF_BACKUP);
 	else if (rc != 0 && !cluster_on())
 		thread_log(LOG_ERR, "%s: not imported as L3NM: %s", MEF_FILE,
 		    why);
-	pthread_mutex_unlock(&l3nm_lock);
 	ucl_object_unref(old);
-	close(fd);
+	return (ok);
+}
+
+void
+l3nm_sdwan_migrate(void)
+{
+	struct store_lock lock;
+
+	if (!legacy_file() || !store_lock_take(&lock, L3NM_LOCK))
+		return;
+	(void)migrate(&lock);
+	store_lock_give(&lock);
 }
 
 /* The SD-WAN document: the L3NM kept, exported, with its version. */
@@ -812,18 +913,8 @@ ucl_object_t *
 l3nm_sdwan(void)
 {
 	ucl_object_t		*o, *doc;
-	const ucl_object_t	*v;
-
-	l3nm_sdwan_migrate();
-	pthread_mutex_lock(&l3nm_lock);
 	o = store_load(L3NM_FILE);
-	pthread_mutex_unlock(&l3nm_lock);
-	doc = mef_export(ucl_object_lookup(o, L3NM_MEMBER));
-	ucl_object_insert_key(doc, ucl_object_fromint(ucl_object_toint(
-	    ucl_object_lookup(o, "version"))), "version", 0, false);
-	if ((v = ucl_object_lookup(o, "changed")) != NULL)
-		ucl_object_insert_key(doc, ucl_object_copy(v), "changed", 0,
-		    false);
+	doc = sdwan_of(o);
 	ucl_object_unref(o);
 	return (doc);
 }
@@ -832,15 +923,32 @@ l3nm_sdwan(void)
 ucl_object_t *
 l3nm_kept(void)
 {
+
+	return (l3nm_kept_tag(NULL));
+}
+
+/* The member and its optional tag come from one saved snapshot. */
+ucl_object_t *
+l3nm_kept_tag(struct l3nm_tag *tag)
+{
+	ucl_object_t	*y;
+
+	y = l3nm_saved(tag);
+	return (y != NULL ? y : ucl_object_typed_new(UCL_OBJECT));
+}
+
+/* The saved member, or NULL when it is absent from the datastore. */
+ucl_object_t *
+l3nm_saved(struct l3nm_tag *tag)
+{
 	ucl_object_t		*o, *y;
 	const ucl_object_t	*v;
 
-	l3nm_sdwan_migrate();
-	pthread_mutex_lock(&l3nm_lock);
 	o = store_load(L3NM_FILE);
-	pthread_mutex_unlock(&l3nm_lock);
-	y = (v = ucl_object_lookup(o, L3NM_MEMBER)) != NULL ?
-	    ucl_object_copy(v) : ucl_object_typed_new(UCL_OBJECT);
+	if (tag != NULL)
+		snapshot_tag(tag, o);
+	v = ucl_object_lookup(o, L3NM_MEMBER);
+	y = v != NULL ? ucl_object_copy(v) : NULL;
 	ucl_object_unref(o);
 	return (y);
 }
@@ -851,6 +959,8 @@ l3nm_kept(void)
 int
 l3nm_merge(const ucl_object_t *y, char *why, size_t len)
 {
+	struct store_lock	 lock;
+	const struct principal *who;
 	struct rcreq		*r;
 	struct principal	 p;
 	ucl_object_t		*body, *was, *now;
@@ -874,12 +984,19 @@ l3nm_merge(const ucl_object_t *y, char *why, size_t len)
 		restconf_free(r);
 		return (status >= 500 ? 500 : 400);
 	}
-	l3nm_sdwan_migrate();
-	pthread_mutex_lock(&l3nm_lock);
+	if (!store_lock_take(&lock, L3NM_LOCK)) {
+		restconf_free(r);
+		snprintf(why, len, "cannot lock the services store");
+		return (500);
+	}
+	was = NULL;
 	t = NULL;
-	if ((a = cbl_yarena_new()) == NULL || (t = l3nm_load(a, err,
+	a = NULL;
+	if (!migrate(&lock) || !load_kept(&was) ||
+	    (a = cbl_yarena_new()) == NULL || (t = l3nm_tree(was, a, err,
 	    sizeof(err))) == NULL) {
-		pthread_mutex_unlock(&l3nm_lock);
+		store_lock_give(&lock);
+		ucl_object_unref(was);
 		if (a != NULL)
 			cbl_yarena_free(a);
 		restconf_free(r);
@@ -887,29 +1004,27 @@ l3nm_merge(const ucl_object_t *y, char *why, size_t len)
 		return (500);
 	}
 	restconf_run_own(r, t, a, &changed, &json, &status);
-	was = now = NULL;
-	if (status < 300 && changed) {
-		was = store_load(L3NM_FILE);
-		now = tree_json(t);
-	}
+	who = writer(&p);
+	now = status < 300 && changed ? tree_json(t) : NULL;
 	if (status >= 300) {
 		error_of(json, why, len);
 		status = status >= 500 ? 500 : 400;
-	} else if (changed && (now == NULL || !touch_ok(writer(&p),
+	} else if (changed && (now == NULL || !touch_ok(who,
 	    ucl_object_lookup(was, L3NM_MEMBER), ucl_object_lookup(now,
 	    L3NM_MEMBER), why, len))) {
 		if (now == NULL)
 			snprintf(why, len, "out of memory");
 		status = now == NULL ? 500 : 403;
-	} else if (changed && l3nm_save(t, 0, writer(&p), true) != 0) {
+	} else if (changed && who != NULL &&
+	    principal_fleet_current(who, &lock) < CROLE_OPERATOR) {
+		snprintf(why, len, "access changed before the services could be kept");
+		status = 403;
+	} else if (changed && l3nm_save(&lock, now, was, 0, who, true) != 0) {
 		snprintf(why, len, "the services could not be kept");
 		status = 500;
-	} else {
-		if (changed)
-			restconf_own_changed(L3NM_URI);
+	} else
 		status = 0;
-	}
-	pthread_mutex_unlock(&l3nm_lock);
+	store_lock_give(&lock);
 	if (was != NULL)
 		ucl_object_unref(was);
 	if (now != NULL)
@@ -921,21 +1036,82 @@ l3nm_merge(const ucl_object_t *y, char *why, size_t len)
 	return (status);
 }
 
-/*
- * Document doc kept, as L3NM, for whom this thread acts for, each edge
- * it changes theirs: 0, or the HTTP status and why (409: not made from
- * version expect, unless that is -1; 403: an edge not theirs).
- */
-int
-l3nm_sdwan_put(const ucl_object_t *doc, int64_t expect, char *why,
-    size_t len)
+/* The shared store lock and its current snapshot for a document edit. */
+static bool
+sdwan_lock(struct store_lock *lock, ucl_object_t **o, char *why, size_t len)
 {
-	struct principal	p;
-	int			rc;
+	if (!store_lock_take(lock, L3NM_LOCK)) {
+		snprintf(why, len, "cannot lock the services store");
+		return (false);
+	}
+	if (!migrate(lock))
+		snprintf(why, len, "cannot import the previous SD-WAN document");
+	else if (load_kept(o))
+		return (true);
+	else {
+		ucl_object_unref(*o);
+		snprintf(why, len, "the services kept could not be read");
+	}
+	store_lock_give(lock);
+	return (false);
+}
 
-	l3nm_sdwan_migrate();
-	pthread_mutex_lock(&l3nm_lock);
-	rc = put_doc(doc, expect, 0, writer(&p), true, why, len);
-	pthread_mutex_unlock(&l3nm_lock);
+/* Replace the document if it was prepared from the current version. */
+int
+l3nm_sdwan_put(const ucl_object_t *doc, int64_t expect, uint64_t acl,
+    ucl_object_t **saved, char *why, size_t len)
+{
+	struct store_lock	 lock;
+	ucl_object_t		*o;
+	int64_t			 have;
+	int			 rc;
+
+	if (!sdwan_lock(&lock, &o, why, len))
+		return (500);
+	have = ucl_object_toint(ucl_object_lookup(o, "version"));
+	if (expect != have) {
+		snprintf(why, len, "it was changed since: version %jd, not %jd",
+		    (intmax_t)have, (intmax_t)expect);
+		rc = 409;
+	} else
+		rc = put_doc(&lock, o, doc, 0, true, acl, saved, why, len);
+	ucl_object_unref(o);
+	store_lock_give(&lock);
+	return (rc);
+}
+
+/* Change the latest SD-WAN document under the same lock as replacement. */
+int
+l3nm_sdwan_edit(sdwan_edit_fn *edit, void *arg, uint64_t acl,
+    ucl_object_t **saved, char *why, size_t len)
+{
+	struct store_lock	 lock;
+	struct principal	 p;
+	const struct principal	*who;
+	ucl_object_t		*o, *doc;
+	int			 rc;
+
+	if (!sdwan_lock(&lock, &o, why, len))
+		return (409);
+	doc = NULL;
+	who = writer(&p);
+	if (who != NULL && (principal_fleet_current(who, &lock) <
+	    CROLE_OPERATOR || acl != acl_generation())) {
+		snprintf(why, len, "access changed before the services could be kept");
+		rc = 403;
+	} else {
+		doc = sdwan_of(o);
+		rc = edit(doc, arg, why, len);
+		if (rc == 0 && !sdwan_valid(doc, why, len))
+			rc = 409;
+		if (rc == 0) {
+			rc = put_doc(&lock, o, doc, 0, true, acl, saved, why, len);
+			if (rc != 0 && rc != 403)
+				rc = 409;
+		}
+	}
+	ucl_object_unref(doc);
+	ucl_object_unref(o);
+	store_lock_give(&lock);
 	return (rc);
 }

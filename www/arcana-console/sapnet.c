@@ -72,7 +72,6 @@
 #define	SN_MEMBER	"ietf-network:networks"
 #define	SN_SAP		"arcana-sap"
 #define	SN_PHYS		"arcana-physical"
-#define	L3NM_PATH	"/restconf/data/ietf-l3vpn-ntw:l3vpn-ntw"
 #define	TP		"ietf-network-topology:termination-point"
 #define	SVC		"ietf-sap-ntw:service"
 

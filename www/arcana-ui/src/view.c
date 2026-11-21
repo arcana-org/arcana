@@ -543,6 +543,22 @@ hostbar(struct html *h, struct server *s)
 			h_txt(h, jstr(host, "version"));
 			h_raw(h, "</span>");
 		}
+		/* The agent's own TLS certificate: when it runs out, warned
+		 * of a month before (renew it in Settings, its TLS). */
+		if (jstr(host, "tls_not_after") != NULL) {
+			long long	days = jint(host, "tls_days_left", 0);
+
+			h_raw(h, days < 30 ? "<span class=\"warn\"" : "<span");
+			h_raw(h, " title=\"The agent's TLS certificate runs out ");
+			h_txt(h, jstr(host, "tls_not_after"));
+			h_raw(h, "\">");
+			if (days < 0)
+				h_raw(h, "TLS certificate expired");
+			else
+				h_fmt(h, "TLS %lld day%s left", days, days == 1 ?
+				    "" : "s");
+			h_raw(h, "</span>");
+		}
 	} else {
 		h_raw(h, "<span>");
 		h_txt(h, s->uri);
@@ -932,8 +948,10 @@ stage(struct html *h)
 			view_leaks(h);
 		else 		if (app.netsect == NETSECT_GROUPS)
 			view_ecmp(h);
-		else if (app.netsect == NETSECT_TRACE)
+		else if (app.netsect == NETSECT_TRACE) {
 			view_traceroute(h);
+			view_pingdns(h);
+		}
 		else if (app.netsect == NETSECT_PREFIXES)
 			view_pfxlists(h);
 		else if (app.netsect == NETSECT_FEEDS)
@@ -2498,7 +2516,12 @@ view_settings(struct html *h)
 		h_raw(h, " · sends arcana-agent ");
 		h_txt(h, app.agent_version);
 	}
-	h_raw(h, "</span></div><nav class=\"tabs\">");
+	h_fmt(h, "</span><button type=\"button\" class=\"ghost small%s\" "
+	    "data-act=\"settings-schema\" aria-controls=\"settings-schema\" "
+	    "aria-expanded=\"%s\" title=\"The Console YANG model\">"
+	    "{ } Schema</button></div><nav class=\"tabs\">",
+	    app.settings_schema ? " on" : "",
+	    app.settings_schema ? "true" : "false");
 	/* No Cluster tab in a console built without its cluster. */
 	for (i = 0; i < sizeof(settabs) / sizeof(settabs[0]); i++)
 		if (settabs[i].tab != SET_CLUSTER || !app.no_cluster)
@@ -2507,6 +2530,11 @@ view_settings(struct html *h)
 			    settabs[i].tab ? " on" : "", settabs[i].arg,
 			    settabs[i].title);
 	h_raw(h, "</nav><div class=\"set-body\">");
+	h_fmt(h, "<div id=\"settings-schema\"%s>",
+	    app.settings_schema ? "" : " hidden");
+	if (app.settings_schema)
+		view_schema(h, "console-settings");
+	h_raw(h, "</div>");
 	if (app.by_token)
 		h_fmt(h, "<div class=\"notice warn\">Signed in %s: the console's "
 		    "settings, its sign-in keys, tokens and CA are shown and "

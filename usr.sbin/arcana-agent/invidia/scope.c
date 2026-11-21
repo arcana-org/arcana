@@ -612,10 +612,12 @@ helper_lines(struct work *w, const char *verb, size_t n,
 	}
 	/* Line by line: each is given on when it is whole. */
 	(void)setvbuf(fp, NULL, _IOLBF, 0);
-	if (strcmp(verb, "routes") == 0 && n == 4)
+	if ((strcmp(verb, "routes") == 0 || strcmp(verb, "route-snapshot") ==
+	    0) && n == 4)
 		rc = route_list(fp, atoi(words[0]), (uint32_t)strtoul(words[1],
 		    NULL, 10), strcmp(words[2], "-") != 0 ? words[2] : NULL,
-		    strcmp(words[3], "-") != 0 ? words[3] : NULL);
+		    strcmp(words[3], "-") != 0 ? words[3] : NULL,
+		    strcmp(verb, "route-snapshot") == 0);
 	else if (strcmp(verb, "route-get") == 0 && n == 2)
 		rc = route_lookup(fp, words[0], (uint32_t)strtoul(words[1],
 		    NULL, 10));
@@ -699,43 +701,77 @@ scope_open_dir(struct work *w, const char *path, const char **basep)
 	return (scope_dirfd(w, dir));
 }
 
-/* A file of the host or of w's jail, whole; NULL, with errno, for none. */
+/*
+ * A file of the host or of w's jail, whole; NULL, with errno, for none.
+ * A caller taking a snapshot with metadata needs the file itself.
+ */
 char *
-scope_slurp(struct work *w, const char *path, size_t *lenp)
+scope_slurp_stat(struct work *w, const char *path, size_t *lenp,
+    struct stat *sb)
 {
-	struct stat	 sb;
+	struct stat	 before, after;
 	const char	*base;
 	char		*buf;
+	size_t		 len, off;
 	ssize_t		 n;
 	int		 dfd, fd, e;
 
 	if ((dfd = scope_open_dir(w, path, &base)) == -1)
 		return (NULL);
 	/* Not blocking: a FIFO in its place is not waited on. */
-	fd = openat(dfd, base, O_RDONLY | O_NONBLOCK | O_CLOEXEC | (w->jail !=
-	    NULL ? O_NOFOLLOW : 0));
+	fd = openat(dfd, base, O_RDONLY | O_NONBLOCK | O_CLOEXEC |
+	    (w->jail != NULL || sb != NULL ? O_NOFOLLOW : 0));
 	e = errno;
 	close(dfd);
 	errno = e;
 	if (fd == -1)
 		return (NULL);
-	if (fstat(fd, &sb) == -1 || !S_ISREG(sb.st_mode) || sb.st_size >
-	    ARC_MAX_JSON) {
-		close(fd);
+	if (fstat(fd, &before) == -1)
+		goto fail;
+	if (!S_ISREG(before.st_mode) || before.st_size < 0 ||
+	    before.st_size > ARC_MAX_JSON) {
 		errno = EFBIG;
-		return (NULL);
+		goto fail;
 	}
-	buf = wmalloc(w, (size_t)sb.st_size + 1);
-	n = read(fd, buf, (size_t)sb.st_size);
+	len = (size_t)before.st_size;
+	buf = wmalloc(w, len + 1);
+	for (off = 0; off < len; off += (size_t)n) {
+		do {
+			n = read(fd, buf + off, len - off);
+		} while (n == -1 && errno == EINTR);
+		if (n == -1)
+			goto fail;
+		if (n == 0)
+			break;
+	}
+	if (fstat(fd, &after) == -1)
+		goto fail;
+	/* A rollback snapshot must not keep a partial or changing file. */
+	if (off != len || before.st_size != after.st_size ||
+	    timespeccmp(&before.st_mtim, &after.st_mtim, !=) ||
+	    timespeccmp(&before.st_ctim, &after.st_ctim, !=)) {
+		errno = EAGAIN;
+		goto fail;
+	}
 	close(fd);
-	if (n != sb.st_size) {
-		errno = EIO;
-		return (NULL);
-	}
-	buf[n] = '\0';
+	buf[len] = '\0';
 	if (lenp != NULL)
-		*lenp = (size_t)n;
+		*lenp = len;
+	if (sb != NULL)
+		*sb = after;
 	return (buf);
+fail:
+	e = errno;
+	close(fd);
+	errno = e;
+	return (NULL);
+}
+
+char *
+scope_slurp(struct work *w, const char *path, size_t *lenp)
+{
+
+	return (scope_slurp_stat(w, path, lenp, NULL));
 }
 
 /*
@@ -858,8 +894,13 @@ scope_kill(struct work *w, pid_t pid, int sig)
 	struct execres	 res;
 	char		*argv[4];
 
-	if (w->jail == NULL)
+	if (w->jail == NULL) {
+		/* A dry run's: the signal said, not sent. */
+		if (w->dry && work_dry(w, step_begin(w, STEP_LIB, "kill(2)",
+		    "signal %d to %d", sig, (int)pid)))
+			return (0);
 		return (kill(pid, sig));
+	}
 	argv[0] = (char *)(uintptr_t)"/bin/kill";
 	argv[1] = wfmt(w, "-%d", sig);
 	argv[2] = wfmt(w, "%d", (int)pid);
@@ -897,6 +938,10 @@ scope_mkdirs(struct work *w, const char *dir)
 	char	*p, *c, *next;
 	int	 fd, nfd, e;
 
+	/* A dry run's: said, not made (struct work). */
+	if (w->dry && work_dry(w, step_begin(w, STEP_FILE, "mkdir", "-p %s%s%s",
+	    dir, w->jail != NULL ? " in " : "", w->jail != NULL ? w->jail : "")))
+		return (0);
 	if ((fd = scope_dirfd(w, "/")) == -1)
 		return (-1);
 	p = wstrdup(w, dir);
@@ -935,7 +980,7 @@ replace_at(int dfd, const char *base, const char *text, size_t len,
     mode_t mode, const char *keep)
 {
 	struct stat	 sb;
-	char		 tmp[NAME_MAX + 1];
+	char		 tmp[NAME_MAX + 1], backup[NAME_MAX + 1];
 	size_t		 off;
 	ssize_t		 n;
 	int		 fd, e;
@@ -949,14 +994,19 @@ replace_at(int dfd, const char *base, const char *text, size_t len,
 	if ((fd = openat(dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW |
 	    O_CLOEXEC, 0600)) == -1)
 		return (-1);
-	errno = 0;
-	for (off = 0; off < len; off += (size_t)n)
-		if ((n = write(fd, text + off, len - off)) <= 0)
+	for (off = 0; off < len; off += (size_t)n) {
+		do {
+			n = write(fd, text + off, len - off);
+		} while (n == -1 && errno == EINTR);
+		if (n == 0)
+			errno = EIO;
+		if (n <= 0)
 			break;
+	}
 	/* Another's file stays another's: only root may give it away. */
 	if (off < len || (there && fchown(fd, sb.st_uid, sb.st_gid) == -1 &&
 	    errno != EPERM) || fchmod(fd, mode) == -1 || fsync(fd) == -1) {
-		e = off < len && errno == 0 ? EIO : errno;
+		e = errno;
 		close(fd);
 		(void)unlinkat(dfd, tmp, 0);
 		errno = e;
@@ -964,22 +1014,30 @@ replace_at(int dfd, const char *base, const char *text, size_t len,
 	}
 	close(fd);
 	if (keep != NULL) {
-		(void)unlinkat(dfd, keep, 0);
-		if (linkat(dfd, base, dfd, keep, 0) == -1 && errno != ENOENT) {
+		snprintf(backup, sizeof(backup), ".%.200s.%08x.old", base,
+		    arc4random());
+		if (linkat(dfd, base, dfd, backup, 0) == 0) {
+			int	rc;
+
+			rc = renameat(dfd, backup, dfd, keep);
 			e = errno;
-			(void)unlinkat(dfd, tmp, 0);
+			/* rename can leave both names when they share an inode. */
+			(void)unlinkat(dfd, backup, 0);
 			errno = e;
-			return (-1);
-		}
+			if (rc == -1)
+				goto fail;
+		} else if (errno != ENOENT)
+			goto fail;
 	}
-	if (renameat(dfd, tmp, dfd, base) == -1) {
-		e = errno;
-		(void)unlinkat(dfd, tmp, 0);
-		errno = e;
-		return (-1);
-	}
+	if (renameat(dfd, tmp, dfd, base) == -1)
+		goto fail;
 	(void)fsync(dfd);
 	return (0);
+fail:
+	e = errno;
+	(void)unlinkat(dfd, tmp, 0);
+	errno = e;
+	return (-1);
 }
 
 /*
@@ -994,6 +1052,11 @@ scope_replace(struct work *w, const char *path, const char *text, size_t len,
 	const char	*base;
 	int		 dfd, rc, e;
 
+	/* A dry run's: the write said, nothing written. */
+	if (w->dry && work_dry(w, step_begin(w, STEP_FILE, "write", "%s%s%s, "
+	    "%zu bytes", path, w->jail != NULL ? " in " : "", w->jail != NULL ?
+	    w->jail : "", len)))
+		return (0);
 	if ((dfd = scope_open_dir(w, path, &base)) == -1)
 		return (-1);
 	rc = replace_at(dfd, base, text, len, mode, keep);
@@ -1038,6 +1101,10 @@ scope_unlink(struct work *w, const char *path)
 	const char	*base;
 	int		 dfd, rc;
 
+	if (w->dry && work_dry(w, step_begin(w, STEP_FILE, "remove", "%s%s%s",
+	    path, w->jail != NULL ? " in " : "", w->jail != NULL ? w->jail :
+	    "")))
+		return (0);
 	if ((dfd = scope_open_dir(w, path, &base)) == -1)
 		return (-1);
 	rc = unlinkat(dfd, base, 0);
@@ -1053,6 +1120,11 @@ scope_rename(struct work *w, const char *path, const char *from,
 	const char	*base;
 	int		 dfd, rc, e;
 
+	if (w->dry && work_dry(w, step_begin(w, STEP_FILE, to != NULL ?
+	    "rename" : "remove", "%s%s%s%s%s", from, to != NULL ? " to " : "",
+	    to != NULL ? to : "", w->jail != NULL ? " in " : "", w->jail != NULL ?
+	    w->jail : "")))
+		return (0);
 	if ((dfd = scope_open_dir(w, path, &base)) == -1)
 		return (-1);
 	rc = to != NULL ? renameat(dfd, from, dfd, to) : unlinkat(dfd, from, 0);
@@ -1086,7 +1158,8 @@ scope_helper(int argc, char **argv)
 		return (route_helper(argc - 1, argv + 1));
 	if (strncmp(argv[1], "pcb-", 4) == 0)
 		return (pcb_helper(argc - 1, argv + 1));
-	if (strcmp(argv[1], "carp-set") == 0)
+	if (strcmp(argv[1], "carp-set") == 0 || strcmp(argv[1], "carp-get") ==
+	    0 || strcmp(argv[1], "carp-address") == 0)
 		return (carp_helper(argc - 1, argv + 1));
 	if (strcmp(argv[1], "zfs-pipe") == 0)
 		return (zfs_pipe(argc - 1, argv + 1));
@@ -1098,6 +1171,10 @@ scope_helper(int argc, char **argv)
 		return (service_detach(argc - 1, argv + 1));
 	if (jid == 0 && strcmp(argv[1], "service-replace") == 0)
 		return (service_replace(argc - 1, argv + 1));
+	/* An entry of cron's run now, as its user, in the jail attached
+	 * to when there is one (cron.c). */
+	if (strcmp(argv[1], "cron-run") == 0)
+		return (cron_run_helper(argc - 1, argv + 1));
 	/* cron's next runs in a time zone of its own (cron.c). */
 	if (jid == 0 && strcmp(argv[1], "cron-next") == 0)
 		return (cron_next_helper(argc - 1, argv + 1));

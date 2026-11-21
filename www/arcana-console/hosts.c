@@ -1724,25 +1724,47 @@ trace_object(struct call *c, const struct arcana_jobs_step *v, size_t n,
  * for it from agent_source, once there is one, and otherwise the one
  * installed with it.
  */
-static const char *
-agent_path(bool *builtp)
+struct agent_file {
+	struct stat	 st;
+	char		 path[MAXPATHLEN];
+	bool		 built;
+};
+
+#define	AGENT_VERSIONS	"agent/version"
+#define	AGENT_BUILD_LOCK "agent-build.lock"
+
+static bool
+agent_select(struct agent_file *file)
 {
-	static char	built[MAXPATHLEN];
-	struct stat	sb, si;
-	bool		isbuilt;
+	struct stat	installed;
 
 	/*
 	 * The one a host built, unless the one installed with the console
 	 * is newer: after the console itself was updated, that is the
 	 * agent of its version, and the built one is of the one before.
 	 */
-	snprintf(built, sizeof(built), "%s/agent/arcana-agent", cfg.datadir);
-	isbuilt = cfg.agent_source != NULL && stat(built, &sb) == 0 &&
-	    (stat(cfg.agent_binary, &si) == -1 || sb.st_mtim.tv_sec >=
-	    si.st_mtim.tv_sec);
-	if (builtp != NULL)
-		*builtp = isbuilt;
-	return (isbuilt ? built : cfg.agent_binary);
+	snprintf(file->path, sizeof(file->path), "%s/agent/arcana-agent",
+	    cfg.datadir);
+	file->built = cfg.agent_source != NULL && stat(file->path, &file->st)
+	    == 0 && (stat(cfg.agent_binary, &installed) == -1 ||
+	    file->st.st_mtim.tv_sec >= installed.st_mtim.tv_sec);
+	if (file->built)
+		return (true);
+	if (strlcpy(file->path, cfg.agent_binary, sizeof(file->path)) >=
+	    sizeof(file->path)) {
+		errno = ENAMETOOLONG;
+		return (false);
+	}
+	return (stat(file->path, &file->st) == 0);
+}
+
+static bool
+agent_same_stat(const struct stat *a, const struct stat *b)
+{
+
+	return (a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+	    a->st_size == b->st_size && timespeccmp(&a->st_mtim, &b->st_mtim,
+	    ==) && timespeccmp(&a->st_ctim, &b->st_ctim, ==));
 }
 
 /*
@@ -1750,7 +1772,8 @@ agent_path(bool *builtp)
  * SHA-256 in hex.
  */
 static const char *
-agent_binary(uint8_t **binp, size_t *lenp, char sha[65])
+agent_binary(const struct agent_file *file, uint8_t **binp, size_t *lenp,
+    char sha[65])
 {
 	struct stat	 sb;
 	unsigned char	 md[EVP_MAX_MD_SIZE];
@@ -1760,11 +1783,12 @@ agent_binary(uint8_t **binp, size_t *lenp, char sha[65])
 	unsigned int	 i, mdlen;
 	int		 fd;
 
-	if ((fd = open(agent_path(NULL), O_RDONLY | O_CLOEXEC)) == -1)
+	if ((fd = open(file->path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)) == -1)
 		return (errno == ENOENT ? "the console has no arcana-agent to "
 		    "send: agent_binary in web.conf names none" :
 		    "the console cannot read its arcana-agent");
-	if (fstat(fd, &sb) == -1 || !S_ISREG(sb.st_mode) || sb.st_size == 0 ||
+	if (fstat(fd, &sb) == -1 || !agent_same_stat(&file->st, &sb) ||
+	    !S_ISREG(sb.st_mode) || sb.st_size == 0 ||
 	    sb.st_size > ZPROG_MAX_PROGRAM || (bin = malloc((size_t)sb.st_size)) ==
 	    NULL) {
 		close(fd);
@@ -1774,12 +1798,14 @@ agent_binary(uint8_t **binp, size_t *lenp, char sha[65])
 	for (off = 0; off < (size_t)sb.st_size; off += (size_t)n)
 		if ((n = read(fd, bin + off, (size_t)sb.st_size - off)) <= 0)
 			break;
-	close(fd);
-	if (off < (size_t)sb.st_size || EVP_Digest(bin, off, md, &mdlen,
+	if (off < (size_t)file->st.st_size || fstat(fd, &sb) == -1 ||
+	    !agent_same_stat(&file->st, &sb) || EVP_Digest(bin, off, md, &mdlen,
 	    EVP_sha256(), NULL) != 1) {
+		close(fd);
 		free(bin);
 		return ("the console cannot read its arcana-agent");
 	}
+	close(fd);
 	for (i = 0; i < mdlen; i++)
 		snprintf(sha + 2 * i, 3, "%02x", md[i]);
 	*binp = bin;
@@ -1829,106 +1855,250 @@ version_of(const char *path, char *buf, size_t len)
 		close(p[1]);
 }
 
-/*
- * The SHA-256 and the version of the arcana-agent the console would
- * send, for the page to tell which hosts run another build; kept until
- * the file changes.  The version of one a host built is what that host
- * said: it need not run on this machine.
- */
-static char	agent_sha[65], agent_ver[64];
-
+/* Older saved builds have only a single line of text in this file. */
 static bool
-agent_refresh(void)
+agent_built_version(const char *sha, char *version, size_t len)
 {
-	static struct timespec	 mtime;
-	static off_t		 size;
-	static ino_t		 ino;
-	struct stat		 sb;
-	const char		*path;
-	char			 vpath[MAXPATHLEN];
+	struct ucl_parser	*p;
+	ucl_object_t		*versions;
+	const char		*value;
+	char			 path[MAXPATHLEN], data[1024];
+	FILE			*fp;
+	size_t			 n;
+	bool			 ok;
+
+	version[0] = '\0';
+	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, AGENT_VERSIONS);
+	if ((fp = fopen(path, "r")) == NULL)
+		return (errno == ENOENT);
+	n = fread(data, 1, sizeof(data) - 1, fp);
+	ok = !ferror(fp);
+	fclose(fp);
+	if (!ok)
+		return (false);
+	data[n] = '\0';
+	if (data[0] != '{') {
+		data[strcspn(data, "\n")] = '\0';
+		strlcpy(version, data, len);
+		return (true);
+	}
+	p = ucl_parser_new(UCL_PARSER_NO_IMPLICIT_ARRAYS |
+	    UCL_PARSER_DISABLE_MACRO | UCL_PARSER_NO_TIME);
+	ok = ucl_parser_add_string(p, data, n);
+	if (ok) {
+		versions = ucl_parser_get_object(p);
+		if ((value = ucl_str(versions, sha)) != NULL)
+			strlcpy(version, value, len);
+		ucl_object_unref(versions);
+	}
+	ucl_parser_free(p);
+	return (ok);
+}
+
+/* A host-built binary need not run here. Use the version the host reported. */
+static void
+agent_file_version(const struct agent_file *file, const char *sha,
+    char *version, size_t len)
+{
+	struct stat	sb;
+
+	version[0] = '\0';
+	if (stat(file->path, &sb) == -1 || !agent_same_stat(&file->st, &sb))
+		return;
+	if (file->built)
+		(void)agent_built_version(sha, version, len);
+	else
+		version_of(file->path, version, len);
+	if (stat(file->path, &sb) == -1 || !agent_same_stat(&file->st, &sb))
+		version[0] = '\0';
+}
+
+struct agent_probe {
+	struct task		 task;
+	struct agent_file	 file;
+	struct agent_info	 info;
+};
+
+struct agent_waiter {
+	TAILQ_ENTRY(agent_waiter) link;
+	struct http_request	 *req;
+};
+
+static struct agent_probe *agent_probe;
+static TAILQ_HEAD(, agent_waiter) agent_waiters =
+    TAILQ_HEAD_INITIALIZER(agent_waiters);
+/* Only the request loop reads or publishes the health cache. */
+static struct {
+	struct agent_file	file;
+	struct agent_info	info;
+	time_t			read_at;
+} agent_health;
+
+static int
+agent_probe_run(struct task *task)
+{
+	struct agent_probe	*p = (struct agent_probe *)task;
 	uint8_t			*bin;
 	size_t			 len;
-	bool			 built;
-	FILE			*fp;
 
-	path = agent_path(&built);
-	if (stat(path, &sb) == -1)
-		return (false);
-	if (agent_sha[0] != '\0' && sb.st_ino == ino && sb.st_size == size &&
-	    sb.st_mtim.tv_sec == mtime.tv_sec && sb.st_mtim.tv_nsec ==
-	    mtime.tv_nsec)
+	if (agent_binary(&p->file, &bin, &len, p->info.sha) == NULL) {
+		free(bin);
+		agent_file_version(&p->file, p->info.sha, p->info.version,
+		    sizeof(p->info.version));
+	}
+	return (WEB_OK);
+}
+
+void
+api_health_free(struct http_request *req)
+{
+	struct agent_waiter	*w;
+
+	if ((w = req->hdlr_extra) == NULL)
+		return;
+	TAILQ_REMOVE(&agent_waiters, w, link);
+	req->hdlr_extra = NULL;
+	free(w);
+}
+
+static void
+agent_probe_done(struct task *task)
+{
+	struct agent_probe	*p = (struct agent_probe *)task;
+	struct http_request	*req;
+
+	agent_health.file = p->file;
+	agent_health.info = p->info;
+	agent_health.read_at = time(NULL);
+	task_destroy(task);
+	free(p);
+	agent_probe = NULL;
+	while (!TAILQ_EMPTY(&agent_waiters)) {
+		req = TAILQ_FIRST(&agent_waiters)->req;
+		api_health_free(req);
+		http_request_wakeup(req);
+	}
+}
+
+bool
+agent_health_info(struct http_request *req, struct agent_info *info)
+{
+	struct agent_file	 file;
+	struct agent_waiter	*w;
+
+	if (!agent_select(&file)) {
+		*info = (struct agent_info){0};
 		return (true);
-	if (agent_binary(&bin, &len, agent_sha) != NULL) {
-		agent_sha[0] = '\0';
-		return (false);
 	}
-	free(bin);
-	agent_ver[0] = '\0';
-	if (built) {
-		snprintf(vpath, sizeof(vpath), "%s/agent/version", cfg.datadir);
-		if ((fp = fopen(vpath, "r")) != NULL) {
-			if (fgets(agent_ver, sizeof(agent_ver), fp) != NULL)
-				agent_ver[strcspn(agent_ver, "\n")] = '\0';
-			fclose(fp);
+	/* Give the waiting readers a failed result and let later polls retry. */
+	if ((agent_health.info.sha[0] != '\0' || time(NULL) -
+	    agent_health.read_at <= 1) && file.built == agent_health.file.built &&
+	    strcmp(file.path, agent_health.file.path) == 0 &&
+	    agent_same_stat(&file.st, &agent_health.file.st)) {
+		*info = agent_health.info;
+		return (true);
+	}
+	w = xcalloc(1, sizeof(*w));
+	w->req = req;
+	req->hdlr_extra = w;
+	TAILQ_INSERT_TAIL(&agent_waiters, w, link);
+	http_request_sleep(req);
+	if (agent_probe == NULL) {
+		agent_probe = xcalloc(1, sizeof(*agent_probe));
+		agent_probe->file = file;
+		task_create(&agent_probe->task, agent_probe_run);
+		task_bind_callback(&agent_probe->task, agent_probe_done);
+		task_run(&agent_probe->task);
+	}
+	return (false);
+}
+
+/* Keep the installed build's entry until the next program is in place. */
+static int
+agent_save_versions(const char *path, const char *sha, const char *version)
+{
+	struct agent_file	 old = {0};
+	ucl_object_t		*versions;
+	unsigned char		*json;
+	uint8_t			*bin;
+	char			 oldsha[65], ver[64];
+	size_t			 len;
+	int			 rc;
+
+	strlcpy(old.path, path, sizeof(old.path));
+	oldsha[0] = '\0';
+	if (stat(path, &old.st) == 0) {
+		if (S_ISREG(old.st.st_mode) && old.st.st_size > 0 &&
+		    old.st.st_size <= ZPROG_MAX_PROGRAM) {
+			if (agent_binary(&old, &bin, &len, oldsha) != NULL)
+				return (-1);
+			free(bin);
 		}
-	} else
-		version_of(path, agent_ver, sizeof(agent_ver));
-	ino = sb.st_ino;
-	size = sb.st_size;
-	mtime = sb.st_mtim;
-	return (true);
+	} else if (errno != ENOENT)
+		return (-1);
+	versions = ucl_object_typed_new(UCL_OBJECT);
+	if (oldsha[0] != '\0' && strcmp(sha, oldsha) != 0) {
+		if (!agent_built_version(oldsha, ver, sizeof(ver))) {
+			ucl_object_unref(versions);
+			return (-1);
+		}
+		put_str(versions, oldsha, ver);
+	}
+	strlcpy(ver, version != NULL ? version : "", sizeof(ver));
+	ver[strcspn(ver, "\n")] = '\0';
+	put_str(versions, sha, ver);
+	json = ucl_object_emit(versions, UCL_EMIT_JSON_COMPACT);
+	ucl_object_unref(versions);
+	if (json == NULL)
+		return (-1);
+	rc = store_write(AGENT_VERSIONS, json, strlen((char *)json));
+	free(json);
+	return (rc);
 }
 
-const char *
-agent_build(void)
-{
-
-	return (agent_refresh() ? agent_sha : NULL);
-}
-
-const char *
-agent_version(void)
-{
-
-	return (agent_refresh() && agent_ver[0] != '\0' ? agent_ver : NULL);
-}
-
-/*
- * Keep the arcana-agent a host built, with the version it reported, in
- * datadir/agent.  Returns what went wrong, or NULL.
- */
+/* Publish the program after its version is available by SHA-256. */
 static const char *
-agent_keep(const void *bin, size_t len, const char *version)
+agent_keep(const void *bin, size_t len, const char *sha, const char *version)
 {
-	char	 dir[MAXPATHLEN], tmp[MAXPATHLEN], path[MAXPATHLEN];
-	FILE	*fp;
-	int	 fd;
+	char		 dir[MAXPATHLEN], tmp[MAXPATHLEN], path[MAXPATHLEN];
+	const char	*why;
+	int		 fd, dirfd, lock;
 
-	snprintf(dir, sizeof(dir), "%s/agent", cfg.datadir);
-	snprintf(tmp, sizeof(tmp), "%s/arcana-agent.new", dir);
+	if (snprintf(dir, sizeof(dir), "%s/agent", cfg.datadir) >=
+	    (int)sizeof(dir) || snprintf(tmp, sizeof(tmp), "%s/arcana-agent.new",
+	    dir) >= (int)sizeof(tmp))
+		return ("the console agent directory path is too long");
 	snprintf(path, sizeof(path), "%s/arcana-agent", dir);
-	if (mkdir(dir, 0755) == -1 && errno != EEXIST)
-		return ("the console cannot make its agent directory");
+	if ((lock = store_local_lock(AGENT_BUILD_LOCK)) == -1)
+		return ("the console cannot lock its Agent build");
+	why = NULL;
+	if ((mkdir(dir, 0755) == -1 && errno != EEXIST) || (dirfd = open(dir,
+	    O_RDONLY | O_DIRECTORY | O_CLOEXEC)) == -1) {
+		why = "the console cannot open its agent directory";
+		goto unlock;
+	}
 	(void)unlink(tmp);
-	if ((fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
-	    0755)) == -1)
-		return ("the console cannot write the program");
-	if (write(fd, bin, len) != (ssize_t)len || fsync(fd) == -1) {
-		close(fd);
+	if ((fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600)) == -1) {
+		why = "the console cannot write the program";
+		goto close_dir;
+	}
+	if (write(fd, bin, len) != (ssize_t)len || fchmod(fd, 0755) == -1 ||
+	    fsync(fd) == -1)
+		why = "the console cannot write the program";
+	if (close(fd) == -1)
+		why = "the console cannot write the program";
+	if (why == NULL && (agent_save_versions(path, sha, version) != 0 ||
+	    fsync(dirfd) == -1))
+		why = "the console cannot save the program version";
+	if (why == NULL && rename(tmp, path) == -1)
+		why = "the console cannot put the program in place";
+	if (why != NULL)
 		(void)unlink(tmp);
-		return ("the console cannot write the program");
-	}
-	close(fd);
-	if (rename(tmp, path) == -1) {
-		(void)unlink(tmp);
-		return ("the console cannot put the program in place");
-	}
-	snprintf(tmp, sizeof(tmp), "%s/version", dir);
-	if ((fp = fopen(tmp, "w")) != NULL) {
-		fprintf(fp, "%s\n", version != NULL ? version : "");
-		fclose(fp);
-	}
-	return (NULL);
+close_dir:
+	close(dirfd);
+unlock:
+	close(lock);
+	return (why);
 }
 
 /*
@@ -2197,6 +2367,23 @@ call_need(const struct call *c)
 	return (c->reads ? ROLE_VIEWER : ROLE_OPERATOR);
 }
 
+static const char *
+call_access(struct call *c)
+{
+	char	*uri, *peer;
+
+	if (c->op != OP_TRANSPORT || !c->reads || c->sid[0] == '\0')
+		return (hosts_may(c->uri, call_need(c)));
+	/* A queued status read follows the host ID after a move publishes. */
+	if (!principal_host_endpoint(&acting, c->sid, call_need(c), &uri, &peer))
+		return ("access to this host changed before reading its transport");
+	free(c->uri);
+	free(c->peer);
+	c->uri = uri;
+	c->peer = peer;
+	return (NULL);
+}
+
 static int
 call_run(struct task *t)
 {
@@ -2222,8 +2409,9 @@ call_run(struct task *t)
 	ucl_object_t		*top, *srv, *a, *e;
 	cbl_conn		*conn;
 	cbl_tls			*tls;
-	const char		*msg, *ver;
-	char			 detail[512], stmt[512], hname[256];
+	struct agent_file	 agent;
+	const char		*msg;
+	char			 detail[512], stmt[512], hname[256], ver[64];
 	uint64_t		 t1, us;
 	size_t			 nsteps, i;
 	bool			 local, ok, reused, again, gz, signs, jobkeep;
@@ -2255,7 +2443,7 @@ call_run(struct task *t)
 	box = NULL;
 	t1 = now_us();
 	/* Asked only for one who may ask it there: not even what is held. */
-	if ((msg = hosts_may(c->uri, call_need(c))) != NULL) {
+	if ((msg = call_access(c)) != NULL) {
 		c->status = 403;
 		e = ucl_object_typed_new(UCL_OBJECT);
 		put_str(e, "code", "access-denied");
@@ -3001,7 +3189,7 @@ connected:
 		 * where a jail's name does. */
 		ysteps_begin(conn, c, &ys);
 		ok = ygula_log(conn, c->logname, c->jail, c->has_pos, c->pos,
-		    c->lines, c->scope, &e, ywhy, sizeof(ywhy)) == 0;
+		    c->lines, c->scope, NULL, -1, &e, ywhy, sizeof(ywhy)) == 0;
 		ysteps_end(conn, &ys, &steps, &nsteps);
 		if (!ok)
 			put_str(top, "error", ywhy);
@@ -3490,14 +3678,20 @@ connected:
 		    strcmp(sha, ucl_str(top, "sha256")) != 0)
 			msg = "the program does not match its SHA-256";
 		else
-			msg = agent_keep(bin, binlen, ucl_str(top, "version"));
+			msg = agent_keep(bin, binlen, sha, ucl_str(top, "version"));
 		if (msg != NULL) {
 			ok = false;
 			put_str(top, "error", msg);
 		}
 		break;
 	case OP_AGENT_UPDATE:
-		if ((msg = agent_binary(&bin, &binlen, sha)) != NULL) {
+		if (!agent_select(&agent))
+			msg = errno == ENOENT ? "the console has no arcana-agent to "
+			    "send: agent_binary in web.conf names none" :
+			    "the console cannot read its arcana-agent";
+		else
+			msg = agent_binary(&agent, &bin, &binlen, sha);
+		if (msg != NULL) {
 			ok = false;
 			put_str(top, "error", msg);
 			break;
@@ -3522,19 +3716,20 @@ connected:
 			    "hostname") != NULL ? ucl_str(e, "hostname") : "");
 			ucl_object_unref(e);
 			e = NULL;
-			ver = agent_version();
 			if (!gz)
 				msg = ZPROG_TOO_OLD("an update");
-			else if (signs && (ver == NULL || hname[0] == '\0'))
-				msg = "the console cannot say the version of the "
-				    "arcana-agent it sends, or the host's name";
 			else if (signs) {
-				/* downgrade yes only when asked of this action,
-				 * an admin's of the host (call_open()). */
-				snprintf(stmt, sizeof(stmt), UPDATE_STATEMENT, hname,
-				    ver, sha, c->downgrade ? "yes" : "no");
-				msg = pki_sign_data((const uint8_t *)stmt,
-				    strlen(stmt), &sig, &siglen);
+				agent_file_version(&agent, sha, ver, sizeof(ver));
+				if (ver[0] == '\0' || hname[0] == '\0')
+					msg = "the console cannot say the version of "
+					    "the arcana-agent it sends, or the host's name";
+				else {
+					/* Only a host admin can ask to downgrade. */
+					snprintf(stmt, sizeof(stmt), UPDATE_STATEMENT,
+					    hname, ver, sha, c->downgrade ? "yes" : "no");
+					msg = pki_sign_data((const uint8_t *)stmt,
+					    strlen(stmt), &sig, &siglen);
+				}
 			} else
 				msg = pki_sign_data(bin, binlen, &sig, &siglen);
 			if (msg != NULL) {
@@ -3826,7 +4021,9 @@ api_call_free(struct http_request *req)
 {
 	struct call	*c;
 
-	if ((c = req->hdlr_extra) == NULL || !task_finished(&c->task))
+	servers_dns_free(req);
+	if (req->host_dns != NULL || (c = req->hdlr_extra) == NULL ||
+	    !task_finished(&c->task))
 		return;
 	call_release(c);
 }
@@ -4322,12 +4519,18 @@ api_transport_switch(struct http_request *req)
 	const char	*to, *rest;
 	char		*uri;
 	size_t		 len;
+	int		 rc;
 
 	if ((c = req->hdlr_extra) != NULL) {
+		if (!servers_dns_resume(req))
+			return (WEB_RETRY);
 		if (task_state(&c->task) == TASK_STATE_FINISHED &&
 		    c->moved) {
+			rc = servers_move(req, c->sid, c->from_uri, c->uri);
+			if (rc == SERVERS_DNS_WAIT)
+				return (WEB_RETRY);
 			c->moved = false;
-			if (servers_move(c->sid, c->uri) == -1) {
+			if (rc != 0) {
 				c->status = 500;
 				free(c->json);
 				c->json = strdup("{\"error\":{\"code\":"
@@ -4362,7 +4565,7 @@ api_transport_switch(struct http_request *req)
 	uri = xmalloc(len);
 	snprintf(uri, len, "%s://%s", to, rest);
 	ucl_object_unref(body);
-	free(c->uri);
+	c->from_uri = c->uri;
 	c->uri = uri;
 	c->fresh = true;
 	c->reads = false;

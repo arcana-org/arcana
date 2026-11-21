@@ -39,7 +39,7 @@ move(struct work *w, const char *ifname, int jid, bool back,
 
 int
 do_if_vnet(struct work *w, const char *ifname, const char *jail, bool back,
-    bool persist, const char **errp)
+    bool persist, struct if_vnet_change *change, const char **errp)
 {
 	struct cconf		 conf;
 	const struct cjail	*cj;
@@ -115,31 +115,121 @@ do_if_vnet(struct work *w, const char *ifname, const char *jail, bool back,
 				goto out;
 			}
 			edit = true;
+			if (change != NULL) {
+				change->path = wstrdup(w, f->path);
+				change->before = wstrndup(w, f->buf, f->len);
+				change->before_len = f->len;
+				change->after = newbuf;
+				change->after_len = newlen;
+			}
 		}
 	}
 	if (move(w, ifname, jid, back, errp) != 0)
 		goto out;
+	if (change != NULL) {
+		change->ifname = ifname;
+		change->jid = jid;
+		change->live = true;
+	}
 	if (edit) {
-		if (write_backup(w, f->path, f->buf, f->len, errp) == -1 ||
-		    jc_write(f->path, newbuf, newlen, ebuf, sizeof(ebuf)) ==
-		    -1) {
-			if (*errp == NULL)
-				*errp = wtext(w, wstrdup(w, ebuf));
-			(void)move(w, ifname, jid, !back, &e);
+		if (write_backup(w, f->path, f->buf, f->len, errp) != 0) {
+			if (change == NULL)
+				(void)move(w, ifname, jid, !back, &e);
+			goto out;
+		}
+		if (change != NULL)
+			change->write_attempted = true;
+		if (jc_write(f->path, newbuf, newlen, ebuf, sizeof(ebuf)) != 0) {
+			*errp = wtext(w, wstrdup(w, ebuf));
+			if (change == NULL)
+				(void)move(w, ifname, jid, !back, &e);
 			goto out;
 		}
 		if (!verify_jail8(w, cj->scope, jail, "vnet.interface", ifname,
 		    !back)) {
-			(void)jc_write(f->path, f->buf, f->len, ebuf,
-			    sizeof(ebuf));
-			(void)move(w, ifname, jid, !back, &e);
 			*errp = wfmt(w, "jail(8) does not read the edited %s as "
-			    "intended; the previous version is back", f->path);
+			    "intended", f->path);
+			if (change == NULL) {
+				(void)jc_write(f->path, f->buf, f->len, ebuf,
+				    sizeof(ebuf));
+				(void)move(w, ifname, jid, !back, &e);
+			}
 			goto out;
 		}
 	}
 	rc = 0;
 out:
 	jc_free(&jc);
+	return (rc);
+}
+
+static int
+vnet_file_back(struct work *w, const struct if_vnet_change *change,
+    const char **errp)
+{
+	char	 ebuf[512], *current;
+	size_t	 len;
+	bool	 before, after;
+	int	 step;
+
+	current = scope_slurp(w, change->path, &len);
+	before = current != NULL && len == change->before_len &&
+	    memcmp(current, change->before, len) == 0;
+	after = current != NULL && len == change->after_len &&
+	    memcmp(current, change->after, len) == 0;
+	if (current != NULL)
+		explicit_bzero(current, len);
+	if (before)
+		return (0);
+	if (!after) {
+		*errp = wfmt(w, "%s changed since the interface move or could "
+		    "not be read", change->path);
+		return (-1);
+	}
+	step = step_begin(w, STEP_LIB, "jc_write(3)", "%s: restore the previous "
+	    "version", change->path);
+	if (work_dry(w, step))
+		return (0);
+	if (jc_write(change->path, change->before, change->before_len, ebuf,
+	    sizeof(ebuf)) != 0) {
+		*errp = wtext(w, wstrdup(w, ebuf));
+		step_end(w, step, false, "%s", *errp);
+		return (-1);
+	}
+	step_end(w, step, true, NULL);
+	return (0);
+}
+
+/* Return the interface and restore the saved edit independently. */
+int
+if_vnet_undo(struct work *w, const char *jail, bool back,
+    struct if_vnet_change *change, const char **errp)
+{
+	struct jinfo	 ji;
+	const char	*e;
+	int		 rc;
+
+	*errp = NULL;
+	rc = 0;
+	if (change->live) {
+		if (jail_named(w, jail, &ji) < 0) {
+			/* When a vnet is removed, its interfaces return. */
+			if (back || !if_exists(w, change->ifname)) {
+				*errp = wfmt(w, "jail '%s' is no longer running",
+				    jail);
+				rc = -1;
+			}
+		} else if (ji.jid != change->jid || !ji.vnet) {
+			*errp = wfmt(w, "jail '%s' was replaced", jail);
+			rc = -1;
+		} else
+			rc = move(w, change->ifname, ji.jid, !back, errp);
+		if (rc == 0 && !w->dry)
+			change->live = false;
+	}
+	if (change->write_attempted && vnet_file_back(w, change, &e) != 0) {
+		*errp = rc == 0 ? e : wfmt(w, "%s. %s", *errp, e);
+		rc = -1;
+	}
 	return (rc);
 }

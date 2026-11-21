@@ -1296,13 +1296,31 @@ module arcana-sdwan {
       }
       leaf-list dnf {
         type string;
+        ordered-by user;
         description
-          "The DNF's names with a * inside (R71).";
+          "The DNF's names with a * inside (R71), Block before
+           Quarantine.";
       }
       leaf dnf-id {
         type string;
         description
           "That DNF's ID.";
+      }
+      container dnf-report {
+        description
+          "List attribution and notification selection for the DNF
+           names enforced by Squid.";
+        leaf-list quarantine {
+          type string;
+          description
+            "The Quarantine entries among the DNF names.";
+        }
+        leaf-list notify {
+          type sfp-list;
+          description
+            "The lists whose matches are told. If absent, tell Block
+             and Quarantine matches.";
+        }
       }
       container urlf {
         presence

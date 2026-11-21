@@ -17,11 +17,12 @@
   variables shown (variable), Arcana's set and unset by the cron job
   (setvar, unsetvar) at the top of its file or just after its first
   marker; cron's log beside the entries (arcana-log's read of cron,
-  the jail's log directory).  Left: FreeBSD's cron has no CRON_TZ (one
-  is shown and set, and moves no schedule); cron's -s/-o handling of
-  the hours summer time skips or repeats is not followed by the next
-  runs (a time the clock skips is left out, a repeated one counted
-  once).
+  the jail's log directory). Next-run predictions follow FreeBSD cron's
+  -s and -o behavior across offset changes, using cron_dst and cron_flags
+  from the host or jail (agent_test:cron_dst, cron_entries). They assume
+  the daemon and crontab stay in place across the change. FreeBSD cron
+  shows and sets CRON_TZ as an environment variable and schedules all
+  entries in the daemon's time zone.
 - SSL inspection in jails (the user's rule: every service feature of
   Arcana in a jail too), built 2026-11-19 (docs/notes/ssl-inspection.md,
   Jails; agent_test:sslproxy_jail, sslproxy_rc; console_test:
@@ -58,11 +59,11 @@
     rules (steering from an _6 table, SSL inspection's), when the
     redirect is 0 and the kernel predates the fix (osreldate below
     1600031, or main-n below 291371, or built before the commit) or
-    may (1600031 built after it, not from main: said dimmer).  Left:
-    a vnet jail edge's own redirect in the SD-WAN plan (its host's
-    list does not say it); the constants to move to the first
-    __FreeBSD_version after 1600031 once main bumps it; tested on a
-    kernel after the fix in the root suite.
+    may (a build of 1600031 with uncertain ancestry: said dimmer).
+    The first newer osreldate, 1600032 (c65af38c4f43, 2026-11-27),
+    identifies a kernel with the fix. The SD-WAN plan reads an affected
+    vnet jail edge's own redirect setting (pwa_test:pwa_sdwan_fwd6_jail).
+    A kernel after the fix was tested in the root suite.
   - Done (agent_test:pkg_bootstrap; pwa_test:pwa_pkg_bootstrap): pkg(7)
     takes -j and -r (cad99ff75342).  A jail's packages read says
     whether pkg(8) is in it (jail-pkg, /usr/local/sbin/pkg beneath its
@@ -104,9 +105,10 @@
     in the jail: the probe run by the jail's own sh and rc.subr
     (jexec), the jail's processes and its pidfile by the helper
     attached to it (rc-stale), and Mend pidfile writes it beneath the
-    jail's root through no link, refused as on the host.  Left: a
-    stopped one's start is seen by its status every 60 s, not by its
-    pidfile.
+    jail's root through no link, refused as on the host. The watcher
+    reads a stopped service's pidfile beneath the jail's root and checks
+    the process and its jail before refreshing status. The start and
+    exit events name the jail (agent_test:services_jail_watch).
   - Upgrading every jail of the fleet by the panel's jobs (2026-11-18),
     all done (agent_test:pkg_watch, packages; pwa_test's Packages):
     - Done: the read of what is pending after an upgrade (ira/packages.c
@@ -196,20 +198,33 @@
   host's edge's alone: ng_ipfw makes its node in the host's network,
   none in a vnet jail's; agent_root_test:sdwan_flowexp_lab runs in the
   VM round (it skips in a vnet jail).
-- The archive (PLAN-SDN-YANG 5.6.3, gula/archive.c; the page's long
-  run, www/arcana-ui/src/archive.c; its settings' form on the
-  Monitoring tab, www/arcana-ui/src/usage.c): a day's file is read
-  whole into memory at the start and by a read (64 MiB at most), so a
-  budget far above the default with a thousand targets at a 10 s step
-  can make a day's file too big to be taken up again; the form says
-  so, nothing refuses it.
+- Done (agent_test:archive_large): read and reopen daily archive files
+  over 64 MiB. The reader holds one record at a time and the writer
+  resumes after the last complete record.
+- Done (agent_test:datastores, pwa_test:pwa_plugins_bird): the running
+  routing datastore can be read and the BGP neighbour form can commit
+  while a live route dump returns ENOMEM. The browser case verifies the
+  new neighbour in BIRD's saved configuration.
+- Done (agent_test:crash_dumps): the bounded kernel-dump list keeps the
+  64 highest-numbered dumps independent of directory order. It reads
+  the retained headers and tells the caller when older numbers were
+  omitted.
+- Done (agent_test:native_jailconf_dry_run, native_smtpd_dry_run):
+  dry runs exercise jail(8)'s parser and smtpd -n with valid and
+  invalid input, checking that the kept files are unchanged. Parallel
+  jail.conf previews use separate files, and a failed validation write
+  releases its descriptor.
+- Done (console_test:drift_nodes): an oversized top-level firewall reply
+  yields one too-large drift row with its path and reason. The Console
+  keeps the earlier rows and continues comparing subsequent nodes.
+  Concurrent drift reads share a synchronized lookup of the origin
+  annotation and report the interface origin in both replies.
 - The SDN and YANG redesign: docs/PLAN-SDN-YANG.md. Open decisions:
   D-5, D-11, D-12 (D-6 taken: a FIB per vpn-node).
-  To do, the datastores first, to the safety design decided on
-  2026-10-28 (in the plan, 2.3): 2.3.x (candidate and
-  running), 2.3.5 the rc.conf.d
-  fragments rendered (the agent edits rc.conf through sysrc(8));
-  RESTCONF (Y-4).
+  The datastore engine has candidate and confirmed commits and writes
+  Arcana's rc.conf fragment under the safety design in 2.3. Remaining
+  datastore work includes live-only edits (2.3.6). See Y-4 for the
+  RESTCONF work.
   The interim family is gone (3.8, 0.238.0/0.336.0): every operation
   is a YANG module's, its task's { } Schema panel showing the
   module's tree.
@@ -218,14 +233,28 @@
 - MEF 138's SENs of the daemons (agent luxuria/sdblock.c), what is
   left: a PDNS's A and AAAA entries and its No-match are unbound's
   response-ip, which logs only its inform actions (none of which
-  answers NXDOMAIN), so they are told by no SEN; a URLF match of a
-  named list (a file of Squid's) is told as Block without its entry; a
-  DNF name with a * inside that Squid ends is told as Block, Quarantine
-  or not.  The log lines read are unbound's, from its source
+  answers NXDOMAIN), so they are told by no SEN.
+  The log lines read are unbound's, from its source
   (log-local-actions, rpz-log), Squid's in the arcana format, and
   c-icap virus_scan's "VIRUS DETECTED"; only stand-ins wrote them in the
   tests: what a real Squid logs for an ssl_bump terminate is to be
   checked on an edge.
+- For Squid URLF denials, the Agent matches the logged host against
+  the applied named lists and reports the domain and notification
+  category. Applied deny files created before the Console marked
+  Quarantine entries report matches as Block (agent_test:sdwan_blocks;
+  console_test:sdwan_sfp).
+- Squid's DNF events name the Block or Quarantine list that matched an
+  internal wildcard and honor the policy's notification selection
+  (agent_test:sdwan_blocks; console_test:sdwan_sfp).
+- The SD-WAN log watcher reads a replacement log from the start even
+  if it has grown past the previous file's offset. Daemon block events
+  from a jail carry its name, and the Console looks up the UNI on that
+  jail's edge (agent_test:sdwan_blocks, sdwan_jail_proxy_ids;
+  console_test:sdwan_jail).
+- The Suricata EVE reader also follows replacement files. Alerts from
+  a jail name it in the Agent's event and in the Console's SEN
+  (agent_test:sdwan_jail_proxy_ids; console_test:sdwan_apply_security).
 - MEF 138's model, what stays undone and why (docs/PLAN-119-SASE.md,
   SASE-6): the middlebox for IPsec (no IPsec proxy on FreeBSD) and
   DLP (no engine). The book's conformance rows are to be brought up to
@@ -301,8 +330,8 @@
   the agent's fault types (gula/yalarms.c, kinds[]), by hand, for their
   labels; since console 0.442.2 a type a host's alarm inventory (RFC
   8632) has and the page does not name has a row too, by the host's
-  description.  The console's own settings have no { } Schema panel: no
-  operation of share/arcana/yang-ops is arcana-console's.
+  description. Settings has a { } Schema panel with the generated
+  arcana-console tree (pwa_test:pwa_shell).
 - The mesh: agents joined by SCTP associations, each to at least a
   configured number of others (2 unless set), so that the console
   reaches an agent it has lost through one it still has. SCTP only,
@@ -366,9 +395,9 @@
   file as icap-conf.  The SD-WAN page and the Security page's URL
   filters and Suricata instances fold each instance's form and files
   below its row (sd_inst_fold(), pwa_flows_security,
-  pwa_security_jail); a Security instance in a jail, and a jail edge's
-  Squid and Suricata, have the files beneath the jail's root.  A jail
-  edge's BIRD, dnsmasq and unbound instances have no conf yet.
+  pwa_security_jail). Operational reads show rendered files beneath
+  the jail's root for BIRD, dnsmasq, unbound, Squid, and Suricata
+  (agent_test:sdwan_bird, sdwan_dhcp_dns).
 - Done (agent_test:probe_steer_burst, probe_jail_sockets): the
   steering is made again on the prober's worker when a target's state
   changes or a BFD session's, a burst of both in one run (BFD's reader,
@@ -393,13 +422,16 @@
   request.  What still ends the daemon: the reserve spent too,
   wcalloc()'s product past SIZE_MAX, poll(2) or waitpid(2) failing
   (EFAULT, EINVAL, ECHILD: a bug), and what fails at the start.
-- Faults held to what they watch (agent 0.287.0 adds sdbird.c's,
-  sdids.c's, smtpd.c's and sa.c's to the prober's, the links', the
-  sampler's, the crashes' and birdwatch.c's): the tests seed faults an
-  agent before left and see each owner's first view clear them; a
-  subject removed while the agent runs is tested for none of the four
-  (an SD-WAN BIRD instance or a Suricata needs the real programs), nor
-  an IDS instance or a BGP neighbour whose cause went over a restart.
+- Faults follow what the agent watches. `agent_test:faults_owners_gone`
+  checks cleanup on restart. `agent_test:sdwan_bird_faults` checks a
+  missing BGP peer after restart and removal of a faulted instance at
+  runtime while another BIRD instance is unreachable. The unreachable
+  instance retains its peer alarms. `agent_test:sdwan_ids` checks IPS
+  recovery after restart and removal while faulted. The mail watcher
+  reconciles every eligible jail. `agent_test:smtpd_watch_jail_gone`
+  checks live removal beyond the statistics cache limit and covers jails
+  that share the host network. `agent_test:ikeless_lists` checks that
+  removing manual IPsec keys clears an open rotation fault.
 - The hosts' default for reads stays permit (Settings, AAA, Roles has
   the default for actions alone, agent 0.287.0): read-default deny
   would want a permit of every data node a viewer reads today, and no
@@ -442,6 +474,24 @@
 
 Written and tested with stand-ins only:
 
+- Game mode's kernel dumps (2026-11-21): reading a savecore info.N
+  from a real panic is still to verify.
+- Ping in a jail and a FIB (agent_root_test:ping_fib, pending a
+  privileged lab run). The case creates two vnets with one epair and
+  checks that Arcana reaches the peer only with the source jail's
+  FIB 1. The command nesting is covered by agent_test:troubleshoot_ping.
+- Cron run-now in a jail (agent_root_test:cron_run_jail, pending a
+  privileged lab run). The case checks attachment, the jail account's
+  uid and groups, its home, cron variables and input, and dry-run
+  behavior. The stand-in case is agent_test:cron_run.
+- Safe ipfw table changes in a vnet jail
+  (agent_root_test:safe_ipfw_table_jail, pending a privileged lab run).
+  The case observes pending and expired jobs in the kernel table and
+  the jail's rules file, then checks that a confirmed entry stays.
+- Safe CARP set and remove (agent_root_test:carp, pending a privileged
+  lab run). The case checks that expiry restores the live key, skew
+  and removed address, with neither key in the job trace.
+
 - The map with a real vnet jail as a node.
 - Suricata's packet profiling: the VM's Suricata is the port's, built
   without `--enable-profiling`; packet_stats.log is parsed from its
@@ -450,8 +500,6 @@ Written and tested with stand-ins only:
 - A jail's share of the CPUs and its memory from rctl_get_racct(2): the
   lab VM's kernel has kern.racct.enable off, and turning it on needs a
   reboot; what is read when it is off is run for real.
-- The switch to SCTP from the page (the API is run for real, between a
-  console and an agent on one machine).
 - SD-WAN: the steering by BFD on the lab, resource faults; DNS sent to
   the service's resolver by ipfw `fwd` (ipfw takes the rule; no query
   has gone through it); DHCPv6 at a UNI (dnsmasq's enable-ra) and the
@@ -480,14 +528,18 @@ Written and tested with stand-ins only:
   build the tests run cannot receive from it.
 - `arcana-enrol -s` on a real host, the container image, and the update
   check against GitHub's live feed.
-- A host's drift, asked a top-level node at a time as a whole host's
-  GET is: a node too large for a message alone is a row of its own
-  (kind too-large, its path and why) and the rest compared; no stand-in's node is that large, so that row is read
-  from the code (ytrans_get_tree_warn()'s EMSGSIZE, as host_ask()'s),
-  not seen.
 
 ## Verified for real
 
+- HTTP/1.1 and HTTP/2 preserve literal and encoded equals signs in
+  Console query values, including a literal percent escape. RESTCONF
+  accepts `with-origin` after another parameter and retains the origin
+  metadata with `depth` or `fields` (console_test:restconf_paths_tls,
+  restconf_write).
+- The host page switches a live Agent from TCP to SCTP and back in
+  Chromium on the development jail's loopback interface. The test
+  checks the saved address, the authenticated session and the active
+  SCTP path (pwa_test:pwa_transport_switch, console_test:mtls_sctp).
 - A service written as L3NM through RESTCONF alone (PLAN-SDN-YANG
   4.10.1; 2026-11-06, the lab VM as root, console 0.380.0, agent
   0.248.1, the root test console_test:sdwan_l3nm_lab): two vnet jails,
@@ -575,12 +627,8 @@ Written and tested with stand-ins only:
   given by SETTINGS_INITIAL_WINDOW_SIZE rather than per stream.  Not
   patched here: the port's.
 
-- A query argument's value with an "=" in it (encoded %3D, or even
-  %253D) comes to the console cut at it: libwebsockets' argument
-  parsing.  So a read below a host's entry takes no XPath
-  filter; the filter is arcanactl get -x's and cblink's.  To look at
-  in lws's parser, or read the raw query from :path ourselves. The
-  same parser decodes the path's %-escapes before the console sees it
+- XPath filters below a host entry are available through `arcanactl get -x`
+  and cblink. libwebsockets decodes path escapes before the Console sees them
   (HTTP/2's :path too; lws 5.1 keeps no raw URI): restconf.c finds a
   key's "/" and "," again by the host's schema (key_rest()), but a key
   segment that is also the name of a node below its entry still ends
@@ -652,18 +700,15 @@ Written and tested with stand-ins only:
   and the VM's kernel match, or the tests have a kernel of their own,
   the build cannot go green; it runs by hand only.
 
-- Left of the review after agent 0.285.0: the speederv2 key is in the
-  relay's command line (speederv2 takes it there alone, as far as
-  could be told: no config-file option known, the program not on the
-  build host) and in the file sysrc(8) writes the flags to, /etc/rc.conf
-  first of rc_conf_files, 0644.  To come: the relays' flags in
-  rc.subr's own file for the script, /usr/local/etc/rc.conf.d/
-  arcana_relay, 0600 (load_rc_config arcana_relay reads it), read
-  there first and from rc.conf for a relay an agent before wrote, moved
-  at its next conf (the read, the write, the safe undo and the move of
-  speeder.c, beneath a jail's root for a jail's, and the console's
-  tests that look in rc.conf).  The page has no field for an agent
-  downgrade (the API's `downgrade`).
+- Arcana stores relay flags in /usr/local/etc/rc.conf.d/arcana_relay
+  (0600), beneath the jail's root for a jailed relay. Reads fall back to
+  rc.conf, and the next flags write removes the legacy assignment.
+  Safe rollback restores the previous flags in the service file.
+  Configuration exports include its contents only when secrets are
+  requested (agent_test:speeder, relay_rc, config_bundle;
+  console_test:speeder; pwa_test:pwa_storage_relay).
+  Speederv2 takes the key on its command line. The page has no field
+  for an agent downgrade (the API's `downgrade`).
 - The console signs an update's program alone for an agent without
   `signed-update` (zprog.h): the one compatibility the update path
   keeps. It goes once no deployed agent predates 0.284.0.
@@ -694,8 +739,167 @@ Written and tested with stand-ins only:
   any host by naming it as a push service's address; the certificate
   must be valid for the name, and nothing of the answer is shown but a
   status and the start of an error.
-- A change made in safe mode that fails half way (the MTU set, the
-  description refused) reports the failure and leaves what was done.
+- Safe `if-set` jobs roll back completed steps after a later command
+  fails. `agent_test:safe_if_set_partial` checks live and saved MTU
+  restoration after a description is refused, including in a vnet jail.
+  The interface form leaves the tunnel FIB blank when the agent omits
+  it and keeps a reported 0 (`pwa_test:pwa_nettab_ifaces`).
+- Safe `sysctl` jobs restore the live value if saving it fails.
+  `agent_test:safe_sysctl` checks a refused save on the host and in a
+  vnet jail, and a refusal before the live change.
+- Safe WireGuard jobs roll back completed stages after a failure.
+  `agent_test:safe_wireguard` checks a failed save on the host and in
+  a vnet jail and a boot settings failure after the file was written.
+- Safe interface deletion snapshots all clone variables it removes.
+  `agent_test:safe_if_destroy` checks alias restoration, a failed boot
+  cleanup after live deletion, and a refusal when a jail's interface
+  inventory cannot be read. Boot restoration still runs if live
+  recreation fails. Live recreation handles clones with unset tunnel
+  endpoints and preserves IPv4 and IPv6 point-to-point destinations.
+- Safe route jobs track live changes and boot writes independently.
+  `agent_test:safe_route_persist` checks failed list updates on the host
+  and in a vnet jail, a failed deletion, and an unconfirmed rename of a
+  route already in the kernel.
+  `agent_test:safe_route_ecmp` checks timeout rollback of weighted IPv4
+  paths and an IPv6 default route in a vnet jail. It covers unreadable
+  route lists and overlapping paths at submission and at cancellation.
+  `agent_test:safe_route_delete` checks that a gateway-specific delete
+  restores the previous metric, weight and source, including on an IPv6
+  default route. Ambiguous selectors and incomplete listings are refused.
+- Safe interface alias edits restore the live prefix and the original
+  boot alias slots independently. The `safe_alias_*` cases cover a
+  failed save, a timed-out point-to-point removal and a boot-only save.
+- Safe shared-network jail address jobs restore the live address order
+  and the edited jail.conf file independently. `agent_test:address_safe`
+  checks included files, failed verification and later edits to either
+  the live list or the file.
+- Safe bridge additions restore the original member state on timeout
+  and after a failed member-up command or boot write. The
+  `bridge_recovery_*` cases check the live and saved state in a vnet
+  jail fixture. `agent_test:geneve_recovery_partial` checks that a
+  failed tunnel configuration removes the clone the job created.
+  The `bridge_noop_*` cases check that timeout leaves VLAN filtering
+  and STP as they were when they already match the request.
+- The `safe_sysfile_partial_*` cases check that a refused second write
+  restores the prior boot setting or the original host or jail
+  `periodic.conf`. `agent_test:safe_sysfile_read_failure` checks that a
+  safe batch stops before writing to an unreadable configuration.
+- System-file jobs retain the old file if its backup cannot be saved.
+  A daemon refusal restores the old file or removes a new one. The
+  `sysfile_unavailable_backup` and `sysfile_reload_new_failure` cases
+  check the files after the failure.
+- Safe jail permission jobs roll back saved and live changes
+  independently. The `jail_allow_partial`, `jail_allow_undo_file_failure`
+  and `jail_allow_restarted` cases cover a refused live update, a blocked
+  file restore and a replacement jail with the same name.
+- `agent_test:safe_if_state_read_failure` checks that an unreadable live
+  up/down state stops a safe interface job before it changes anything.
+- The `safe_clone_*` cases check that clone creation restores the
+  original boot settings after a failed save or cancellation. They
+  cover auto-assigned units and a refused live clone removal.
+  `safe_epair_give_failed` checks the same boot settings when a new
+  pair cannot be assigned to a jail.
+- Safe vnet moves restore the live assignment and the original saved
+  configuration independently. `agent_test:safe_vnet_move` checks
+  boot entries that already match, a refused save or live undo, a
+  replacement jail and an intervening edit. `safe_epair_give_cancel`
+  covers removal of a newly created pair and restoration of its host
+  bridge setting, including a later edit to that setting.
+- IPsec file rollback covers failed removals, failed authentication
+  switches and a removal interrupted by an obstructed backup path.
+  `safe_ipsec_undo_file_conflict` checks that rollback preserves later
+  edits, restores the remaining files, and skips the strongSwan reload
+  if any file could not be restored. `safe_ipsec` checks that explicit IKE
+  termination waits for confirmation of a safe removal, including
+  removal of a connection without a saved definition.
+  `ipsec_termination_status` covers failures to terminate an IKE session
+  after a saved removal, removal with no matching session, and reloading
+  the restored configuration after a termination failure during rollback.
+- Safe ipfw table jobs restore the boot rules file even when the
+  kernel refuses the live undo. `agent_test:safe_ipfw_table` checks
+  the file, the live entry and the job error after that refusal.
+- Firewall Apply stops before swapping the running rules when the
+  staging set cannot be cleared or a staged threat-feed table fails.
+  `agent_test:firewall_apply` and `firewall_feeds` check those refusals,
+  staged table cleanup, and removal of the load file inside a jail.
+  Apply reports which rules are active if the post-swap deletion is
+  refused, including after confirmation or rollback. Allocation failure
+  before the swap leaves the rules in set 0 in place (`firewall_apply`).
+- Safe firewall switches record the live state and the boot settings
+  separately. `agent_test:safe_ipfw_switch` checks timeout, a refused
+  state read, a refused live undo, and a partial boot write in a vnet jail.
+- A newly added firewall rule reports a failed live rollback if its
+  rule listing is unavailable. `agent_test:firewall` checks that the boot
+  file is restored and the job reports that the live rule could remain.
+  It also checks that an expired first addition restores the original
+  rules, file mode and boot module settings, and that a refused module
+  setting rolls back a kept-only addition. If the file was edited
+  during confirmation, the live rule is still removed and Arcana
+  reports that the saved file could not be restored.
+- Safe CARP jobs refuse a change when the saved aliases cannot be read.
+  `agent_test:safe_carp` also checks that rollback restores the boot
+  aliases and the prior `kld_list` override independently of a live
+  failure, while keeping keys out of the job report.
+- Safe service settings in a jail restore completed writes after a
+  refusal and stop before writing if the saved settings cannot be read.
+  `agent_test:services_jail` checks a rejected write, a rejected removal,
+  and an absent variable removed with no change.
+  `services_jail_rollback` covers conflicts with later overrides, a
+  write or start that reports failure after taking effect, and a
+  replacement jail under the same name.
+- Safe host service jobs check the files they installed before undoing
+  them, including the ledger in system config mode. The host rollback
+  cases cover intervening edits, independent restoration and symlinks.
+- NTP and router advertisement jobs support safe mode. They restore
+  the previous file, boot overrides and daemon state after cancellation
+  or expiry. `agent_test:ntp_safe` and `rtadvd_safe` cover an intervening
+  file edit, an absent original file and a replacement vnet jail.
+- Failed NTP and router advertisement jobs restore boot assignments
+  that took effect before sysrc reported an error. Rollback checks the
+  attempted value and preserves an intervening override
+  (agent_test:ntp_failed_save, rtadvd_failed_save).
+- Persisted router advertisement jobs preserve automatic interface
+  selection on hosts and in vnet jails. With an explicit list, removing
+  the last Arcana-managed record leaves other listed interfaces in service
+  (agent_test:rtadvd_rc_interfaces, rtadvd_jail).
+- NFS server jobs validate flags before changing the minor version.
+  Failed writes or restarts restore boot settings and the live and
+  saved minor version, preserving intervening edits. Rollback restores
+  the daemon and stops mountd if the failed restart started it.
+  `agent_test:nfs_server_rollback` and `netstore_jail` cover the host
+  and jail paths.
+- Safe service starts and stops refuse when the status probe fails.
+  `agent_test:safe_mode_restore` and `agent_test:services_jail` check that
+  Arcana leaves the running service alone on the host and in a jail.
+  `agent_test:dry_run` checks refusal of the Agent's own safe stop.
+  A jail's service with the same name can still be stopped safely.
+- Safe BIRD protocol toggles use BIRD's acknowledgment to record whether
+  the enabled setting changed. The safe_bird case checks cancellation
+  while a protocol is enabled and operationally down, including a no-op
+  enable and a refused undo.
+- Safe relay enable and disable restore the original boot override and
+  the live state of every affected profile. The speeder_safe_enable and
+  speeder_safe_disable_jail cases cover partial failures, unreadable
+  status, intervening configuration edits and rollback in a jail.
+- Safe relay profile jobs restore the flags, completed rc.conf edits and
+  prior live state after a failure or cancellation. The speeder_safe_profile
+  case covers a refused restart and service-jail setting, removal of the
+  last profile, confirmation of legacy migration and a later flags edit.
+- SSH configuration jobs restore completed writes after a failed reload
+  or safe cancellation. The sshd_rollback cases cover companion files,
+  later edits, original file modes and a replacement jail.
+- Safe cron edits restore an unchanged managed file or crontab and keep
+  later edits outside an intact managed crontab block. The cron_rollback_guard
+  case checks conflicts, failed installs and the distinction between empty
+  and absent crontabs. Cron edits reject input beyond the read limit.
+- Safe system-file jobs compare the installed file and mode during
+  rollback. The safe_sysfile_conflict case covers later file edits,
+  refused reloads and replacement jails. Securelevel rollback preserves
+  a later override and restores inherited defaults independently.
+- Safe sysctl rollback checks the applied kernel value and the saved
+  assignment independently. The safe_sysctl case covers normalized
+  live values, later edits, unreadable files and failed saves in jails.
+- Check partial failures in the remaining safe job kinds.
 
 - Luxuria in the agent is the plugins, BIRD among them (WireGuard's
   `wg` is the base system's and Invidia's); what reaches outside (the
@@ -724,11 +928,10 @@ Written and tested with stand-ins only:
 - A cluster's audit trail and SENs/SANs are each node's own, each
   record naming its node: one trail would want appends through the
   log (an entry kind idempotent by a record id).
-- The SD-WAN apply's lock of a cluster is renewed before each step's
-  jobs, for two minutes: a step that waits longer than that for its
-  jobs loses it, and the apply stops at the next step rather than run
-  beside another.  The schedulers check their lease each tick, not
-  again before each side effect.
+- The SD-WAN apply renews its two-minute cluster lease in the background,
+  including while an agent request waits for a reply. The worker checks
+  the lease before starting more work. The schedulers check their lease
+  each tick.
 - A unix listener's client is known by its uid (console 0.434.0); the
   threat feeds protect addresses, so a local user signing in is not one
   of theirs (`feeds_signin()` keeps IP addresses alone).
@@ -737,29 +940,243 @@ Written and tested with stand-ins only:
   has them, with "*" for its hosts, gives them every tenant's hosts.
   The design: a tenant beside the group in the mapping (a role's
   `ldap_group` and an `ldap_tenant` with it, a leaf of the role in
-  arcana-console, its .sid renumbered), `users_ldap_sync()` making the
+  arcana-console, its .sid renumbered), `users_ldap_changes()` making the
   user of the tenant of the groups that admit them (refused when two
   tenants' groups do, said why), and the page's Roles form a field
   for it.  Until then an owner gives directory groups roles that name
   their hosts, not "*".
-- The Telegram alerts' sender host (Settings, `telegram_via`) is
-  asked as the console for every message, a workflow's notify step's
-  too: a workflow's error names that host to an operator who may not
-  read it.
+- Done (console_test:telegram_workflow): workflow history reports a
+  Telegram delivery failure without exposing the sender or the chat,
+  including when it reads a run saved by an older console.
+  The settings test still reports delivery details to the administrator.
 - Adding a host whose URI is another's is refused saying so, the host
   unnamed: that a URI is registered is told to whoever may add one.
-- Adding a host resolves its name on the loop to compare it with the
-  agents registered (`same_agent()`, also an enrolment's `servers_add()`
-  and a move); a name that takes the resolver long holds the loop that
-  long.  To do: the hosts' change resolved in a task before it is
-  judged on the loop.  The other blocking calls left on the loop:
-  store.c's and audit.c's fsync(2) of each document and audit record
-  written (bounded by the disk; a slow pool holds the loop), pki.c's
-  certificates written on the loop (the CA's actions), and the
-  directory's settings test where it runs on the loop (ldap.c dial()).
-- The console's confirmation of a safe job a workflow polls
-  (`hosts_job()`) is said as the job's own user since 0.434.0; no test
-  drives a workflow's safe job by a token yet.
+- Host registry edits, enrolment, moves and transport switches resolve
+  the names needed for duplicate checks in a task. The loop checks the
+  current host list before saving. A move client that disconnects while
+  DNS waits has its tentative listener closed unless that listener
+  is already the host's registered destination
+  (console_test:host_dns, mtls_move, mtls_sctp, enrol, cluster_enrol).
+- Host registry edits, moves, enrolments and notification-token changes
+  stage their entries and publish the table only after saving. Failed
+  RESTCONF changes preserve the live hosts and ETag. Connection cleanup
+  and terminal-change audit events follow publication
+  (console_test:host_store_atomic, terminal_mapped, notif_token).
+- RESTCONF host edits save in a task under the registry lock. Validation
+  can wait for DNS while other host requests proceed. In a cluster the
+  leader checks the latest registry and saved access before accepting
+  a queued save. A lagging follower can acknowledge the commit, with a
+  warning until it applies it
+  (console_test:host_store_order, host_dns, cluster_behind).
+- Moves, transport switches, enrolment and receiver-token rotation
+  save the registry in a task. A saved move finishes changing the
+  listeners even when its request disconnects. Cluster enrolment waits
+  for its token to be spent in the same task
+  (console_test:mtls_move, mtls_sctp, cluster_enrol, notif_token).
+- A queued transport-status read resolves the current endpoint by host
+  ID and checks access in the same snapshot (console_test:mtls_move).
+- Local-agent discovery probes its socket and saves the registry in a
+  task. Host reads report the latest observed sampling state while an
+  ordered task persists it. Sampling saves release the table mutex
+  before waiting for disk (console_test:local_agent, local_same,
+  sampling_switch).
+- Template, prefix-list and interface-label saves wait for their document
+  locks and write in tasks. RESTCONF requests for the same document run
+  in order so a read returns the right ETag and a queued edit checks the
+  saved version. A template batch checks its final count and publishes
+  all changes together (console_test:cyang_template_batch, cyang_pfxlists,
+  cyang_labels).
+- Plugin-store writes wait for their lock in a task and check the caller
+  and If-Match under that lock. Reads can still return the saved object
+  and its ETag while a write waits (console_test:console_plugins).
+- Plugin enablement waits for its store lock in a task, rechecks that the
+  caller is still an owner, and saves a batch of toggles together with
+  the latest saved state. A queued edit with a specific If-Match tag
+  refuses a peer's intervening change (console_test:cplug_enable_order).
+- A deleted user's plugin stores are cleaned up in a task. The deletion
+  reply waits for cleanup, which still runs if the client leaves. The
+  Console holds the username for that cleanup (console_test:console_plugins).
+- Settings edits merge with the latest saved overrides under the store
+  lock in a task. The loop applies a successful save before answering or
+  moving to the next settings request (console_test:cyang_settings).
+- Push subscription edits and expiry after delivery run in order and
+  update the latest saved subscriptions under the store lock. A delivery
+  removes only the registration it used. Subscription edits leave the
+  Console responsive while waiting for the lock (console_test:cyang_push).
+- Threat-feed edits and actions wait for the feed lock in tasks. An edit
+  checks every change and saves the whole document before queueing work.
+  A duplicate table in one batch leaves the saved feeds untouched
+  (console_test:feeds, cyang_feeds, feeds_operator).
+- A feed whose fetched entries cannot be saved keeps its previous list
+  on disk and on its Agents. The Console reports the failure and can
+  deliver the new entries after a successful retry
+  (console_test:feeds_save_failure).
+- A threat-feed refresh checks the saved definition and previous list
+  before publishing. A replaced source is fetched without the old
+  source's validator (console_test:feeds_source_order).
+- Threat-feed cleanup rechecks who uses an Agent table before dropping
+  it. It removes entries under the feed lock only while the definition
+  is absent (console_test:feeds_recreate).
+- A threat-feed table rename keeps the last delivered table until the
+  Agent loads the replacement. The Console records and retries failed
+  cleanup of the old table (console_test:feeds_rename).
+- A failed Agent threat-feed save closes its temporary file and keeps
+  the previous entries on disk and in the live table. A retry can save
+  and load the new entries (agent_test:firewall_feeds).
+- Sign-in addresses used by threat feeds are saved in order in tasks.
+  Each save merges with the latest list under the store lock, and the
+  Console can answer other requests while the sign-in reply waits
+  (console_test:signin_addresses).
+- An unreadable sign-in address list survives a login. Threat-feed
+  refreshes report the read failure and keep the old list on disk and
+  on the Agent until the address list is readable again
+  (console_test:signin_addresses, feeds_signins_unreadable).
+- A cluster notification for one session reloads that document alone.
+  Session reloads keep newer local activity for sessions still in the
+  store, and a replicated sign-out removes its session
+  (console_test:cluster_session_activity, cluster_catchup).
+- Session creation, activity saves and removals run in order in tasks.
+  Sign-in and sign-out replies wait for their store changes. A sign-out
+  refuses the session locally even while its file removal waits, and an
+  activity save cannot recreate a removed file
+  (console_test:session_restart, session_refresh, cluster_catchup).
+- API token creation, deletion and usage saves run in order in tasks.
+  They work from the latest saved tokens under the store lock. Creation
+  replies with the new token after the save succeeds. A queued usage
+  save updates only tokens still present. Updating a last-used timestamp
+  leaves the authorization revision alone. An unreadable token store
+  blocks edits and is preserved, including a dangling store link
+  (console_test:token_store_order, cyang_tokens, cluster, feeds).
+- Key registration, key edits and authenticator counters publish the
+  new credentials after saving. A failed removal leaves sessions open,
+  and a failed counter save refuses the sign-in or password change
+  (console_test:credential_store_failure, key_removed, password_proof).
+- Credential writes from requests run in tasks. Sign-in and password
+  proofs check the saved key and counter under the same lock as edits
+  and removals. Account removal reserves the username while its keys
+  are being removed
+  (console_test:credential_counter_order, credential_cleanup).
+- User, role and group edits save as a batch before publishing access
+  changes or removing keys, sessions and plugin stores. Password and
+  invitation changes publish only after saving
+  (console_test:account_store_atomic, password_proof, cyang_users).
+- Account edits, invitation creation and redemption, password saves and
+  LDAP role updates run in tasks. Local requests wait their turn before
+  preparing a save. Each save checks its account document under the
+  store lock. Cluster password setup saves through the log entry that
+  spends the setup token (console_test:account_store_order,
+  auth_store_order, cluster_setup_race_password).
+- The account store preserves deletions of built-in users and roles
+  across restart and cluster reload. A replica updates the account
+  ETags when it publishes a peer's saved document
+  (console_test:account_restart, cluster_account_reload).
+- Workflow definition edits are staged as a batch and saved in a task.
+  The task keeps unrelated changes, refuses to overwrite entries that
+  changed while the request waited, and rechecks the caller before saving.
+  A refused batch leaves the file untouched
+  (console_test:workflow_store_order, cyang_workflows, authz_workflows).
+- Snapshot transfer starts and stops save in tasks. A start saves its
+  record before contacting either host. Progress and stops share the
+  store lock, and completed entries leave the history before running
+  transfers do (console_test:transfer_store_order, transfers, cluster).
+- Workflow runs save their index before starting work. Manual starts,
+  approvals, stops and history clears save in tasks, under the same
+  store lock as progress. A failed clear keeps the traces, and history
+  expiry keeps active runs (console_test:run_store_order,
+  workflow_approval, cluster).
+- The workflow scheduler releases interval slots when a workflow is
+  removed or its interval is disabled. A replacement runs without a
+  Console restart even after all slots were used
+  (console_test:workflows_every_replace).
+- L3NM and SD-WAN document edits save in tasks. They share the services
+  store lock with SAP attachments and legacy imports. Reads use the
+  saved snapshot while a write waits. L3NM and virtual-network RESTCONF
+  tags follow the saved version across replicas. Both write paths
+  check the version under the lock (console_test:l3nm_store_order,
+  l3nm_mef, l3nm_vn, cluster).
+- SD-WAN identity issuance and revocation edit the latest document
+  under the L3NM lock in a worker. They recheck access before saving,
+  then audit the change and attempt the edge apply. Issuance returns
+  the private key in its response only
+  (console_test:sdwan_identity_store_order, sdwan_apply_identities).
+- SD-WAN Apply plans and starts in a worker. It rechecks access after
+  taking the apply lease. State reads return the last committed snapshot
+  while a save waits, and a second apply cannot start while the lease
+  is held (console_test:sdwan_apply_state_responsive, cluster_apply_lock).
+- Manual SD-WAN rekey obtains the shared lease in a worker. The status
+  reads can proceed while it waits. The worker rechecks the applied
+  tunnel and the caller's access on both edges before starting the
+  rotation (console_test:cluster_rekey_lock, cluster_snapshot_lease).
+- SD-WAN list edits and fetches run off the loop. An edit saves pasted
+  entries and removes deleted records in one write. Manual and scheduled
+  fetches publish only results whose source and saved record are still
+  current (console_test:sdwan_list_fetch_order, sdwan_list_urls, cluster).
+- Steering pin and unpin wait for the Agent in a Console worker. The
+  Console serializes its pin edits because the Agent replaces the pin
+  list. Each request rechecks access to the edge and replies after the
+  Agent's result and the audit append (console_test:sdwan_apply_steer,
+  authz_sdwan).
+- The SD-WAN plan and ledger build in workers, including live Agent
+  reads. VN reads and vn-compute also use workers. The RESTCONF data
+  root builds its L3NM and VN entries from one saved snapshot.
+- The SD-WAN security record, alternate-marking and identity views
+  collect Agent replies in workers. The Console checks access again
+  before returning the plan, ledger, VN entries, or live SD-WAN views
+  (console_test:sdwan_reads_responsive, cyang_sdwan, l3nm_vn_compute,
+  sdwan_sen_jail, sdwan_apply_identities).
+- Blocking calls left on the loop include store.c's fsync(2) of other
+  documents written from request handlers.
+- The settings mail test waits for sendmail in a task and replies with
+  the recipients from that send. Health and settings edits continue
+  while the mailer is held (console_test:cyang_settings_actions).
+- Settings, interface labels, prefix lists and templates refuse to
+  merge into an unreadable or malformed store. The tests cover invalid
+  documents, a dangling link and a FIFO (config_store_unreadable).
+- Push subscriptions and plugin stores preserve unreadable documents
+  on edit. Threat-feed edits check the definitions, state and request
+  queue before saving. The worker leaves requests pending while the
+  saved state is unusable (cyang_push, cyang_plugins,
+  feeds_store_unreadable).
+- The Console hashes its selected Agent and reads its version in a
+  worker. Concurrent health requests share a probe, and other requests
+  proceed while it waits (console_test:agent_health_probe).
+- Agent builds save version metadata by program hash before publishing
+  the binary. A failed metadata save keeps the previous build. The
+  Console reads existing saved builds with a plain version file
+  (console_test:agent_build_publish).
+- The Console fetches release notes in a task and rechecks the reader's
+  access before replying. Cached notes belong to the selected host and
+  repository settings (console_test:update_notes).
+- The release status cache follows the configured feed. Concurrent reads
+  share one HTTPS fetch, and a response from a superseded feed cannot
+  populate the cache (console_test:update_feed).
+- Cluster setup-token replication and file maintenance run in a task.
+  The leader answers health requests while publication of its token
+  file waits (console_test:cluster_setup_token).
+- The cluster reload timer collects notifications without taking the
+  Raft lock. A follower answers health requests while a replicated
+  account write waits for disk. Snapshot installation still gates
+  requests until the local caches reload, including when a queued
+  host write delays the registry reload (console_test:cluster_account_reload,
+  cluster_snapshot_io, cluster_snapshot_reload).
+- A snapshot without a host registry clears the replica's cached hosts
+  and lets the next host edit use the empty registry as its base
+  (console_test:cluster_snapshot_empty_hosts).
+- SD-WAN notification history scans run in a task and keep up to 500
+  matching records in memory. The Console checks access again before
+  replying (console_test:sdwan_notice_reads).
+- Audit appends use an ordered writer. The HTTP reply waits for its
+  append, and audit reads verify the trail in a task after earlier
+  appends (console_test:cyang_sdwan).
+- CA requests run their file reads and writes in tasks (pki.c,
+  console_test:ca_responsive). The console continues to answer while
+  an import waits for its key, and refuses other CA changes until it
+  finishes.
+- LDAP sign-in runs in a task. It reads one settings snapshot and
+  releases the copied settings when the attempt ends. Mail and
+  Telegram also read their settings from one snapshot.
+- A workflow started by a write token confirms its safe job as the
+  token's maker (`hosts_job()`, `console_test:token_safe_jobs`).
 - HTTP/2 streams (`h2_streams`, default 100): nghttp2's h2load, which
   sends a first flight whole, has the connection ended by libwebsockets
   from 48 streams at once (its 50 queued window updates); browsers and

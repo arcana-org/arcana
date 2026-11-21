@@ -371,9 +371,9 @@ conf_form(struct html *h, const ucl_object_t *o)
 		h_raw(h, "_flags");
 	} else
 		h_raw(h, "arcana_relay_flags");
-	h_raw(h, "</code> in rc.conf, each word checked; the relay restarted "
-	    "when it runs. Both ends need the same mode, key and ratios' "
-	    "scheme.</p>");
+	h_raw(h, "</code>. Arcana writes the flags to the relay's private "
+	    "service file and restarts a running relay. Both ends need the "
+	    "same mode, key and ratio scheme.</p>");
 	if (rl.adding)
 		h_raw(h, "<label>Name<input name=\"profile\" required "
 		    "pattern=\"[A-Za-z0-9_]{1,32}\" spellcheck=\"false\" "
@@ -428,7 +428,8 @@ conf_form(struct html *h, const ucl_object_t *o)
 	    "the tunnel kept up. Empty for none.");
 	h_fmt(h, "<label>Key<input type=\"password\" name=\"key\" "
 	    "autocomplete=\"off\" placeholder=\"%s\"><small>A simple XOR, the "
-	    "same at both ends; kept in rc.conf, never shown here.</small>"
+	    "same at both ends. Arcana stores it with the relay flags and "
+	    "hides it here.</small>"
 	    "</label></div>", jbool(o, "key") ? "kept as it is" : "none");
 	if (jbool(o, "key"))
 		h_raw(h, "<label class=\"toggle\"><input type=\"checkbox\" "

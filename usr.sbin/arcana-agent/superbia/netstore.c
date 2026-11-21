@@ -95,9 +95,14 @@ put_file(struct work *w, const char *path, const char *text, mode_t mode,
     const char **errp)
 {
 	const char	*tmp;
-	int		 fd;
+	int		 fd, step;
 	size_t		 len;
 
+	/* A dry run's: the write said, nothing written. */
+	step = step_begin(w, STEP_FILE, "write", "%s, %zu bytes", path,
+	    strlen(text));
+	if (work_dry(w, step))
+		return (0);
 	tmp = wfmt(w, "%s.arcana-new", path);
 	len = strlen(text);
 	if ((fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC |
@@ -107,14 +112,17 @@ put_file(struct work *w, const char *path, const char *text, mode_t mode,
 		if (fd != -1)
 			(void)close(fd);
 		(void)unlink(tmp);
+		step_end(w, step, false, "%s", *errp);
 		return (-1);
 	}
 	/* Closed once: a failed close or rename closes no other thread's. */
 	if (close(fd) != 0 || rename(tmp, path) != 0) {
 		*errp = wfmt(w, "%s: %s", path, strerror(errno));
 		(void)unlink(tmp);
+		step_end(w, step, false, "%s", *errp);
 		return (-1);
 	}
+	step_end(w, step, true, NULL);
 	return (0);
 }
 
@@ -673,7 +681,8 @@ jail_svc_state(struct work *w, const char *name, const char *var,
 	argv[1] = (char *)(uintptr_t)name;
 	argv[2] = (char *)(uintptr_t)"onestatus";
 	argv[3] = NULL;
-	*running = run_exec(w, scope_jexec(w, argv), &res) == 0;
+	/* Only reads: a dry run asks it too. */
+	*running = run_read(w, scope_jexec(w, argv), &res) == 0;
 }
 
 /* A daemon of the jail w works in told verb ("one" before it, as its
@@ -1120,18 +1129,14 @@ netstore_title(const struct arc_job_spec *sp)
 }
 
 /*
- * A service enabled or disabled in rc.conf, and started or stopped; a
- * jail's (nfsd alone) in the jail's rc.conf, by its rc.d.
+ * A host storage service enabled or disabled in rc.conf, and started
+ * or stopped.
  */
 static int
 service_onoff(struct work *w, const char *name, bool on, const char **errp)
 {
 	struct service_action_rsp	 r;
 
-	if (w->jail != NULL)
-		return (rc_set(w, "nfs_server_enable", "=", on ? "YES" : "NO",
-		    errp) != 0 || jail_svc(w, name, on ? "restart" : "stop",
-		    errp) != 0 ? -1 : 0);
 	memset(&r, 0, sizeof(r));
 	if (do_service_action(w, name, on ? ARC_SERVICE_ACTION_ENABLE :
 	    ARC_SERVICE_ACTION_DISABLE, &r) != 0 || !r.ok) {
@@ -1183,109 +1188,188 @@ service_reload(struct work *w, const char *name, const char **errp)
 	return (0);
 }
 
-static int
-nfs_server(struct work *w, const struct arc_job_spec *sp, const char **errp)
+/* The flags as they are, with -n, -p and -m replaced as requested. */
+static const char *
+nfs_flags(struct work *w, const struct arc_job_spec *sp, const char *was,
+    const char **errp)
 {
-	const char	*v, *flags, *threads, *pnfs, *mirror;
-	bool		 on;
+	const char	*threads, *pnfs, *mirror, *has_p;
+	char		*copy, *it, *tok, out[1024];
+	size_t		 off;
 
-	/* NFSv4.2 (or .1, or .0), now and at the next boot. */
-	if ((v = word(sp, "minor")) != NULL && do_sysctl_set(w,
-	    "vfs.nfsd.server_max_minorversion", v, true, errp) != 0)
-		return (-1);
-	/* nfsd's flags: its threads, and pNFS's data servers and mirrors
-	 * (pnfsserver(4)); the rest as they were. */
 	threads = word(sp, "threads");
 	pnfs = word(sp, "pnfs");
 	mirror = word(sp, "mirror");
-	if (threads != NULL || pnfs != NULL || mirror != NULL) {
-		/* The flags as they are, -n, -p and -m replaced by what is
-		 * given, the others kept. */
-		const char	*was = rc_get(w, "nfs_server_flags"), *has_p;
-		char		*copy, *it, *tok, out[1024];
-		size_t		 off;
-
-		/* Each word put while there is room; past it, refused. */
+	/* In a jail TCP alone (nfsd(8)): no -u. */
+	if (was == NULL || was[0] == '\0')
+		was = w->jail != NULL ? "-t -n 4" : "-u -t -n 4";
+	copy = wstrdup(w, was);
+	out[0] = '\0';
+	off = 0;
+	has_p = pnfs;
 #define	PUT(...)	do {						\
 	if (off < sizeof(out))						\
 		off += (size_t)snprintf(out + off, sizeof(out) - off,	\
 		    __VA_ARGS__);					\
 } while (0)
-		/* In a jail TCP alone (nfsd(8)): no -u. */
-		copy = wstrdup(w, was != NULL ? was : w->jail != NULL ? "-t -n 4" :
-		    "-u -t -n 4");
-		out[0] = '\0';
-		off = 0;
-		has_p = pnfs;
-		for (it = copy; (tok = strsep(&it, " \t")) != NULL;) {
-			if (tok[0] == '\0' || (w->jail != NULL && strcmp(tok,
-			    "-u") == 0))
-				continue;
-			if ((strcmp(tok, "-n") == 0 && threads != NULL) ||
-			    (strcmp(tok, "-p") == 0 && pnfs != NULL) ||
-			    (strcmp(tok, "-m") == 0 && (mirror != NULL || (pnfs !=
-			    NULL && pnfs[0] == '\0')))) {
-				(void)strsep(&it, " \t");
-				continue;
-			}
-			if (strcmp(tok, "-p") == 0 && has_p == NULL)
-				has_p = "kept";
-			PUT("%s%s", off > 0 ? " " : "", tok);
+	for (it = copy; (tok = strsep(&it, " \t")) != NULL;) {
+		if (tok[0] == '\0' || (w->jail != NULL && strcmp(tok,
+		    "-u") == 0))
+			continue;
+		if ((strcmp(tok, "-n") == 0 && threads != NULL) ||
+		    (strcmp(tok, "-p") == 0 && pnfs != NULL) ||
+		    (strcmp(tok, "-m") == 0 && (mirror != NULL ||
+		    (pnfs != NULL && pnfs[0] == '\0')))) {
+			(void)strsep(&it, " \t");
+			continue;
 		}
-		if (threads != NULL)
-			PUT(" -n %s", threads);
-		if (pnfs != NULL && pnfs[0] != '\0')
-			PUT(" -p %s", pnfs);
-		if (mirror != NULL && mirror[0] != '\0') {
-			if (has_p == NULL || has_p[0] == '\0') {
-				*errp = "mirror needs pNFS's data servers (pnfs=)";
-				return (-1);
-			}
-			PUT(" -m %s", mirror);
+		if (strcmp(tok, "-p") == 0 && has_p == NULL)
+			has_p = "kept";
+		PUT("%s%s", off > 0 ? " " : "", tok);
+	}
+	if (threads != NULL)
+		PUT(" -n %s", threads);
+	if (pnfs != NULL && pnfs[0] != '\0')
+		PUT(" -p %s", pnfs);
+	if (mirror != NULL && mirror[0] != '\0') {
+		if (has_p == NULL || has_p[0] == '\0') {
+			*errp = "mirror needs pNFS's data servers (pnfs=)";
+			return (NULL);
 		}
+		PUT(" -m %s", mirror);
+	}
 #undef	PUT
-		if (off >= sizeof(out)) {
-			*errp = "nfsd's flags are too long";
+	if (off >= sizeof(out)) {
+		*errp = "nfsd's flags are too long";
+		return (NULL);
+	}
+	return (wstrdup(w, out));
+}
+
+static int
+nfs_server(struct work *w, const struct arc_job_spec *sp, const char **errp)
+{
+	static const char minor_name[] = "vfs.nfsd.server_max_minorversion";
+	struct sysctl_change minor_change = { 0 };
+	struct arc_variable next[5], saved[nitems(next)];
+	struct jinfo	 ji;
+	const char	*minor, *enable, *flags, *value, *current, *verb;
+	const char	*rollback, *e;
+	size_t		 n, i, attempted;
+	bool		 running, restarting, mountd_running, told;
+
+	n = 0;
+	if (word(sp, "threads") != NULL || word(sp, "pnfs") != NULL ||
+	    word(sp, "mirror") != NULL) {
+		saved[0].key = "nfs_server_flags";
+		if (rc_read_override(w, saved[0].key, &value, &saved[0].value,
+		    errp) != 0 || (flags = nfs_flags(w, sp, value, errp)) == NULL)
 			return (-1);
-		}
-		flags = out;
-		if (rc_set(w, "nfs_server_flags", "=", flags, errp) != 0)
+		next[n++] = (struct arc_variable){ .key = saved[0].key,
+		    .value = flags };
+	}
+	i = n;
+	enable = word(sp, "enable");
+	if (enable != NULL && strcmp(enable, "yes") == 0) {
+		/* NFSv4 alone, with mountd for the exports. */
+		next[n++] = (struct arc_variable){ .key = "nfsv4_server_enable",
+		    .value = "YES" };
+		next[n++] = (struct arc_variable){ .key = "nfsv4_server_only",
+		    .value = "YES" };
+		next[n++] = (struct arc_variable){ .key = "mountd_enable",
+		    .value = "YES" };
+	}
+	if (enable != NULL)
+		next[n++] = (struct arc_variable){ .key = "nfs_server_enable",
+		    .value = strcmp(enable, "yes") == 0 ? "YES" : "NO" };
+	for (; i < n; i++) {
+		saved[i].key = next[i].key;
+		if (rc_read_override(w, saved[i].key, &value, &saved[i].value,
+		    errp) != 0)
 			return (-1);
 	}
-	if ((v = word(sp, "enable")) != NULL) {
-		on = strcmp(v, "yes") == 0;
-		/* NFSv4 alone: no NFSv3, so no rpcbind; mountd for the
-		 * exports (rc.d/nfsd and rc.d/mountd know the setting). */
-		if (on && (rc_set(w, "nfsv4_server_enable", "=", "YES", errp) !=
-		    0 || rc_set(w, "nfsv4_server_only", "=", "YES", errp) != 0 ||
-		    rc_set(w, "mountd_enable", "=", "YES", errp) != 0))
-			return (-1);
-		if (service_onoff(w, "nfsd", on, errp) != 0)
-			return (-1);
+	minor = word(sp, "minor");
+	if (minor != NULL && !w->dry && sysctl_prepare(w, minor_name, true,
+	    &minor_change, errp) != 0)
+		return (-1);
+	if (service_run_scoped(w, "nfsd", "onestatus", &running, errp) != 0 ||
+	    w->oom)
+		return (-1);
+	restarting = enable != NULL ? strcmp(enable, "yes") == 0 : running;
+	verb = NULL;
+	if (restarting)
+		verb = "onerestart";
+	else if (running)
+		verb = "onestop";
+	/* nfsd's startup can bring up mountd before nfsd itself fails. */
+	mountd_running = false;
+	if (restarting && service_run_scoped(w, "mountd", "onestatus",
+	    &mountd_running, errp) != 0)
+		return (-1);
+	if (w->oom)
+		return (-1);
+
+	attempted = 0;
+	told = false;
+	if (minor != NULL && do_sysctl_set(w, minor_name, minor, true,
+	    w->dry ? NULL : &minor_change, errp) != 0)
+		goto undo;
+	while (attempted < n) {
+		i = attempted++;
+		if (rc_set(w, next[i].key, "=", next[i].value, errp) != 0)
+			goto undo;
+	}
+	if (verb != NULL) {
+		told = true;
+		if (service_run_scoped(w, "nfsd", verb, NULL, errp) != 0)
+			goto undo;
+	}
+	if (!w->oom && !work_oom_seen())
 		return (0);
+undo:
+	if (w->dry)
+		return (-1);
+	if (w->oom || work_oom_seen()) {
+		w->oom = false;
+		work_oom_clear();
+		*errp = "out of memory";
 	}
-	/* Running: started again, as it reads its flags at its start. */
-	{
-		bool		 enabled = false, running = false;
-		const char	*e;
-
-		if (w->jail != NULL) {
-			jail_svc_state(w, "nfsd", "nfs_server_enable", &running,
-			    &enabled);
-			if (running)
-				(void)jail_svc(w, "nfsd", "restart", &e);
-			return (0);
-		}
-		service_state(w, "nfsd", &running, &enabled);
-		if (running) {
-			struct service_action_rsp	r;
-
-			memset(&r, 0, sizeof(r));
-			(void)do_service_action(w, "nfsd",
-			    ARC_SERVICE_ACTION_RESTART, &r);
-		}
+	if (w->jail != NULL && (jail_named(w, w->jail, &ji) < 0 ||
+	    ji.jid != w->jid || strcmp(ji.path, w->jroot) != 0)) {
+		*errp = wfmt(w, "%s. Jail %s changed during the NFS server edit",
+		    *errp, w->jail);
+		return (-1);
 	}
-	return (0);
+	rollback = NULL;
+	/* A failed command can already have written its setting. */
+	while (attempted > 0) {
+		i = --attempted;
+		e = NULL;
+		if (rc_read_override(w, saved[i].key, &value, &current, &e) ==
+		    0 && !rc_same(current, saved[i].value)) {
+			if (rc_same(current, next[i].value))
+				(void)rc_restore_value(w, saved[i].key,
+				    saved[i].value, &e);
+			else
+				e = wfmt(w, "%s changed during the NFS server "
+				    "edit", saved[i].key);
+		}
+		if (rollback == NULL)
+			rollback = e;
+	}
+	if (sysctl_undo(w, minor_name, &minor_change, &e) != 0 &&
+	    rollback == NULL)
+		rollback = e;
+	if (rollback == NULL && told) {
+		(void)service_restore_running(w, "nfsd", running, &rollback);
+		if (restarting && !mountd_running && service_restore_running(w,
+		    "mountd", false, &e) != 0 && rollback == NULL)
+			rollback = e;
+	}
+	if (rollback != NULL)
+		*errp = wfmt(w, "%s. Could not restore the NFS server (%s)",
+		    *errp, rollback);
+	return (-1);
 }
 
 /*

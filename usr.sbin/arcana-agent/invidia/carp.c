@@ -79,10 +79,14 @@ static const struct snl_attr_parser ap_vh[] = {
 #undef _OUT
 SNL_DECLARE_GENL_PARSER(vh_parser, ap_vh);
 
-/* The vhids of ifname, vhid 0 all of them; -1 when carp is not there. */
+/*
+ * The vhids of ifname, vhid 0 all of them; -1 when carp is not there.
+ * Their keys are zeroed, unless keep (the helper's own, which sets a
+ * vhid again with the key it has, or tells a safe change's undo).
+ */
 static int
 vh_get(struct snl_state *ss, int family, const char *ifname, uint32_t vhid,
-    struct vh *v, int max)
+    struct vh *v, int max, bool keep)
 {
 	struct snl_errmsg_data	 e = { 0 };
 	struct snl_writer	 nw;
@@ -107,13 +111,19 @@ vh_get(struct snl_state *ss, int family, const char *ifname, uint32_t vhid,
 			memset(&v[n], 0, sizeof(v[n]));
 			if (snl_parse_nlmsg(ss, hdr, &vh_parser, &v[n])) {
 				/* Read, never shown: not kept either. */
-				explicit_bzero(v[n].key, sizeof(v[n].key));
+				if (!keep)
+					explicit_bzero(v[n].key,
+					    sizeof(v[n].key));
 				n++;
 			}
 		}
 		snl_clear_lb(ss);
 	}
-	return (e.error != 0 && n == 0 ? 0 : n);
+	if (e.error != 0 && e.error != ENOENT) {
+		errno = e.error;
+		return (-1);
+	}
+	return (n);
 }
 
 static const char *
@@ -158,6 +168,28 @@ vh_obj(const struct vh *v)
 	return (o);
 }
 
+static bool
+addr_dump(struct snl_state *ss, uint32_t *seq)
+{
+	struct {
+		struct nlmsghdr		hdr;
+		struct ifaddrmsg	ifa;
+	}			 msg;
+
+	if (!snl_init(ss, NETLINK_ROUTE))
+		return (false);
+	memset(&msg, 0, sizeof(msg));
+	msg.hdr.nlmsg_type = RTM_GETADDR;
+	msg.hdr.nlmsg_flags = NLM_F_DUMP | NLM_F_REQUEST;
+	*seq = msg.hdr.nlmsg_seq = snl_get_seq(ss);
+	msg.hdr.nlmsg_len = sizeof(msg);
+	if (!snl_send_message(ss, &msg.hdr)) {
+		snl_free(ss);
+		return (false);
+	}
+	return (true);
+}
+
 /* Which vhid each address belongs to, from the kernel's addresses. */
 static void
 addr_vhids(ucl_object_t *ifaces)
@@ -166,27 +198,14 @@ addr_vhids(ucl_object_t *ifaces)
 	struct snl_errmsg_data	 e = { 0 };
 	struct snl_parsed_addr	 a;
 	struct nlmsghdr		*hdr;
-	struct {
-		struct nlmsghdr		hdr;
-		struct ifaddrmsg	ifa;
-	}			 msg;
 	const ucl_object_t	*o, *x;
 	ucl_object_iter_t	 it, xt;
 	char			 name[IF_NAMESIZE], buf[NI_MAXHOST];
+	uint32_t		 seq;
 
-	if (!snl_init(&ss, NETLINK_ROUTE))
+	if (!addr_dump(&ss, &seq))
 		return;
-	memset(&msg, 0, sizeof(msg));
-	msg.hdr.nlmsg_type = RTM_GETADDR;
-	msg.hdr.nlmsg_flags = NLM_F_DUMP | NLM_F_REQUEST;
-	msg.hdr.nlmsg_seq = snl_get_seq(&ss);
-	msg.hdr.nlmsg_len = sizeof(msg);
-	if (!snl_send_message(&ss, &msg.hdr)) {
-		snl_free(&ss);
-		return;
-	}
-	while ((hdr = snl_read_reply_multi(&ss, msg.hdr.nlmsg_seq, &e)) !=
-	    NULL) {
+	while ((hdr = snl_read_reply_multi(&ss, seq, &e)) != NULL) {
 		memset(&a, 0, sizeof(a));
 		if (!snl_parse_nlmsg(&ss, hdr, &snl_rtm_addr_parser, &a) ||
 		    a.ifaf_vhid == 0 || if_indextoname(a.ifa_index, name) ==
@@ -250,7 +269,8 @@ carp_read(ucl_object_t *top, ucl_object_t *ifaces)
 	it = NULL;
 	while ((o = ucl_object_iterate(ifaces, &it, true)) != NULL) {
 		if ((name = ucl_object_tostring(ucl_object_lookup(o, "name"))) ==
-		    NULL || (n = vh_get(&ss, family, name, 0, v, CARP_MAX)) <= 0)
+		    NULL || (n = vh_get(&ss, family, name, 0, v, CARP_MAX,
+		    false)) <= 0)
 			continue;
 		arr = ucl_object_typed_new(UCL_ARRAY);
 		for (i = 0; i < n; i++)
@@ -273,6 +293,130 @@ num(const char *s, long min, long max, long *out)
 	return (errstr == NULL);
 }
 
+/*
+ * carp-get ifname vhid: the vhid as it is, its words on the first line
+ * as carp-set takes them, its key on the second (for a safe change's
+ * undo, read as a secret); 3 when there is no such vhid.
+ */
+static int
+carp_get(const char *ifname, const char *vhs)
+{
+	struct snl_state	 ss;
+	struct vh		 v;
+	char			 key[CARP_KEY_LEN + 1];
+	char			 peer[INET_ADDRSTRLEN], peer6[INET6_ADDRSTRLEN];
+	size_t			 len;
+	long			 vhid;
+	int			 family, n, error;
+
+	if (!num(vhs, 1, 255, &vhid))
+		return (2);
+	if (!snl_init(&ss, NETLINK_GENERIC)) {
+		fprintf(stderr, "netlink: %s\n", strerror(errno));
+		return (1);
+	}
+	if ((family = snl_get_genl_family(&ss, CARP_NL_FAMILY_NAME)) == 0) {
+		snl_free(&ss);
+		return (3);
+	}
+	n = vh_get(&ss, family, ifname, (uint32_t)vhid, &v, 1, true);
+	error = errno;
+	snl_free(&ss);
+	if (n < 0) {
+		fprintf(stderr, "netlink: %s\n", strerror(error));
+		return (1);
+	}
+	if (n == 0)
+		return (3);
+	len = strnlen((const char *)v.key, sizeof(v.key));
+	if (len == sizeof(v.key) || memchr(v.key, '\n', len) != NULL) {
+		explicit_bzero(v.key, sizeof(v.key));
+		fprintf(stderr, "the existing CARP key cannot be saved for rollback\n");
+		return (1);
+	}
+	if (inet_ntop(AF_INET, &v.peer, peer, sizeof(peer)) == NULL ||
+	    inet_ntop(AF_INET6, &v.peer6, peer6, sizeof(peer6)) == NULL) {
+		explicit_bzero(v.key, sizeof(v.key));
+		return (1);
+	}
+	memset(key, 0, sizeof(key));
+	memcpy(key, v.key, CARP_KEY_LEN);
+	explicit_bzero(v.key, sizeof(v.key));
+	printf("version=%u advbase=%d advskew=%d prio=%u interval=%u%s "
+	    "peer=%s peer6=%s\n%s\n",
+	    v.version != 0 ? v.version : 2, v.advbase, v.advskew, v.prio != 0 ?
+	    v.prio : 100, v.interval != 0 ?
+	    v.interval : 100, v.state == 2 ? " state=master" : v.state == 1 ?
+	    " state=backup" : "", peer, peer6, key);
+	explicit_bzero(key, sizeof(key));
+	return (0);
+}
+
+/* Print the live prefix for an address, with VHID 0 matching any. */
+static int
+carp_address(const char *ifname, const char *vhs, const char *address)
+{
+	struct snl_state	 ss;
+	struct snl_errmsg_data	 e = { 0 };
+	struct snl_parsed_addr	 a;
+	struct nlmsghdr		*hdr;
+	const struct sockaddr	*sa;
+	char			 text[INET6_ADDRSTRLEN], host[NI_MAXHOST];
+	unsigned char		 raw[16], live[16];
+	size_t			 len, iplen;
+	uint32_t		 seq;
+	unsigned int		 index;
+	long			 vhid;
+	int			 af, prefix;
+
+	len = strcspn(address, "/");
+	if (len >= sizeof(text) || !num(vhs, 0, 255, &vhid))
+		return (2);
+	memcpy(text, address, len);
+	text[len] = '\0';
+	af = strchr(text, ':') != NULL ? AF_INET6 : AF_INET;
+	iplen = af == AF_INET6 ? sizeof(struct in6_addr) :
+	    sizeof(struct in_addr);
+	if (inet_pton(af, text, raw) != 1)
+		return (2);
+	index = if_nametoindex(ifname);
+	if (index == 0 || !addr_dump(&ss, &seq)) {
+		fprintf(stderr, "%s: %s\n", ifname, strerror(errno));
+		return (1);
+	}
+	prefix = -1;
+	while ((hdr = snl_read_reply_multi(&ss, seq, &e)) != NULL) {
+		memset(&a, 0, sizeof(a));
+		if (snl_parse_nlmsg(&ss, hdr, &snl_rtm_addr_parser, &a) &&
+		    a.ifa_index == index && (vhid == 0 ||
+		    a.ifaf_vhid == (uint32_t)vhid)) {
+			sa = a.ifa_local != NULL ? a.ifa_local : a.ifa_address;
+			if (sa != NULL && sa->sa_family == af &&
+			    getnameinfo(sa, sa->sa_len, host, sizeof(host),
+			    NULL, 0, NI_NUMERICHOST) == 0) {
+				host[strcspn(host, "%")] = '\0';
+				if (inet_pton(af, host, live) == 1 &&
+				    memcmp(raw, live, iplen) == 0)
+					prefix = a.ifa_prefixlen;
+			}
+		}
+		snl_clear_lb(&ss);
+	}
+	snl_free(&ss);
+	if (e.error != 0) {
+		fprintf(stderr, "netlink: %s\n", strerror(e.error));
+		return (1);
+	}
+	if (prefix < 0) {
+		if (vhid != 0)
+			fprintf(stderr, "%s is not on %s under vhid %ld\n",
+			    text, ifname, vhid);
+		return (3);
+	}
+	printf("%s/%d\n", text, prefix);
+	return (0);
+}
+
 int
 carp_helper(int argc, char **argv)
 {
@@ -285,9 +429,13 @@ carp_helper(int argc, char **argv)
 	long			 l, vhid;
 	ssize_t			 r;
 	size_t			 klen;
-	int			 family, i;
-	bool			 have;
+	int			 family, i, n;
+	bool			 clear_key, have;
 
+	if (argc == 3 && strcmp(argv[0], "carp-get") == 0)
+		return (carp_get(argv[1], argv[2]));
+	if (argc == 4 && strcmp(argv[0], "carp-address") == 0)
+		return (carp_address(argv[1], argv[2], argv[3]));
 	if (argc < 3 || strcmp(argv[0], "carp-set") != 0 || !num(argv[2], 1,
 	    255, &vhid))
 		return (2);
@@ -301,7 +449,13 @@ carp_helper(int argc, char **argv)
 		return (1);
 	}
 	/* What it is now, the rest as ifconfig(8) makes a new one. */
-	have = vh_get(&ss, family, argv[1], (uint32_t)vhid, &v, 1) == 1;
+	n = vh_get(&ss, family, argv[1], (uint32_t)vhid, &v, 1, true);
+	if (n < 0) {
+		fprintf(stderr, "netlink: %s\n", strerror(errno));
+		snl_free(&ss);
+		return (1);
+	}
+	have = n == 1;
 	if (!have) {
 		memset(&v, 0, sizeof(v));
 		v.advbase = 1;
@@ -311,7 +465,12 @@ carp_helper(int argc, char **argv)
 	}
 	v.vhid = (uint32_t)vhid;
 	v.state = 0;			/* as it is */
+	clear_key = false;
 	for (i = 3; i < argc; i++) {
+		if (strcmp(argv[i], "clear-key") == 0) {
+			clear_key = true;
+			continue;
+		}
 		if ((eq = strchr(argv[i], '=')) == NULL)
 			return (2);
 		*eq++ = '\0';
@@ -330,6 +489,12 @@ carp_helper(int argc, char **argv)
 		else if (strcmp(argv[i], "state") == 0 && (strcmp(eq,
 		    "master") == 0 || strcmp(eq, "backup") == 0))
 			v.state = eq[0] == 'm' ? 2 : 1;
+		else if (strcmp(argv[i], "peer") == 0 && inet_pton(AF_INET, eq,
+		    &v.peer) == 1)
+			;
+		else if (strcmp(argv[i], "peer6") == 0 && inet_pton(AF_INET6, eq,
+		    &v.peer6) == 1)
+			;
 		else {
 			fprintf(stderr, "%s=%s: %s\n", argv[i], eq, strcmp(argv[i],
 			    "version") == 0 && have ? "a vhid's version is set "
@@ -345,14 +510,18 @@ carp_helper(int argc, char **argv)
 	    sizeof(key) - 1 - klen)) > 0)
 		klen += (size_t)r;
 	key[strcspn(key, "\n")] = '\0';
-	if (strlen(key) >= CARP_KEY_LEN) {
+	if (r < 0 || strlen(key) >= CARP_KEY_LEN) {
 		explicit_bzero(key, sizeof(key));
-		fprintf(stderr, "a key of 19 characters at most\n");
+		fprintf(stderr, "%s\n", r < 0 ? "could not read the key" :
+		    "a key of 19 characters at most");
 		snl_free(&ss);
 		return (1);
 	}
-	memset(v.key, 0, sizeof(v.key));
-	memcpy(v.key, key, strlen(key));
+	/* None given: the key it has, as it is. */
+	if (clear_key || key[0] != '\0' || !have) {
+		memset(v.key, 0, sizeof(v.key));
+		memcpy(v.key, key, strlen(key));
+	}
 	explicit_bzero(key, sizeof(key));
 
 	snl_init_writer(&ss, &nw);
@@ -446,9 +615,6 @@ carp_check(const struct arc_job_spec *sp)
 		return ("carp: a verb, add, set or remove");
 	if (!ifname_ok(sp->interface))
 		return ("carp: an interface's name");
-	if (sp->safe && strcmp(sp->verb, "add") != 0)
-		return ("carp: only an address added is taken back by itself: "
-		    "not in safe mode");
 	for (i = 0; i < sp->names.n; i++) {
 		if ((eq = strchr(sp->names.v[i], '=')) == NULL)
 			return ("carp: each word word=value");
@@ -526,16 +692,16 @@ rc_vh(struct work *w, const struct arc_job_spec *sp, const char **errp)
 		{ "advbase", "advbase" }, { "advskew", "advskew" },
 		{ "prio", "vrrpprio" }, { "interval", "vrrpinterval" },
 	};
-	const char	*line, *v, *tok, *vh;
+	const char	*line, *v, *tok, *vh, *ifname;
 	char		*out;
 	size_t		 i, k, len;
 	int		 n;
 	bool		 found, skip;
 
 	vh = arg_of(sp, "vhid");
+	ifname = rc_ifname(w, sp->interface);
 	for (n = 0; n < 64; n++) {
-		line = rc_get(w, wfmt(w, "ifconfig_%s_alias%d", sp->interface,
-		    n));
+		line = rc_get(w, wfmt(w, "ifconfig_%s_alias%d", ifname, n));
 		if (line == NULL)
 			break;
 		if (strstr(line, wfmt(w, "vhid %s ", vh)) == NULL)
@@ -588,8 +754,138 @@ rc_vh(struct work *w, const struct arc_job_spec *sp, const char **errp)
 		}
 		found = strcmp(out, line) != 0;
 		if (found && rc_set(w, wfmt(w, "ifconfig_%s_alias%d",
-		    sp->interface, n), "=", out, errp) != 0)
+		    ifname, n), "=", out, errp) != 0)
 			return (-1);
+	}
+	return (0);
+}
+
+/*
+ * For a safe set or remove: the vhid as it is now, by the helper where
+ * the job works: *wordsp its words (w's pool), *keyp its key, malloc'd,
+ * for the job to zero when it is done.  0; 1 when there is no such
+ * vhid; -1 and *errp.
+ */
+int
+carp_snap(struct work *w, const struct arc_job_spec *sp, const char **wordsp,
+    char **keyp, const char **errp)
+{
+	struct execres	 res;
+	const char	*words[2];
+	char		*nl;
+	int		 rc;
+
+	*wordsp = NULL;
+	*keyp = NULL;
+	words[0] = sp->interface;
+	words[1] = arg_of(sp, "vhid");
+	exec_set_secret(true);
+	rc = run_read(w, helper_argv(w, "carp-get", 2, words), &res);
+	exec_set_secret(false);
+	if (res.status == 3 && res.outlen == 0)
+		return (1);
+	if (rc != 0 || res.out == NULL || (nl = strchr(res.out, '\n')) ==
+	    NULL) {
+		*errp = res.errlen > 0 ? wfmt(w, "%s", wstrndup(w, res.err,
+		    strcspn(res.err, "\n"))) : wtext(w, exec_error(w, &res,
+		    "carp-get"));
+		if (res.out != NULL)
+			explicit_bzero((void *)(uintptr_t)res.out, res.outlen);
+		return (-1);
+	}
+	*wordsp = wstrndup(w, res.out, (size_t)(nl - res.out));
+	*keyp = strndup(nl + 1, strcspn(nl + 1, "\n"));
+	explicit_bzero((void *)(uintptr_t)res.out, res.outlen);
+	if (*keyp == NULL) {
+		work_oom(w);
+		*errp = "out of memory";
+		return (-1);
+	}
+	return (0);
+}
+
+/* Check an add for duplicates or capture the address's prefix for remove. */
+int
+carp_addr_snap(struct work *w, const struct arc_job_spec *sp,
+    const char **addrp, const char **errp)
+{
+	struct execres	 res;
+	const char	*words[3];
+	bool		 add;
+	int		 rc;
+
+	*addrp = NULL;
+	add = strcmp(sp->verb, "add") == 0;
+	words[0] = sp->interface;
+	words[1] = add ? "0" : arg_of(sp, "vhid");
+	words[2] = sp->address;
+	rc = run_read(w, helper_argv(w, "carp-address", nitems(words), words),
+	    &res);
+	if (add && rc == 3 && res.outlen == 0)
+		return (0);
+	if (rc != 0 || res.outlen == 0 || res.truncated) {
+		*errp = wtext(w, exec_error(w, &res, "carp-address"));
+		return (-1);
+	}
+	*addrp = wstrndup(w, res.out, strcspn(res.out, "\n"));
+	if (add) {
+		*errp = wfmt(w, "%s is already on %s", *addrp, sp->interface);
+		return (-1);
+	}
+	return (0);
+}
+
+/*
+ * A safe set or remove taken back: the vhid set again as it was
+ * (words, key: carp_snap()'s), its state only where the job set one;
+ * with addr, the address the job took off put under it again.
+ */
+int
+carp_back(struct work *w, const struct arc_job_spec *sp, const char *words,
+    const char *key, const char *addr, const char **errp)
+{
+	struct execres	 res;
+	const char	*v[12];
+	char		*copy, *tok, *argv[8];
+	size_t		 n;
+	int		 rc, af;
+
+	if (words == NULL) {
+		*errp = "the vhid as it was is not known";
+		return (-1);
+	}
+	n = 0;
+	v[n++] = sp->interface;
+	v[n++] = arg_of(sp, "vhid");
+	copy = wstrdup(w, words);
+	while ((tok = strsep(&copy, " ")) != NULL && n < nitems(v) - 1)
+		if (tok[0] != '\0' && (strncmp(tok, "state=", 6) != 0 ||
+		    (addr == NULL && arg_of(sp, "state") != NULL)))
+			v[n++] = tok;
+	if (key != NULL && key[0] == '\0')
+		v[n++] = "clear-key";
+	exec_set_hide(key);
+	exec_set_stdin(key != NULL ? key : "", key != NULL ? strlen(key) : 0);
+	rc = run_exec(w, helper_argv(w, "carp-set", n, v), &res);
+	if (rc != 0)
+		*errp = res.errlen > 0 ? wfmt(w, "%s", wstrndup(w, res.err,
+		    strcspn(res.err, "\n"))) : wtext(w, exec_error(w, &res,
+		    "carp-set"));
+	exec_set_hide(NULL);
+	if (rc != 0 || addr == NULL)
+		return (rc != 0 ? -1 : 0);
+	af = strchr(addr, ':') != NULL ? AF_INET6 : AF_INET;
+	argv[0] = (char *)(uintptr_t)opts.ifconfig_bin;
+	argv[1] = (char *)(uintptr_t)sp->interface;
+	argv[2] = (char *)(uintptr_t)(af == AF_INET ? "inet" : "inet6");
+	argv[3] = (char *)(uintptr_t)addr;
+	argv[4] = (char *)(uintptr_t)"vhid";
+	argv[5] = (char *)(uintptr_t)arg_of(sp, "vhid");
+	argv[6] = (char *)(uintptr_t)"alias";
+	argv[7] = NULL;
+	if (run_exec(w, argv, &res) != 0) {
+		*errp = wtext(w, exec_error(w, &res, "ifconfig"));
+		return (-1);
 	}
 	return (0);
 }
@@ -602,27 +898,31 @@ rc_vh(struct work *w, const struct arc_job_spec *sp, const char **errp)
  * at boot with carp in kld_list.
  */
 static int	carp_do(struct work *, const struct arc_job_spec *,
-		    const char **);
+			    bool *, bool *, const char **);
 
 /*
  * The key is in no trace: the programs' words have it hidden, and what
  * they say of rc.conf, which holds it, is not kept.
  */
 int
-do_carp(struct work *w, const struct arc_job_spec *sp, const char **errp)
+do_carp(struct work *w, const struct arc_job_spec *sp, bool *changed,
+    bool *added, const char **errp)
 {
 	int	rc;
 
 	exec_set_hide(sp->preshared_key);
 	exec_set_secret(sp->persist);
-	rc = carp_do(w, sp, errp);
+	*changed = false;
+	*added = false;
+	rc = carp_do(w, sp, changed, added, errp);
 	exec_set_secret(false);
 	exec_set_hide(NULL);
 	return (rc);
 }
 
 static int
-carp_do(struct work *w, const struct arc_job_spec *sp, const char **errp)
+carp_do(struct work *w, const struct arc_job_spec *sp, bool *changed,
+    bool *added, const char **errp)
 {
 	struct execres	 res;
 	const char	*addr, *vh, *spec, *v;
@@ -632,11 +932,27 @@ carp_do(struct work *w, const struct arc_job_spec *sp, const char **errp)
 	if ((*errp = carp_check(sp)) != NULL)
 		return (-1);
 	vh = arg_of(sp, "vhid");
-	if (strcmp(sp->verb, "remove") == 0)
-		return (do_if_address(w, sp->interface, sp->address, true,
-		    sp->persist, errp));
+	/* Safe jobs have already checked the address while taking the snapshot. */
+	if ((!sp->safe || w->dry) && strcmp(sp->verb, "set") != 0 &&
+	    carp_addr_snap(w, sp, &addr, errp) != 0)
+		return (-1);
+	if (strcmp(sp->verb, "remove") == 0) {
+		if (!sp->safe)
+			return (do_if_address(w, sp->interface, sp->address,
+			    true, sp->persist, errp));
+		if (do_if_address(w, sp->interface, sp->address, true, false,
+		    errp) != 0)
+			return (-1);
+		*changed = true;
+		if (!sp->persist)
+			return (0);
+		addr = wstrndup(w, sp->address, strcspn(sp->address, "/"));
+		return (rc_alias(w, sp->interface, strchr(addr, ':') != NULL ?
+		    "inet6" : "inet", addr, NULL, true, errp));
+	}
 	if (vh_set(w, sp, errp) != 0)
 		return (-1);
+	*changed = true;
 	if (strcmp(sp->verb, "set") == 0)
 		return (sp->persist ? rc_vh(w, sp, errp) : 0);
 	/* add */
@@ -657,6 +973,7 @@ carp_do(struct work *w, const struct arc_job_spec *sp, const char **errp)
 		*errp = wtext(w, exec_error(w, &res, "ifconfig"));
 		return (-1);
 	}
+	*added = true;
 	if (!sp->persist)
 		return (0);
 	spec = wfmt(w, "vhid %s", vh);
@@ -676,6 +993,8 @@ carp_do(struct work *w, const struct arc_job_spec *sp, const char **errp)
 	if (rc_alias(w, sp->interface, af == AF_INET ? "inet" : "inet6",
 	    wstrndup(w, addr, strcspn(addr, "/")), spec, false, errp) != 0 ||
 	    rc_set(w, "kld_list", "+=", "carp", errp) != 0) {
+		if (sp->safe)
+			return (-1);
 		argv[4] = (char *)(uintptr_t)"-alias";
 		argv[5] = NULL;
 		argv[3] = wstrndup(w, addr, strcspn(addr, "/"));

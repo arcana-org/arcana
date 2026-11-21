@@ -46,24 +46,45 @@ struct qjob {
 	bool			 rejected;	/* cancelled while unconfirmed:
 						 * undone now, not at the timer */
 	time_t			 confirm_by;	/* or is undone at this time */
-	const char		*undo_address;	/* in w's pool, or NULL */
+	struct jail_address_change *jail_address;
+	struct jail_allow_change jail_allow_change;
 	unsigned int		 undo_mtu;	/* if-set: what it was */
 	int			 undo_fib;
 	int			 undo_tunnelfib;
 	const char		*undo_descr;
+	const char		*undo_descr_rc;
+	unsigned int		 if_set_changes;
+	unsigned int		 if_destroy_changes;
+	struct if_create_change if_create_change;
+	struct if_vnet_change	 vnet_change;
+	struct arc_variable	 vnet_bridge;
+	const char		*vnet_bridge_after;
+	struct kmod_change	 kmod_change;
+	const char		*undo_carp;	/* carp: the vhid's words */
+	const char		*undo_carp_addr;	/* live prefix of a CARP address */
 	struct addr_state	 undo_addr;	/* if-set addressing: as it was */
 	const char		*undo_addr_rec;	/* its record for was, or NULL */
 	const char		*made;		/* if-create: the name it got */
-	struct arc_variable	*undo_vars;	/* jail-allow: as they were */
+	struct arc_variable	*undo_vars;	/* jail, clone and boot settings */
 	size_t			 undo_nvars;
+	struct sysfile_change	 sysfile_change;
+	struct service_file_change service_file_change;
+	struct service_config_progress service_config_progress;
+	bool			 service_action_attempted;
+	bool			 service_was_running;
+	unsigned int		 wg_changes;
 	struct rca		*undo_rca;	/* a service's rc.conf: the files
 						 * as they were (rcarcana.c) */
 	const char		*undo_value;	/* sysctl: the kernel's before */
-	const char		*undo_conf;	/* sysctl: sysctl.conf's, or NULL */
-	const char		*undo_gateway;	/* route deleted: as listed */
-	struct route_more	 undo_more;
+	struct sysctl_change	 sysctl_change;
+	struct route_change	 route_change;
+	struct if_alias_change	 alias_change;
+	struct ipfw_job_change	 firewall_change;
+	struct ipsec_change	 ipsec_change;
+	struct ssh_change	 ssh_change;
+	struct l2_change	 l2_change;
 	bool			 undo_kept;	/* rc.conf had the route */
-	bool			 undo_enabled;	/* bird: the protocol was */
+	bool			 undo_carp_added; /* carp: the alias was added */
 	const char		*undo_note;	/* why nothing is put back */
 	struct speeder_was	 undo_speeder;	/* speeder: as it was */
 	struct cron_was		 undo_cron;	/* cron: the crontab as it was */
@@ -77,14 +98,10 @@ struct qjob {
 		bool		 had;
 	}			 undo_files[4];
 	int			 undo_nfiles;
-	struct undo_rc {		/* rc.conf variables as they were */
-		const char	*name;
-		const char	*value;	/* NULL: unset */
-	}			 undo_rc[10];
-	int			 undo_nrc;
+	struct arc_variable	 undo_rc[40];	/* rc.conf as it was */
+	size_t			 undo_nrc;
 	ucl_object_t		*undo_if;	/* if-destroy: as it was */
 	bool			 undo_none;	/* it changed nothing: as it was */
-	bool			 undo_live;	/* rc.conf had it before: keep that */
 	char			*title;
 	char			*peer;
 	char			*user;		/* NACM's; NULL: recovery */
@@ -753,13 +770,20 @@ undo_snap_file(struct qjob *j, const char *path)
 	f->text = NULL;
 	f->len = 0;
 	f->mode = 0;
-	/* Its mode, for the undo to put back with the text. */
-	if ((dfd = scope_open_dir(&j->w, path, &base)) != -1) {
-		if (fstatat(dfd, base, &sb, AT_SYMLINK_NOFOLLOW) == 0)
-			f->mode = sb.st_mode & 07777;
-		close(dfd);
+	if (j->spec.kind == ARC_JOB_KIND_SYSFILE) {
+		text = scope_slurp_stat(&j->w, path, &len, &sb);
+		if (text != NULL)
+			f->mode = sb.st_mode & ALLPERMS;
+	} else {
+		/* Its mode, for the undo to put back with the text. */
+		if ((dfd = scope_open_dir(&j->w, path, &base)) != -1) {
+			if (fstatat(dfd, base, &sb, AT_SYMLINK_NOFOLLOW) == 0)
+				f->mode = sb.st_mode & ALLPERMS;
+			close(dfd);
+		}
+		text = scope_slurp(&j->w, path, &len);
 	}
-	if ((text = scope_slurp(&j->w, path, &len)) != NULL) {
+	if (text != NULL) {
 		if ((f->text = malloc(len + 1)) == NULL) {
 			explicit_bzero(text, len);
 			work_oom(&j->w);
@@ -778,12 +802,71 @@ undo_snap_file(struct qjob *j, const char *path)
 	return (true);
 }
 
-/* The files back as they were: the text written, or the file gone. */
+/*
+ * 1 when the edit still owns the current file, 0 when its original
+ * contents are already in place, and -1 when another edit intervened.
+ */
+static int
+undo_file_check(struct qjob *j, struct work *w, const struct undo_file *f,
+    int i, const char **errp)
+{
+	struct stat	 sb;
+	const char	*expected, *what;
+	char		*current;
+	size_t		 len, expected_len;
+	bool		 before, after, changed, sysfile;
+
+	sysfile = j->spec.kind == ARC_JOB_KIND_SYSFILE;
+	if (sysfile) {
+		what = "system-file edit";
+		if (j->sysfile_change.wrote_file) {
+			expected = j->spec.text;
+			expected_len = strlen(expected);
+		} else {
+			expected = j->sysfile_change.periodic_after;
+			expected_len = j->sysfile_change.periodic_len;
+		}
+		changed = expected != NULL;
+		current = scope_slurp_stat(w, f->path, &len, &sb);
+	} else {
+		what = "IPsec edit";
+		expected = j->ipsec_change.after[i];
+		expected_len = expected != NULL ? strlen(expected) : 0;
+		changed = j->ipsec_change.changed[i];
+		current = scope_slurp(w, f->path, &len);
+	}
+	if (current == NULL && errno != ENOENT) {
+		*errp = wfmt(w, "%s could not be checked for rollback (%s)",
+		    f->path, strerror(errno));
+		return (-1);
+	}
+	before = f->had ? current != NULL && f->len == len &&
+	    memcmp(current, f->text, len) == 0 : current == NULL;
+	after = expected != NULL ? current != NULL && expected_len == len &&
+	    memcmp(current, expected, len) == 0 : current == NULL;
+	if (current != NULL) {
+		explicit_bzero(current, len);
+		if (sysfile) {
+			before &= (sb.st_mode & ALLPERMS) == f->mode;
+			after &= (sb.st_mode & ALLPERMS) == j->sysfile_change.mode;
+		}
+	}
+	if (changed && after)
+		return (1);
+	if (before)
+		return (0);
+	*errp = wfmt(w, "%s changed since the %s", f->path, what);
+	errno = EBUSY;
+	return (-1);
+}
+
+/* Restore each file independently, keeping the first failure for the job. */
 static int
 undo_files_back(struct qjob *j, struct work *w, const char **errp)
 {
 	const struct undo_file	*f;
-	int			 i, step, rc, e;
+	const char		*error;
+	int			 i, step, rc, e, needed;
 
 	rc = 0;
 	for (i = 0; i < j->undo_nfiles; i++) {
@@ -792,50 +875,51 @@ undo_files_back(struct qjob *j, struct work *w, const char **errp)
 		    "remove", "%s, as it was", f->path);
 		if (work_dry(w, step))
 			continue;
-		/* Whole or as it is, with the mode it had. */
-		if (f->had)
-			rc = scope_replace(w, f->path, f->text, f->len, f->mode,
-			    NULL) == 0 ? rc : -1;
-		else if (scope_unlink(w, f->path) != 0 && errno != ENOENT)
-			rc = -1;
-		step_end(w, step, rc == 0, rc == 0 ? NULL : "%s",
-		    strerror(errno));
-		if (rc != 0) {
-			e = errno;
-			*errp = wfmt(w, "%s: %s", f->path, strerror(e));
-			undo_report(f->path, e, *errp);
-			return (-1);
+		error = NULL;
+		needed = j->spec.kind == ARC_JOB_KIND_IPSEC ||
+		    j->spec.kind == ARC_JOB_KIND_SYSFILE ?
+		    undo_file_check(j, w, f, i, &error) : 1;
+		if (needed == 0) {
+			step_end(w, step, true, "already as it was");
+			continue;
 		}
+		if (needed > 0 &&
+		    (f->had ? scope_replace(w, f->path, f->text, f->len,
+		    f->mode, NULL) == 0 :
+		    scope_unlink(w, f->path) == 0 || errno == ENOENT)) {
+			step_end(w, step, true, NULL);
+			continue;
+		}
+		e = errno;
+		if (error == NULL)
+			error = wfmt(w, "%s: %s", f->path, strerror(e));
+		step_end(w, step, false, "%s", error);
+		undo_report(f->path, e, error);
+		if (rc == 0)
+			*errp = error;
+		rc = -1;
 	}
-	return (0);
+	return (rc);
 }
 
-/* An rc.conf variable as it is, whole: a list comes back exactly. */
-static void
+/* Save the override, keeping an empty setting distinct from no override. */
+static const char *
 undo_snap_rc(struct qjob *j, const char *name)
 {
+	struct arc_variable	*var;
+	const char		*value, *e;
+	int			 rc;
 
-	if (j->undo_nrc == (int)nitems(j->undo_rc))
-		return;
-	j->undo_rc[j->undo_nrc].name = name;
-	j->undo_rc[j->undo_nrc].value = rc_get(&j->w, name);
+	var = &j->undo_rc[j->undo_nrc];
+	exec_set_secret(true);
+	rc = rc_read_override(&j->w, name, &value, &var->value, &e);
+	exec_set_secret(false);
+	if (rc != 0)
+		return (wfmt(&j->w, "not changed: %s could not be read for "
+		    "rollback", name));
+	var->key = name;
 	j->undo_nrc++;
-}
-
-static int
-undo_rc_back(struct qjob *j, struct work *w, const char **errp)
-{
-	const struct undo_rc	*r;
-	int			 i;
-
-	for (i = 0; i < j->undo_nrc; i++) {
-		r = &j->undo_rc[i];
-		if (r->value == NULL)
-			rc_unset(w, r->name);
-		else if (rc_set(w, r->name, "=", r->value, errp) != 0)
-			return (-1);
-	}
-	return (0);
+	return (NULL);
 }
 
 /* What a safe change kept to put things back: gone, keys zeroed. */
@@ -857,11 +941,32 @@ undo_forget(struct qjob *j)
 			j->undo_files[i].text = NULL;
 		}
 	j->undo_nfiles = 0;
+	if (j->sysctl_change.conf_before != NULL) {
+		explicit_bzero(j->sysctl_change.conf_before,
+		    strlen(j->sysctl_change.conf_before));
+		j->sysctl_change.conf_before = NULL;
+	}
+	if (j->sysctl_change.conf_after != NULL) {
+		explicit_bzero(j->sysctl_change.conf_after,
+		    strlen(j->sysctl_change.conf_after));
+		j->sysctl_change.conf_after = NULL;
+	}
+	if (j->sysfile_change.periodic_after != NULL) {
+		explicit_bzero(j->sysfile_change.periodic_after,
+		    j->sysfile_change.periodic_len);
+		j->sysfile_change.periodic_after = NULL;
+	}
 	j->undo_nrc = 0;
 	if (j->undo_rca != NULL) {
 		service_job_forget(j->undo_rca);
 		j->undo_rca = NULL;
 	}
+	jail_address_forget(j->jail_address);
+	j->jail_address = NULL;
+	if (j->vnet_change.before != NULL)
+		explicit_bzero(j->vnet_change.before, j->vnet_change.before_len);
+	if (j->vnet_change.after != NULL)
+		explicit_bzero(j->vnet_change.after, j->vnet_change.after_len);
 	if (j->undo_if != NULL) {
 		ucl_object_unref(j->undo_if);
 		j->undo_if = NULL;
@@ -896,6 +1001,245 @@ do_reboot(struct work *w, const char **errp)
 	return (0);
 }
 
+static const char *
+undo_clone_vars(struct qjob *j, const char *const *boot, size_t nboot)
+{
+	struct work	*w = &j->w;
+	const char	*ifname = j->spec.interface;
+	const char	**names, *name, *value, *e;
+	size_t		 i, n;
+	int		 error;
+
+	e = NULL;
+	if ((names = rc_if_names(w, ifname, &n, &e)) == NULL)
+		return (wfmt(w, "not changed: clone settings could not be "
+		    "read: %s", e));
+	j->undo_vars = wcalloc(w, n + nboot, sizeof(*j->undo_vars));
+	for (i = 0; i < n + nboot; i++) {
+		name = i < nboot ? boot[i] : names[i - nboot];
+		exec_set_secret(true);
+		error = rc_read(w, name, &value, &e);
+		exec_set_secret(false);
+		if (error != 0)
+			return (wfmt(w, "not changed: %s could not be read: %s",
+			    name, e));
+		if (!rc_value_ok(value))
+			return (wfmt(w, "not changed: %s cannot be put back "
+			    "through sysrc", name));
+		j->undo_vars[i].key = (char *)(uintptr_t)name;
+		j->undo_vars[i].value = (char *)(uintptr_t)value;
+	}
+	j->undo_nvars = i;
+	return (NULL);
+}
+
+static const char *
+undo_wg_prepare(struct qjob *j)
+{
+	static const char *const boot[] = {
+		"wireguard_interfaces", "wireguard_enable", "cloned_interfaces",
+	};
+	struct work	*w = &j->w;
+	const char	*ifname = j->spec.interface, *path, *e;
+
+	e = NULL;
+	if (wg_showconf(w, ifname, &j->undo_secret, &e) != 0)
+		return (wfmt(w, "not changed: %s could not be read, so it "
+		    "could not be put back: %s", ifname, e));
+	if (!j->spec.persist)
+		return (NULL);
+	path = wg_conf_path(w, ifname);
+	if (!undo_snap_file(j, path))
+		return (wfmt(w, "not changed: %s could not be read, so it "
+		    "could not be put back: %s", path, strerror(errno)));
+	return (undo_clone_vars(j, boot, nitems(boot)));
+}
+
+/* Keep the original values in assignment order for partial rollback. */
+static const char *
+undo_sysfile_rc_prepare(struct qjob *j)
+{
+	struct work	*w = &j->w;
+	const char	*assignment, *value, *override, *e;
+	char		*name;
+	size_t		 i;
+
+	j->undo_vars = wcalloc(w, j->spec.names.n, sizeof(*j->undo_vars));
+	for (i = 0; i < j->spec.names.n; i++) {
+		assignment = j->spec.names.v[i];
+		name = wstrndup(w, assignment, strcspn(assignment, "="));
+		if (rc_read_override(w, name, &value, &override, &e) != 0)
+			return (wfmt(w, "not changed: %s could not be read: %s",
+			    name, e));
+		j->undo_vars[i].key = name;
+		j->undo_vars[i].value = override;
+	}
+	return (NULL);
+}
+
+static const char *
+rc_assigned(const struct arc_variable *var)
+{
+
+	return (var->remove ? NULL : var->value != NULL ? var->value : "");
+}
+
+/* Put back one override if it still holds a value written by the job. */
+static int
+undo_rc_override(struct work *w, const struct arc_variable *saved,
+    const char *assigned, const struct arc_variable *previous, const char *edit,
+    const char **errp)
+{
+	const char	*current, *effective;
+	int		 rc;
+
+	exec_set_secret(true);
+	rc = rc_read_override(w, saved->key, &effective, &current, errp);
+	if (rc == 0 && !rc_same(current, saved->value)) {
+		if (!rc_same(current, assigned) && (previous == NULL ||
+		    !rc_same(current, rc_assigned(previous)))) {
+			*errp = wfmt(w, "%s changed since the %s", saved->key,
+			    edit);
+			rc = -1;
+		} else
+			rc = rc_restore_value(w, saved->key, saved->value, errp);
+	}
+	exec_set_secret(false);
+	return (rc);
+}
+
+/* Compare each override with the last assignment that actually ran. */
+static int
+undo_sysfile_rc(struct qjob *j, struct work *w, const char **errp)
+{
+	const struct arc_variable	*saved;
+	struct arc_variable		 earlier = { 0 }, *previous;
+	const char			*assigned, *e;
+	size_t				 i, k, n;
+
+	n = j->sysfile_change.attempted;
+	*errp = NULL;
+	for (i = 0; i < n; i++) {
+		saved = &j->undo_vars[i];
+		for (k = i + 1; k < n; k++)
+			if (strcmp(saved->key, j->undo_vars[k].key) == 0)
+				break;
+		if (k != n)
+			continue;
+		assigned = strchr(j->spec.names.v[i], '=') + 1;
+		previous = NULL;
+		if (i >= j->sysfile_change.writes) {
+			for (k = i; k > 0; k--) {
+				if (strcmp(saved->key, j->undo_vars[k - 1].key) != 0)
+					continue;
+				earlier.value = strchr(j->spec.names.v[k - 1], '=') + 1;
+				previous = &earlier;
+				break;
+			}
+		}
+		if (undo_rc_override(w, saved, assigned, previous,
+		    "system-file edit", &e) != 0 && *errp == NULL)
+			*errp = e;
+	}
+	return (*errp == NULL ? 0 : -1);
+}
+
+static int
+undo_jail_scope(struct work *w, const char *job, const char **errp)
+{
+	struct jinfo	ji;
+
+	if (w->jail != NULL && (jail_named(w, w->jail, &ji) < 0 ||
+	    ji.jid != w->jid || strcmp(ji.path, w->jroot) != 0)) {
+		*errp = wfmt(w, "jail %s changed during the %s", w->jail, job);
+		return (-1);
+	}
+	return (0);
+}
+
+static int
+undo_sysfile(struct qjob *j, struct work *w, const char **errp)
+{
+
+	if (strcmp(j->spec.verb, "rc") == 0)
+		return (undo_sysfile_rc(j, w, errp));
+	if (j->sysfile_change.writes == 0 && !j->sysfile_change.wrote_file)
+		return (0);
+	if (undo_jail_scope(w, "system-file job", errp) != 0)
+		return (-1);
+	if (undo_files_back(j, w, errp) != 0)
+		return (-1);
+	return (sysfile_tell(w, j->spec.verb, errp));
+}
+
+static int
+undo_service_config(struct qjob *j, struct work *w, const char **errp)
+{
+	const struct arc_variable	*vars, *previous;
+	const char			*e;
+	size_t				 i, k, n;
+
+	if (j->undo_rca != NULL)
+		return (service_job_undo(w, j->undo_rca, errp));
+	n = j->service_config_progress.attempted;
+	if (n == 0)
+		return (0);
+	if (undo_jail_scope(w, "service job", errp) != 0)
+		return (-1);
+	*errp = NULL;
+	vars = j->spec.variables.v;
+	for (i = 0; i < n; i++) {
+		for (k = i + 1; k < n; k++)
+			if (strcmp(vars[i].key, vars[k].key) == 0)
+				break;
+		if (k != n)
+			continue;
+		/* A failed unset can leave the value from an earlier set. */
+		previous = NULL;
+		if (i >= j->service_config_progress.completed)
+			for (k = i; k > 0; k--)
+				if (strcmp(vars[i].key, vars[k - 1].key) == 0) {
+					previous = &vars[k - 1];
+					break;
+				}
+		if (undo_rc_override(w, &j->undo_rc[i], rc_assigned(&vars[i]), previous,
+		    "service configuration edit", &e) != 0 && *errp == NULL)
+			*errp = e;
+	}
+	return (*errp == NULL ? 0 : -1);
+}
+
+static int
+undo_service_action(struct qjob *j, struct work *w, const char **errp)
+{
+	struct service_action_rsp	 rsp;
+	const struct arc_job_spec	*sp;
+	bool				 running;
+
+	if (j->undo_rca != NULL)
+		return (service_job_undo(w, j->undo_rca, errp));
+	if (!j->service_action_attempted)
+		return (0);
+	if (undo_jail_scope(w, "service job", errp) != 0)
+		return (-1);
+	sp = &j->spec;
+	if (sp->service_action == ARC_SERVICE_ACTION_ENABLE ||
+	    sp->service_action == ARC_SERVICE_ACTION_DISABLE)
+		return (undo_rc_override(w, &j->undo_rc[0],
+		    sp->service_action == ARC_SERVICE_ACTION_ENABLE ? "YES" :
+		    "NO", NULL, "service action", errp));
+	if (!service_state(w, sp->service, &running, NULL)) {
+		*errp = "the current service status could not be read for rollback";
+		return (-1);
+	}
+	if (running == j->service_was_running)
+		return (0);
+	memset(&rsp, 0, sizeof(rsp));
+	do_service_action(w, sp->service, svc_reverse[sp->service_action], &rsp);
+	*errp = rsp.error;
+	return (rsp.ok ? 0 : -1);
+}
+
 /*
  * Before a safe change: what it will take to put things back, which
  * afterwards can no longer be read.
@@ -907,7 +1251,7 @@ undo_prepare(struct qjob *j)
 	const char			*e, *rcv;
 	char				 descr[256];
 	size_t				 i;
-	bool				 running, enabled, up;
+	bool				 running, up;
 
 	/*
 	 * What is undone is what the job changed, not what it was asked:
@@ -919,110 +1263,46 @@ undo_prepare(struct qjob *j)
 	switch (sp->kind) {
 	case ARC_JOB_KIND_SYSCTL:
 		e = NULL;
-		if ((j->undo_value = sysctl_get(&j->w, sp->names.v[0], &e)) ==
-		    NULL)
-			return (wfmt(&j->w, "not changed: its value now could "
+		if (sysctl_prepare(&j->w, sp->names.v[0], sp->persist,
+		    &j->sysctl_change, &e) != 0)
+			return (wfmt(&j->w, "not changed: its state could "
 			    "not be read, so it could not be put back: %s", e));
-		if (sp->persist)
-			j->undo_conf = sysctl_conf_get(&j->w, sp->names.v[0]);
-		if (strcmp(j->undo_value, sp->names.v[1]) == 0 && (!sp->persist ||
-		    (j->undo_conf != NULL && strcmp(j->undo_conf,
-		    sp->names.v[1]) == 0)))
-			j->undo_none = true;
 		break;
 	case ARC_JOB_KIND_WIREGUARD:
-		/* The interface whole as wg prints it (key, port, peers), to
-		 * sync it back; with persist, wg-quick's file and the rc.conf
-		 * variables that bring it up, as they are. */
-		e = NULL;
-		if (wg_showconf(&j->w, sp->interface, &j->undo_secret, &e) != 0)
-			return (wfmt(&j->w, "not changed: %s could not be read, "
-			    "so it could not be put back: %s", sp->interface, e));
-		if (sp->persist) {
-			if (!undo_snap_file(j, wg_conf_path(&j->w,
-			    sp->interface)))
-				return (wfmt(&j->w, "not changed: %s could not "
-				    "be read, so it could not be put back: %s",
-				    wg_conf_path(&j->w, sp->interface),
-				    strerror(errno)));
-			undo_snap_rc(j, "wireguard_interfaces");
-			undo_snap_rc(j, "wireguard_enable");
-			undo_snap_rc(j, "cloned_interfaces");
-			undo_snap_rc(j, wfmt(&j->w, "ifconfig_%s", rc_ifname(&j->w,
-			    sp->interface)));
-		}
-		break;
-	case ARC_JOB_KIND_BRIDGE:
-	case ARC_JOB_KIND_GENEVE:
-		/* The inverse word is run (addm and deletem, a flag and
-		 * its -flag, vlanfilter on and off, static and deladdr, a
-		 * geneve made and destroyed); rc.conf's line as it was. */
-		if (sp->persist) {
-			undo_snap_rc(j, wfmt(&j->w, "ifconfig_%s", rc_ifname(&j->w,
-			    sp->interface)));
-			if (sp->kind == ARC_JOB_KIND_GENEVE) {
-				undo_snap_rc(j, "cloned_interfaces");
-				undo_snap_rc(j, wfmt(&j->w, "create_args_%s",
-				    rc_ifname(&j->w, sp->interface)));
-			} else if (strcmp(sp->verb, "addm") == 0)
-				/* Its member kept up. */
-				undo_snap_rc(j, wfmt(&j->w, "ifconfig_%s",
-				    rc_ifname(&j->w, sp->names.v[0])));
-		}
-		break;
-	case ARC_JOB_KIND_IF_DESTROY:
-		/* The interface as it is: its addresses, tunnel, MTU,
-		 * description and state, its tables, and what rc.conf has
-		 * of it. */
-		if ((j->undo_if = if_object(&j->w, sp->interface)) == NULL) {
-			/* Not listed: ifconfig says whether there is one to
-			 * destroy; there is none to make again. */
+		return (undo_wg_prepare(j));
+	case ARC_JOB_KIND_IF_DESTROY: {
+		static const char *const boot[] = { "cloned_interfaces" };
+
+		if (if_snapshot(&j->w, sp->interface, &j->undo_if) != 0)
+			return ("not changed: the interface inventory could not "
+			    "be read");
+		if (j->undo_if == NULL && !sp->persist) {
 			j->undo_note = wfmt(&j->w, "%s was not listed before: "
 			    "there is nothing to make again", sp->interface);
 			break;
 		}
-		if_current(&j->w, sp->interface, &j->undo_mtu, &j->undo_fib,
-		    &j->undo_tunnelfib, descr, sizeof(descr));
-		if (sp->persist) {
-			const char	*rcif = rc_ifname(&j->w, sp->interface);
-			int		 n;
-
-			undo_snap_rc(j, "cloned_interfaces");
-			undo_snap_rc(j, wfmt(&j->w, "ifconfig_%s", rcif));
-			undo_snap_rc(j, wfmt(&j->w, "ifconfig_%s_descr", rcif));
-			undo_snap_rc(j, wfmt(&j->w, "ifconfig_%s_ipv6", rcif));
-			undo_snap_rc(j, wfmt(&j->w, "create_args_%s", rcif));
-			for (n = 0; n < 4; n++)
-				undo_snap_rc(j, wfmt(&j->w, "ifconfig_%s_alias%d",
-				    rcif, n));
-		}
+		j->undo_fib = (int)ucl_object_toint(ucl_object_lookup(j->undo_if,
+		    "fib"));
+		j->undo_tunnelfib = (int)ucl_object_toint(ucl_object_lookup(j->undo_if,
+		    "tunnelfib"));
+		if (sp->persist)
+			return (undo_clone_vars(j, boot, nitems(boot)));
 		break;
+	}
 	case ARC_JOB_KIND_SYSFILE:
 		/* The file as it is, or rc.conf's variables as they are. */
-		if (strcmp(sp->verb, "rc") == 0) {
-			for (i = 0; i < sp->names.n; i++) {
-				char	*name = wstrdup(&j->w, sp->names.v[i]);
-
-				name[strcspn(name, "=")] = '\0';
-				undo_snap_rc(j, name);
-			}
-		} else if (!undo_snap_file(j, sysfile_path(&j->w, sp->verb)))
+		if (strcmp(sp->verb, "rc") == 0)
+			return (undo_sysfile_rc_prepare(j));
+		if (!undo_snap_file(j, sysfile_path(&j->w, sp->verb)))
 			return (wfmt(&j->w, "not changed: %s could not be read, "
 			    "so it could not be put back: %s", sysfile_path(&j->w,
 			    sp->verb), strerror(errno)));
-		break;
-	case ARC_JOB_KIND_CRON:
-		/* Arcana's file as it is, or the user's crontab as crontab
-		 * -l says it. */
-		e = NULL;
-		if (sp->user == NULL || sp->user[0] == '\0') {
-			if (!undo_snap_file(j, cron_path(&j->w)))
-				return (wfmt(&j->w, "not changed: %s could not "
-				    "be read, so it could not be put back: %s",
-				    cron_path(&j->w), strerror(errno)));
-		} else if (cron_snap(&j->w, sp, &j->undo_cron, &e) != 0)
-			return (wfmt(&j->w, "not changed: the crontab could "
-			    "not be read, so it could not be put back: %s", e));
+		if (strcmp(sp->verb, "periodic") == 0) {
+			j->sysfile_change.periodic_before = j->undo_files[0].text;
+			j->sysfile_change.before_len = j->undo_files[0].len;
+			j->sysfile_change.mode = j->undo_files[0].had ?
+			    j->undo_files[0].mode : 0644;
+		}
 		break;
 	case ARC_JOB_KIND_IPSEC:
 		/* A connection's files as they are (or are not), to go back
@@ -1049,8 +1329,8 @@ undo_prepare(struct qjob *j)
 			const char	*path;
 
 			e = NULL;
-			if (jail_allow_undo_prepare(&j->w, sp, &path, &j->undo_vars,
-			    &j->undo_nvars, &e) != 0)
+			if (jail_allow_undo_prepare(&j->w, sp, &j->jail_allow_change,
+			    &path, &j->undo_vars, &j->undo_nvars, &e) != 0)
 				return (wfmt(&j->w, "not changed: %s", e));
 			if (path != NULL && !undo_snap_file(j, path))
 				return (wfmt(&j->w, "not changed: %s could not be read, "
@@ -1059,71 +1339,17 @@ undo_prepare(struct qjob *j)
 		}
 		break;
 	case ARC_JOB_KIND_BIRD:
-		/* Enabled or disabled: from the state it has now.  A restart
-		 * or reload leaves nothing to put back, and the job says so.
-		 * configure is BIRD's own timer, taken at the change. */
-		if (strcmp(sp->verb, "enable") == 0 || strcmp(sp->verb,
-		    "disable") == 0) {
-			e = NULL;
-			if (bird_proto_enabled(&j->w, sp->names.v[0],
-			    &j->undo_enabled, &e) != 0)
-				return (wfmt(&j->w, "not changed: its state "
-				    "now could not be read, so it could not be "
-				    "put back: %s", e));
-			if (j->undo_enabled == (sp->verb[0] == 'e'))
-				j->undo_none = true;
-		} else if (strcmp(sp->verb, "configure") != 0)
+		/* BIRD reports whether a toggle changed the enabled flag. */
+		if (strcmp(sp->verb, "restart") == 0 ||
+		    strcmp(sp->verb, "reload") == 0)
 			j->undo_note = wfmt(&j->w, "a %s is not undone: there "
 			    "is nothing to put back", sp->verb);
 		break;
-	case ARC_JOB_KIND_ROUTE:
-		/* Deleted without its gateway: the kernel's list says what
-		 * to add back, and must say one thing. */
-		if (!sp->remove || (sp->gateway != NULL && sp->gateway[0] !=
-		    '\0'))
-			break;
-		e = NULL;
-		if (route_snapshot(&j->w, sp->destination, sp->has_fib ?
-		    sp->fib : 0, &j->undo_gateway, &j->undo_more, &j->undo_kept,
-		    &e) != 0)
-			return (wfmt(&j->w, "not changed: it could not be put "
-			    "back: %s", e));
-		break;
-	case ARC_JOB_KIND_IF_ADDRESS:
-		/* To put an address back, its prefix length is needed. */
-		j->undo_address = if_address_with_prefix(&j->w, sp->interface,
-		    sp->address);
-		if (!sp->remove && j->undo_address != NULL)
-			j->undo_none = true;
-		break;
 	case ARC_JOB_KIND_IF_STATE:
-		if (if_is_up(&j->w, sp->interface, &up) && up == sp->up)
-			j->undo_none = true;
-		break;
-	case ARC_JOB_KIND_KMOD:
-		/* One that was in already, or out, is left so: in the
-		 * kernel for load and unload, in kld_list for keep and
-		 * forget. */
-		if (strcmp(sp->verb, "keep") == 0 || strcmp(sp->verb,
-		    "forget") == 0) {
-			if (kld_listed(&j->w, sp->names.v[0]) == (sp->verb[0] ==
-			    'k'))
-				j->undo_none = true;
-		} else if (kmod_loaded(sp->names.v[0]) == (strcmp(sp->verb,
-		    "load") == 0))
-			j->undo_none = true;
-		break;
-	case ARC_JOB_KIND_IF_CREATE:
-		/* A name rc.conf sets up already keeps what it has there. */
-		if (rc_get(&j->w, wfmt(&j->w, "ifconfig_%s", rc_ifname(&j->w,
-		    sp->interface))) != NULL)
-			j->undo_live = true;
-		break;
-	case ARC_JOB_KIND_ADDRESS:
-		/* With the prefix length it has on whichever interface. */
-		if (sp->remove)
-			j->undo_address = if_address_with_prefix(&j->w, NULL,
-			    sp->address);
+		if (!if_is_up(&j->w, sp->interface, &up))
+			return ("not changed: the current interface state could "
+			    "not be read");
+		j->undo_none = up == sp->up;
 		break;
 	case ARC_JOB_KIND_SERVICE_ACTION:
 		/* Enabled or disabled: the files the change keeps
@@ -1137,13 +1363,15 @@ undo_prepare(struct qjob *j)
 			    NULL)
 				return (wfmt(&j->w, "not changed: %s",
 				    e != NULL ? e : "no rcvar"));
-			undo_snap_rc(j, rcv);
-			break;
+			return (undo_snap_rc(j, rcv));
 		}
 		if (sp->service_action == ARC_SERVICE_ACTION_ENABLE ||
 		    sp->service_action == ARC_SERVICE_ACTION_DISABLE)
 			break;
-		service_state(&j->w, sp->service, &running, &enabled);
+		if (!service_state(&j->w, sp->service, &running, NULL))
+			return ("not changed: the current service status could "
+			    "not be read for rollback");
+		j->service_was_running = running;
 		if ((sp->service_action == ARC_SERVICE_ACTION_START &&
 		    running) || (sp->service_action ==
 		    ARC_SERVICE_ACTION_STOP && !running))
@@ -1159,18 +1387,155 @@ undo_prepare(struct qjob *j)
 			    "jail's service puts back %zu variables at most",
 			    nitems(j->undo_rc)));
 		for (i = 0; i < sp->variables.n; i++)
-			if (sp->variables.v[i].key != NULL)
-				undo_snap_rc(j, sp->variables.v[i].key);
+			if ((e = undo_snap_rc(j, sp->variables.v[i].key)) != NULL)
+				return (e);
 		break;
+	case ARC_JOB_KIND_IPFW:
+		if (strcmp(sp->verb, "enable") == 0 ||
+		    strcmp(sp->verb, "disable") == 0) {
+			long	on;
+
+			on = sysctl_int_here(&j->w, "net.inet.ip.fw.enable");
+			if (on != 0 && on != 1)
+				return ("not changed: the firewall state could "
+				    "not be read for rollback");
+			j->firewall_change.was_on = on == 1;
+			if (!sp->persist)
+				break;
+			if ((e = undo_snap_rc(j, "firewall_enable")) != NULL)
+				return (e);
+			if (strcmp(sp->verb, "enable") == 0)
+				return (undo_snap_rc(j, "firewall_type"));
+			break;
+		}
+		/*
+		 * Adding a rule can seed the kept file with live rules.
+		 * Save the whole file for either a rule or table change.
+		 */
+		if (strcmp(sp->verb, "table") != 0 && strcmp(sp->verb, "add") != 0)
+			break;
+		if (sp->persist && !undo_snap_file(j, opts.ipfw_rules))
+			return (wfmt(&j->w, "not changed: %s could not be read, "
+			    "so it could not be put back: %s", opts.ipfw_rules,
+			    strerror(errno)));
+		if (strcmp(sp->verb, "add") == 0)
+			break;
+		/* Keep the value of a table entry that will be deleted. */
+		if (strcmp(sp->names.v[1], "add") == 0 ||
+		    strcmp(sp->names.v[1], "delete") == 0) {
+			e = NULL;
+			switch (ipfw_table_entry(&j->w, sp->names.v[0],
+			    strcmp(sp->names.v[1], "delete") == 0 ?
+			    sp->names.v[2] : NULL, &j->undo_value, &e)) {
+			case -1:
+				return (wfmt(&j->w, "not changed: table %s could "
+				    "not be read, so its entry could not be put "
+				    "back: %s", sp->names.v[0], e));
+			case 1:
+				return (wfmt(&j->w, "not changed: no matching "
+				    "entry %s in table %s to put back",
+				    sp->names.v[2], sp->names.v[0]));
+			}
+		}
+		break;
+	case ARC_JOB_KIND_CARP: {
+		bool		 add, remove;
+
+		/*
+		 * Keep the VHID's parameters and key and the old rc.conf
+		 * entries. A remove also needs the address's live prefix.
+		 */
+		add = strcmp(sp->verb, "add") == 0;
+		remove = strcmp(sp->verb, "remove") == 0;
+		e = NULL;
+		if ((add || remove) && carp_addr_snap(&j->w, sp,
+		    &j->undo_carp_addr, &e) != 0)
+			return (wfmt(&j->w, "not changed: %s", e));
+		switch (carp_snap(&j->w, sp, &j->undo_carp, &j->undo_secret,
+		    &e)) {
+		case -1:
+			return (wfmt(&j->w, "not changed: the vhid could not be "
+			    "read, so it could not be put back: %s", e));
+		case 1:
+			if (add)
+				break;
+			if (strcmp(sp->verb, "set") == 0)
+				return (wfmt(&j->w, "not changed: vhid %s is not on "
+				    "%s: a set would make it, and a vhid made is "
+				    "not taken back; not in safe mode",
+				    carp_vhid_of(sp), sp->interface));
+			return (wfmt(&j->w, "not changed: vhid %s is not on %s",
+			    carp_vhid_of(sp), sp->interface));
+		}
+		if (sp->persist) {
+			struct arc_variable	*r;
+			const char		*ifname, *value;
+			size_t			 n;
+			int			 rc;
+
+			/* Its lines hold the key: read as a secret. */
+			ifname = rc_ifname(&j->w, sp->interface);
+			rc = 0;
+			exec_set_secret(true);
+			for (n = 0; n < nitems(j->undo_rc) - 1; n++) {
+				r = &j->undo_rc[j->undo_nrc];
+				r->key = wfmt(&j->w, "ifconfig_%s_alias%zu",
+				    ifname, n);
+				rc = rc_read(&j->w, r->key, &r->value, &e);
+				if (rc != 0)
+					break;
+				j->undo_nrc++;
+				if (r->value == NULL || r->value[0] == '\0')
+					break;
+			}
+			if (rc == 0 && add && n < nitems(j->undo_rc) - 1) {
+				r = &j->undo_rc[j->undo_nrc];
+				r->key = "kld_list";
+				rc = rc_read_override(&j->w, r->key, &value,
+				    &r->value, &e);
+				if (rc == 0)
+					j->undo_nrc++;
+			}
+			exec_set_secret(false);
+			if (rc != 0)
+				return (wfmt(&j->w, "not changed: %s could not "
+				    "be read for rollback", r->key));
+			if (n == nitems(j->undo_rc) - 1)
+				return (wfmt(&j->w, "not changed: %s has more "
+				    "alias lines in rc.conf than a safe change "
+				    "puts back (%zu)", sp->interface,
+				    nitems(j->undo_rc) - 2));
+		}
+		break;
+	}
 	case ARC_JOB_KIND_IF_SET:
 		if_current(&j->w, sp->interface, &j->undo_mtu, &j->undo_fib,
 		    &j->undo_tunnelfib, descr, sizeof(descr));
+		if (j->undo_mtu == 0 || (sp->has_fib && j->undo_fib < 0) ||
+		    (sp->has_tunnelfib && j->undo_tunnelfib < 0))
+			return ("not changed: the current interface settings "
+			    "could not be read for rollback");
 		j->undo_descr = wstrdup(&j->w, descr);
+		rcv = rc_ifname(&j->w, sp->interface);
 		if (sp->addressing != NULL) {
-			if_addr_state(&j->w, sp->interface, &j->undo_addr);
+			if (if_addr_state(&j->w, sp->interface, &j->undo_addr,
+			    &e) != 0)
+				return (wfmt(&j->w, "not changed: %s", e));
 			j->undo_addr_rec = if_addr_record_get(&j->w,
 			    sp->interface);
-		}
+		} else if (sp->persist && (sp->has_mtu || sp->has_fib ||
+		    sp->has_tunnelfib) && rc_read(&j->w, wfmt(&j->w,
+		    "ifconfig_%s", rcv), &j->undo_addr.rc, &e) != 0)
+			return (wfmt(&j->w, "not changed: %s", e));
+		if (sp->persist && sp->description != NULL && rc_read(&j->w,
+		    wfmt(&j->w, "ifconfig_%s_descr", rcv), &j->undo_descr_rc,
+		    &e) != 0)
+			return (wfmt(&j->w, "not changed: %s", e));
+		if (sp->persist && (!rc_value_ok(j->undo_addr.rc) ||
+		    !rc_value_ok(j->undo_addr.rc6) ||
+		    !rc_value_ok(j->undo_descr_rc)))
+			return ("not changed: the saved interface settings cannot "
+			    "be written back");
 		break;
 	case ARC_JOB_KIND_SPEEDER:
 		/* The relay of the host or of the jail named: its flags,
@@ -1180,7 +1545,8 @@ undo_prepare(struct qjob *j)
 		e = NULL;
 		if (scope_enter_jail(&j->w, sp->jail, &e, false) != 0)
 			return (wfmt(&j->w, "not changed: %s", e));
-		speeder_snap(&j->w, sp, &j->undo_speeder);
+		if (speeder_snap(&j->w, sp, &j->undo_speeder, &e) != 0)
+			return (wfmt(&j->w, "not changed: %s", e));
 		break;
 	default:
 		break;
@@ -1189,36 +1555,59 @@ undo_prepare(struct qjob *j)
 }
 
 /*
- * A bridge's member, as rc.conf keeps it: "addm name" among what
- * ifconfig_<bridge> says, added or taken out.
+ * Keep a new member in the bridge's rc.conf setting. A safe job saves
+ * the original override when the setting changes.
  */
-static void
-bridge_keep(struct work *w, const char *bridge, const char *member, bool add)
+static int
+bridge_keep(struct qjob *j, const char *bridge, const char *member,
+    const char **errp)
 {
-	const char	*cur, *e, *var;
-	char		*v, *p, *word;
+	struct work	*w;
+	const char	*cur, *before, *var, *word, *value;
 
+	w = &j->w;
 	var = wfmt(w, "ifconfig_%s", bridge);
-	cur = rc_get(w, var);
+	before = NULL;
+	if (!j->spec.safe)
+		cur = rc_get(w, var);
+	else if (rc_read_override(w, var, &cur, &before, errp) != 0)
+		return (-1);
 	word = wfmt(w, "addm %s", member);
-	e = NULL;
-	if (add) {
-		if (cur == NULL)
-			(void)rc_set(w, var, "=", wfmt(w, "%s up", word), &e);
-		else if (strstr(wfmt(w, " %s ", cur), wfmt(w, " %s ", word)) ==
-		    NULL)
-			(void)rc_set(w, var, "=", wfmt(w, "%s %s", word, cur),
-			    &e);
-		return;
+	if (cur != NULL && strstr(wfmt(w, " %s ", cur),
+	    wfmt(w, " %s ", word)) != NULL)
+		return (0);
+	value = wfmt(w, "%s %s", word, cur != NULL && cur[0] != '\0' ?
+	    cur : "up");
+	if (rc_set(w, var, "=", value, errp) != 0)
+		return (-1);
+	if (j->spec.safe) {
+		j->vnet_bridge.key = var;
+		j->vnet_bridge.value = before;
+		j->vnet_bridge_after = value;
 	}
-	if (cur == NULL)
-		return;
-	v = wfmt(w, " %s ", cur);
-	if ((p = strstr(v, wfmt(w, " %s ", word))) == NULL)
-		return;
-	memmove(p, p + strlen(word) + 1, strlen(p + strlen(word) + 1) + 1);
-	v[strlen(v) - 1] = '\0';
-	(void)rc_set(w, var, "=", v + 1, &e);
+	return (0);
+}
+
+/* Preserve an intervening edit to the host bridge's boot setting. */
+static int
+bridge_keep_undo(struct work *w, const struct qjob *j, const char **errp)
+{
+	const struct arc_variable	*saved;
+	const char			*effective, *current;
+
+	saved = &j->vnet_bridge;
+	if (rc_read_override(w, saved->key, &effective, &current, errp) != 0)
+		return (-1);
+	if ((current == NULL && saved->value == NULL) ||
+	    (current != NULL && saved->value != NULL &&
+	    strcmp(current, saved->value) == 0))
+		return (0);
+	if (current == NULL || strcmp(current, j->vnet_bridge_after) != 0) {
+		*errp = wfmt(w, "%s changed since the epair was added",
+		    saved->key);
+		return (-1);
+	}
+	return (rc_restore_vars(w, saved, 1, errp));
 }
 
 /* The bridge's member on the host, live: in, and up; or out. */
@@ -1268,32 +1657,41 @@ give_pair(struct qjob *j, const char **errp)
 	cs.interface = (char *)(uintptr_t)"epair";
 	cs.persist = j->spec.persist;
 	a = NULL;
-	if (do_if_create(&j->w, &cs, &a, errp) != 0)
+	if (do_if_create_tracked(&j->w, &cs, &a, &j->if_create_change, errp) != 0)
 		return (false);
+	if (j->spec.safe)
+		j->made = a;
 	b = wstrdup(&j->w, a);
 	if (b[0] == '\0' || b[strlen(b) - 1] != 'a') {
 		*errp = wfmt(&j->w, "ifconfig made %s, which is no end of a "
 		    "pair", a);
-		return (false);
+		goto undo;
 	}
 	b[strlen(b) - 1] = 'b';
 	br = j->spec.parent != NULL && j->spec.parent[0] != '\0' ?
 	    j->spec.parent : NULL;
 	if ((br != NULL && bridge_member(&j->w, br, a, true, errp) != 0) ||
 	    do_if_vnet(&j->w, b, j->spec.jail, false, j->spec.persist,
-	    errp) != 0) {
-		(void)do_if_destroy(&j->w, a, j->spec.persist, &e);
-		return (false);
+	    j->spec.safe ? &j->vnet_change : NULL, errp) != 0)
+		goto undo;
+	if (br != NULL && j->spec.persist && bridge_keep(j, br, a, &e) != 0 &&
+	    j->spec.safe) {
+		*errp = e;
+		goto undo;
 	}
-	if (br != NULL && j->spec.persist)
-		bridge_keep(&j->w, br, a, true);
-	j->made = b;
 	return (true);
+
+undo:
+	if (j->spec.safe)
+		return (false);
+	if (if_create_undo(&j->w, a, &j->if_create_change, &e) != 0)
+		*errp = wfmt(&j->w, "%s. Epair rollback failed: %s", *errp, e);
+	return (false);
 }
 
 /*
  * Confirmed: what was made on a timer of its own is told to stay.  NULL,
- * or what to say of a job whose change did not stay after all.
+ * or the error from applying the confirmation.
  */
 static const char *
 confirm_apply(struct qjob *j)
@@ -1301,6 +1699,11 @@ confirm_apply(struct qjob *j)
 	const char	*e;
 	int		 step;
 
+	if (j->spec.kind == ARC_JOB_KIND_IPSEC && strcmp(j->spec.verb,
+	    "unconn") == 0)
+		return (ipsec_finish_removal(&j->w, j->spec.conn));
+	if (j->spec.kind == ARC_JOB_KIND_SPEEDER)
+		return (speeder_confirm(&j->w, &j->undo_speeder));
 	if (j->spec.kind != ARC_JOB_KIND_BIRD || strcmp(j->spec.verb,
 	    "configure") != 0)
 		return (NULL);
@@ -1329,10 +1732,174 @@ undo(struct qjob *j, const char *why)
 		    why));
 	if (j->undo_note != NULL)
 		return (wfmt(&j->w, "%s; %s", why, j->undo_note));
-	if (undo_steps(j, &j->w, &e) != 0)
+	if (undo_steps(j, &j->w, &e) != 0) {
+		if (j->spec.kind == ARC_JOB_KIND_IPFW &&
+		    strcmp(j->spec.verb, "apply") == 0)
+			return (wfmt(&j->w, "%s. Firewall rollback incomplete. %s",
+			    why, e));
 		return (wfmt(&j->w, "%s, and it could not be undone: %s", why,
 		    e != NULL ? e : "failed"));
+	}
 	return (wfmt(&j->w, "%s: undone", why));
+}
+
+/* Restore the live fields and the saved settings independently. */
+static int
+undo_if_set(struct qjob *j, struct work *w, const char **errp)
+{
+	const char	*ifname, *rcif, *e;
+	unsigned int	 done, i;
+
+	ifname = j->spec.interface;
+	done = j->if_set_changes;
+	*errp = NULL;
+	for (i = IF_SET_MTU; i <= IF_SET_DESCR; i <<= 1) {
+		struct if_change ch = { .fib = -1, .tunnelfib = -1 };
+
+		if ((done & i) == 0)
+			continue;
+		switch (i) {
+		case IF_SET_MTU:
+			ch.mtu = j->undo_mtu;
+			break;
+		case IF_SET_FIB:
+			ch.fib = j->undo_fib;
+			break;
+		case IF_SET_TUNFIB:
+			ch.tunnelfib = j->undo_tunnelfib;
+			break;
+		case IF_SET_DESCR:
+			ch.descr = j->undo_descr;
+			break;
+		}
+		if (do_if_set(w, ifname, &ch, false, &e) != 0 && *errp == NULL)
+			*errp = e;
+	}
+	rcif = rc_ifname(w, ifname);
+	if ((done & IF_SET_RC) != 0 && rc_restore_value(w,
+	    wfmt(w, "ifconfig_%s", rcif), j->undo_addr.rc, &e) != 0 && *errp ==
+	    NULL)
+		*errp = e;
+	if ((done & IF_SET_RC6) != 0 && rc_restore_value(w,
+	    wfmt(w, "ifconfig_%s_ipv6", rcif), j->undo_addr.rc6, &e) != 0 &&
+	    *errp == NULL)
+		*errp = e;
+	if ((done & IF_SET_RC_DESCR) != 0 && rc_restore_value(w,
+	    wfmt(w, "ifconfig_%s_descr", rcif), j->undo_descr_rc, &e) != 0 &&
+	    *errp == NULL)
+		*errp = e;
+	if ((done & IF_SET_ADDR) != 0 && if_addr_restore(w, ifname,
+	    &j->undo_addr, false, &e) != 0 && *errp == NULL)
+		*errp = e;
+	if ((done & IF_SET_ADDR_RECORD) != 0)
+		if_addr_record_set(w, ifname, j->undo_addr_rec);
+	return (*errp == NULL ? 0 : -1);
+}
+
+/* A failed live restore does not prevent restoring the saved aliases. */
+static int
+undo_if_alias(struct qjob *j, struct work *w, const char **errp)
+{
+	const struct if_alias_change	*change = &j->alias_change;
+	const char			*e;
+	int				 rc;
+
+	*errp = NULL;
+	rc = 0;
+	if (change->live)
+		rc = if_alias_undo_live(w, j->spec.interface, change, errp);
+	if (rc_restore_vars(w, change->kept.saved, change->kept.nsaved, &e) != 0) {
+		if (rc == 0)
+			*errp = e;
+		rc = -1;
+	}
+	return (rc);
+}
+
+/* Restore the live interface, file and boot variables independently. */
+static int
+undo_wg(struct qjob *j, struct work *w, const char **errp)
+{
+	const char	*e;
+	int		 rc;
+
+	rc = 0;
+	*errp = NULL;
+	if ((j->wg_changes & WG_LIVE) != 0 && wg_syncconf(w,
+	    j->spec.interface, j->undo_secret, errp) != 0)
+		rc = -1;
+	if ((j->wg_changes & WG_CONF) != 0 && undo_files_back(j, w, &e) != 0) {
+		if (rc == 0)
+			*errp = e;
+		rc = -1;
+	}
+	if ((j->wg_changes & WG_RC) != 0 && rc_restore_vars(w, j->undo_vars,
+	    j->undo_nvars, &e) != 0) {
+		if (rc == 0)
+			*errp = e;
+		rc = -1;
+	}
+	return (rc);
+}
+
+/* Restore the kernel route and the exact boot variables independently. */
+static int
+undo_route(struct qjob *j, struct work *w, const char **errp)
+{
+	const struct arc_job_spec	*sp = &j->spec;
+	const struct route_change	*change = &j->route_change;
+	struct route_more		 more = {
+		.metric = sp->has_metric ? sp->metric : 0,
+	};
+	const char			*e;
+	uint32_t			 fib = sp->has_fib ? sp->fib : 0;
+	int				 rc;
+
+	*errp = NULL;
+	rc = 0;
+	if (change->live) {
+		if (change->multipath != NULL)
+			rc = route_undo_multipath(w, change->multipath, errp);
+		else if (change->deleted_destination != NULL)
+			rc = do_route(w, change->deleted_destination,
+			    change->deleted_gateway, false, fib,
+			    &change->deleted_more, false, errp);
+		else
+			rc = do_route(w, sp->destination, sp->gateway, true,
+			    fib, &more, false, errp);
+	}
+	if (rc_restore_vars(w, change->saved, change->nsaved, &e) != 0) {
+		if (rc == 0)
+			*errp = e;
+		rc = -1;
+	}
+	return (rc);
+}
+
+/* Restore the saved rule file only if it still has what the job wrote. */
+static int
+undo_ipfw_kept(struct qjob *j, struct work *w, const char **errp)
+{
+	const struct ipfw_job_change	*change;
+	const char			*current;
+	size_t				 len;
+
+	change = &j->firewall_change;
+	current = scope_slurp(w, opts.ipfw_rules, &len);
+	if (current == NULL) {
+		*errp = wfmt(w, "could not verify the kept rules for rollback "
+		    "(%s)", strerror(errno));
+		return (-1);
+	}
+	if (len != strlen(change->kept) ||
+	    memcmp(current, change->kept, len) != 0) {
+		*errp = "the kept rules changed after the job wrote them";
+		return (-1);
+	}
+	/* If the kept file remains, it can still need its modules. */
+	if (undo_files_back(j, w, errp) != 0)
+		return (-1);
+	return (rc_restore_vars(w, change->modules, change->nmodules, errp));
 }
 
 /*
@@ -1342,10 +1909,6 @@ undo(struct qjob *j, const char *why)
 static int
 undo_steps(struct qjob *j, struct work *w, const char **ep)
 {
-	struct address_req		 dq;
-	struct address_rsp		 dr;
-	struct service_action_rsp	 sar;
-	struct route_more		 rm;
 	const struct arc_job_spec	*sp;
 	const char			*e;
 	int				 rc;
@@ -1353,264 +1916,207 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 	sp = &j->spec;
 	e = NULL;
 	switch (sp->kind) {
-	case ARC_JOB_KIND_IF_DESTROY:
-		rc = if_recreate(w, sp->interface, j->undo_if, j->undo_fib,
-		    j->undo_tunnelfib, &e);
-		if (rc == 0 && sp->persist)
-			rc = undo_rc_back(j, w, &e);
-		break;
-	case ARC_JOB_KIND_BRIDGE:
-	case ARC_JOB_KIND_GENEVE:
-		{
-			struct arc_job_spec	 back;
-			const char		*nv[2];
+	case ARC_JOB_KIND_IF_DESTROY: {
+		const char	*ce;
 
-			back = *sp;
-			back.safe = false;
-			back.persist = false;
-			back.names.v = nv;
-			back.names.n = sp->names.n;
-			nv[0] = sp->names.n > 0 ? sp->names.v[0] : NULL;
-			nv[1] = sp->names.n > 1 ? sp->names.v[1] : NULL;
-			if (sp->kind == ARC_JOB_KIND_GENEVE) {
-				/* Made: destroyed again, rc.conf aside. */
-				rc = l2_destroy(w, sp->interface, &e);
-			} else {
-				if (strcmp(sp->verb, "addm") == 0)
-					back.verb = "deletem";
-				else if (strcmp(sp->verb, "deletem") == 0)
-					back.verb = "addm";
-				else if (strcmp(sp->verb, "vlanfilter") == 0)
-					nv[0] = sp->names.v[0][1] == 'n' ? "off" :
-					    "on";
-				else if (strcmp(sp->verb, "flag") == 0)
-					nv[1] = sp->names.v[1][0] == '-' ?
-					    sp->names.v[1] + 1 : wfmt(w, "-%s",
-					    sp->names.v[1]);
-				else if (strcmp(sp->verb, "static") == 0) {
-					back.verb = "deladdr";
-					nv[0] = sp->names.v[1];
-					back.names.n = 1;
-				}
-				rc = do_l2_job(w, &back, &e);
-			}
-			if (rc == 0 && sp->persist)
-				rc = undo_rc_back(j, w, &e);
+		rc = 0;
+		if ((j->if_destroy_changes & IF_DESTROY_LIVE) != 0 &&
+		    j->undo_if != NULL)
+			rc = if_recreate(w, sp->interface, j->undo_if, j->undo_fib,
+			    j->undo_tunnelfib, &e);
+		if ((j->if_destroy_changes & IF_DESTROY_RC) != 0 &&
+		    rc_restore_vars(w, j->undo_vars, j->undo_nvars, &ce) != 0) {
+			if (rc == 0)
+				e = ce;
+			rc = -1;
 		}
 		break;
+	}
+	case ARC_JOB_KIND_BRIDGE:
+	case ARC_JOB_KIND_GENEVE: {
+		const char	*ce;
+
+		rc = l2_undo_live(w, sp, &j->l2_change, &e);
+		if (rc_restore_vars(w, j->l2_change.saved, j->l2_change.nsaved,
+		    &ce) != 0) {
+			if (rc == 0)
+				e = ce;
+			rc = -1;
+		}
+		break;
+	}
 	case ARC_JOB_KIND_SYSFILE:
-		if (strcmp(sp->verb, "rc") == 0)
-			rc = undo_rc_back(j, w, &e);
-		else
-			rc = undo_files_back(j, w, &e) == 0 ? sysfile_tell(w,
-			    sp->verb, &e) : -1;
+		rc = undo_sysfile(j, w, &e);
 		break;
 	case ARC_JOB_KIND_CRON:
-		/* cron reads its file again by itself. */
-		if (sp->user == NULL || sp->user[0] == '\0')
-			rc = undo_files_back(j, w, &e);
-		else
-			rc = cron_undo(w, sp, &j->undo_cron, &e);
+		rc = cron_undo(w, sp, &j->undo_cron, &e);
 		break;
 	case ARC_JOB_KIND_IPSEC:
 		if (strcmp(sp->verb, "up") == 0 || strcmp(sp->verb, "down") == 0)
 			rc = ipsec_toggle(w, sp->conn, sp->verb[0] == 'd', &e);
-		else
-			rc = undo_files_back(j, w, &e) == 0 ? ipsec_undo(w,
-			    sp->conn, !j->undo_kept, &e) : -1;
+		else {
+			rc = undo_files_back(j, w, &e);
+			if (rc == 0 && j->ipsec_change.reload_attempted)
+				rc = ipsec_undo(w, sp->conn, !j->undo_kept &&
+				    strcmp(sp->verb, "conn") == 0, &e);
+		}
 		break;
-	case ARC_JOB_KIND_JAIL_ALLOW:
-		rc = undo_files_back(j, w, &e) == 0 ? jail_allow_undo(w, sp,
-		    j->undo_vars, j->undo_nvars, &e) : -1;
-		break;
-	case ARC_JOB_KIND_WIREGUARD:
-		rc = wg_syncconf(w, sp->interface, j->undo_secret, &e);
-		if (sp->persist && (undo_files_back(j, w, &e) != 0 ||
-		    undo_rc_back(j, w, &e) != 0))
+	case ARC_JOB_KIND_JAIL_ALLOW: {
+		const struct jail_allow_change *change;
+		const char *le;
+
+		change = &j->jail_allow_change;
+		rc = change->file ? undo_files_back(j, w, &e) : 0;
+		if (change->live && jail_allow_undo(w, sp, change->jid,
+		    j->undo_vars, j->undo_nvars, &le) != 0) {
+			if (rc == 0)
+				e = le;
 			rc = -1;
+		}
+		break;
+	}
+	case ARC_JOB_KIND_WIREGUARD:
+		rc = undo_wg(j, w, &e);
 		break;
 	case ARC_JOB_KIND_BIRD:
 		if (strcmp(sp->verb, "configure") == 0)
 			rc = bird_configure_undo(w, &e);
 		else
-			rc = do_bird_verb(w, sp->verb[0] == 'e' ? "disable" :
-			    "enable", sp->names.v, sp->names.n, &e);
+			rc = bird_proto_toggle(w, sp->names.v[0],
+			    strcmp(sp->verb, "disable") == 0, NULL, &e);
 		break;
 	case ARC_JOB_KIND_IF_ADDRESS:
-		rc = do_if_address(w, sp->interface, j->undo_address != NULL ?
-		    j->undo_address : sp->address, !sp->remove, sp->persist,
-		    &e);
+		rc = undo_if_alias(j, w, &e);
 		break;
 	case ARC_JOB_KIND_IF_STATE:
 		rc = do_if_state(w, sp->interface, !sp->up, &e);
 		break;
-	case ARC_JOB_KIND_CARP:
-		/* Only an address added is in safe mode: off again. */
-		rc = do_if_address(w, sp->interface, sp->address, true,
-		    sp->persist, &e);
+	case ARC_JOB_KIND_CARP: {
+		const char	*ce;
+
+		rc = 0;
+		if (j->undo_carp_added)
+			rc = do_if_address(w, sp->interface, sp->address, true,
+			    false, &e);
+		else if (j->undo_carp == NULL) {
+			rc = -1;
+			e = "the new VHID may remain after the address failed";
+		}
+		if (rc == 0 && j->undo_carp != NULL)
+			rc = carp_back(w, sp, j->undo_carp, j->undo_secret,
+			    j->undo_carp_addr, &e);
+		/* An add reaches rc.conf only after adding the alias. */
+		if (sp->persist && (j->undo_carp_added ||
+		    strcmp(sp->verb, "add") != 0)) {
+			/* rc.conf's lines hold the key: in no trace. */
+			exec_set_hide(j->undo_secret);
+			if (rc_restore_vars(w, j->undo_rc, j->undo_nrc, &ce) != 0) {
+				e = e != NULL ? wfmt(w, "%s; and %s", e, ce) :
+				    ce;
+				rc = -1;
+			}
+			exec_set_hide(NULL);
+		}
 		break;
+	}
 	case ARC_JOB_KIND_KMOD:
-		/* Each verb's opposite: load and unload, keep and
-		 * forget. */
-		rc = do_kmod(w, strcmp(sp->verb, "load") == 0 ? "unload" :
-		    strcmp(sp->verb, "unload") == 0 ? "load" : strcmp(sp->verb,
-		    "keep") == 0 ? "forget" : "keep", sp->names.v[0],
-		    sp->persist, &e);
+		rc = kmod_undo(w, sp->names.v[0], &j->kmod_change, &e);
 		break;
 	case ARC_JOB_KIND_NTP:
-		rc = do_ntp(w, NULL, 0, true, sp->persist, &e);
+	case ARC_JOB_KIND_RTADVD:
+		rc = 0;
+		if (j->service_file_change.after != NULL &&
+		    (rc = undo_jail_scope(w, "service file edit", &e)) == 0)
+			rc = service_file_undo(w, &j->service_file_change, &e);
 		break;
 	case ARC_JOB_KIND_SSH:
-		rc = ssh_undo(w, sp, &e);
-		break;
-	case ARC_JOB_KIND_RTADVD:
-		rc = do_rtadvd(w, sp->interface, NULL, 0, true, sp->persist,
-		    &e);
+		rc = ssh_undo(w, &j->ssh_change, &e);
 		break;
 	case ARC_JOB_KIND_IPFW:
 		/*
 		 * The rules that were there are swapped back in; a rule
-		 * added is deleted; on becomes off, and off on.
+		 * added is deleted. A switch restores the prior settings.
 		 */
 		if (strcmp(sp->verb, "apply") == 0)
 			e = ipfw_settle(w, false);
-		else if (strcmp(sp->verb, "add") == 0)
-			e = ipfw_unadd(w, sp);
-		else {
-			struct arc_job_spec	back;
-			bool			held;
+		else if (strcmp(sp->verb, "add") == 0) {
+			const struct ipfw_job_change	*change;
+			const char			*ce;
 
-			back = *sp;
-			back.safe = false;
-			back.verb = strcmp(sp->verb, "enable") == 0 ?
-			    "disable" : "enable";
-			(void)do_ipfw_job(w, &back, &held, &e);
+			change = &j->firewall_change;
+			if (change->live)
+				e = ipfw_unadd(w, strtol(sp->names.v[0], NULL, 10),
+				    change->rule);
+			if (change->kept != NULL &&
+			    undo_ipfw_kept(j, w, &ce) != 0)
+				e = e != NULL ? wfmt(w, "%s. %s", e, ce) : ce;
+		} else if (strcmp(sp->verb, "table") == 0) {
+			const char	*ce;
+
+			/* Restore the table and the kept file independently. */
+			e = ipfw_table_undo(w, sp, j->undo_value);
+			if (sp->persist && undo_files_back(j, w, &ce) != 0)
+				e = e != NULL ? wfmt(w, "%s; and %s", e, ce) :
+				    ce;
+		} else {
+			struct arc_job_spec	 back;
+			const char		*ce;
+			bool			 held;
+
+			if (j->firewall_change.live) {
+				back = *sp;
+				back.safe = back.persist = false;
+				back.verb = j->firewall_change.was_on ?
+				    "enable" : "disable";
+				(void)do_ipfw_job(w, &back, NULL, NULL, &held, &e);
+			}
+			if (rc_restore_vars(w, j->undo_rc, j->firewall_change.nrc,
+			    &ce) != 0)
+				e = e != NULL ? wfmt(w, "%s; and %s", e, ce) :
+				    ce;
 		}
 		rc = e == NULL ? 0 : -1;
 		break;
-	case ARC_JOB_KIND_IF_VNET:
-		rc = do_if_vnet(w, j->made != NULL ? j->made :
-		    sp->interface, sp->jail, !sp->remove, sp->persist, &e);
-		/* A pair made for the jail goes with it. */
-		if (rc == 0 && j->made != NULL) {
-			if (sp->parent != NULL && sp->parent[0] != '\0' &&
-			    sp->persist)
-				bridge_keep(w, sp->parent, wfmt(w,
-				    "%.*sa", (int)strlen(j->made) - 1, j->made),
-				    false);
-			rc = do_if_destroy(w, j->made, sp->persist, &e);
-		}
-		break;
-	case ARC_JOB_KIND_IF_SET:
-		{
-			struct if_change	 ch;
+	case ARC_JOB_KIND_IF_VNET: {
+		const char	*ce, *pair;
 
-			ch.mtu = sp->has_mtu && sp->mtu != 0 ? j->undo_mtu : 0;
-			ch.descr = sp->description != NULL ? j->undo_descr :
-			    NULL;
-			ch.fib = sp->has_fib ? j->undo_fib : -1;
-			ch.tunnelfib = sp->has_tunnelfib ? j->undo_tunnelfib :
-			    -1;
-			ch.addressing = NULL;
-			rc = do_if_set(w, sp->interface, &ch, sp->persist,
-			    &e);
-			/* Its addressing as it was before the job, not
-			 * static: a host on SLAAC or DHCP stays so. */
-			if (rc == 0 && sp->addressing != NULL) {
-				rc = if_addr_restore(w, sp->interface,
-				    &j->undo_addr, sp->persist, &e);
-				/* And was's record as it was: kept again
-				 * when the job let it go, let go when the
-				 * job made it. */
-				if (rc == 0)
-					if_addr_record_set(w, sp->interface,
-					    j->undo_addr_rec);
+		rc = if_vnet_undo(w, sp->jail, sp->remove, &j->vnet_change, &e);
+		if (j->vnet_bridge.key != NULL &&
+		    bridge_keep_undo(w, j, &ce) != 0) {
+			e = rc == 0 ? ce : wfmt(w, "%s. %s", e, ce);
+			rc = -1;
+		}
+		/* Destroy a new pair once both ends are on the host. */
+		if (j->made != NULL) {
+			pair = j->vnet_change.live ? NULL : j->made;
+			if (if_create_undo(w, pair, &j->if_create_change, &ce) !=
+			    0) {
+				e = rc == 0 ? ce : wfmt(w, "%s. %s", e, ce);
+				rc = -1;
 			}
 		}
+		break;
+	}
+	case ARC_JOB_KIND_IF_SET:
+		rc = undo_if_set(j, w, &e);
 		break;
 	case ARC_JOB_KIND_IF_CREATE:
-		rc = do_if_destroy(w, j->made != NULL ? j->made :
-		    sp->interface, sp->persist && !j->undo_live, &e);
+		rc = if_create_undo(w, j->made, &j->if_create_change, &e);
 		break;
 	case ARC_JOB_KIND_ADDRESS:
-		memset(&dq, 0, sizeof(dq));
-		memset(&dr, 0, sizeof(dr));
-		dq.jail = sp->jail;
-		dq.address = j->undo_address != NULL ? j->undo_address :
-		    sp->address;
-		dq.interface = sp->interface;
-		dq.remove = !sp->remove;
-		dq.live = sp->live;
-		dq.persist = sp->persist;
-		do_address(w, &dq, &dr);
-		rc = dr.ok ? 0 : -1;
-		e = dr.error;
+		rc = jail_address_undo(w, j->jail_address, &e);
 		break;
 	case ARC_JOB_KIND_SERVICE_ACTION:
-		if (j->undo_rca != NULL) {
-			rc = service_job_undo(w, j->undo_rca, &e);
-			break;
-		}
-		/* A jail's enabled or disabled: its rcvar as it was. */
-		if (jailed(sp) && (sp->service_action ==
-		    ARC_SERVICE_ACTION_ENABLE || sp->service_action ==
-		    ARC_SERVICE_ACTION_DISABLE)) {
-			rc = undo_rc_back(j, w, &e);
-			break;
-		}
-		memset(&sar, 0, sizeof(sar));
-		do_service_action(w, sp->service,
-		    svc_reverse[sp->service_action], &sar);
-		rc = sar.ok ? 0 : -1;
-		e = sar.error;
+		rc = undo_service_action(j, w, &e);
 		break;
 	case ARC_JOB_KIND_SERVICE_CONFIG:
-		rc = j->undo_rca != NULL ? service_job_undo(w, j->undo_rca,
-		    &e) : jailed(sp) ? undo_rc_back(j, w, &e) : 0;
+		rc = undo_service_config(j, w, &e);
 		break;
 	case ARC_JOB_KIND_ROUTE:
-		if (j->undo_gateway != NULL) {
-			/* Back as the kernel listed it; into rc.conf only
-			 * when it was there. */
-			rc = do_route(w, sp->destination, j->undo_gateway,
-			    false, sp->has_fib ? sp->fib : 0, &j->undo_more,
-			    sp->persist && j->undo_kept, &e);
-			break;
-		}
-		rm.metric = sp->has_metric ? sp->metric : 0;
-		rm.weight = sp->has_weight ? sp->weight : 0;
-		rm.source = sp->source;
-		rm.name = sp->names.n > 0 ? sp->names.v[0] : NULL;
-		rm.rc_only = false;
-		rc = do_route(w, sp->destination, sp->gateway, !sp->remove,
-		    sp->has_fib ? sp->fib : 0, &rm, sp->persist, &e);
+		rc = undo_route(j, w, &e);
 		break;
 	case ARC_JOB_KIND_SYSCTL:
-		/*
-		 * The kernel's value as it was, and sysctl.conf's line as it
-		 * was, or none.  A tunable that takes a value once (net.fibs,
-		 * say) refuses the first: the file is still put back, and
-		 * the job says the kernel keeps the new value until a boot.
-		 */
-		{
-			const char	*ce;
-
-			rc = do_sysctl_set(w, sp->names.v[0], j->undo_value,
-			    false, &e);
-			ce = NULL;
-			if (sp->persist && sysctl_conf_restore(w,
-			    sp->names.v[0], j->undo_conf, &ce) != 0) {
-				e = e != NULL ? wfmt(w, "%s; and %s", e, ce) :
-				    ce;
-				rc = -1;
-			} else if (rc != 0) {
-				e = wfmt(w, "%s: the kernel keeps %s=%s "
-				    "until it boots again%s", e, sp->names.v[0],
-				    sp->names.v[1], sp->persist ? ", when "
-				    "sysctl.conf, put back as it was, sets it" :
-				    "");
-			}
-		}
+		rc = sysctl_undo(w, sp->names.v[0], &j->sysctl_change, &e);
 		break;
 	case ARC_JOB_KIND_SPEEDER:
 		rc = speeder_back(w, &j->undo_speeder, &e);
@@ -1664,7 +2170,8 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 		dq.remove = sp->remove;
 		dq.live = sp->live;
 		dq.persist = sp->persist;
-		do_address(w, &dq, &dr);
+		do_address_tracked(w, &dq, &dr,
+		    sp->safe ? &j->jail_address : NULL);
 		ok = dr.ok;
 		error = dr.error;
 		break;
@@ -1681,14 +2188,21 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 			break;
 		}
 		memset(&sar, 0, sizeof(sar));
+		j->service_action_attempted = sp->safe && !w->dry;
 		do_service_action(w, sp->service, sp->service_action, &sar);
 		ok = sar.ok;
+		if (!ok && j->service_action_attempted)
+			j->undo_none = false;
 		error = sar.error;
 		break;
 	case ARC_JOB_KIND_IF_ADDRESS:
 		error = NULL;
-		ok = do_if_address(w, sp->interface, sp->address,
-		    sp->remove, sp->persist, &error) == 0;
+		ok = do_if_address_tracked(w, sp->interface, sp->address,
+		    sp->remove, sp->persist, sp->safe ? &j->alias_change : NULL,
+		    &error) == 0;
+		if (ok && sp->safe && !w->dry && !j->alias_change.live &&
+		    j->alias_change.kept.nsaved == 0)
+			j->undo_none = true;
 		break;
 	case ARC_JOB_KIND_IF_SET:
 		error = NULL;
@@ -1701,18 +2215,19 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 			ch.tunnelfib = sp->has_tunnelfib ? (int)sp->tunnelfib :
 			    -1;
 			ch.addressing = sp->addressing;
-			ok = do_if_set(w, sp->interface, &ch, sp->persist,
-			    &error) == 0;
+			ok = do_if_set_tracked(w, sp->interface, &ch, sp->persist,
+			    &j->if_set_changes, &error) == 0;
 		}
 		break;
 	case ARC_JOB_KIND_IF_CREATE:
 		error = NULL;
-		ok = do_if_create(w, sp, &j->made, &error) == 0;
+		ok = do_if_create_tracked(w, sp, &j->made, &j->if_create_change,
+		    &error) == 0;
 		break;
 	case ARC_JOB_KIND_IF_DESTROY:
 		error = NULL;
-		ok = do_if_destroy(w, sp->interface, sp->persist,
-		    &error) == 0;
+		ok = do_if_destroy_tracked(w, sp->interface, sp->persist,
+		    sp->safe ? &j->if_destroy_changes : NULL, &error) == 0;
 		break;
 	case ARC_JOB_KIND_NETGRAPH:
 		error = NULL;
@@ -1721,7 +2236,7 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 		break;
 	case ARC_JOB_KIND_WIREGUARD:
 		error = NULL;
-		ok = do_wg(w, sp, &error) == 0;
+		ok = do_wg(w, sp, &j->wg_changes, &error) == 0;
 		break;
 	case ARC_JOB_KIND_JAIL_CONF:
 		error = NULL;
@@ -1729,21 +2244,27 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 		break;
 	case ARC_JOB_KIND_JAIL_ALLOW:
 		error = NULL;
-		ok = do_jail_allow(w, sp, &error) == 0;
+		ok = do_jail_allow(w, sp, sp->safe && !w->dry ?
+		    &j->jail_allow_change : NULL, &error) == 0;
 		break;
 	case ARC_JOB_KIND_NEIGHBOUR:
 		error = NULL;
 		ok = do_neigh(w, sp, &error) == 0;
 		break;
-	case ARC_JOB_KIND_CARP:
+	case ARC_JOB_KIND_CARP: {
+		bool	changed;
+
 		error = NULL;
-		ok = do_carp(w, sp, &error) == 0;
+		ok = do_carp(w, sp, &changed, &j->undo_carp_added, &error) == 0;
+		if (!ok && sp->safe && changed && !w->dry)
+			error = undo(j, error);
 		break;
+	}
 	case ARC_JOB_KIND_SSH:
 		/* As a certificate: any jail's. */
 		error = NULL;
 		ok = scope_enter_jail(w, sp->jail, &error, false) == 0 &&
-		    do_ssh_job(w, sp, &error) == 0;
+		    do_ssh_job(w, sp, &j->ssh_change, &error) == 0;
 		break;
 	case ARC_JOB_KIND_POUDRIERE:
 		/* The host's, or a jail's own, which makes its build jails
@@ -1768,12 +2289,13 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 		break;
 	case ARC_JOB_KIND_SYSFILE:
 		error = NULL;
-		ok = do_sysfile_job(w, sp, &error) == 0;
+		ok = do_sysfile_job(w, sp, &j->sysfile_change, &error) == 0;
 		break;
 	case ARC_JOB_KIND_CRON:
 		/* In the jail it names, entered (jailed()). */
 		error = NULL;
-		ok = do_cron_job(w, sp, &error) == 0;
+		ok = do_cron_job(w, sp, sp->safe && !w->dry ? &j->undo_cron :
+		    NULL, &error) == 0;
 		break;
 	case ARC_JOB_KIND_GEOM:
 		error = NULL;
@@ -1787,8 +2309,9 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 		break;
 	case ARC_JOB_KIND_SPEEDER:
 		error = NULL;
-		ok = scope_enter_jail(w, sp->jail, &error, false) == 0 &&
-		    do_speeder_job(w, sp, &error) == 0;
+		ok = (sp->safe || scope_enter_jail(w, sp->jail, &error, false) ==
+		    0) && do_speeder_job(w, sp, sp->safe ? &j->undo_speeder :
+		    NULL, &error) == 0;
 		break;
 	case ARC_JOB_KIND_SSLPROXY:
 		/* The host's, or a jail's own, with or without a network of
@@ -1823,35 +2346,47 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 		if (sp->safe && strcmp(sp->verb, "configure") == 0)
 			ok = bird_configure_safe(w, safe_wait(sp) + 5,
 			    &error) == 0;
+		else if (sp->safe && (strcmp(sp->verb, "enable") == 0 ||
+		    strcmp(sp->verb, "disable") == 0))
+			ok = bird_proto_toggle(w, sp->names.v[0],
+			    strcmp(sp->verb, "enable") == 0, &j->undo_none,
+			    &error) == 0;
 		else
 			ok = do_bird_verb(w, sp->verb, sp->names.v,
 			    sp->names.n, &error) == 0;
 		break;
 	case ARC_JOB_KIND_KMOD:
-		error = NULL;
-		ok = do_kmod(w, sp->verb, sp->names.v[0], sp->persist,
-		    &error) == 0;
+		ok = do_kmod_tracked(w, sp->verb, sp->names.v[0], sp->persist,
+		    sp->safe ? &j->kmod_change : NULL, &error) == 0;
+		j->undo_none = j->kmod_change.written == NULL &&
+		    j->kmod_change.undo_verb == NULL;
 		break;
 	case ARC_JOB_KIND_NTP:
 		error = NULL;
 		ok = do_ntp(w, sp->names.v, sp->names.n, sp->remove,
-		    sp->persist, &error) == 0;
+		    sp->persist, sp->safe && !w->dry ? &j->service_file_change :
+		    NULL, &error) == 0;
 		break;
 	case ARC_JOB_KIND_RTADVD:
 		/* A vnet jail's, on its own interfaces. */
 		error = NULL;
 		ok = rtadvd_enter(w, sp->jail, &error) == 0 &&
 		    do_rtadvd(w, sp->interface, sp->names.v, sp->names.n,
-		    sp->remove, sp->persist, &error) == 0;
+		    sp->remove, sp->persist, sp->safe && !w->dry ?
+		    &j->service_file_change : NULL, &error) == 0;
 		break;
 	case ARC_JOB_KIND_SYSCTL:
 		error = NULL;
 		ok = do_sysctl_set(w, sp->names.v[0], sp->names.v[1],
-		    sp->persist, &error) == 0;
+		    sp->persist, sp->safe && !w->dry ? &j->sysctl_change :
+		    NULL, &error) == 0;
+		if (ok && sp->safe && !w->dry)
+			j->undo_none = sysctl_unchanged(&j->sysctl_change);
 		break;
 	case ARC_JOB_KIND_IPFW:
 		error = NULL;
-		ok = do_ipfw_job(w, sp, heldp, &error) == 0;
+		ok = do_ipfw_job(w, sp, j->undo_value, sp->safe && !w->dry ?
+		    &j->firewall_change : NULL, heldp, &error) == 0;
 		break;
 	case ARC_JOB_KIND_PROCESS:
 		error = NULL;
@@ -1893,12 +2428,14 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 		break;
 	case ARC_JOB_KIND_IPSEC:
 		error = NULL;
-		ok = do_ipsec_job(w, sp, &error) == 0;
+		ok = do_ipsec_job(w, sp, sp->safe ? &j->ipsec_change : NULL,
+		    &error) == 0;
 		break;
 	case ARC_JOB_KIND_BRIDGE:
 	case ARC_JOB_KIND_GENEVE:
 		error = NULL;
-		ok = do_l2_job(w, sp, &error) == 0;
+		ok = do_l2_job(w, sp, sp->safe ? &j->l2_change : NULL,
+		    &error) == 0;
 		break;
 	case ARC_JOB_KIND_ZFS:
 	case ARC_JOB_KIND_ZPOOL:
@@ -1915,7 +2452,7 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 			break;
 		}
 		ok = do_if_vnet(w, sp->interface, sp->jail, sp->remove,
-		    sp->persist, &error) == 0;
+		    sp->persist, sp->safe ? &j->vnet_change : NULL, &error) == 0;
 		break;
 	case ARC_JOB_KIND_IF_STATE:
 		error = NULL;
@@ -1928,8 +2465,9 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 		rm.source = sp->source;
 		rm.name = sp->names.n > 0 ? sp->names.v[0] : NULL;
 		rm.rc_only = sp->verb != NULL && strcmp(sp->verb, "keep") == 0;
-		ok = do_route(w, sp->destination, sp->gateway, sp->remove,
-		    sp->has_fib ? sp->fib : 0, &rm, sp->persist, &error) == 0;
+		ok = do_route_tracked(w, sp->destination, sp->gateway, sp->remove,
+		    sp->has_fib ? sp->fib : 0, &rm, sp->persist,
+		    sp->safe ? &j->route_change : NULL, &error) == 0;
 		break;
 	case ARC_JOB_KIND_SERVICE_CONFIG:
 		error = NULL;
@@ -1943,7 +2481,9 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 			cq.service = sp->service;
 			cq.variables.v = sp->variables.v;
 			cq.variables.n = sp->variables.n;
-			(void)do_service_config(w, &cq, &cr);
+			(void)do_service_config(w, &cq, &cr,
+			    sp->safe && !w->dry ? &j->service_config_progress :
+			    NULL);
 			ok = cr.ok;
 			error = cr.error;
 			break;
@@ -2030,12 +2570,41 @@ run(struct qjob *j, bool lane)
 		if (!go)
 			error = "not run: out of memory";
 		else if (sp->safe) {
-			error = undo(j, "out of memory");
+			/*
+			 * A firewall apply can only be swapped back once it
+			 * has installed the new rules.
+			 */
+			if (sp->kind == ARC_JOB_KIND_IPFW &&
+			    strcmp(sp->verb, "apply") == 0 && !held)
+				error = "out of memory. Firewall rules in set 0 "
+				    "were left in place";
+			else
+				error = undo(j, "out of memory");
 			held = false;
 		} else
 			error = "out of memory";
 		go = false;
-	}
+	} else if (!ok && go && sp->safe && (j->if_set_changes != 0 ||
+	    j->sysctl_change.live || j->wg_changes != 0 ||
+	    j->if_destroy_changes != 0 ||
+	    j->route_change.live || j->route_change.nsaved != 0 ||
+	    j->alias_change.live || j->alias_change.kept.nsaved != 0 ||
+	    jail_address_changed(j->jail_address) || j->l2_change.bridge_live ||
+	    j->l2_change.member_raised || j->l2_change.created != NULL ||
+	    j->l2_change.nsaved != 0 || j->sysfile_change.attempted != 0 ||
+	    j->service_file_change.after != NULL ||
+	    j->service_config_progress.attempted != 0 ||
+	    j->service_action_attempted ||
+	    j->firewall_change.live ||
+	    j->firewall_change.kept != NULL || j->firewall_change.nrc != 0 ||
+	    j->vnet_change.live || j->vnet_change.write_attempted ||
+	    (sp->kind == ARC_JOB_KIND_IF_VNET && j->made != NULL) ||
+	    j->kmod_change.written != NULL || j->kmod_change.undo_verb != NULL ||
+	    j->undo_speeder.attempted ||
+	    j->undo_cron.attempted ||
+	    j->ssh_change.config.written || j->ssh_change.companion.written ||
+	    j->jail_allow_change.file || j->jail_allow_change.live))
+		error = undo(j, error != NULL ? error : "failed");
 	/* A safe change stays only when the client is heard from again;
 	 * and what runs on a timer of its own (BIRD) is then told so. */
 	if (ok && go && sp->safe && !await_confirm(j)) {
@@ -2047,8 +2616,8 @@ run(struct qjob *j, bool lane)
 		ok = false;
 	undo_forget(j);
 	/* The firewall's old rules waited for that: now they go. */
-	if (held)
-		(void)ipfw_settle(&j->w, true);
+	if (ok && held && (error = ipfw_settle(&j->w, true)) != NULL)
+		ok = false;
 	if (!lane) {
 		(void)change_note(NULL);
 		pthread_mutex_unlock(&change_lock);
@@ -2739,6 +3308,7 @@ dry_refusal(struct work *w, const struct arc_job_spec *sp, bool undo)
 		return (NULL);
 	case ARC_JOB_KIND_SERVICE_ACTION:
 	case ARC_JOB_KIND_SERVICE_CONFIG:
+	case ARC_JOB_KIND_ADDRESS:
 	case ARC_JOB_KIND_IF_STATE:
 	case ARC_JOB_KIND_IF_ADDRESS:
 	case ARC_JOB_KIND_ROUTE:
@@ -2752,6 +3322,48 @@ dry_refusal(struct work *w, const struct arc_job_spec *sp, bool undo)
 	case ARC_JOB_KIND_PKG_BOOTSTRAP:
 	case ARC_JOB_KIND_INSTANCE_RESTART:
 		return (NULL);
+	/*
+	 * Each of these: its checks done as the job does them, what only
+	 * reads run (run_read()), every write, signal and system call
+	 * that changes something a step said and not done (work_dry(),
+	 * scope.c's files), every other program traced and not started.
+	 */
+	case ARC_JOB_KIND_PROCESS:
+	case ARC_JOB_KIND_CRASH:
+	case ARC_JOB_KIND_SMTPD:
+	case ARC_JOB_KIND_NFS:
+	case ARC_JOB_KIND_JAIL_CONF:
+	case ARC_JOB_KIND_JAIL_ALLOW:
+	case ARC_JOB_KIND_IF_SET:
+	case ARC_JOB_KIND_WIREGUARD:
+		if (undo)
+			break;
+		return (NULL);
+	case ARC_JOB_KIND_NTP:
+	case ARC_JOB_KIND_RTADVD:
+		if (!undo)
+			break;
+		return (NULL);
+	case ARC_JOB_KIND_CRON:
+		/* Its undo is its file or crontab put back, said too. */
+		return (NULL);
+	case ARC_JOB_KIND_IPFW:
+		/* An added rule's undo lists the live rules and previews
+		 * the script, saved file and module settings. */
+		if (undo && sp->verb != NULL && strcmp(sp->verb, "add") == 0)
+			return (NULL);
+		/* A table's entries added or deleted, a table made: ipfw
+		 * said, the kept file's lines said; their undo the same. */
+		if (sp->verb != NULL && strcmp(sp->verb, "table") == 0 &&
+		    sp->names.n >= 2 && (strcmp(sp->names.v[1], "add") == 0 ||
+		    strcmp(sp->names.v[1], "delete") == 0 ||
+		    strcmp(sp->names.v[1], "create") == 0))
+			return (NULL);
+		break;
+	case ARC_JOB_KIND_CARP:
+		/* A vhid set by the helper, an address by ifconfig, rc.conf
+		 * by sysrc: each said; their undo the same. */
+		return (NULL);
 	case ARC_JOB_KIND_ZFS:
 	case ARC_JOB_KIND_ZPOOL:
 		/* Those that only build an argv (storage_argv()), checked
@@ -2759,7 +3371,10 @@ dry_refusal(struct work *w, const struct arc_job_spec *sp, bool undo)
 		if (undo || sp->verb == NULL)
 			break;
 		if (sp->kind == ARC_JOB_KIND_ZFS ? strcmp(sp->verb,
-		    "snapshot") == 0 || strcmp(sp->verb, "destroy") == 0 :
+		    "snapshot") == 0 || strcmp(sp->verb, "destroy") == 0 ||
+		    strcmp(sp->verb, "rollback") == 0 || strcmp(sp->verb,
+		    "clone") == 0 || strcmp(sp->verb, "create") == 0 ||
+		    strcmp(sp->verb, "set") == 0 :
 		    strcmp(sp->verb, "scrub") == 0 || strcmp(sp->verb,
 		    "scrub-stop") == 0)
 			return (NULL);

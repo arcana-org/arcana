@@ -45,6 +45,7 @@
 
 #define	CREDENTIALS	"credentials.json"
 #define	SETUP_TOKEN	"setup-token"
+#define	SETUP_TOKEN_SIZE	65	/* 32 random bytes in hex and a NUL */
 
 /* Authenticator data flags. */
 #define	AD_UP		0x01	/* user present */
@@ -77,10 +78,11 @@ struct session {
 	char		uid[USER_ID_LEN];	/* its id; "": one opened before
 						 * ids */
 	time_t		written;	/* last as its document has it */
+	time_t		refresh;	/* when a refresh was last queued */
 };
 
 static ucl_object_t	*creds;		/* the credentials document */
-static char		 setup_token[65];
+static char		 setup_token[SETUP_TOKEN_SIZE];
 static char		 last_user[USER_NAME_LEN];	/* of the session just started: its
 					 * cookie is not on the request yet */
 
@@ -121,7 +123,35 @@ struct regchal {
 static struct session	**sessions;
 static int		 nsessions;
 static uint64_t		 session_gen;	/* one more at each session's end */
-static time_t		 sessions_saved;	/* when the file was last written */
+
+#define	SESSIONS_LOCK	"sessions.lock"
+#define	CREDENTIALS_LOCK	"credentials.lock"
+/* arcana-console:settings/session-max allows at most 720 hours. */
+#define	SESSION_MAX_AGE	(720 * 3600)
+enum by { BY_KEY, BY_LDAP, BY_PASSWORD };
+enum session_op { SESSION_OPEN, SESSION_TOUCH, SESSION_CLOSE, SESSION_PRUNE };
+
+struct session_write {
+	struct task			 task;
+	STAILQ_ENTRY(session_write)	 queue_link;
+	LIST_ENTRY(session_write)	 pending_link;
+	struct http_request		*reply;
+	ucl_object_t			*doc;
+	char				 name[sizeof(SESSIONS_DIR) + 70];
+	uint8_t				 hash[32];
+	time_t				 created, last;
+	enum session_op			 op;
+	bool				 report, missing;
+};
+
+/* The worker queue drains at shutdown. Reloads consult the loop's list. */
+static STAILQ_HEAD(, session_write) session_writes =
+    STAILQ_HEAD_INITIALIZER(session_writes);
+static pthread_mutex_t	session_writes_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t	session_writes_idle = PTHREAD_COND_INITIALIZER;
+static LIST_HEAD(, session_write) session_pending_writes =
+    LIST_HEAD_INITIALIZER(session_pending_writes);
+static ucl_object_t	*failed_revocations;
 
 static char	*b64url(const void *, size_t);
 static bool	 origin_ours(const char *);
@@ -136,15 +166,20 @@ static bool	 verify_sig(int, const uint8_t *, size_t, const uint8_t *,
 static bool	 key_matches(int, const uint8_t *, size_t);
 static ucl_object_t *cred_list(void);
 static const ucl_object_t *cred_find(const char *);
-static struct session *session_start(struct http_request *, const char *,
-		    const char *, const char *, const char *);
-static void	 sessions_save(void);
-static void	 sessions_load(void);
-static void	 session_put(struct session *);
+static const char *cred_user(const ucl_object_t *);
+static void	 sessions_end_cred(const char *);
+static void	 session_start(struct http_request *, const char *,
+		    const char *, const char *, const char *, enum by);
+static void	 sessions_load(bool);
+static void	 session_reload(const char *);
 static void	 session_end(struct session *);
 static bool	 cred_alive(const char *);
 static void	 setup_token_init(void);
 static bool	 setup_done(void);
+#ifdef ARCANA_CLUSTER
+static void	 credential_write_start(void);
+static void	 credential_write_end(void);
+#endif
 static bool	 setup_token_ok(const char *);
 static void	 put(ucl_object_t *, const char *, ucl_object_t *);
 static int	 status_reply(struct http_request *, bool);
@@ -446,38 +481,166 @@ verify_sig(int alg, const uint8_t *spki, size_t spkilen, const uint8_t *msg,
 	return (ok);
 }
 
-/* credentials.json kept; arcana-console's credentials changed. */
-static int
-creds_save(void)
+static void
+creds_publish(ucl_object_t *doc)
 {
-	int	rc;
+	const ucl_object_t	*c;
+	ucl_object_iter_t	 it = NULL;
+	const char		*id, *name;
+	ucl_object_t		*before;
 
-	rc = store_save(CREDENTIALS, creds);
+	before = creds;
+	creds = doc;
+	while ((c = ucl_object_iterate(ucl_object_lookup(before,
+	    "credentials"), &it, true)) != NULL) {
+		id = ucl_str(c, "id");
+		if (id == NULL || cred_find(id) != NULL)
+			continue;
+		name = ucl_str(c, "name");
+		log_msg(LOG_NOTICE, "key \"%s\" of %s removed", name != NULL ?
+		    name : "", cred_user(c));
+		sessions_end_cred(id);
+	}
+	ucl_object_unref(before);
 	cyang_changed("credentials");
-	return (rc);
+}
+
+static ucl_object_t *
+cred_list_in(const ucl_object_t *doc)
+{
+
+	return ((ucl_object_t *)(uintptr_t)ucl_object_lookup(doc,
+	    "credentials"));
 }
 
 static ucl_object_t *
 cred_list(void)
 {
-	const ucl_object_t	*a;
 
-	a = ucl_object_lookup(creds, "credentials");
-	return ((ucl_object_t *)(uintptr_t)a);
+	return (cred_list_in(creds));
 }
 
 static const ucl_object_t *
-cred_find(const char *id)
+cred_find_in(const ucl_object_t *doc, const char *id)
 {
 	const ucl_object_t	*c;
 	ucl_object_iter_t	 it;
 	const char		*s;
 
 	it = NULL;
-	while ((c = ucl_object_iterate(cred_list(), &it, true)) != NULL)
+	while ((c = ucl_object_iterate(cred_list_in(doc), &it, true)) != NULL)
 		if ((s = ucl_str(c, "id")) != NULL && strcmp(s, id) == 0)
 			return (c);
 	return (NULL);
+}
+
+static const ucl_object_t *
+cred_find(const char *id)
+{
+
+	return (cred_find_in(creds, id));
+}
+
+static void
+creds_metadata(ucl_object_t *doc, const ucl_object_t *fallback)
+{
+	static const char *const names[] = { "user_id", "decoy_key" };
+	const ucl_object_t	*v;
+
+	for (size_t i = 0; i < nitems(names); i++)
+		if (ucl_object_lookup(doc, names[i]) == NULL &&
+		    (v = ucl_object_lookup(fallback, names[i])) != NULL)
+			put(doc, names[i], ucl_object_copy(v));
+}
+
+/* Read the newest saved credentials while holding the store lock. */
+static int
+creds_open(struct store_lock *lock, ucl_object_t **docp,
+    const ucl_object_t *fallback, char *why, size_t len)
+{
+	ucl_object_t		*doc;
+	const ucl_object_t	*list;
+	struct stat		 sb;
+	char			 path[MAXPATHLEN];
+
+	if (!store_lock_take(lock, CREDENTIALS_LOCK)) {
+		snprintf(why, len, "could not lock the credentials");
+		return (503);
+	}
+	doc = store_load(CREDENTIALS);
+	if (doc == NULL && fallback != NULL) {
+		snprintf(path, sizeof(path), "%s/%s", cfg.datadir, CREDENTIALS);
+		if (lstat(path, &sb) == -1 && errno == ENOENT)
+			doc = ucl_object_typed_new(UCL_OBJECT);
+	}
+	if (doc == NULL || ucl_object_type(doc) != UCL_OBJECT ||
+	    ((list = ucl_object_lookup(doc, "credentials")) != NULL &&
+	    ucl_object_type(list) != UCL_ARRAY)) {
+		ucl_object_unref(doc);
+		store_lock_give(lock);
+		snprintf(why, len, "cannot read the saved credentials");
+		return (500);
+	}
+	creds_metadata(doc, fallback);
+	if (cred_list_in(doc) == NULL)
+		put(doc, "credentials", ucl_object_typed_new(UCL_ARRAY));
+	*docp = doc;
+	return (0);
+}
+
+static bool
+cred_same_key(const ucl_object_t *saved, const ucl_object_t *proof)
+{
+	const char	*a, *b;
+
+	a = ucl_str(saved, "public_key");
+	b = ucl_str(proof, "public_key");
+	return (a != NULL && b != NULL && strcmp(a, b) == 0 &&
+	    strcmp(cred_user(saved), cred_user(proof)) == 0 &&
+	    ucl_object_toint(ucl_object_lookup(saved, "alg")) ==
+	    ucl_object_toint(ucl_object_lookup(proof, "alg")));
+}
+
+/* Recheck a verified key and its counter under the same lock as edits. */
+static int
+cred_note(const ucl_object_t *proof, const struct principal *owner,
+    uint32_t count, bool signin, char *why, size_t len)
+{
+	struct store_lock	 lock;
+	ucl_object_t		*doc, *key;
+	const char		*uid;
+	uint32_t		 stored;
+	int			 status;
+
+	if (creds_open(&lock, &doc, NULL, why, len) != 0)
+		return (503);
+	key = (ucl_object_t *)(uintptr_t)cred_find_in(doc,
+	    ucl_str(proof, "id"));
+	stored = ucl_object_toint(ucl_object_lookup(key, "sign_count"));
+	uid = ucl_str(key, "owner_id");
+	if (!cred_same_key(key, proof) ||
+	    principal_console_current(owner, &lock) == CROLE_NONE ||
+	    (uid != NULL && strcmp(uid, owner->uid) != 0)) {
+		snprintf(why, len, "credential changed or was removed");
+		status = 401;
+	} else if ((count != 0 || stored != 0) && count <= stored) {
+		snprintf(why, len, "signature counter went backwards");
+		status = 401;
+	} else {
+		ucl_object_replace_key(key, ucl_object_fromint(count),
+		    "sign_count", 0, false);
+		if (signin)
+			ucl_object_replace_key(key, ucl_object_fromint(time(NULL)),
+			    "last_used", 0, false);
+		status = 0;
+		if (store_lock_save(&lock, CREDENTIALS, doc) != 0) {
+			snprintf(why, len, "cannot save the credential counter");
+			status = 503;
+		}
+	}
+	ucl_object_unref(doc);
+	store_lock_give(&lock);
+	return (status);
 }
 
 /*
@@ -574,7 +737,7 @@ setup_token_none(char *why, size_t len)
 /* setup_token written to path, whole or not at all: whoever reads it never
  * finds it empty.  Where only the console's user can read it. */
 static int
-setup_token_write(const char *path)
+setup_token_write(const char *path, const char *token)
 {
 	char	tmp[MAXPATHLEN];
 	int	fd;
@@ -584,7 +747,7 @@ setup_token_write(const char *path)
 		log_msg(LOG_ERR, "%s: %s", path, strerror(errno));
 		return (-1);
 	}
-	if (fchmod(fd, 0600) == -1 || dprintf(fd, "%s\n", setup_token) < 0) {
+	if (fchmod(fd, 0600) == -1 || dprintf(fd, "%s\n", token) < 0) {
 		log_msg(LOG_ERR, "%s: %s", path, strerror(errno));
 		(void)close(fd);
 		(void)unlink(tmp);
@@ -598,73 +761,104 @@ setup_token_write(const char *path)
 	return (0);
 }
 
-/* setup_token as path has it, when it is one: else "". */
+/* Read the setup token, or an empty string if there is none. */
 static void
-setup_token_read(const char *path)
+setup_token_read(const char *path, char token[SETUP_TOKEN_SIZE])
 {
 	FILE	*fp;
 
-	setup_token[0] = '\0';
+	token[0] = '\0';
 	if ((fp = fopen(path, "r")) == NULL)
 		return;
-	if (fgets(setup_token, sizeof(setup_token), fp) == NULL)
-		setup_token[0] = '\0';
+	if (fgets(token, SETUP_TOKEN_SIZE, fp) == NULL)
+		token[0] = '\0';
 	fclose(fp);
-	setup_token[strcspn(setup_token, "\n")] = '\0';
-	if (strlen(setup_token) != 64)
-		explicit_bzero(setup_token, sizeof(setup_token));
+	token[strcspn(token, "\n")] = '\0';
+	if (strlen(token) != SETUP_TOKEN_SIZE - 1)
+		explicit_bzero(token, SETUP_TOKEN_SIZE);
 }
 
 #ifdef ARCANA_CLUSTER
+static struct {
+	struct task	task;
+	bool		configured, active;
+} setup_job;
+
 /*
  * A cluster's setup token is its leader's: made by the node that leads,
  * on its lease and once it knows the writes before its term
  * (cluster_leads()), its SHA-256 through the log (cluster_setup_make()),
  * its text in that node's setup-token alone.  Another node never makes
  * one; one whose text the log no longer has (the leader changed, or the
- * console was set up) takes its file away.  On the worker's tick.
+ * console was set up) takes its file away.  Only one task can run at
+ * a time.  The request loop uses the log's hash to validate a token.
  */
-static void
-setup_token_cluster(void)
+static int
+setup_token_cluster(struct task *task __unused)
 {
+	static char token[SETUP_TOKEN_SIZE];
+	static bool loaded;
 	uint8_t	 raw[32], h[32], mine[32];
 	char	 path[MAXPATHLEN], node[64], why[256];
 	int	 st, i;
 
 	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, SETUP_TOKEN);
+	if (!loaded) {
+		setup_token_read(path, token);
+		loaded = true;
+	}
 	st = cluster_setup_state(h, node, sizeof(node));
-	if (st == CLUSTER_SETUP_TOKEN && setup_token[0] != '\0') {
-		sha256(setup_token, strlen(setup_token), mine);
+	if (st == CLUSTER_SETUP_TOKEN && token[0] != '\0') {
+		sha256(token, strlen(token), mine);
 		if (strcmp(node, cluster_self()) == 0 && timingsafe_bcmp(h, mine,
 		    sizeof(h)) == 0)
-			return;
+			goto done;
 	}
-	if (setup_token[0] != '\0' || access(path, F_OK) == 0) {
-		explicit_bzero(setup_token, sizeof(setup_token));
+	if (token[0] != '\0' || access(path, F_OK) == 0) {
+		explicit_bzero(token, sizeof(token));
 		(void)unlink(path);
 	}
-	if (st == CLUSTER_SETUP_DONE || setup_done() || !cluster_leads())
-		return;
+	if (st == CLUSTER_SETUP_DONE || setup_job.configured || !cluster_leads())
+		goto done;
 	arc4random_buf(raw, sizeof(raw));
 	for (i = 0; i < 32; i++)
-		snprintf(setup_token + i * 2, 3, "%02x", raw[i]);
+		snprintf(token + i * 2, 3, "%02x", raw[i]);
 	explicit_bzero(raw, sizeof(raw));
-	sha256(setup_token, 64, h);
+	sha256(token, sizeof(token) - 1, h);
 	if (cluster_setup_make(h, why, sizeof(why)) == -1 ||
-	    setup_token_write(path) == -1) {
-		explicit_bzero(setup_token, sizeof(setup_token));
-		return;
+	    setup_token_write(path, token) == -1) {
+		explicit_bzero(token, sizeof(token));
+		goto done;
 	}
-	log_msg(LOG_NOTICE, "not set up yet (no security key, no password): "
+	thread_log(LOG_NOTICE, "not set up yet (no security key, no password): "
 	    "the setup token of the cluster is in %s", path);
+done:
+	credential_write_end();
+	return (WEB_OK);
 }
 
-/* The worker's tick of a cluster's node. */
+static void
+setup_token_cluster_done(struct task *task)
+{
+
+	task_destroy(task);
+	setup_job.active = false;
+}
+
+/* The request loop supplies the local account state to the task. */
 void
 auth_cluster_tick(void)
 {
 
-	setup_token_cluster();
+	if (setup_job.active)
+		return;
+	setup_job.active = true;
+	setup_job.configured = ucl_array_size(cred_list()) > 0 ||
+	    users_any_password();
+	task_create(&setup_job.task, setup_token_cluster);
+	task_bind_callback(&setup_job.task, setup_token_cluster_done);
+	credential_write_start();
+	task_run(&setup_job.task);
 }
 
 /*
@@ -705,30 +899,42 @@ setup_token_init(void)
 
 	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, SETUP_TOKEN);
 #ifdef ARCANA_CLUSTER
-	/* A cluster's is the leader's: what this node made before it
-	 * stopped is read, and kept only while the log has it. */
-	if (cluster_on()) {
-		if (setup_token[0] == '\0')
-			setup_token_read(path);
-		setup_token_cluster();
+	/* The cluster's periodic task manages its setup token file. */
+	if (cluster_on())
 		return;
-	}
 #endif
 	if (setup_done()) {
 		setup_token[0] = '\0';
 		(void)unlink(path);
 		return;
 	}
-	setup_token_read(path);
+	setup_token_read(path, setup_token);
 	if (setup_token[0] != '\0')
 		return;
 	arc4random_buf(raw, sizeof(raw));
 	for (i = 0; i < 32; i++)
 		snprintf(setup_token + i * 2, 3, "%02x", raw[i]);
-	if (setup_token_write(path) == -1)
+	if (setup_token_write(path, setup_token) == -1)
 		return;
 	log_msg(LOG_NOTICE, "not set up yet (no security key, no password): "
 	    "the setup token is in %s", path);
+}
+
+/* On the loop, publish the saved credentials and preserve bootstrap data. */
+void
+credentials_reload(void)
+{
+	ucl_object_t	*doc;
+
+	if ((doc = store_load(CREDENTIALS)) == NULL)
+		doc = ucl_object_typed_new(UCL_OBJECT);
+	creds_metadata(doc, creds);
+	if (cred_list_in(doc) == NULL)
+		put(doc, "credentials", ucl_object_typed_new(UCL_ARRAY));
+	if (cyang_same(creds, doc))
+		ucl_object_unref(doc);
+	else
+		creds_publish(doc);
 }
 
 /* A store of the cluster's written by another node: read again. */
@@ -736,32 +942,12 @@ void
 auth_reload(const char *name)
 {
 
-	if (name == NULL || strcmp(name, CREDENTIALS) == 0) {
-		ucl_object_t	*was;
-		static const char *const kept[] = { "user_id", "decoy_key" };
-		size_t		 i;
-
-		was = creds;
-		if ((creds = store_load(CREDENTIALS)) == NULL)
-			creds = ucl_object_typed_new(UCL_OBJECT);
-		/*
-		 * None written yet (a cluster's console not set up, its
-		 * documents taken from the seed): what auth_init() made of
-		 * it stays, for the first key made here.
-		 */
-		for (i = 0; i < nitems(kept); i++)
-			if (ucl_object_lookup(creds, kept[i]) == NULL &&
-			    ucl_object_lookup(was, kept[i]) != NULL)
-				put(creds, kept[i], ucl_object_copy(
-				    ucl_object_lookup(was, kept[i])));
-		if (cred_list() == NULL)
-			put(creds, "credentials", ucl_object_typed_new(
-			    UCL_ARRAY));
-		ucl_object_unref(was);
-	}
-	if (name == NULL || strncmp(name, SESSIONS_DIR "/",
-	    sizeof(SESSIONS_DIR)) == 0)
-		sessions_load();
+	if (name == NULL || strcmp(name, CREDENTIALS) == 0)
+		credentials_reload();
+	if (name == NULL)
+		sessions_load(false);
+	else if (strncmp(name, SESSIONS_DIR "/", sizeof(SESSIONS_DIR)) == 0)
+		session_reload(name);
 }
 
 void
@@ -781,19 +967,28 @@ auth_init(void)
 	/* What the sign-in's decoys are made with: kept, so that a name
 	 * gets the same ones after a restart, on every node. */
 	if (ucl_object_lookup(creds, "decoy_key") == NULL) {
+		struct store_lock lock;
+		ucl_object_t	*doc;
 		uint8_t	dk[32];
+		char	why[192];
 
 		arc4random_buf(dk, sizeof(dk));
 		s = b64url(dk, sizeof(dk));
 		put(creds, "decoy_key", ucl_object_fromstring(s));
 		free(s);
 		explicit_bzero(dk, sizeof(dk));
-		if (cred_list() != NULL && ucl_array_size(cred_list()) > 0)
-			(void)creds_save();
+		if (ucl_array_size(cred_list()) > 0 && creds_open(&lock, &doc,
+		    creds, why, sizeof(why)) == 0) {
+			if (store_lock_save(&lock, CREDENTIALS, doc) == 0)
+				creds_publish(doc);
+			else
+				ucl_object_unref(doc);
+			store_lock_give(&lock);
+		}
 	}
 	if (cred_list() == NULL)
 		put(creds, "credentials", ucl_object_typed_new(UCL_ARRAY));
-	sessions_load();
+	sessions_load(true);
 	setup_token_init();
 }
 
@@ -805,27 +1000,23 @@ auth_init(void)
  * own alone.
  */
 static void
-session_doc(const struct session *s, char *buf, size_t len)
+session_doc(const uint8_t *hash, char *buf, size_t len)
 {
 	char	hex[65];
 	int	k;
 
 	for (k = 0; k < 32; k++)
-		snprintf(hex + 2 * k, 3, "%02x", s->hash[k]);
+		snprintf(hex + 2 * k, 3, "%02x", hash[k]);
 	snprintf(buf, len, "%s/%s.json", SESSIONS_DIR, hex);
 }
 
-static void
-session_put(struct session *s)
+static ucl_object_t *
+session_object(const struct session *s, const char *name)
 {
 	ucl_object_t	*e;
-	char		 name[128], hex[65];
-	int		 k;
 
-	for (k = 0; k < 32; k++)
-		snprintf(hex + 2 * k, 3, "%02x", s->hash[k]);
 	e = ucl_object_typed_new(UCL_OBJECT);
-	put(e, "hash", ucl_object_fromstring(hex));
+	put(e, "hash", ucl_object_fromlstring(name + sizeof(SESSIONS_DIR), 64));
 	put(e, "created", ucl_object_fromint(s->created));
 	put(e, "last", ucl_object_fromint(s->last));
 	put(e, "who", ucl_object_fromstring(s->who));
@@ -841,26 +1032,192 @@ session_put(struct session *s)
 		put(e, "user", ucl_object_fromstring(s->user));
 	if (s->uid[0] != '\0')
 		put(e, "uid", ucl_object_fromstring(s->uid));
-	session_doc(s, name, sizeof(name));
-	(void)store_save(name, e);
-	ucl_object_unref(e);
-	s->written = s->last;
+	return (e);
 }
 
-/* A session ended: its document taken away, it out of the table and
- * freed. */
-static void
-session_end(struct session *s)
+static struct session *session_by_hash(struct session **, int, const uint8_t *);
+static void session_forget(struct session *);
+
+static bool
+session_pending(const uint8_t *hash, enum session_op op)
 {
-	char	name[128];
+	const struct session_write	*w;
+
+	LIST_FOREACH(w, &session_pending_writes, pending_link)
+		if (w->op == op && memcmp(w->hash, hash, sizeof(w->hash)) == 0)
+			return (true);
+	return (false);
+}
+
+/* Suppress a revocation during reloads until its removal succeeds. */
+static bool
+session_revoked(const char *name, const uint8_t *hash)
+{
+	const ucl_object_t	*until;
+
+	if (session_pending(hash, SESSION_CLOSE))
+		return (true);
+	if ((until = ucl_object_lookup(failed_revocations, name)) == NULL)
+		return (false);
+	if (ucl_object_toint(until) >= time(NULL))
+		return (true);
+	ucl_object_delete_key(failed_revocations, name);
+	return (false);
+}
+
+static void
+session_remember_revocation(const char *name)
+{
+	const ucl_object_t	*e;
+	ucl_object_iter_t	 it = NULL;
+	ucl_object_t		*keep;
+	time_t			 now;
+
+	keep = ucl_object_typed_new(UCL_OBJECT);
+	now = time(NULL);
+	while ((e = ucl_object_iterate(failed_revocations, &it, true)) != NULL)
+		if (ucl_object_toint(e) >= now)
+			put(keep, ucl_object_key(e), ucl_object_fromint(
+			    ucl_object_toint(e)));
+	ucl_object_replace_key(keep, ucl_object_fromint(now + SESSION_MAX_AGE),
+	    name, 0, true);
+	ucl_object_unref(failed_revocations);
+	failed_revocations = keep;
+}
+
+/* A refresh can update an existing document under the logout lock. */
+static int
+session_change(struct session_write *w, const struct store_lock *lock)
+{
+	ucl_object_t	*doc;
+	time_t		 created, last;
+	int		 rc = 0;
+
+	if (w->op == SESSION_OPEN)
+		return (store_lock_save(lock, w->name, w->doc));
+	if (w->op == SESSION_CLOSE)
+		return (store_lock_remove(lock, w->name));
+	if ((doc = store_load(w->name)) == NULL) {
+		w->missing = true;
+		return (0);
+	}
+	created = ucl_object_toint(ucl_object_lookup(doc, "created"));
+	last = ucl_object_toint(ucl_object_lookup(doc, "last"));
+	if (created == w->created) {
+		if (w->op == SESSION_PRUNE && last == w->last)
+			rc = store_lock_remove(lock, w->name);
+		else if (w->op == SESSION_TOUCH && last < w->last) {
+			ucl_object_replace_key(doc, ucl_object_fromint(w->last),
+			    "last", 0, false);
+			rc = store_lock_save(lock, w->name, doc);
+		}
+	}
+	ucl_object_unref(doc);
+	return (rc);
+}
+
+static int
+session_write_run(struct task *task)
+{
+	struct session_write	*w = (struct session_write *)task, *next;
+	struct store_lock	 lock;
+	int			 rc = -1;
+
+	if (store_lock_take(&lock, SESSIONS_LOCK)) {
+		rc = session_change(w, &lock);
+		store_lock_give(&lock);
+	}
+	pthread_mutex_lock(&session_writes_lock);
+	STAILQ_REMOVE_HEAD(&session_writes, queue_link);
+	if ((next = STAILQ_FIRST(&session_writes)) != NULL)
+		task_run(&next->task);
+	else
+		pthread_cond_signal(&session_writes_idle);
+	pthread_mutex_unlock(&session_writes_lock);
+	return (rc);
+}
+
+static void
+session_write_done(struct task *task)
+{
+	struct session_write	*w = (struct session_write *)task;
+	struct session		*s;
+
+	LIST_REMOVE(w, pending_link);
+	if (w->op == SESSION_CLOSE) {
+		if (task->result == 0) {
+			if (failed_revocations != NULL)
+				ucl_object_delete_key(failed_revocations, w->name);
+		} else
+			session_remember_revocation(w->name);
+	}
+	if (w->op == SESSION_OPEN || w->op == SESSION_TOUCH) {
+		s = session_by_hash(sessions, nsessions, w->hash);
+		if (s != NULL && s->created == w->created) {
+			if ((w->op == SESSION_OPEN && task->result != 0) ||
+			    w->missing)
+				session_forget(s);
+			else if (task->result == 0)
+				s->written = MAX(s->written, w->last);
+		}
+	}
+	if (task->result != 0) {
+		log_msg(LOG_ERR, "could not write the console's session store");
+		if (w->report && w->reply != NULL &&
+		    http_response_reset(w->reply))
+			reply_error(w->reply, 503, "session",
+			    "the console could not write the session store");
+	}
+	ucl_object_unref(w->doc);
+	task_destroy(task);
+	free(w);
+}
+
+static void
+session_queue(const struct session *s, enum session_op op, bool report)
+{
+	struct session_write	*w;
+
+	w = xcalloc(1, sizeof(*w));
+	w->op = op;
+	w->report = report;
+	memcpy(w->hash, s->hash, sizeof(w->hash));
+	w->created = s->created;
+	w->last = op == SESSION_PRUNE ? s->written : s->last;
+	session_doc(s->hash, w->name, sizeof(w->name));
+	if (op == SESSION_OPEN)
+		w->doc = session_object(s, w->name);
+	task_create(&w->task, session_write_run);
+	if (op == SESSION_OPEN || op == SESSION_CLOSE) {
+		task_bind_reply(&w->task, session_write_done);
+		w->reply = w->task.reply_to;
+	} else
+		task_bind_callback(&w->task, session_write_done);
+	LIST_INSERT_HEAD(&session_pending_writes, w, pending_link);
+	pthread_mutex_lock(&session_writes_lock);
+	STAILQ_INSERT_TAIL(&session_writes, w, queue_link);
+	if (STAILQ_FIRST(&session_writes) == w)
+		task_run(&w->task);
+	pthread_mutex_unlock(&session_writes_lock);
+}
+
+void
+auth_sessions_quiesce(void)
+{
+
+	pthread_mutex_lock(&session_writes_lock);
+	while (!STAILQ_EMPTY(&session_writes))
+		pthread_cond_wait(&session_writes_idle, &session_writes_lock);
+	pthread_mutex_unlock(&session_writes_lock);
+}
+
+static void
+session_forget(struct session *s)
+{
 	int	i;
 
 	/* Its streams judged again, and closed (sbind_ok()). */
 	session_gen++;
-	if (s->used) {
-		session_doc(s, name, sizeof(name));
-		(void)store_remove(name);
-	}
 	for (i = 0; i < nsessions; i++)
 		if (sessions[i] == s) {
 			sessions[i] = sessions[--nsessions];
@@ -870,16 +1227,23 @@ session_end(struct session *s)
 	free(s);
 }
 
-/* Every session, ended in memory alone (its document kept). */
+/* A session ended here: take its document away from every node. */
 static void
-sessions_drop(void)
+session_end(struct session *s)
 {
 
-	session_gen++;
-	while (nsessions > 0) {
-		explicit_bzero(sessions[nsessions - 1], sizeof(struct session));
-		free(sessions[--nsessions]);
-	}
+	if (s->used)
+		session_queue(s, SESSION_CLOSE, false);
+	session_forget(s);
+}
+
+/* A peer may already have renewed the saved timestamp. */
+static void
+session_expire(struct session *s)
+{
+
+	session_queue(s, SESSION_PRUNE, false);
+	session_forget(s);
 }
 
 /* A new slot, its session's owner's oldest ended when they have
@@ -915,98 +1279,161 @@ session_slot(const char *user, const char *tok)
 	return (s);
 }
 
-/* The times of use not written yet, now and then. */
-static void
-sessions_save(void)
+static struct session *
+session_by_hash(struct session **list, int count, const uint8_t *hash)
 {
-	int	i;
 
-	for (i = 0; i < nsessions; i++)
-		if (sessions[i]->used && sessions[i]->last !=
-		    sessions[i]->written)
-			session_put(sessions[i]);
-	sessions_saved = time(NULL);
+	for (int i = 0; i < count; i++)
+		if (list[i]->used && memcmp(list[i]->hash, hash,
+		    sizeof(list[i]->hash)) == 0)
+			return (list[i]);
+	return (NULL);
 }
 
-/* Those of the documents that have not run out; those that have, gone. */
-static void
-sessions_load(void)
+/* The hash from a session document's name. */
+static bool
+session_file_hash(const char *name, uint8_t *hash)
 {
-	ucl_object_t		*e;
-	DIR			*d;
-	struct dirent		*de;
-	const char		*hex;
-	struct session		*s;
-	char			 path[MAXPATHLEN], name[300];
-	unsigned int		 b;
-	time_t			 now;
-	size_t			 len;
-	int			 n, k;
+	const char	*hex;
+	unsigned int	 b;
 
-	sessions_drop();
-	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, SESSIONS_DIR);
-	if ((d = opendir(path)) == NULL)
-		return;
-	now = time(NULL);
-	n = 0;
-	s = NULL;
-	while (n < SESSIONS_MAX && (de = readdir(d)) != NULL) {
-		len = strlen(de->d_name);
-		if (de->d_type != DT_REG || len != 69 || strcmp(de->d_name +
-		    64, ".json") != 0)
-			continue;
-		snprintf(name, sizeof(name), "%s/%s", SESSIONS_DIR, de->d_name);
-		if ((e = store_load(name)) == NULL)
-			continue;
-		if (s == NULL)
-			s = xcalloc(1, sizeof(*s));
-		else
-			memset(s, 0, sizeof(*s));
-		hex = ucl_object_lookup(e, "hash") != NULL ?
-		    ucl_object_tostring_forced(ucl_object_lookup(e, "hash")) :
-		    "";
-		for (k = 0; k < 32 && strlen(hex) == 64; k++) {
-			if (sscanf(hex + 2 * k, "%2x", &b) != 1)
-				break;
-			s->hash[k] = (uint8_t)b;
-		}
-		s->created = ucl_object_toint(ucl_object_lookup(e, "created"));
-		s->last = s->written = ucl_object_toint(ucl_object_lookup(e,
-		    "last"));
-		snprintf(s->who, sizeof(s->who), "%s", ucl_object_lookup(e, "who")
-		    != NULL ? ucl_object_tostring_forced(ucl_object_lookup(e,
-		    "who")) : "");
-		snprintf(s->tok, sizeof(s->tok), "%s", ucl_object_lookup(e,
-		    "token") != NULL ? ucl_object_tostring_forced(
-		    ucl_object_lookup(e, "token")) : "");
-		snprintf(s->cred, sizeof(s->cred), "%s", ucl_str(e, "cred") !=
-		    NULL ? ucl_str(e, "cred") : "");
-		s->ldap = ucl_object_toboolean(ucl_object_lookup(e, "ldap"));
-		s->pw = ucl_object_toboolean(ucl_object_lookup(e, "password"));
-		/* A name or an id that does not fit is no one's. */
-		if (!name_copy(s->user, sizeof(s->user), ucl_str(e, "user") !=
-		    NULL ? ucl_str(e, "user") : "") || !name_copy(s->uid,
-		    sizeof(s->uid), ucl_str(e, "uid") != NULL ? ucl_str(e,
-		    "uid") : ""))
-			s->user[0] = s->tok[0] = '\0';
-		ucl_object_unref(e);
-		/* One of no one (neither a user's nor a token's) opens
-		 * nothing. */
-		if (k < 32 || s->created > now || now - s->last >
-		    cfg.session_idle || now - s->created > cfg.session_max ||
-		    (s->user[0] == '\0' && s->tok[0] == '\0')) {
-			(void)store_remove(name);
-			continue;
-		}
-		s->used = true;
-		if (sessions == NULL)
-			sessions = xcalloc(SESSIONS_MAX, sizeof(*sessions));
-		sessions[nsessions++] = s;
-		s = NULL;
-		n++;
+	hex = name + sizeof(SESSIONS_DIR);
+	if (strspn(hex, "0123456789abcdef") != 64 || strcmp(hex + 64,
+	    ".json") != 0)
+		return (false);
+	for (int k = 0; k < 32; k++) {
+		if (sscanf(hex + 2 * k, "%2x", &b) != 1)
+			return (false);
+		hash[k] = (uint8_t)b;
 	}
-	free(s);
-	closedir(d);
+	return (true);
+}
+
+/* Decode one saved session. Its latest use on this node may be newer. */
+static bool
+session_read(const char *name, struct session *s, const struct session *old,
+    time_t now, bool prune)
+{
+	ucl_object_t	*e;
+	const char	*hex, *who, *token, *cred;
+
+	if ((e = store_load(name)) == NULL)
+		return (false);
+	hex = ucl_str(e, "hash");
+	s->created = ucl_object_toint(ucl_object_lookup(e, "created"));
+	s->last = s->written = ucl_object_toint(ucl_object_lookup(e, "last"));
+	s->refresh = s->written;
+	if (old != NULL && old->created == s->created) {
+		s->last = MAX(s->last, old->last);
+		s->refresh = MAX(s->refresh, old->refresh);
+	}
+	who = ucl_str(e, "who");
+	token = ucl_str(e, "token");
+	cred = ucl_str(e, "cred");
+	strlcpy(s->who, who != NULL ? who : "", sizeof(s->who));
+	strlcpy(s->tok, token != NULL ? token : "", sizeof(s->tok));
+	strlcpy(s->cred, cred != NULL ? cred : "", sizeof(s->cred));
+	s->ldap = ucl_object_toboolean(ucl_object_lookup(e, "ldap"));
+	s->pw = ucl_object_toboolean(ucl_object_lookup(e, "password"));
+	/* A name or an id that does not fit is no one's. */
+	if (!name_copy(s->user, sizeof(s->user), ucl_str(e, "user") !=
+	    NULL ? ucl_str(e, "user") : "") || !name_copy(s->uid,
+	    sizeof(s->uid), ucl_str(e, "uid") != NULL ? ucl_str(e, "uid") :
+	    ""))
+		s->user[0] = s->tok[0] = '\0';
+	s->used = hex != NULL && strlen(hex) == 64 && strncasecmp(hex,
+	    name + sizeof(SESSIONS_DIR), 64) == 0 && s->created <= now &&
+	    s->last >= now - cfg.session_idle &&
+	    s->created >= now - cfg.session_max &&
+	    (s->user[0] != '\0' || s->tok[0] != '\0');
+	ucl_object_unref(e);
+	if (!s->used && prune)
+		session_queue(s, SESSION_PRUNE, false);
+	return (s->used);
+}
+
+static void
+session_add(const struct session *s)
+{
+	struct session	*copy;
+
+	if (nsessions == SESSIONS_MAX)
+		return;
+	if (sessions == NULL)
+		sessions = xcalloc(SESSIONS_MAX, sizeof(*sessions));
+	copy = xcalloc(1, sizeof(*copy));
+	*copy = *s;
+	sessions[nsessions++] = copy;
+}
+
+/* A replication event for one session must not replace the others. */
+static void
+session_reload(const char *name)
+{
+	struct session	 fresh = {0}, *old;
+
+	if (!session_file_hash(name, fresh.hash))
+		return;
+	old = session_by_hash(sessions, nsessions, fresh.hash);
+	if (session_revoked(name, fresh.hash)) {
+		if (old != NULL)
+			session_forget(old);
+	} else if (session_read(name, &fresh, old, time(NULL), false)) {
+		if (old != NULL) {
+			*old = fresh;
+			session_gen++;
+		} else
+			session_add(&fresh);
+	} else if (old != NULL && !session_pending(fresh.hash, SESSION_OPEN))
+		session_forget(old);
+}
+
+/* At startup, or after the cluster replaced the whole store. */
+static void
+sessions_load(bool prune)
+{
+	struct session		*old, **previous;
+	struct dirent		*de;
+	DIR			*d;
+	char			 path[MAXPATHLEN], name[300];
+	time_t			 now;
+	int			 count;
+
+	previous = sessions;
+	count = nsessions;
+	sessions = NULL;
+	nsessions = 0;
+	session_gen++;
+	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, SESSIONS_DIR);
+	if ((d = opendir(path)) != NULL) {
+		now = time(NULL);
+		while (nsessions < SESSIONS_MAX && (de = readdir(d)) != NULL) {
+			struct session	fresh = {0};
+
+			if (de->d_type != DT_REG)
+				continue;
+			snprintf(name, sizeof(name), "%s/%s", SESSIONS_DIR,
+			    de->d_name);
+			if (!session_file_hash(name, fresh.hash))
+				continue;
+			if (session_revoked(name, fresh.hash))
+				continue;
+			old = session_by_hash(previous, count, fresh.hash);
+			if (session_read(name, &fresh, old, now, prune))
+				session_add(&fresh);
+		}
+		closedir(d);
+	}
+	for (int i = 0; i < count; i++) {
+		old = previous[i];
+		if (session_pending(old->hash, SESSION_OPEN) &&
+		    !session_pending(old->hash, SESSION_CLOSE) &&
+		    session_by_hash(sessions, nsessions, old->hash) == NULL)
+			session_add(old);
+		explicit_bzero(old, sizeof(*old));
+		free(old);
+	}
+	free(previous);
 }
 
 /* The request's session, valid or not; NULL: none. */
@@ -1015,17 +1442,12 @@ session_of(struct http_request *req)
 {
 	uint8_t		 h[32];
 	char		*cookie;
-	int		 i;
 
 	if (!http_request_cookie(req, SESSION_COOKIE, &cookie) ||
 	    strlen(cookie) != 64)
 		return (NULL);
 	sha256(cookie, strlen(cookie), h);
-	for (i = 0; i < nsessions; i++)
-		if (sessions[i]->used && memcmp(sessions[i]->hash, h,
-		    sizeof(h)) == 0)
-			return (sessions[i]);
-	return (NULL);
+	return (session_by_hash(sessions, nsessions, h));
 }
 
 /*
@@ -1059,9 +1481,6 @@ session_by_key(struct http_request *req)
 	    !s->ldap && !s->pw);
 }
 
-/* How the session was opened: by a key, a directory or a password. */
-enum by { BY_KEY, BY_LDAP, BY_PASSWORD };
-
 static enum by
 session_by(struct http_request *req)
 {
@@ -1078,11 +1497,19 @@ session_by(struct http_request *req)
  * every node?
  */
 static bool
+session_in_time(const struct session *s, time_t now)
+{
+
+	return (s->last >= now - cfg.session_idle &&
+	    s->created >= now - cfg.session_max);
+}
+
+static bool
 session_alive(const struct session *s, time_t now)
 {
 
-	return (now - s->last <= cfg.session_idle && now - s->created <=
-	    cfg.session_max && (s->tok[0] == '\0' || token_alive(s->tok)) &&
+	return (session_in_time(s, now) && (s->tok[0] == '\0' ||
+	    token_alive(s->tok)) &&
 	    (s->cred[0] == '\0' || cred_alive(s->cred)) && (s->user[0] ==
 	    '\0' || (user_exists(s->user) && (s->uid[0] == '\0' ||
 	    strcmp(user_id(s->user), s->uid) == 0))));
@@ -1099,14 +1526,19 @@ session_valid(struct http_request *req)
 		/* Its token deleted, its key removed, or its user, the
 		 * session it opened ends with it, on every node. */
 		if (!session_alive(s, now)) {
-			session_end(s);
+			if (session_in_time(s, now))
+				session_end(s);
+			else
+				session_expire(s);
 			return (false);
 		}
 		s->last = now;
 		/* The time of use, written now and then, not at every
 		 * request. */
-		if (now - sessions_saved >= SESSION_SAVE)
-			sessions_save();
+		if (now - s->refresh >= SESSION_SAVE) {
+			s->refresh = now;
+			session_queue(s, SESSION_TOUCH, false);
+		}
 		return (true);
 	}
 	return (false);
@@ -1288,8 +1720,12 @@ sbind_ok(struct sbind *b)
 		    sizeof(b->hash)) == 0)
 			s = sessions[i];
 	if (s == NULL || !session_alive(s, now)) {
-		if (s != NULL)
-			session_end(s);
+		if (s != NULL) {
+			if (session_in_time(s, now))
+				session_end(s);
+			else
+				session_expire(s);
+		}
 		b->dead = true;
 		return (false);
 	}
@@ -1406,26 +1842,142 @@ cred_count_of(const char *user)
 	return (n);
 }
 
-/* A user's keys, gone with the user. */
-void
-creds_forget_user(const char *user)
-{
-	const ucl_object_t	*c;
-	ucl_object_iter_t	 it;
-	bool			 again;
+struct credential_cleanup {
+	struct task			 task;
+	LIST_ENTRY(credential_cleanup)	 link;
+	char				 user[USER_NAME_LEN];
+	char				 uid[USER_ID_LEN];
+	bool				 retry;
+};
 
-	do {
-		again = false;
-		it = NULL;
-		while ((c = ucl_object_iterate(cred_list(), &it, true)) != NULL)
-			if (strcmp(cred_user(c), user) == 0) {
-				ucl_object_unref(ucl_array_delete(cred_list(),
-				    (ucl_object_t *)(uintptr_t)c));
-				again = true;
-				break;
-			}
-	} while (again);
-	(void)creds_save();
+static LIST_HEAD(, credential_cleanup) credential_cleanups =
+    LIST_HEAD_INITIALIZER(credential_cleanups);
+static pthread_mutex_t credential_writes_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t credential_writes_idle = PTHREAD_COND_INITIALIZER;
+static size_t credential_writes_active;
+
+static void
+credential_write_start(void)
+{
+
+	pthread_mutex_lock(&credential_writes_lock);
+	credential_writes_active++;
+	pthread_mutex_unlock(&credential_writes_lock);
+}
+
+static void
+credential_write_end(void)
+{
+
+	pthread_mutex_lock(&credential_writes_lock);
+	if (--credential_writes_active == 0)
+		pthread_cond_signal(&credential_writes_idle);
+	pthread_mutex_unlock(&credential_writes_lock);
+}
+
+static int
+credential_cleanup_run(struct task *t)
+{
+	struct credential_cleanup *work = (struct credential_cleanup *)t;
+	struct store_lock	 lock;
+	ucl_object_t		*doc, *list, *keep, *empty;
+	const ucl_object_t	*c;
+	const char		*uid;
+	ucl_object_iter_t	 it = NULL;
+	char			 why[192];
+	int			 status;
+
+	empty = ucl_object_typed_new(UCL_OBJECT);
+	status = creds_open(&lock, &doc, empty, why, sizeof(why));
+	ucl_object_unref(empty);
+	if (status == 0) {
+		list = cred_list_in(doc);
+		keep = ucl_object_typed_new(UCL_ARRAY);
+		while ((c = ucl_object_iterate(list, &it, true)) != NULL) {
+			uid = ucl_str(c, "owner_id");
+			if (strcmp(cred_user(c), work->user) != 0 ||
+			    (uid != NULL && strcmp(uid, work->uid) != 0))
+				ucl_array_append(keep, ucl_object_ref(c));
+		}
+		if (ucl_array_size(keep) != ucl_array_size(list)) {
+			ucl_object_replace_key(doc, keep, "credentials", 0,
+			    false);
+			status = store_lock_save(&lock, CREDENTIALS, doc);
+		} else
+			ucl_object_unref(keep);
+		ucl_object_unref(doc);
+		store_lock_give(&lock);
+	}
+	credential_write_end();
+	return (status);
+}
+
+static void
+credential_cleanup_done(struct task *t)
+{
+	struct credential_cleanup *work = (struct credential_cleanup *)t;
+	int status = t->result;
+
+	task_destroy(t);
+	if (status == 0) {
+		credentials_reload();
+		LIST_REMOVE(work, link);
+		free(work);
+	} else {
+		log_msg(LOG_ERR, "could not save removed credentials");
+		work->retry = true;
+	}
+}
+
+static void
+credential_cleanup_start(struct credential_cleanup *work, bool wait_reply)
+{
+
+	work->retry = false;
+	task_create(&work->task, credential_cleanup_run);
+	if (wait_reply)
+		task_bind_reply(&work->task, credential_cleanup_done);
+	else
+		task_bind_callback(&work->task, credential_cleanup_done);
+	credential_write_start();
+	task_run(&work->task);
+}
+
+/* The old account's keys are removed before the name is reused here. */
+bool
+creds_user_pending(const char *name)
+{
+	struct credential_cleanup *work;
+
+	LIST_FOREACH(work, &credential_cleanups, link)
+		if (strcmp(work->user, name) == 0) {
+			if (work->retry)
+				credential_cleanup_start(work, false);
+			return (true);
+		}
+	return (false);
+}
+
+void
+creds_forget_user(const char *user, const char *uid)
+{
+	struct credential_cleanup *work;
+
+	work = xcalloc(1, sizeof(*work));
+	(void)name_copy(work->user, sizeof(work->user), user);
+	(void)name_copy(work->uid, sizeof(work->uid), uid);
+	LIST_INSERT_HEAD(&credential_cleanups, work, link);
+	credential_cleanup_start(work, true);
+}
+
+void
+credentials_quiesce(void)
+{
+
+	pthread_mutex_lock(&credential_writes_lock);
+	while (credential_writes_active != 0)
+		pthread_cond_wait(&credential_writes_idle, &credential_writes_lock);
+	pthread_mutex_unlock(&credential_writes_lock);
 }
 
 /* A key's id into hex, its SHA-256: what a session opened by it
@@ -1474,10 +2026,10 @@ sessions_end_cred(const char *id)
 
 /* A new session in a cookie only the console can read, opened by the
  * key named who of id cred, or by the API token of id tok, for the
- * console user (NULL or "": none); its slot, for the caller to mark. */
-static struct session *
+ * console user (NULL or "": none). Save it with its sign-in method. */
+static void
 session_start(struct http_request *req, const char *who, const char *cred,
-    const char *tok, const char *user)
+    const char *tok, const char *user, enum by by)
 {
 	struct session	*s;
 	uint8_t		 raw[32];
@@ -1487,15 +2039,17 @@ session_start(struct http_request *req, const char *who, const char *cred,
 	arc4random_buf(raw, sizeof(raw));
 	for (i = 0; i < 32; i++)
 		snprintf(token + i * 2, 3, "%02x", raw[i]);
+	explicit_bzero(raw, sizeof(raw));
 	s = session_slot(user != NULL ? user : "", tok != NULL ? tok : "");
 	sha256(token, 64, s->hash);
-	s->created = s->last = time(NULL);
+	s->created = s->last = s->refresh = time(NULL);
 	s->used = true;
 	snprintf(s->who, sizeof(s->who), "%s", who != NULL ? who : "");
 	if (cred != NULL)
 		cred_hash(cred, s->cred);
 	snprintf(s->tok, sizeof(s->tok), "%s", tok != NULL ? tok : "");
-	s->ldap = s->pw = false;
+	s->ldap = by == BY_LDAP;
+	s->pw = by == BY_PASSWORD;
 	/* A name that does not fit opens a session of no one, which
 	 * guard() refuses; never another user's, cut. */
 	if (!name_copy(s->user, sizeof(s->user), user != NULL ? user : "") ||
@@ -1510,8 +2064,7 @@ session_start(struct http_request *req, const char *who, const char *cred,
 	    cfg.session_max, cfg.cookie_secure ? "; Secure" : "");
 	http_response_header(req, "set-cookie", cookie);
 	explicit_bzero(token, sizeof(token));
-	session_put(s);
-	return (s);
+	session_queue(s, SESSION_OPEN, true);
 }
 
 static int
@@ -1734,6 +2287,250 @@ api_register_begin(struct http_request *req)
 	return (reply_json(req, 200, o));
 }
 
+struct account_save {
+	struct task		 task;
+	struct users_turn	 turn;
+	ucl_object_t		*change;
+	const uint8_t		*setup_token;
+	bool			 published;
+	char			 why[256];
+};
+
+static int
+account_run(struct task *t)
+{
+	struct account_save	*save = (struct account_save *)t;
+
+#ifdef ARCANA_CLUSTER
+	if (save->setup_token != NULL)
+		return (setup_spend(save->setup_token, "users.json",
+		    ucl_object_lookup(save->change, "after"), save->why,
+		    sizeof(save->why)));
+#endif
+	return (users_save(save->change, save->why, sizeof(save->why)));
+}
+
+static int
+account_start(struct http_request *req, struct account_save *save,
+    ucl_object_t *change, const uint8_t *token)
+{
+
+	save->change = change;
+	save->setup_token = token;
+	task_create(&save->task, account_run);
+	task_bind_request(&save->task, req);
+	task_run(&save->task);
+	return (WEB_RETRY);
+}
+
+static bool
+account_finished(struct account_save *save)
+{
+
+	return (save->change == NULL || task_finished(&save->task));
+}
+
+/* True the first time a successful save is published. */
+static bool
+account_publish(struct account_save *save)
+{
+
+	if (save->change == NULL || save->published)
+		return (false);
+	save->published = true;
+	users_saved(save->change, save->task.result == 0);
+	return (save->task.result == 0);
+}
+
+static void
+account_free(struct account_save *save)
+{
+
+	(void)account_publish(save);
+	if (save->change != NULL) {
+		task_destroy(&save->task);
+		ucl_object_unref(save->change);
+	}
+	users_leave(&save->turn);
+}
+
+struct credential_request {
+	struct task		 task;
+	struct users_turn	 accounts;
+	ucl_object_t		*invite;
+	ucl_object_t		*key;
+	ucl_object_t		*metadata;
+	struct principal	 target;
+	struct regchal		 registration;
+	uint32_t		 count;
+	bool			 started;
+	bool			 invite_saved;
+	bool			 published;
+	char			 why[256];
+};
+
+static bool setup_pending;
+
+static int
+registration_save(struct credential_request *work)
+{
+	struct store_lock	 lock;
+	ucl_object_t		*doc, *key;
+	enum crole		 role;
+	int			 status;
+
+	status = creds_open(&lock, &doc, work->metadata, work->why,
+	    sizeof(work->why));
+	if (status != 0)
+		return (status);
+	role = work->registration.mode == REG_SESSION ?
+	    principal_console_current(&work->task.who, &lock) : CROLE_OWNER;
+	if (principal_console_current(&work->target, &lock) == CROLE_NONE ||
+	    role == CROLE_NONE || (role != CROLE_OWNER && strcmp(
+	    work->task.who.name, work->target.name) != 0)) {
+		snprintf(work->why, sizeof(work->why), "the user no longer "
+		    "has a console account");
+		status = 403;
+	} else if (cred_find_in(doc, ucl_str(work->key, "id")) != NULL) {
+		snprintf(work->why, sizeof(work->why),
+		    "credential already registered");
+		status = 400;
+	} else if ((key = ucl_object_copy(work->key)) == NULL) {
+		snprintf(work->why, sizeof(work->why), "cannot stage the key");
+		status = 500;
+	} else {
+		ucl_array_append(cred_list_in(doc), key);
+#ifdef ARCANA_CLUSTER
+		if (work->registration.mode == REG_SETUP && cluster_on()) {
+			status = setup_spend(work->registration.inv, CREDENTIALS,
+			    doc, work->why, sizeof(work->why));
+			if (status == 409)
+				status = 403;
+		} else
+#endif
+		if (store_lock_save(&lock, CREDENTIALS, doc) != 0) {
+			snprintf(work->why, sizeof(work->why),
+			    "cannot save the credential");
+			status = 500;
+		}
+	}
+	ucl_object_unref(doc);
+	store_lock_give(&lock);
+	return (status);
+}
+
+static int
+credential_run(struct task *task)
+{
+	struct credential_request	*work = (struct credential_request *)task;
+	int				 status;
+
+	if (work->invite != NULL) {
+		status = users_save(work->invite, work->why, sizeof(work->why));
+		if (status != 0) {
+			credential_write_end();
+			return (status);
+		}
+		work->invite_saved = true;
+	}
+	if (work->registration.mode != 0)
+		status = registration_save(work);
+	else
+		status = cred_note(work->key, &work->target, work->count, true,
+		    work->why, sizeof(work->why));
+	credential_write_end();
+	return (status);
+}
+
+static void
+credential_publish(struct credential_request *work)
+{
+
+	if (work->published)
+		return;
+	work->published = true;
+	if (work->registration.mode == REG_SETUP)
+		setup_pending = false;
+	if (work->invite_saved)
+		users_saved(work->invite, true);
+	if (work->task.result == 0 || (work->registration.mode == 0 &&
+	    work->task.result == 401))
+		credentials_reload();
+	if (work->task.result == 0 && work->registration.mode != 0)
+		setup_token_init();
+}
+
+void
+api_credential_free(struct http_request *req)
+{
+	struct credential_request	*work = req->hdlr_extra;
+
+	if (work == NULL || (work->started && !task_finished(&work->task)))
+		return;
+	if (work->started) {
+		credential_publish(work);
+		task_destroy(&work->task);
+	}
+	users_leave(&work->accounts);
+	ucl_object_unref(work->invite);
+	ucl_object_unref(work->key);
+	ucl_object_unref(work->metadata);
+	free(work);
+	req->hdlr_extra = NULL;
+}
+
+static int
+credential_start(struct http_request *req, struct credential_request *work)
+{
+
+	req->hdlr_extra = work;
+	if (work->registration.mode == REG_INVITE) {
+		if (!users_enter(&work->accounts, req))
+			return (WEB_RETRY);
+		if (strcmp(work->target.uid, user_id(work->target.name)) != 0 ||
+		    (work->invite = invite_spend_changes(work->registration.inv,
+		    work->target.name)) == NULL)
+			return (reply_error(req, 403, "registration",
+			    "the invitation was used, or ran out"));
+	}
+	work->started = true;
+	task_create(&work->task, credential_run);
+	task_bind_request(&work->task, req);
+	credential_write_start();
+	task_run(&work->task);
+	return (WEB_RETRY);
+}
+
+static int
+credential_reply(struct http_request *req)
+{
+	struct credential_request	*work = req->hdlr_extra;
+	const ucl_object_t		*key;
+	bool				 registering;
+
+	if (!work->started)
+		return (credential_start(req, work));
+	if (!task_finished(&work->task)) {
+		http_request_sleep(req);
+		return (WEB_RETRY);
+	}
+	registering = work->registration.mode != 0;
+	credential_publish(work);
+	if (work->task.result != 0)
+		return (reply_error(req, work->task.result, registering ?
+		    "registration" : "login", "%s", work->why));
+	key = cred_find(ucl_str(work->key, "id"));
+	if (!cred_same_key(key, work->key) || strcmp(user_id(cred_user(key)),
+	    work->target.uid) != 0)
+		return (reply_error(req, 401, "login",
+		    "credential changed or was removed"));
+	log_msg(LOG_NOTICE, registering ? "registered security key \"%s\" of %s" :
+	    "login with \"%s\" of %s", ucl_str(key, "name"), cred_user(key));
+	session_start(req, ucl_str(key, "name"), ucl_str(key, "id"), NULL,
+	    cred_user(key), BY_KEY);
+	return (status_reply(req, true));
+}
+
 /*
  * {id, clientDataJSON, authenticatorData, publicKey, publicKeyAlgorithm,
  *  transports, name}, all binary fields base64url.
@@ -1741,6 +2538,7 @@ api_register_begin(struct http_request *req)
 int
 api_register_finish(struct http_request *req)
 {
+	struct credential_request *work = NULL;
 	ucl_object_t		*body, *c, *tr;
 	const ucl_object_t	*v, *t;
 	ucl_object_iter_t	 it;
@@ -1754,6 +2552,8 @@ api_register_finish(struct http_request *req)
 	int64_t			 alg;
 	int			 status;
 
+	if (req->hdlr_extra != NULL)
+		return (credential_reply(req));
 	cd = ad = spki = credid = NULL;
 	status = 400;
 	err = NULL;
@@ -1785,7 +2585,7 @@ api_register_finish(struct http_request *req)
 	 * while the console is not set up, any other by a session of the
 	 * user's own or the owner's.
 	 */
-	if (rc.mode == REG_SETUP && setup_done()) {
+	if (rc.mode == REG_SETUP && (setup_done() || setup_pending)) {
 		status = 403;
 		err = "this console is set up already: sign in";
 		goto out;
@@ -1836,12 +2636,11 @@ api_register_finish(struct http_request *req)
 		err = "unknown or expired challenge";
 		goto out;
 	}
-	if (rc.mode == REG_INVITE && !invite_spend(rc.inv, rc.user)) {
-		status = 403;
-		err = "the invitation was used, or ran out";
-		goto out;
-	}
-
+	work = xcalloc(1, sizeof(*work));
+	work->registration = rc;
+	(void)principal_user(&work->target, rc.user);
+	work->metadata = ucl_object_typed_new(UCL_OBJECT);
+	creds_metadata(work->metadata, creds);
 	c = ucl_object_typed_new(UCL_OBJECT);
 	put(c, "id", ucl_object_fromstring(id));
 	put(c, "public_key", ucl_object_fromstring(ucl_str(body,
@@ -1862,43 +2661,10 @@ api_register_finish(struct http_request *req)
 	put(c, "transports", tr);
 	if (strcmp(rc.user, ADMIN_USER) != 0)
 		put(c, "user", ucl_object_fromstring(rc.user));
-	ucl_array_append(cred_list(), c);
-#ifdef ARCANA_CLUSTER
-	/* A cluster's first key is the write that spends the setup token,
-	 * the first of them committed: another node's first owner may have
-	 * come before it. */
-	if (rc.mode == REG_SETUP && cluster_on()) {
-		char	why[256];
-
-		if ((status = setup_spend(rc.inv, CREDENTIALS, creds, why,
-		    sizeof(why))) != 0) {
-			ucl_object_unref(ucl_array_delete(cred_list(), c));
-			if (status == 409)
-				status = 403;
-			log_msg(LOG_NOTICE, "first key refused: %s", why);
-			err = strstr(why, "set up already") != NULL ? "this "
-			    "console is set up already: sign in" : strstr(why,
-			    "setup token") != NULL ? "not the setup token: "
-			    "the leader of the cluster made another" : "the "
-			    "cluster did not say whether it was kept: reload "
-			    "the page";
-			goto out;
-		}
-		cyang_changed("credentials");
-	} else
-#endif
-	if (creds_save() == -1) {
-		/* A key that would be gone after a restart is not one. */
-		ucl_object_unref(ucl_array_delete(cred_list(), c));
-		status = 500;
-		err = "cannot save the credential";
-		goto out;
-	}
-	log_msg(LOG_NOTICE, "registered security key \"%s\" of %s",
-	    ucl_str(c, "name"), cred_user(c));
-	setup_token_init();
-	session_start(req, ucl_str(c, "name"), ucl_str(c, "id"), NULL,
-	    cred_user(c));
+	put(c, "owner_id", ucl_object_fromstring(work->target.uid));
+	work->key = c;
+	if (rc.mode == REG_SETUP)
+		setup_pending = true;
 	status = 200;
 out:
 	free(cd);
@@ -1910,7 +2676,7 @@ out:
 		return (WEB_OK);
 	if (status != 200)
 		return (reply_error(req, status, "registration", "%s", err));
-	return (status_reply(req, true));
+	return (credential_start(req, work));
 }
 
 /*
@@ -2036,6 +2802,7 @@ api_login_begin(struct http_request *req)
 int
 api_login_finish(struct http_request *req)
 {
+	struct credential_request *work = NULL;
 	const ucl_object_t	*c;
 	ucl_object_t		*body;
 	uint8_t			*cd, *ad, *sig, *spki, *msg, flags;
@@ -2046,6 +2813,8 @@ api_login_finish(struct http_request *req)
 	uint32_t		 count, stored;
 	time_t			 exp;
 
+	if (req->hdlr_extra != NULL)
+		return (credential_reply(req));
 	cd = ad = sig = spki = msg = NULL;
 	err = NULL;
 	if ((body = read_json(req)) == NULL)
@@ -2100,15 +2869,14 @@ api_login_finish(struct http_request *req)
 		err = "unknown or expired challenge";
 		goto out;
 	}
-	ucl_object_replace_key((ucl_object_t *)(uintptr_t)c,
-	    ucl_object_fromint(count), "sign_count", 0, true);
-	ucl_object_replace_key((ucl_object_t *)(uintptr_t)c,
-	    ucl_object_fromint(time(NULL)), "last_used", 0, true);
-	(void)creds_save();
-	session_start(req, ucl_str(c, "name"), ucl_str(c, "id"), NULL,
-	    cred_user(c));
-	log_msg(LOG_NOTICE, "login with \"%s\" of %s", ucl_str(c, "name"),
-	    cred_user(c));
+	work = xcalloc(1, sizeof(*work));
+	if ((work->key = ucl_object_copy(c)) == NULL) {
+		free(work);
+		err = "cannot stage the credential counter";
+		goto out;
+	}
+	work->count = count;
+	(void)principal_user(&work->target, cred_user(c));
 out:
 	free(cd);
 	free(ad);
@@ -2120,7 +2888,7 @@ out:
 		log_msg(LOG_NOTICE, "login refused: %s", err);
 		return (reply_error(req, 401, "login", "%s", err));
 	}
-	return (status_reply(req, true));
+	return (credential_start(req, work));
 }
 
 /*
@@ -2152,7 +2920,7 @@ api_login_token(struct http_request *req)
 		    "deleted one opens nothing"));
 	}
 	snprintf(who, sizeof(who), "API token %s", name);
-	session_start(req, who, NULL, id, NULL);
+	session_start(req, who, NULL, id, NULL, BY_KEY);
 	log_msg(LOG_NOTICE, "login with %s", who);
 	ucl_object_unref(body);
 	/* Its cookie is only on its way: said so here. */
@@ -2167,6 +2935,7 @@ api_login_token(struct http_request *req)
  */
 struct pwlogin {
 	struct task	 task;		/* first */
+	struct account_save save;
 	/* The directory groups of the roles: roles_ldap_groups()'s. */
 	char		 user[USER_NAME_LEN];
 	char		*password;	/* wiped and freed once tried */
@@ -2223,8 +2992,10 @@ api_login_password_free(struct http_request *req)
 	struct pwlogin	*pl = req->hdlr_extra;
 
 	/* Asked while the task runs too: only once it is done. */
-	if (pl == NULL || !task_finished(&pl->task))
+	if (pl == NULL || !task_finished(&pl->task) ||
+	    !account_finished(&pl->save))
 		return;
+	account_free(&pl->save);
 	task_destroy(&pl->task);
 	free(pl);
 	req->hdlr_extra = NULL;
@@ -2234,10 +3005,22 @@ api_login_password_free(struct http_request *req)
 static int
 pwlogin_done(struct http_request *req, struct pwlogin *pl)
 {
-	struct session	*s;
+	ucl_object_t	*change;
 	bool		 own;
 
 	own = pl->own;
+	if (!account_finished(&pl->save)) {
+		http_request_sleep(req);
+		return (WEB_RETRY);
+	}
+	if (pl->ok && !own && !users_enter(&pl->save.turn, req))
+		return (WEB_RETRY);
+	if (pl->save.change != NULL) {
+		(void)account_publish(&pl->save);
+		if (pl->save.task.result != 0)
+			return (reply_error(req, pl->save.task.result, "store",
+			    "%s", pl->save.why));
+	}
 	if (pl->ok && !own && user_exists(pl->user) && !user_ldap(pl->user)) {
 		/* The name is a local user's (the built-in owner, keys
 		 * alone, among them): the directory's account of that
@@ -2251,7 +3034,9 @@ pwlogin_done(struct http_request *req, struct pwlogin *pl)
 		 * the user kept, or made, as the groups say.  One the
 		 * console then has no record of has no role on it:
 		 * refused, not let in as no one. */
-		users_ldap_sync(pl->user, pl->roles, pl->nroles);
+		if (pl->save.change == NULL && (change = users_ldap_changes(
+		    pl->user, pl->roles, pl->nroles)) != NULL)
+			return (account_start(req, &pl->save, change, NULL));
 		if (!user_exists(pl->user) || !user_ldap(pl->user)) {
 			pl->ok = false;
 			snprintf(pl->err, sizeof(pl->err), "the directory "
@@ -2267,12 +3052,8 @@ pwlogin_done(struct http_request *req, struct pwlogin *pl)
 		    "characters") != NULL ? 400 : 401, "login", "%s",
 		    pl->err));
 	}
-	s = session_start(req, pl->who, NULL, "", pl->user);
-	if (own)
-		s->pw = true;
-	else
-		s->ldap = true;
-	session_put(s);
+	session_start(req, pl->who, NULL, NULL, pl->user, own ? BY_PASSWORD :
+	    BY_LDAP);
 	log_msg(LOG_NOTICE, "login by %s", pl->who);
 	return (status_reply_as(req, true, !own || !cfg.password_full, own ?
 	    BY_PASSWORD : BY_LDAP));
@@ -2369,12 +3150,23 @@ api_login_password(struct http_request *req)
  */
 struct pwset {
 	struct task	 task;		/* first */
+	struct account_save save;
 	char		 user[USER_NAME_LEN];
+	char		 uid[USER_ID_LEN];
 	char		 addr[64];
+	char		 who[96];
 	char		*password;	/* wiped and freed once hashed */
 	char		*current;	/* NULL: not asked for */
+	ucl_object_t	*proof;
+	struct principal proof_owner;
+	uint32_t	 count;
+	int		 proof_status;
+	char		 proof_error[192];
+	bool		 proof_published;
 	bool		 setup;		/* api_setup_password's */
-	bool		 made;		/* setup: the user made for it */
+	bool		 set;
+	bool		 current_proof;
+	uint8_t		 version[32];
 #ifdef ARCANA_CLUSTER
 	uint8_t		 token[32];	/* setup: SHA-256 of its token */
 #endif
@@ -2388,6 +3180,10 @@ pwset_run(struct task *t)
 	struct pwset	*ps = (struct pwset *)t;
 
 	ps->err = NULL;
+	if (ps->proof != NULL && (ps->proof_status = cred_note(ps->proof,
+	    &ps->proof_owner, ps->count, false, ps->proof_error,
+	    sizeof(ps->proof_error))) != 0)
+		ps->err = ps->proof_error;
 	if (ps->current != NULL && !user_password_ok(ps->user, ps->current)) {
 		ps->err = "the current password is not right";
 		signin_failed(ps->addr, ps->user);
@@ -2406,16 +3202,52 @@ pwset_run(struct task *t)
 	return (WEB_OK);
 }
 
+static void
+pwset_publish(struct pwset *ps)
+{
+
+	if (ps->proof != NULL && !ps->proof_published) {
+		if (ps->proof_status == 0 || ps->proof_status == 401)
+			credentials_reload();
+		ps->proof_published = true;
+	}
+}
+
+static void
+pwset_saved(struct pwset *ps)
+{
+
+	if (ps->save.change == NULL || ps->save.published)
+		return;
+	if (ps->setup)
+		setup_pending = false;
+	if (!account_publish(&ps->save))
+		return;
+	if (ps->setup)
+		setup_token_init();
+	else {
+		sessions_end_password(ps->user);
+		log_msg(LOG_NOTICE, "password of %s %s by %s", ps->user,
+		    ps->set ? "set" : "taken away", ps->who);
+	}
+}
+
 /* The request's task, a sign-in's or a password's, freed once done. */
 void
 api_pwset_free(struct http_request *req)
 {
 	struct pwset	*ps = req->hdlr_extra;
 
-	if (ps == NULL || !task_finished(&ps->task))
+	if (ps == NULL || !task_finished(&ps->task) ||
+	    !account_finished(&ps->save))
 		return;
+	pwset_publish(ps);
+	pwset_saved(ps);
+	account_free(&ps->save);
 	task_destroy(&ps->task);
+	ucl_object_unref(ps->proof);
 	explicit_bzero(ps->hash, sizeof(ps->hash));
+	explicit_bzero(ps->version, sizeof(ps->version));
 	free(ps);
 	req->hdlr_extra = NULL;
 }
@@ -2428,9 +3260,13 @@ pwset_new(struct http_request *req, const char *user, const char *password,
 
 	ps = xcalloc(1, sizeof(*ps));
 	(void)name_copy(ps->user, sizeof(ps->user), user);
+	(void)name_copy(ps->uid, sizeof(ps->uid), user_id(ps->user));
 	(void)web_peer(req, ps->addr, sizeof(ps->addr));
 	ps->password = xstrdup(password != NULL ? password : "");
 	ps->current = current != NULL ? xstrdup(current) : NULL;
+	ps->current_proof = current != NULL;
+	if (ps->current_proof)
+		user_password_version(ps->user, ps->version);
 	return (ps);
 }
 
@@ -2445,12 +3281,12 @@ pwset_start(struct http_request *req, struct pwset *ps)
 	return (WEB_RETRY);
 }
 
-/* Still hashing: true, the request put to sleep. */
+/* While hashing or saving, put the request to sleep. */
 static bool
 pwset_waiting(struct http_request *req, struct pwset *ps)
 {
 
-	if (task_state(&ps->task) != TASK_STATE_FINISHED) {
+	if (!task_finished(&ps->task) || !account_finished(&ps->save)) {
 		http_request_sleep(req);
 		return (true);
 	}
@@ -2460,62 +3296,49 @@ pwset_waiting(struct http_request *req, struct pwset *ps)
 static int
 setup_password_done(struct http_request *req, struct pwset *ps)
 {
-	struct session	*s;
+	ucl_object_t	*doc = NULL;
 	const char	*e;
+	const uint8_t	*token = NULL;
 	char		 who[96];
+	int		 status;
 
-	e = ps->err;
-	/* Another set it up meanwhile: the first one's. */
-	if (e == NULL && setup_done())
-		e = "this console is set up already: sign in";
-#ifdef ARCANA_CLUSTER
-	/* A cluster's first owner is the write that spends the setup token,
-	 * the first of them committed, users.json as it is to be in it. */
-	if (e == NULL && cluster_on()) {
-		ucl_object_t	*doc;
-		char		 why[256];
-		int		 st;
-
-		if ((doc = user_owner_doc(ps->user, ps->hash, &e)) != NULL) {
-			st = setup_spend(ps->token, "users.json", doc, why,
-			    sizeof(why));
-			ucl_object_unref(doc);
-			if (st != 0) {
-				explicit_bzero(ps->hash, sizeof(ps->hash));
-				log_msg(LOG_NOTICE, "setup by password refused: "
-				    "%s", why);
-				return (reply_error(req, st, "setup", "%s",
-				    st == 409 && strstr(why, "setup token") !=
-				    NULL ? "not the setup token: the leader of the "
-				    "cluster made another" : st == 409 ? "this "
-				    "console is set up already: sign in" : why));
-			}
-			/* Written here by that write: read now, for the
-			 * session opened with it. */
-			users_reload();
+	if (ps->save.change == NULL) {
+		if (!users_enter(&ps->save.turn, req))
+			return (WEB_RETRY);
+		e = ps->err;
+		if (e == NULL && (setup_done() || setup_pending))
+			e = "this console is set up already: sign in";
+		if (e == NULL)
+			doc = user_owner_doc(ps->user, ps->hash, &e);
+		explicit_bzero(ps->hash, sizeof(ps->hash));
+		if (e != NULL) {
+			log_msg(LOG_NOTICE, "setup by password refused: %s", e);
+			status = strstr(e, "set up already") != NULL ? 409 :
+			    strstr(e, "crypt") != NULL ? 500 : 400;
+			return (reply_error(req, status, "setup", "%s", e));
 		}
-	} else
+#ifdef ARCANA_CLUSTER
+		if (cluster_on())
+			token = ps->token;
 #endif
-	if (e == NULL) {
-		ps->made = !user_exists(ps->user);
-		if ((e = user_owner_add(ps->user)) == NULL)
-			e = user_password_set(ps->user, ps->hash);
+		setup_pending = true;
+		return (account_start(req, &ps->save, users_auth_change(doc),
+		    token));
 	}
-	explicit_bzero(ps->hash, sizeof(ps->hash));
-	if (e != NULL) {
-		/* A user made for a password that was not kept goes. */
-		if (ps->made)
-			user_owner_undo(ps->user);
+	pwset_saved(ps);
+	if ((status = ps->save.task.result) != 0) {
+		e = ps->save.why;
 		log_msg(LOG_NOTICE, "setup by password refused: %s", e);
-		return (reply_error(req, strstr(e, "set up already") != NULL ?
-		    409 : strstr(e, "written") != NULL || strstr(e, "crypt") !=
-		    NULL ? 500 : 400, "setup", "%s", e));
+		if (status == 409 && ps->save.setup_token != NULL)
+			e = strstr(e, "setup token") != NULL ?
+			    "not the setup token: the leader of the cluster "
+			    "made another" :
+			    "this console is set up already: sign in";
+		return (reply_error(req, status == 503 && ps->save.setup_token ==
+		    NULL ? 500 : status, "setup", "%s", e));
 	}
-	setup_token_init();
 	snprintf(who, sizeof(who), "%s (password)", ps->user);
-	s = session_start(req, who, NULL, "", ps->user);
-	s->pw = true;
-	session_put(s);
+	session_start(req, who, NULL, NULL, ps->user, BY_PASSWORD);
 	log_msg(LOG_NOTICE, "console set up by password: owner %s", ps->user);
 	return (status_reply_as(req, true, !cfg.password_full, BY_PASSWORD));
 }
@@ -2664,7 +3487,8 @@ api_auth_password_begin(struct http_request *req)
  * key's counter kept, or what is wrong.
  */
 static const char *
-pw_assertion(const ucl_object_t *a, const char *user)
+pw_assertion(const ucl_object_t *a, const char *user, ucl_object_t **proof,
+    uint32_t *counter)
 {
 	const ucl_object_t	*c;
 	uint8_t			*cd, *ad, *sig, *spki, *msg, flags;
@@ -2718,9 +3542,9 @@ pw_assertion(const ucl_object_t *a, const char *user)
 		err = "unknown or expired challenge";
 		goto out;
 	}
-	ucl_object_replace_key((ucl_object_t *)(uintptr_t)c,
-	    ucl_object_fromint(count), "sign_count", 0, true);
-	(void)creds_save();
+	if ((*proof = ucl_object_copy(c)) == NULL)
+		err = "cannot stage the credential counter";
+	*counter = count;
 out:
 	free(cd);
 	free(ad);
@@ -2734,26 +3558,62 @@ static int
 auth_password_done(struct http_request *req, struct pwset *ps)
 {
 	ucl_object_t	*o;
-	const char	*e;
-	bool		 set;
+	int		 status;
 
-	set = ps->hash[0] != '\0';
-	if ((e = ps->err) == NULL)
-		e = user_password_set(ps->user, ps->hash);
-	explicit_bzero(ps->hash, sizeof(ps->hash));
-	if (e != NULL)
-		return (reply_error(req, strcmp(e, "no such user") == 0 ? 404 :
-		    strstr(e, "current password") != NULL ? 403 : strstr(e,
-		    "written") != NULL || strstr(e, "crypt") != NULL ? 500 :
-		    400, strstr(e, "current password") != NULL ? "proof" :
-		    "invalid", "%s", e));
-	sessions_end_password(ps->user);
-	log_msg(LOG_NOTICE, "password of %s %s by %s", ps->user, set ? "set" :
-	    "taken away", session_who(req) != NULL ? session_who(req) : "?");
+	if (ps->save.change == NULL) {
+		ucl_object_t	*change = NULL;
+		const char	*e, *me, *who;
+		uint8_t		 version[32];
+
+		pwset_publish(ps);
+		if (!users_enter(&ps->save.turn, req))
+			return (WEB_RETRY);
+		if (!guard(req, true))
+			return (WEB_OK);
+		me = session_user(req);
+		if ((me == NULL || strcmp(me, ps->user) != 0) &&
+		    user_console(me) != CROLE_OWNER)
+			return (reply_error(req, 403, "role", "another user's "
+			    "password is the owner's to set"));
+		if (ps->proof_status != 0)
+			return (reply_error(req, ps->proof_status == 401 ? 403 :
+			    ps->proof_status, "proof", "%s", ps->proof_error));
+		if (ps->proof != NULL && !cred_same_key(cred_find(ucl_str(
+		    ps->proof, "id")), ps->proof))
+			return (reply_error(req, 403, "proof",
+			    "credential was removed"));
+		if (strcmp(ps->uid, user_id(ps->user)) != 0)
+			return (reply_error(req, 403, "proof",
+			    "the account changed"));
+		if (ps->current_proof) {
+			user_password_version(ps->user, version);
+			if (timingsafe_bcmp(version, ps->version,
+			    sizeof(version)) != 0)
+				return (reply_error(req, 403, "proof",
+				    "the current password changed"));
+		}
+		ps->set = ps->hash[0] != '\0';
+		if ((e = ps->err) == NULL)
+			e = user_password_change(ps->user, ps->hash, &change);
+		explicit_bzero(ps->hash, sizeof(ps->hash));
+		if (e != NULL)
+			return (reply_error(req, strcmp(e, "no such user") == 0 ?
+			    404 : strstr(e, "current password") != NULL ? 403 :
+			    strstr(e, "crypt") != NULL ? 500 : 400,
+			    strstr(e, "current password") != NULL ? "proof" :
+			    "invalid", "%s", e));
+		who = session_who(req);
+		strlcpy(ps->who, who != NULL ? who : "?", sizeof(ps->who));
+		return (account_start(req, &ps->save, change, NULL));
+	}
+	pwset_saved(ps);
+	if ((status = ps->save.task.result) != 0)
+		return (reply_error(req, status == 503 ? 500 : status,
+		    "store", "%s", ps->save.why));
 	o = ucl_object_typed_new(UCL_OBJECT);
 	put(o, "ok", ucl_object_frombool(true));
 	put(o, "user", ucl_object_fromstring(ps->user));
-	put(o, "password", ucl_object_frombool(set));
+	put(o, "password", ucl_object_frombool(ps->set));
 	return (reply_json(req, 200, o));
 }
 
@@ -2775,10 +3635,11 @@ int
 api_auth_password(struct http_request *req)
 {
 	struct pwset		*ps;
-	ucl_object_t		*body;
+	ucl_object_t		*body, *proof = NULL;
 	const ucl_object_t	*a;
 	const char		*me, *user, *password, *current, *e;
 	char			 name[USER_NAME_LEN], addr[64];
+	uint32_t		 count = 0;
 
 	if ((ps = req->hdlr_extra) != NULL)
 		return (pwset_waiting(req, ps) ? WEB_RETRY :
@@ -2807,7 +3668,7 @@ api_auth_password(struct http_request *req)
 		    ucl_object_type(a) != UCL_OBJECT)
 			e = "your current password (\"current\"), or your key's "
 			    "assertion (\"assertion\"), please";
-		else if ((e = pw_assertion(a, me)) != NULL)
+		else if ((e = pw_assertion(a, me, &proof, &count)) != NULL)
 			log_msg(LOG_NOTICE, "password change of %s refused: %s",
 			    me, e);
 	} else if (me != NULL && strcmp(me, user) == 0) {
@@ -2834,6 +3695,10 @@ api_auth_password(struct http_request *req)
 	/* The current password checked only for one's own, given. */
 	ps = pwset_new(req, name, password, me != NULL && strcmp(me, name) ==
 	    0 ? current : NULL);
+	ps->proof = proof;
+	ps->count = count;
+	if (proof != NULL)
+		(void)principal_user(&ps->proof_owner, name);
 	if (password != NULL)
 		explicit_bzero((char *)(uintptr_t)password, strlen(password));
 	if (current != NULL)
@@ -2845,16 +3710,21 @@ api_auth_password(struct http_request *req)
 int
 api_logout(struct http_request *req)
 {
-	uint8_t	 h[32];
-	char	*cookie, clear[128];
-	int	 i;
+	struct session	 retry = {0}, *s;
+	char		*cookie, clear[128], name[128];
 
-	if (http_request_cookie(req, SESSION_COOKIE, &cookie)) {
-		sha256(cookie, strlen(cookie), h);
-		for (i = nsessions - 1; i >= 0; i--)
-			if (i < nsessions && memcmp(sessions[i]->hash, h,
-			    sizeof(h)) == 0)
-				session_end(sessions[i]);
+	if (http_request_cookie(req, SESSION_COOKIE, &cookie) &&
+	    strlen(cookie) == 64) {
+		sha256(cookie, 64, retry.hash);
+		s = session_by_hash(sessions, nsessions, retry.hash);
+		if (s != NULL) {
+			session_queue(s, SESSION_CLOSE, true);
+			session_forget(s);
+		} else {
+			session_doc(retry.hash, name, sizeof(name));
+			if (session_revoked(name, retry.hash))
+				session_queue(&retry, SESSION_CLOSE, true);
+		}
 	}
 	snprintf(clear, sizeof(clear), "%s=; Path=/; HttpOnly; "
 	    "SameSite=Strict; Max-Age=0", SESSION_COOKIE);
@@ -2867,15 +3737,21 @@ bool
 cred_named(const char *name)
 {
 	const ucl_object_t	*c;
-	ucl_object_iter_t	 it;
+	ucl_object_iter_t	 it = NULL;
+	ucl_object_t		*saved;
+	bool			 found = false;
 
-	it = NULL;
-	while (name != NULL && (c = ucl_object_iterate(cred_list(), &it, true))
-	    != NULL)
+	if (name == NULL)
+		return (false);
+	saved = store_load(CREDENTIALS);
+	while ((c = ucl_object_iterate(cred_list_in(saved), &it, true)) != NULL)
 		if (ucl_str(c, "name") != NULL && strcmp(ucl_str(c, "name"), name)
-		    == 0)
-			return (true);
-	return (false);
+		    == 0) {
+			found = true;
+			break;
+		}
+	ucl_object_unref(saved);
+	return (found);
 }
 
 /*
@@ -2921,79 +3797,107 @@ credentials_yang(struct http_request *req)
 	return (top);
 }
 
-/*
- * The keys' change from was to now: each renamed or removed by its
- * user, or by an owner, never the last; none made here (the WebAuthn
- * ceremony registers one).  0, or the HTTP status and why.
- */
+/* RESTCONF edits carry only changes to names and the keys removed. */
 int
-credentials_yang_set(struct http_request *req, const ucl_object_t *was,
-    const ucl_object_t *now, char *why, size_t len)
+credentials_yang_changes(struct http_request *req, const ucl_object_t *was,
+    const ucl_object_t *now, ucl_object_t **changes, char *why, size_t len)
 {
-	const ucl_object_t	*wl, *nl, *e, *o, *c;
-	ucl_object_iter_t	 it;
-	const char		*u, *n;
-	size_t			 gone;
+	const ucl_object_t	*wl, *nl, *e, *o;
+	struct principal	 actor;
+	ucl_object_iter_t	 it = NULL;
+	ucl_object_t		*edits;
+	const char		*id, *name;
 
 	wl = ucl_object_lookup(was, "credential");
 	nl = ucl_object_lookup(now, "credential");
-	u = session_user(req);
-	gone = 0;
-	it = NULL;
 	while ((e = ucl_object_iterate(nl, &it, true)) != NULL)
 		if (cyang_entry(wl, "id", ucl_str(e, "id")) == NULL) {
 			snprintf(why, len, "a key is registered by signing in "
 			    "with it (/api/auth/register)");
 			return (400);
 		}
+	edits = ucl_object_typed_new(UCL_OBJECT);
 	it = NULL;
 	while ((o = ucl_object_iterate(wl, &it, true)) != NULL) {
-		if ((c = cred_find(ucl_str(o, "id"))) == NULL)
+		id = ucl_str(o, "id");
+		if ((e = cyang_entry(nl, "id", id)) == NULL) {
+			put(edits, id, ucl_object_typed_new(UCL_NULL));
 			continue;
-		e = cyang_entry(nl, "id", ucl_str(o, "id"));
-		if (e != NULL && cyang_same(o, e))
-			continue;
-		if (u != NULL && user_console(u) != CROLE_OWNER && strcmp(
-		    cred_user(c), u) != 0) {
-			snprintf(why, len, "another user's key is changed by "
-			    "the owner");
-			return (403);
 		}
-		if (e == NULL)
-			gone++;
-		else if ((n = ucl_str(e, "name")) != NULL && (strlen(n) > 64 ||
-		    strpbrk(n, "\r\n") != NULL)) {
+		name = ucl_str(e, "name");
+		if (name != NULL && (strlen(name) > 64 ||
+		    strpbrk(name, "\r\n") != NULL)) {
+			ucl_object_unref(edits);
 			snprintf(why, len, "a key's name is one line of 64 at "
 			    "most");
 			return (400);
 		}
+		if (!cyang_same(o, e))
+			put(edits, id, ucl_object_fromstring(name != NULL ? name :
+			    ""));
 	}
-	if (gone > 0 && gone >= ucl_array_size(cred_list())) {
+	if (edits->len == 0) {
+		ucl_object_unref(edits);
+		return (0);
+	}
+	req_principal(req, &actor);
+	*changes = ucl_object_typed_new(UCL_OBJECT);
+	put(*changes, "author", principal_record(&actor));
+	put(*changes, "edits", edits);
+	return (0);
+}
+
+int
+credentials_save(const ucl_object_t *changes, char *why, size_t len)
+{
+	struct store_lock	 lock;
+	struct principal	 actor;
+	const ucl_object_t	*edits, *e, *key;
+	ucl_object_t		*doc, *list;
+	ucl_object_iter_t	 it = NULL;
+	enum crole		 role;
+	int			 status;
+
+	status = creds_open(&lock, &doc, NULL, why, len);
+	if (status != 0)
+		return (status);
+	role = principal_of_record(ucl_object_lookup(changes, "author"),
+	    &actor) ? principal_console_current(&actor, &lock) : CROLE_NONE;
+	if (role < CROLE_MEMBER) {
+		snprintf(why, len, "the caller can no longer change keys");
+		status = 403;
+		goto out;
+	}
+	list = cred_list_in(doc);
+	edits = ucl_object_lookup(changes, "edits");
+	while ((e = ucl_object_iterate(edits, &it, true)) != NULL) {
+		key = cred_find_in(doc, ucl_object_key(e));
+		if (key == NULL)
+			continue;
+		if (role != CROLE_OWNER && strcmp(cred_user(key), actor.name)
+		    != 0) {
+			snprintf(why, len, "another user's key is changed by "
+			    "the owner");
+			status = 403;
+			goto out;
+		}
+		if (ucl_object_type(e) == UCL_NULL)
+			ucl_object_unref(ucl_array_delete(list, (ucl_object_t *)
+			    (uintptr_t)key));
+		else
+			ucl_object_replace_key((ucl_object_t *)(uintptr_t)key,
+			    ucl_object_copy(e), "name", 0, true);
+	}
+	if (ucl_array_size(list) == 0) {
 		snprintf(why, len, "register another key before removing the "
 		    "last one");
-		return (409);
-	}
-	it = NULL;
-	while ((o = ucl_object_iterate(wl, &it, true)) != NULL) {
-		if ((c = cred_find(ucl_str(o, "id"))) == NULL)
-			continue;
-		if ((e = cyang_entry(nl, "id", ucl_str(o, "id"))) == NULL) {
-			log_msg(LOG_NOTICE, "key \"%s\" of %s removed",
-			    ucl_str(c, "name") != NULL ? ucl_str(c, "name") :
-			    "", cred_user(c));
-			/* What it opened ends with it. */
-			if (ucl_str(c, "id") != NULL)
-				sessions_end_cred(ucl_str(c, "id"));
-			ucl_object_unref(ucl_array_delete(cred_list(),
-			    (ucl_object_t *)(uintptr_t)c));
-		} else if (!cyang_same(o, e))
-			ucl_object_replace_key((ucl_object_t *)(uintptr_t)c,
-			    ucl_object_fromstring(ucl_str(e, "name") != NULL ?
-			    ucl_str(e, "name") : ""), "name", 0, true);
-	}
-	if (creds_save() == -1) {
+		status = 409;
+	} else if (store_lock_save(&lock, CREDENTIALS, doc) != 0) {
 		snprintf(why, len, "cannot save");
-		return (500);
+		status = 500;
 	}
-	return (0);
+out:
+	ucl_object_unref(doc);
+	store_lock_give(&lock);
+	return (status);
 }

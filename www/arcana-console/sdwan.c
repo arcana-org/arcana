@@ -3601,7 +3601,7 @@ check_doc(const ucl_object_t *doc, struct ck *c)
 		at(c, 0, "edge %s", str(v, "server"));
 		/* A server, or server/jail: a vnet jail on it is the edge. */
 		if (!sdwan_edge_split(str(v, "server"), esid, sizeof(esid),
-		    ejail, sizeof(ejail)) || server_find(esid) == NULL) {
+		    ejail, sizeof(ejail)) || !servers_name(esid, NULL, 0)) {
 			ok = fail(c, "no such server (an edge is a server, or "
 			    "server/jail for a vnet jail on it)");
 			break;
@@ -4046,19 +4046,6 @@ sdwan_load(void)
 }
 
 /*
- * A document changed by the console itself (an identity issued or
- * revoked): checked, kept, the version the kept one's plus one.
- */
-int
-sdwan_store(ucl_object_t *doc, char *why, size_t len)
-{
-
-	if (!sdwan_valid(doc, why, len))
-		return (-1);
-	return (l3nm_sdwan_put(doc, -1, why, len) == 0 ? 0 : -1);
-}
-
-/*
  * A document is kept a step at a time, as the page makes it: a service
  * with no UCS, AFS, policy, zone or end point yet, an edge with no WAN
  * link yet, each checked as far as it goes.  What MEF 70.2 needs of a
@@ -4123,14 +4110,74 @@ sdwan_valid(const ucl_object_t *doc, char *why, size_t len)
 	return (false);
 }
 
+struct sdwan_write {
+	struct task	 task;
+	ucl_object_t	*body, *kept;
+	uint64_t	 acl;
+	char		 why[400];
+};
+
+static int
+save_document(struct task *task)
+{
+	struct sdwan_write	*w = (struct sdwan_write *)task;
+	int64_t			 version;
+	int			 status;
+
+	if (!sdwan_valid(w->body, w->why, sizeof(w->why)))
+		return (400);
+	version = ucl_object_toint(ucl_object_lookup(w->body, "version"));
+	if (version < 0) {
+		snprintf(w->why, sizeof(w->why), "the version must be non-negative");
+		return (400);
+	}
+	status = l3nm_sdwan_put(w->body, version, w->acl, &w->kept, w->why,
+	    sizeof(w->why));
+	if (status == 0)
+		audit_add("policies-changed", "Administer", "the services' "
+		    "document", "the whole document kept, checked first as "
+		    "MEF 70.2 says", "the console (the Policy Administration "
+		    "Point)", task->words, "version %jd kept",
+		    (intmax_t)ucl_object_toint(ucl_object_lookup(w->kept,
+		    "version")));
+	return (status);
+}
+
+void
+api_sdwan_free(struct http_request *req)
+{
+	struct sdwan_write *w = req->hdlr_extra;
+
+	if (w == NULL || !task_finished(&w->task))
+		return;
+	task_destroy(&w->task);
+	ucl_object_unref(w->body);
+	ucl_object_unref(w->kept);
+	free(w);
+	req->hdlr_extra = NULL;
+}
+
 int
 api_sdwan(struct http_request *req)
 {
-	ucl_object_t	*body, *kept, *o;
-	struct ck	 c;
-	char		 why[400];
-	int		 st;
+	struct sdwan_write	*w;
+	ucl_object_t		*body, *kept, *o;
+	struct ck		 c;
+	int			 st;
 
+	if ((w = req->hdlr_extra) != NULL) {
+		if (!task_finished(&w->task)) {
+			http_request_sleep(req);
+			return (WEB_RETRY);
+		}
+		if ((st = w->task.result) != 0)
+			return (reply_error(req, st, st == 409 ? "stale" :
+			    st == 400 ? "invalid" : st == 403 ? "role" :
+			    "store", "%s", w->why));
+		kept = w->kept;
+		w->kept = NULL;
+		return (reply_json(req, 200, kept));
+	}
 	if (req->method == HTTP_METHOD_GET) {
 		if (!guard(req, false))
 			return (WEB_OK);
@@ -4141,12 +4188,12 @@ api_sdwan(struct http_request *req)
 	if ((body = read_json(req)) == NULL)
 		return (reply_error(req, 400, "invalid", "the SD-WAN document, "
 		    "as JSON"));
-	if (!check(body, &c)) {
-		ucl_object_unref(body);
-		return (reply_error(req, 400, "invalid", "%s", c.why));
-	}
 	/* A check: arcana-console's sdwan/check. */
 	if (!path_is(req, "sdwan/document")) {
+		if (!check(body, &c)) {
+			ucl_object_unref(body);
+			return (reply_error(req, 400, "invalid", "%s", c.why));
+		}
 		ucl_object_unref(body);
 		o = ucl_object_typed_new(UCL_OBJECT);
 		ucl_object_insert_key(o, ucl_object_frombool(true), "ok", 0,
@@ -4159,22 +4206,13 @@ api_sdwan(struct http_request *req)
 	 * zone's, an underlay's) the user's to change, and an identity's
 	 * issued the console's (l3nm.c).
 	 */
-	if ((st = l3nm_sdwan_put(body, ucl_object_toint(ucl_object_lookup(
-	    body, "version")), why, sizeof(why))) != 0) {
-		ucl_object_unref(body);
-		return (reply_error(req, st, st == 409 ? "stale" : st == 400 ?
-		    "invalid" : st == 403 ? "role" : "store", "%s", why));
-	}
-	kept = l3nm_sdwan();
-	/* The Policies changed, by the System Administrator alone (MEF
-	 * 118.1 [R41]): the PAP's change, audited. */
-	audit_add("policies-changed", "Administer", "the services' document",
-	    "the whole document kept, checked first as MEF 70.2 says",
-	    "the console (the Policy Administration Point)", session_who(req),
-	    "version %jd kept", (intmax_t)ucl_object_toint(ucl_object_lookup(
-	    kept, "version")));
-	/* Each function policy whose values changed was a SAN (MEF 138
-	 * R31), made where the L3NM is kept (l3nm.c). */
-	ucl_object_unref(body);
-	return (reply_json(req, 200, kept));
+	w = xcalloc(1, sizeof(*w));
+	w->body = body;
+	w->acl = acl_generation();
+	req->hdlr_extra = w;
+	task_create(&w->task, save_document);
+	task_bind_request(&w->task, req);
+	http_request_sleep(req);
+	task_run(&w->task);
+	return (WEB_RETRY);
 }

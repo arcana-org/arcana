@@ -49,7 +49,7 @@
 /* The longest an agent update (the program sent, put in place) is
  * waited for. */
 #define	AGENT_UPDATE_WAIT_MS	(5 * 60 * 1000)
-#define	ARCW_VERSION		"0.494.0"
+#define	ARCW_VERSION		"0.495.1"
 #define	ARCW_LOCAL_AGENT	"unix:/var/run/arcana-agent.sock"
 #define	ARCW_RELEASES		"https://api.github.com/repos/arcana-org/arcana/releases/latest"
 #define	ARCW_AGENT_BINARY	"/usr/local/sbin/arcana-agent"
@@ -120,7 +120,9 @@ int		 config_check_certs(void);
 /* cplug.c: console plugins, the page's extensions; not the hosts'. */
 int		 api_cplug_file(struct http_request *);
 int		 api_cplug_store(struct http_request *);
+void		 api_cplug_store_free(struct http_request *);
 void		 cplug_store_forget(const char *);
+bool		 cplug_store_pending(const char *);
 
 /* mail.c: what happened, mailed. */
 void		 mail_init(void);
@@ -135,11 +137,14 @@ struct hostref {
 	char	peer[256];
 };
 int		 host_refs_get(struct hostref *, int);
+#define	TELEGRAM_DELIVERY_ERROR	"the configured sender could not deliver " \
+				"the message"
 int		 alert_send(const char *, const char *, const char *, char *,
 		    size_t);
 int		 api_telegram_test(struct http_request *);
 void		 api_telegram_test_free(struct http_request *);
 int		 api_mail_test(struct http_request *);
+void		 api_mail_test_free(struct http_request *);
 
 /* push.c: notifications to the devices that asked, by Web Push. */
 int		 push_init(void);
@@ -150,13 +155,43 @@ void		 api_push_free(struct http_request *);
 void		 settings_init(const char *, const char *);
 void		 config_refresh(void);
 char		*settings_peek(const char *);
+ucl_object_t	*settings_snapshot(void);
+char		*settings_peek_in(const ucl_object_t *, const char *);
 bool		 nacm_exec_deny(void);
 
 /* store.c: small JSON documents in the data directory. */
+#define	ACCOUNT_STATE_LEN	32
+
+struct cluster_fence {
+	const char	*name;
+	const char	*holder;
+	uint64_t	 token;
+	bool		 has_accounts;
+	uint8_t		 accounts[ACCOUNT_STATE_LEN];
+};
+
+struct store_lock {
+	struct cluster_fence fence;
+	char		 holder[128];
+	int		 fd;
+};
+
+int		 store_read(const char *, ucl_object_t **);
 ucl_object_t	*store_load(const char *);
+ucl_object_t	*store_load_map(const char *, const char *);
+ucl_object_t	*store_load_list(const char *, const char *);
 int		 store_save(const char *, const ucl_object_t *);
+int		 store_save_fenced(const char *, const ucl_object_t *,
+		    const struct cluster_fence *);
 int		 store_write(const char *, const void *, size_t);
+int		 store_unlink(const char *);
 int		 store_remove(const char *);
+int		 store_local_lock(const char *);
+bool		 store_lock_take(struct store_lock *, const char *);
+void		 store_lock_give(struct store_lock *);
+int		 store_lock_save(const struct store_lock *, const char *,
+		    const ucl_object_t *);
+int		 store_lock_remove(const struct store_lock *, const char *);
 void		 store_sweep(void);
 void		 store_quiesce(void);
 
@@ -176,19 +211,20 @@ void		 cluster_started(void);
 bool		 cluster_on(void);
 bool		 cluster_leads(void);
 bool		 cluster_origin(const char *);
-bool		 cluster_lock(const char *);
-void		 cluster_unlock(const char *);
 bool		 cluster_lock_as(const char *, const char *, uint64_t, uint64_t,
 		    uint64_t *);
 bool		 cluster_lock_held(const char *, const char *, uint64_t);
 void		 cluster_unlock_as(const char *, const char *);
 const char	*cluster_self(void);
 bool		 cluster_behind(void);
+bool		 cluster_installing(void);
 uint64_t	 cluster_gen(void);
-int		 cluster_save(const char *, const void *, size_t, bool);
+int		 cluster_save(const char *, const void *, size_t, bool,
+		    const struct cluster_fence *);
 void		 cluster_status(ucl_object_t *);
-void		 cluster_changes(void (*)(const char *));
+void		 cluster_changes(bool (*)(const char *), bool);
 int		 api_cluster(struct http_request *);
+void		 api_cluster_free(struct http_request *);
 #ifdef ARCANA_CLUSTER
 /*
  * nodes.c: the setup token and the enrolment tokens as a cluster's log
@@ -210,13 +246,16 @@ int		 cluster_setup_spend(const uint8_t *, const char *, const void *,
 int		 cluster_enrol_make(const uint8_t *, const char *, const char *,
 		    int, int, int64_t *, char *, size_t);
 bool		 cluster_enrol_find(const uint8_t *, struct cluster_enrol *);
+int		 cluster_hosts_save(const ucl_object_t *, char *, size_t);
 int		 cluster_enrol_spend(const uint8_t *, struct cluster_enrol *,
 		    char *, size_t);
 void		 auth_cluster_tick(void);
 #endif
 void		 auth_reload(const char *);
-void		 users_reload(void);
-void		 servers_reload(void);
+bool		 users_reload(void);
+ucl_object_t	*users_saved_base(void);
+bool		 servers_reload_ready(void);
+bool		 servers_reload(void);
 void		 push_reload(void);
 int		 pki_node_cert(const char *, const char *, const char *, char *,
 		    size_t);
@@ -234,6 +273,7 @@ bool		 token_alive(const char *);
 int		 token_kind_of(const char *);
 int		 token_maker_of(const char *, const char **, const char **);
 ucl_object_t	*tokens_acl(void);
+bool		 token_write_kept(const char *);
 bool		 token_principal(struct http_request *, struct principal *);
 bool		 session_by_token(struct http_request *);
 bool		 session_by_key(struct http_request *);
@@ -283,17 +323,29 @@ const char	*token_who(struct http_request *);
 bool		 token_readable(const char *);
 bool		 token_writable(const char *);
 int		 api_sdwan(struct http_request *);
+void		 api_sdwan_free(struct http_request *);
 /* sdwan.c and sdwan_edge.c: SD-WAN, kept, checked, made on the edges. */
 ucl_object_t	*sdwan_load(void);
 bool		 sdwan_valid(const ucl_object_t *, char *, size_t);
-int		 sdwan_store(ucl_object_t *, char *, size_t);
 bool		 cred_named(const char *);
 int		 api_sdwan_edges(struct http_request *);
+int		 api_sdwan_plan(struct http_request *);
+void		 api_sdwan_plan_free(struct http_request *);
+int		 api_sdwan_apply(struct http_request *);
+void		 api_sdwan_apply_free(struct http_request *);
+int		 api_sdwan_pin(struct http_request *);
+void		 api_sdwan_pin_free(struct http_request *);
 int		 api_sdwan_rekey(struct http_request *);
+void		 api_sdwan_rekey_free(struct http_request *);
 int		 api_sdwan_lists(struct http_request *);
+void		 api_sdwan_lists_free(struct http_request *);
 int		 api_sdwan_record(struct http_request *);
+void		 api_sdwan_record_free(struct http_request *);
 int		 api_sdwan_altmark(struct http_request *);
+void		 api_sdwan_live_free(struct http_request *);
 int		 api_sdwan_identities(struct http_request *);
+int		 api_sdwan_identities_read(struct http_request *);
+void		 api_sdwan_identities_free(struct http_request *);
 bool		 sdwan_list_exists(const char *);
 void		 sdwan_init(void);
 void		 workflows_init(void);
@@ -344,7 +396,8 @@ void		 req_principal(struct http_request *, struct principal *);
 enum role	 req_host_role(struct http_request *, const char *);
 const char	*req_tenant(struct http_request *);
 int		 cred_count_of(const char *);
-void		 creds_forget_user(const char *);
+void		 creds_forget_user(const char *, const char *);
+bool		 creds_user_pending(const char *);
 void		 sessions_end_user(const char *);
 void		 sessions_end_password(const char *);
 
@@ -371,10 +424,19 @@ ucl_object_t	*principal_record(const struct principal *);
 bool		 principal_of_record(const ucl_object_t *, struct principal *);
 bool		 principal_may_now(const struct principal *, const char *,
 		    enum role);
+bool		 principal_may_known_now(const struct principal *, const char *,
+		    enum role, bool *);
 uint64_t	 acl_generation(void);
 const char	*token_tenant(const char *);
 const char	*req_who(struct http_request *, char *, size_t);
 enum crole	 user_console(const char *);
+enum crole	 principal_console_current(const struct principal *,
+		    struct store_lock *);
+enum crole	 principal_console_writer(const struct principal *,
+		    struct store_lock *);
+enum crole	 principal_fleet_current(const struct principal *,
+		    struct store_lock *);
+bool		 accounts_digest(const ucl_object_t *, uint8_t *);
 bool		 roles_name_host(const char *);
 enum role	 user_host(const char *, const char *);
 enum role	 principal_host(const struct principal *, const char *);
@@ -383,8 +445,11 @@ bool		 principal_may(const struct principal *, const char *,
 const char	*principal_who(const struct principal *, char *, size_t);
 bool		 principal_reach(const struct principal *, const char *,
 		    enum role, char *, size_t);
+bool		 principal_host_endpoint(const struct principal *, const char *,
+		    enum role, char **, char **);
 enum role	 principal_host_at(const struct principal *, const char *);
 void		 acl_publish(void);
+void		 acl_refresh(void);
 void		 acl_init(void);
 const char	*user_tenant(const char *);
 const char	*role_name(enum role);
@@ -400,10 +465,10 @@ bool		 user_path_ok(enum crole, const char *, bool);
 bool		 user_may_path(const char *, const char *, bool);
 bool		 path_fleet_wide(const char *);
 bool		 invite_check(const char *, uint8_t *, char *, size_t);
-bool		 invite_spend(const uint8_t *, const char *);
+ucl_object_t	*invite_spend_changes(const uint8_t *, const char *);
 #define	ROLES_LDAP_MAX	32
 int		 roles_ldap_groups(const char **, const char **, int);
-void		 users_ldap_sync(const char *, const char **, int);
+ucl_object_t	*users_ldap_changes(const char *, const char **, int);
 /* A password of the console's own, beside the keys: bcrypt by crypt(3). */
 #define	PASSWORD_MIN	12		/* characters at least */
 #define	PASSWORD_MAX	72		/* bytes at most: bcrypt's own */
@@ -411,15 +476,14 @@ const char	*user_password_check(const char *);
 #define	USERS_SYNC_MAX	256		/* users_names(): at most */
 size_t		 users_names(char **, size_t, bool);
 size_t		 users_operators(char **, size_t, const char *);
-const char	*user_owner_add(const char *);
-void		 user_owner_undo(const char *);
-#ifdef ARCANA_CLUSTER
 ucl_object_t	*user_owner_doc(const char *, const char *, const char **);
-#endif
+ucl_object_t	*users_auth_change(ucl_object_t *);
 bool		 user_has_password(const char *);
 bool		 user_password_ok(const char *, const char *);
+void		 user_password_version(const char *, uint8_t [32]);
 const char	*user_password_hash(const char *, char *, size_t);
-const char	*user_password_set(const char *, const char *);
+const char	*user_password_change(const char *, const char *,
+		    ucl_object_t **);
 bool		 users_any_password(void);
 /* sen.c: MEF 138's Security Event and Security Admin Notifications. */
 #define	NOTICE_SEN	0
@@ -433,11 +497,13 @@ void		 san_changes(const ucl_object_t *, const ucl_object_t *,
 char		*sen_neutralise(const char *);
 int		 api_sdwan_sen(struct http_request *);
 int		 api_sdwan_san(struct http_request *);
+void		 api_sdwan_notices_free(struct http_request *);
 /* audit.c: the audit trail of Policy Actions (MEF 118.1 §13.1). */
 void		 audit_add(const char *, const char *, const char *,
 		    const char *, const char *, const char *, const char *, ...)
 		    __printflike(7, 8);
 int		 api_sdwan_audit(struct http_request *);
+void		 api_sdwan_audit_free(struct http_request *);
 int		 api_wg_keypair(struct http_request *);
 
 /* servers.c: the registry of arcana-agent instances. */
@@ -471,15 +537,30 @@ bool		 servers_term_account(const char *, const char *, const char *,
 		    char *, size_t);
 bool		 servers_term_never(const char *);
 
-void		 servers_init(void);
-int		 servers_add(const char *, const char *, const char *);
+bool		 servers_init(void);
+#define	SERVERS_DNS_WAIT	(-2)
+bool		 servers_dns_resume(struct http_request *);
+bool		 servers_local(struct http_request *);
+bool		 servers_enter(struct http_request *);
+ucl_object_t	*servers_dns_json(struct http_request *);
+void		 servers_dns_free(struct http_request *);
+int		 servers_add_check(struct http_request *, const char *,
+		    const char *, const char *);
+int		 servers_enrol(struct http_request *, const char *, const char *,
+		    bool, const uint8_t *);
+int		 servers_enrol_result(struct http_request *, bool *);
+bool		 servers_saving(struct http_request *);
 const struct server *server_find(const char *);
 const struct server *server_at(int);
-int		 servers_move(const char *, const char *);
+bool		 servers_name(const char *, char *, size_t);
+int		 servers_refs(struct hostref *, int);
+int		 servers_move(struct http_request *, const char *, const char *,
+		    const char *);
 int		 servers_safe_wait(const char *);
 bool		 servers_reach(const char *, char **, char **);
 bool		 servers_id_of(const char *, char *, size_t);
-int		 servers_notif_token_new(const char *, char *, size_t);
+int		 servers_notif_token_new(struct http_request *, const char *,
+		    char *, size_t);
 bool		 servers_notif_token_check(const char *, const char *);
 #define	SAFE_WAIT_MIN	10	/* s, a rollback timer at least */
 #define	SAFE_WAIT_MAX	3600
@@ -491,6 +572,7 @@ char		*pki_inspect_issue(const char *, const char *, const char *,
 		    char **, char *, size_t);
 const char	*pki_sign_data(const uint8_t *, size_t, uint8_t **, size_t *);
 int		 api_ca(struct http_request *);
+void		 api_ca_free(struct http_request *);
 
 /* hosts.c: requests to arcana-agent over cblink, in task threads. */
 int		 hosts_init(void);
@@ -610,19 +692,28 @@ int		 api_watch(struct http_request *);
 
 /* Route handlers, named in routes.c. */
 int		 api_health(struct http_request *);
+void		 api_health_free(struct http_request *);
+struct agent_info {
+	char	sha[65];
+	char	version[64];
+};
+bool		 agent_health_info(struct http_request *, struct agent_info *);
 int		 api_assetlinks(struct http_request *);
 int		 api_auth_status(struct http_request *);
 int		 api_register_begin(struct http_request *);
 int		 api_register_finish(struct http_request *);
 int		 api_login_begin(struct http_request *);
 int		 api_login_finish(struct http_request *);
+void		 api_credential_free(struct http_request *);
+void		 credentials_reload(void);
 int		 api_logout(struct http_request *);
 int		 api_enrol(struct http_request *);
+void		 api_enrol_free(struct http_request *);
 int		 api_update(struct http_request *);
+void		 api_update_free(struct http_request *);
 int		 api_update_notes(struct http_request *);
+void		 api_update_notes_free(struct http_request *);
 int		 api_agent_update(struct http_request *);
-const char	*agent_build(void);
-const char	*agent_version(void);
 int		 api_agent_build(struct http_request *);
 int		 api_drift(struct http_request *);
 /* pendcommit.c: the confirmed commits waiting, a host each. */
@@ -636,28 +727,39 @@ int		 api_host_meta(struct http_request *);
 int		 api_restconf(struct http_request *);
 int		 api_restconf_ylv(struct http_request *);
 int		 api_restconf_data(struct http_request *);
+void		 api_restconf_data_free(struct http_request *);
 int		 api_restconf_host(struct http_request *);
 /* ymodule.c: a module described for forms (/yang/<module>@<rev>.json). */
 int		 api_yang_module(struct http_request *);
 const char	*ymodule_json(const char *, const char *);
 /* l3nm.c: the services as L3NM, the console's own datastore. */
-bool		 l3nm_path(const char *);
+#define	L3NM_MEMBER	"ietf-l3vpn-ntw:l3vpn-ntw"
+#define	L3NM_PATH	"/restconf/data/" L3NM_MEMBER
 /* A module of the console's own datastore, which no host has. */
 struct cbl_ymodule;
 bool		 l3nm_module(const struct cbl_ymodule *);
 int		 api_l3nm(struct http_request *);
-void		 l3nm_into(struct http_request *, ucl_object_t *);
+void		 api_l3nm_free(struct http_request *);
 /* The SD-WAN document, a view of the L3NM kept (l3nm.c, l3nm_mef.c). */
 ucl_object_t	*l3nm_sdwan(void);
-int		 l3nm_sdwan_put(const ucl_object_t *, int64_t, char *,
-		    size_t);
+int		 l3nm_sdwan_put(const ucl_object_t *, int64_t, uint64_t,
+		    ucl_object_t **, char *, size_t);
+typedef int	 sdwan_edit_fn(ucl_object_t *, void *, char *, size_t);
+int		 l3nm_sdwan_edit(sdwan_edit_fn *, void *, uint64_t,
+		    ucl_object_t **, char *, size_t);
 void		 l3nm_sdwan_migrate(void);
 void		 mef_import(const ucl_object_t *, ucl_object_t *);
 ucl_object_t	*mef_export(const ucl_object_t *);
 bool		 mef_has_sdwan(const ucl_object_t *);
 /* The L3NM kept, l3vpn-ntw's member; the planner's reading of it
  * (l3nm_plan.c). */
+struct l3nm_tag {
+	char	value[48];
+	time_t	at;
+};
 ucl_object_t	*l3nm_kept(void);
+ucl_object_t	*l3nm_kept_tag(struct l3nm_tag *);
+ucl_object_t	*l3nm_saved(struct l3nm_tag *);
 int		 l3nm_merge(const ucl_object_t *, char *, size_t);
 ucl_object_t	*l3nm_plan_input(const ucl_object_t *, ucl_object_t *,
 		    ucl_object_t *, ucl_object_t *, char *, size_t);
@@ -678,11 +780,12 @@ void		 vpnpm_networks(const ucl_object_t *, vpnpm_get_fn *, void *,
 		    ucl_object_t *);
 /* vn.c: the services' customer view (RFC 9731), made of the L3NM kept. */
 bool		 vn_path(const char *);
-ucl_object_t	*vn_view(struct http_request *, const ucl_object_t *);
 bool		 vn_bound_tca(const char *, uint64_t, const char **, double *);
-void		 vn_into(struct http_request *, ucl_object_t *);
+int		 l3nm_vn_into(struct http_request *, ucl_object_t *);
 int		 api_vn(struct http_request *);
+void		 api_vn_free(struct http_request *);
 int		 api_restconf_operations(struct http_request *);
+void		 api_restconf_operations_free(struct http_request *);
 /*
  * cyang.c: the console's own configuration and state as arcana-console,
  * from the files the stores keep, changed through their setters.  Each
@@ -694,75 +797,103 @@ int		 api_restconf_operations(struct http_request *);
 #define	CYANG_DATA	"/restconf/data/arcana-console:"
 bool		 cyang_path(const char *);
 int		 api_cyang(struct http_request *);
-void		 cyang_into(struct http_request *, ucl_object_t *);
+void		 api_cyang_free(struct http_request *);
+bool		 cyang_into(struct http_request *, ucl_object_t *);
 void		 cyang_changed(const char *);
 ucl_object_t	*yang_time(double);
-int		 settings_set(const ucl_object_t *, char *, size_t);
+int		 settings_save(const ucl_object_t *, char *, size_t);
+void		 settings_saved(void);
 ucl_object_t	*settings_yang(void);
-int		 settings_yang_set(const ucl_object_t *, const ucl_object_t *,
+int		 settings_yang_changes(struct http_request *,
+		    const ucl_object_t *, const ucl_object_t *, ucl_object_t **,
 		    char *, size_t);
-#define	TOKEN_LEN	72		/* a token's value, with its NUL */
-int		 token_new(const char *, const char *, const struct principal *,
-		    char *, char *, char *, size_t);
-int		 token_drop(const char *, char *, size_t);
 ucl_object_t	*tokens_yang(void);
-int		 tokens_yang_set(const ucl_object_t *, const ucl_object_t *,
-		    char *, size_t);
+int		 tokens_yang_changes(struct http_request *, const ucl_object_t *,
+		    const ucl_object_t *, ucl_object_t **, char *, size_t);
+ucl_object_t	*tokens_yang_create(struct http_request *, const ucl_object_t *);
+int		 tokens_create(const ucl_object_t *, ucl_object_t **, char *, size_t);
+int		 tokens_save(const ucl_object_t *, char *, size_t);
+void		 tokens_refresh(void);
+void		 tokens_saved(void);
+void		 tokens_usage_done(void);
+void		 cyang_tokens_used(ucl_object_t *);
 ucl_object_t	*users_yang(const char *);
 ucl_object_t	*roles_yang(void);
 ucl_object_t	*groups_yang(void);
-int		 users_yang_set(const ucl_object_t *, const ucl_object_t *,
-		    const char *, const char *, char *, size_t);
-int		 users_yang_invite(const char *, const char *, char *, size_t,
-		    time_t *, char *, size_t);
+int		 users_yang_changes(struct http_request *, const ucl_object_t *,
+		    const ucl_object_t *, ucl_object_t **, char *, size_t);
+int		 users_yang_invite(struct http_request *, const char *,
+		    ucl_object_t **, ucl_object_t **, char *, size_t);
+int		 users_save(const ucl_object_t *, char *, size_t);
+void		 users_saved(const ucl_object_t *, bool);
+struct users_turn {
+	TAILQ_ENTRY(users_turn) link;
+	struct http_request	*req;
+};
+bool		 users_enter(struct users_turn *, struct http_request *);
+void		 users_leave(struct users_turn *);
 int		 enrol_token_new(const char *, const char *, int64_t,
 		    ucl_object_t **, char *, size_t);
 bool		 enrol_enabled(void);
 ucl_object_t	*workflows_yang(struct http_request *);
-int		 workflows_yang_set(struct http_request *, const ucl_object_t *,
-		    const ucl_object_t *, char *, size_t);
-int		 workflows_yang_run(struct http_request *, const char *,
-		    const ucl_object_t *, uint32_t *, char *, size_t);
+int		 workflows_yang_changes(struct http_request *,
+		    const ucl_object_t *, const ucl_object_t *, ucl_object_t **,
+		    char *, size_t);
+int		 workflows_save(const ucl_object_t *, char *, size_t);
+void		 workflows_refresh(void);
+int		 workflows_run_changes(struct http_request *, const char *,
+		    const ucl_object_t *, ucl_object_t **, char *, size_t);
+int		 workflows_run_save(const ucl_object_t *, ucl_object_t **,
+		    char *, size_t);
 ucl_object_t	*runs_yang(struct http_request *, uint32_t);
-int		 runs_yang_mark(struct http_request *, uint32_t, const char *,
-		    const char *, char *, size_t);
-int		 runs_yang_clear(struct http_request *, const char *,
-		    const char *);
+int		 runs_save(const ucl_object_t *, ucl_object_t **, char *, size_t);
 int		 cyang_output(struct http_request *, ucl_object_t *);
 const ucl_object_t *cyang_entry(const ucl_object_t *, const char *,
 		    const char *);
 bool		 cyang_same(const ucl_object_t *, const ucl_object_t *);
 ucl_object_t	*templates_yang(struct http_request *);
-int		 templates_yang_set(struct http_request *, const ucl_object_t *,
-		    const ucl_object_t *, char *, size_t);
-ucl_object_t	*labels_yang(struct http_request *);
-int		 labels_yang_set(struct http_request *, const ucl_object_t *,
-		    const ucl_object_t *, char *, size_t);
-ucl_object_t	*pfxlists_yang(void);
-int		 pfxlists_yang_set(const ucl_object_t *, const ucl_object_t *,
+int		 templates_yang_changes(struct http_request *,
+		    const ucl_object_t *, const ucl_object_t *, ucl_object_t **,
 		    char *, size_t);
+int		 templates_save(const ucl_object_t *, char *, size_t);
+ucl_object_t	*labels_yang(struct http_request *);
+int		 labels_yang_changes(struct http_request *, const ucl_object_t *,
+		    const ucl_object_t *, ucl_object_t **, char *, size_t);
+int		 labels_save(const ucl_object_t *, char *, size_t);
+ucl_object_t	*pfxlists_yang(void);
+ucl_object_t	*pfxlists_yang_changes(const ucl_object_t *,
+		    const ucl_object_t *);
+int		 pfxlists_save(const ucl_object_t *, char *, size_t);
 ucl_object_t	*feeds_yang(struct http_request *);
-int		 feeds_yang_set(struct http_request *, const ucl_object_t *,
-		    const ucl_object_t *, char *, size_t);
-int		 feeds_yang_ask(struct http_request *, const char *,
-		    const char *, char *, size_t);
+int		 feeds_yang_changes(struct http_request *, const ucl_object_t *,
+		    const ucl_object_t *, ucl_object_t **, char *, size_t);
+ucl_object_t	*feeds_yang_action(struct http_request *, const char *,
+		    const char *);
+int		 feeds_save(const ucl_object_t *, char *, size_t);
 ucl_object_t	*transfers_yang(struct http_request *);
-int		 transfers_yang_start(struct http_request *,
-		    const ucl_object_t *, uint32_t *, char *, size_t);
-int		 transfers_yang_stop(struct http_request *, uint32_t, char *,
-		    size_t);
+int		 transfers_save(const ucl_object_t *, ucl_object_t **,
+		    char *, size_t);
 ucl_object_t	*push_yang(struct http_request *);
-int		 push_yang_set(struct http_request *, const ucl_object_t *,
-		    const ucl_object_t *, char *, size_t);
+int		 push_yang_changes(struct http_request *, const ucl_object_t *,
+		    const ucl_object_t *, ucl_object_t **, char *, size_t);
+int		 push_save(const ucl_object_t *, char *, size_t);
+void		 cyang_push_expire(ucl_object_t *);
 ucl_object_t	*cplugs_yang(struct http_request *);
-int		 cplugs_yang_set(struct http_request *, const ucl_object_t *,
-		    const ucl_object_t *, char *, size_t);
+int		 cplugs_yang_changes(struct http_request *, const ucl_object_t *,
+		    const ucl_object_t *, ucl_object_t **, char *, size_t);
+int		 cplugs_save(const ucl_object_t *, char *, size_t);
+void		 cplugs_refresh(void);
 ucl_object_t	*credentials_yang(struct http_request *);
-int		 credentials_yang_set(struct http_request *,
-		    const ucl_object_t *, const ucl_object_t *, char *, size_t);
+int		 credentials_yang_changes(struct http_request *,
+		    const ucl_object_t *, const ucl_object_t *, ucl_object_t **,
+		    char *, size_t);
+int		 credentials_save(const ucl_object_t *, char *, size_t);
 ucl_object_t	*servers_yang(struct http_request *);
-int		 servers_yang_set(struct http_request *, const ucl_object_t *,
-		    const ucl_object_t *, char *, size_t);
+int		 servers_yang_changes(struct http_request *,
+		    const ucl_object_t *, const ucl_object_t *, ucl_object_t **,
+		    char *, size_t);
+int		 servers_save(const ucl_object_t *, char *, size_t);
+void		 servers_saved(struct http_request *, const ucl_object_t *);
 /*
  * The handlers answering at arcana-console's paths (cyang.c's
  * bridges): whether path is one; read_json()'s body unwrapped from the

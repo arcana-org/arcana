@@ -1953,6 +1953,21 @@ addToLibrary({
 				    p.x - drag.p0.x).toFixed(1) + "," + (drag.fy + p.y -
 				    drag.p0.y).toFixed(1) + ")");
 		}
+		function dragDrawing() {
+			if (!document.contains(drag.svg))
+				drag.svg = (drag.svgid &&
+				    document.getElementById(drag.svgid)) ||
+				    document.querySelector("svg.topo") || drag.svg;
+		}
+		function dragMove() {
+			if (drag === null)
+				return;
+			drag.frame = 0;
+			dragDrawing();
+			if (drag.follow)
+				follow(drag.last);
+			act(drag.name + "-move", drag.arg, where(drag.last));
+		}
 		document.addEventListener("pointerdown", function (e) {
 			var t = e.target.closest ? e.target.closest(
 			    "[data-drag]") : null, svg, a;
@@ -2011,39 +2026,25 @@ addToLibrary({
 			drag.last = e;
 			/* Once a frame is as often as it can be drawn. */
 			if (drag.frame === 0)
-				drag.frame = requestAnimationFrame(function () {
-					if (drag === null)
-						return;
-					drag.frame = 0;
-					if (!document.contains(drag.svg))
-						drag.svg = (drag.svgid &&
-						    document.getElementById(
-						    drag.svgid)) || document.
-						    querySelector("svg.topo") ||
-						    drag.svg;
-					if (drag.follow)
-						follow(drag.last);
-					act(drag.name + "-move", drag.arg,
-					    where(drag.last));
-				});
+				drag.frame = requestAnimationFrame(dragMove);
 		});
 		function drop(e) {
 			var d = drag, el, on;
 
 			if (d === null || (e.pointerId !== d.id && e.isTrusted))
 				return;
-			drag = null;
-			if (d.frame !== 0)
+			if (d.frame !== 0) {
 				cancelAnimationFrame(d.frame);
+				/* Save the position reached before release. */
+				if (e.type === "pointerup")
+					dragMove();
+			}
 			if (!d.moved) {
+				drag = null;
 				act(d.name + "-click", d.arg, "");
 				return;
 			}
-			if (!document.contains(d.svg))
-				d.svg = (d.svgid && document.getElementById(
-				    d.svgid)) || document.querySelector(
-				    "svg.topo") || d.svg;
-			drag = d;
+			dragDrawing();
 			el = document.elementFromPoint(e.clientX, e.clientY);
 			on = el && el.closest ? el.closest("[data-drop]") : null;
 			el = where(e) + "," + (on ? on.dataset.drop : "");

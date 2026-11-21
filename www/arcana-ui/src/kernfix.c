@@ -27,11 +27,13 @@
  * FreeBSD main fb9969ca61ca, "netinet6: Keep a pfil-chosen next hop in
  * ip6_tryforward()": committed 2026-11-18 21:36:32 UTC, while
  * __FreeBSD_version was 1600031, main's 291371st commit (first parent).
+ * c65af38c4f43 first raised __FreeBSD_version after the fix, to 1600032.
  * Before it, with net.inet6.ip6.redirect at 0, forwarded IPv6 that an
  * ipfw fwd rule matched took the route to its destination, not the
  * rule's next hop.
  */
-#define	FWD6_OSRELDATE	1600031
+#define	FWD6_OSRELDATE_AT_FIX	1600031
+#define	FWD6_OSRELDATE_FIXED	1600032
 #define	FWD6_COUNT	291371L
 #define	FWD6_COMMITTED	1795037792LL	/* 2026-11-18T21:36:32Z */
 
@@ -91,9 +93,9 @@ kernel_fwd6_fix(const struct server *s)
 	bool		 slack;
 
 	rel = jint(s->list, "host.osreldate", 0);
-	if (rel > FWD6_OSRELDATE)
+	if (rel >= FWD6_OSRELDATE_FIXED)
 		return (KFIX_HAS);
-	if (rel > 0 && rel < FWD6_OSRELDATE)
+	if (rel > 0 && rel < FWD6_OSRELDATE_AT_FIX)
 		return (KFIX_BEFORE);
 	if ((v = jstr(s->list, "host.kernel_version")) == NULL)
 		return (KFIX_UNKNOWN);

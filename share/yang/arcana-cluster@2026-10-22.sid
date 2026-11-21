@@ -2,7 +2,7 @@
   "ietf-sid-file:sid-file": {
     "module-name": "arcana-cluster",
     "module-revision": "2026-10-22",
-    "sid-file-version": 1,
+    "sid-file-version": 4,
     "description": "Arcana's SIDs for arcana-cluster (RFC 9595's experimental range; share/yang/SIDS.md).",
     "dependency-revision": [
       {
@@ -469,6 +469,31 @@
         "namespace": "data",
         "identifier": "/arcana-cluster:vote/input/pre-vote",
         "sid": "77088"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:write/input/holder",
+        "sid": "77089"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:write/input/lock",
+        "sid": "77090"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:write/input/token",
+        "sid": "77091"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:snapshot/input/leases",
+        "sid": "77092"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:write/input/account-state",
+        "sid": "77093"
       }
     ]
   }

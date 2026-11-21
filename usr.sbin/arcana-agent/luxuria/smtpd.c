@@ -76,9 +76,8 @@ encrypt_bin(struct work *w)
 }
 
 /*
- * smtpd's service, of the host or of the jail the work is in: there,
- * service(8) is run by jexec and its rc.conf read by sysrc -R (rc_get
- * does).
+ * smtpd's service on the host or in the jail. For a jail, run
+ * service(8) through jexec and read its rc.conf with sysrc -j.
  */
 static void
 svc_state(struct work *w, bool *enabled, bool *running)
@@ -97,7 +96,8 @@ svc_state(struct work *w, bool *enabled, bool *running)
 	argv[1] = (char *)(uintptr_t)"smtpd";
 	argv[2] = (char *)(uintptr_t)"onestatus";
 	argv[3] = NULL;
-	*running = run_exec(w, scope_jexec(w, argv), &res) == 0 && res.status ==
+	/* Only reads: a dry run asks it too. */
+	*running = run_read(w, scope_jexec(w, argv), &res) == 0 && res.status ==
 	    0;
 }
 
@@ -154,6 +154,10 @@ scoped_mkdir(struct work *w, const char *path)
 	const char	*base;
 	int		 dfd;
 
+	if (w->dry && work_dry(w, step_begin(w, STEP_FILE, "mkdir", "%s%s%s",
+	    path, w->jail != NULL ? " in " : "", w->jail != NULL ? w->jail :
+	    "")))
+		return;
 	if ((dfd = scope_open_dir(w, path, &base)) == -1)
 		return;
 	if (mkdirat(dfd, base, 0750) == 0)
@@ -894,7 +898,7 @@ db_text(struct work *w, const struct ctable *ct, size_t *lenp)
 	argv[1] = (char *)(uintptr_t)"-U";
 	argv[2] = (char *)(uintptr_t)ct->path;
 	argv[3] = NULL;
-	if (run_exec(w, scope_jexec(w, argv), &res) != 0 || res.out == NULL)
+	if (run_read(w, scope_jexec(w, argv), &res) != 0 || res.out == NULL)
 		return (NULL);
 	*lenp = res.outlen;
 	return (wstrndup(w, res.out, res.outlen));
@@ -1051,7 +1055,7 @@ table_json(struct work *w, const char *name)
 	return (arr);
 }
 
-#define	WATCH_PLACES	16
+#define	WATCH_RINGS	16
 #define	WATCH_KEPT	1440		/* samples a place, a day of minutes */
 
 /* A sample of smtpctl show stats: what is queued, deliveries so far. */
@@ -1064,7 +1068,7 @@ static struct {
 	char		 place[MAXHOSTNAMELEN];	/* the jail, "" the host */
 	struct msample	*v;
 	int		 first, n;
-} rings[WATCH_PLACES];
+} rings[WATCH_RINGS];
 static pthread_mutex_t	rings_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int64_t
@@ -1082,7 +1086,7 @@ ring_of(const char *place, bool make)
 {
 	int	i, free_at = -1;
 
-	for (i = 0; i < WATCH_PLACES; i++) {
+	for (i = 0; i < WATCH_RINGS; i++) {
 		if (rings[i].v != NULL && strcmp(rings[i].place, place) == 0)
 			return (i);
 		if (rings[i].v == NULL && free_at == -1)
@@ -1192,17 +1196,15 @@ watch_limit(struct work *w)
 
 /* One place, the host ("") or a jail the work is in: sampled, judged. */
 static void
-place_watch(struct work *w, const char *place)
+place_watch(struct work *w, const char *place, const char *obj)
 {
 	struct msample	 m;
 	ucl_object_t	*st;
 	const char	*text;
-	char		 obj[MAXHOSTNAMELEN + 16], where[MAXHOSTNAMELEN + 8];
+	char		 where[MAXHOSTNAMELEN + 8];
 	int64_t		 limit;
 	bool		 enabled, running;
 
-	snprintf(obj, sizeof(obj), "%s%s%ssmtpd", place[0] != '\0' ? "jail:" :
-	    "host:", place, place[0] != '\0' ? "/" : "");
 	snprintf(where, sizeof(where), "%s%s", place[0] != '\0' ? " in " : "",
 	    place);
 	/* Running or not, by the service's process (its rc.d status), not
@@ -1270,82 +1272,53 @@ has_smtpd(struct work *w, int jid, const char *path)
 	return (false);
 }
 
-/*
- * The mail faults (by "smtpd") held to the places watched (live, n of
- * them, each "host:smtpd" or "jail:<name>/smtpd"): at the first full
- * look and whenever the places change, one of a place gone (its jail
- * stopped, its smtpd taken away), or one an agent before raised there,
- * cleared; the others are place_watch()'s.
- */
-static void
-places_reconcile(char (*live)[MAXHOSTNAMELEN + 16], size_t n)
-{
-	static char		 said[4096];
-	static bool		 once;
-	struct fault_live	*v;
-	char			 now[sizeof(said)];
-	size_t			 i, off;
-
-	for (i = off = 0; i < n && off < sizeof(now); i++)
-		off += (size_t)snprintf(now + off, sizeof(now) - off, "%s\n",
-		    live[i]);
-	if (once && strcmp(now, said) == 0)
-		return;
-	if ((v = calloc(n + 1, sizeof(*v))) == NULL)
-		return;
-	for (i = 0; i < n; i++)
-		v[i].object = live[i];
-	(void)fault_reconcile("smtpd", "mail", NULL, v, n, "smtpd is watched "
-	    "there no more (its jail stopped, or it is taken away)");
-	free(v);
-	(void)strlcpy(said, now, sizeof(said));
-	once = true;
-}
-
 static void *
 watch(void *arg __unused)
 {
-	struct work	 w;
-	struct jinfo	*list;
-	const char	*e;
-	char		 (*live)[MAXHOSTNAMELEN + 16];
-	size_t		 n, i, nl;
-	int		 k;
-	bool		 listed;
+	struct work		 w;
+	struct jinfo		*list;
+	struct fault_live	*live;
+	const char		*e, *obj;
+	size_t			 n, i, nl;
+	int			 k;
+	bool			 listed;
 
-	if ((live = calloc(WATCH_PLACES + 1, sizeof(*live))) == NULL)
-		return (NULL);
 	for (;;) {
 		sleep((unsigned int)opts.smtpd_watch_s);
 		work_init(&w);
 		/* A read: its programs in a jail end within JAIL_READ_SEC. */
 		w.nice = true;
-		nl = 0;
-		if (has_smtpd(&w, 0, NULL)) {
-			place_watch(&w, "");
-			(void)strlcpy(live[nl++], "host:smtpd", sizeof(live[0]));
-		}
 		list = NULL;
-		n = 0;
-		if ((listed = jails_running(&w, &list, &n, &e) == 0))
-			for (i = 0; i < n; i++) {
-				if (list[i].dying || !has_smtpd(&w, list[i].jid,
-				    list[i].path) || scope_enter(&w,
-				    list[i].name, &e) != 0)
-					continue;
-				place_watch(&w, list[i].name);
-				(void)scope_enter(&w, NULL, &e);
-				if (nl <= WATCH_PLACES)
-					(void)snprintf(live[nl++], sizeof(live[0]),
-					    "jail:%s/smtpd", list[i].name);
-			}
-		/* Every place seen, the jails listed: a full view. */
-		if (listed)
-			places_reconcile(live, nl);
+		n = nl = 0;
+		listed = jails_running(&w, &list, &n, &e) == 0;
+		live = listed ? calloc(n + 1, sizeof(*live)) : NULL;
+		if (has_smtpd(&w, 0, NULL)) {
+			place_watch(&w, "", "host:smtpd");
+			if (live != NULL)
+				live[nl++].object = "host:smtpd";
+		}
+		for (i = 0; listed && i < n; i++) {
+			if (list[i].dying || !has_smtpd(&w, list[i].jid,
+			    list[i].path))
+				continue;
+			obj = wfmt(&w, "jail:%s/smtpd", list[i].name);
+			if (live != NULL)
+				live[nl++].object = obj;
+			if (scope_enter_jail(&w, list[i].name, &e, false) != 0)
+				continue;
+			place_watch(&w, list[i].name, obj);
+			(void)scope_enter(&w, NULL, &e);
+		}
+		/* Alarm tracking covers every place in a completed inventory. */
+		if (live != NULL && !w.oom)
+			(void)fault_reconcile("smtpd", "mail", NULL, live, nl,
+			    "smtpd is watched there no more (its jail stopped, "
+			    "or it is taken away)");
+		free(live);
 		/* The rings of the places gone (a jail stopped) let go;
 		 * none when the jails could not be listed. */
 		pthread_mutex_lock(&rings_lock);
-		for (k = 0; listed && k < WATCH_PLACES; k++) {
+		for (k = 0; listed && k < WATCH_RINGS; k++) {
 			if (rings[k].v == NULL || rings[k].place[0] == '\0')
 				continue;
 			for (i = 0; i < n; i++)
@@ -1720,7 +1693,8 @@ hash_one(struct work *w, const char *pass, const char **errp)
 	argv[1] = NULL;
 	exec_set_secret(true);
 	exec_set_stdin(wfmt(w, "%s\n", pass), strlen(pass) + 1);
-	if (run_exec(w, scope_jexec(w, argv), &res) != 0 || res.out == NULL ||
+	/* Only works out a hash: a dry run's too. */
+	if (run_read(w, scope_jexec(w, argv), &res) != 0 || res.out == NULL ||
 	    res.out[0] == '\0') {
 		exec_set_secret(false);
 		*errp = "encrypt (OpenSMTPD's) did not hash the password";
@@ -2018,6 +1992,33 @@ conf_put(struct work *w, const char *conf, bool check_only,
 	char		*argv[5];
 	int		 step;
 
+	/*
+	 * A dry run's check is smtpd -n all the same, the text on its
+	 * standard input: refused as the job would be, nothing written.
+	 */
+	if (w->dry) {
+		step = step_begin(w, STEP_EXEC, "smtpd -n", "the "
+		    "configuration checked, read from standard input");
+		argv[0] = (char *)(uintptr_t)smtpd_bin(w);
+		argv[1] = (char *)(uintptr_t)"-n";
+		argv[2] = (char *)(uintptr_t)"-f";
+		argv[3] = (char *)(uintptr_t)"/dev/stdin";
+		argv[4] = NULL;
+		exec_set_stdin(conf, strlen(conf));
+		if (run_read(w, scope_jexec(w, argv), &res) != 0) {
+			exec_set_stdin(NULL, 0);
+			*errp = wfmt(w, "smtpd does not take it: %s",
+			    exec_error(w, &res, "smtpd -n"));
+			step_end(w, step, false, "%s", *errp);
+			return (-1);
+		}
+		exec_set_stdin(NULL, 0);
+		step_end(w, step, true, NULL);
+		if (!check_only)
+			(void)scope_replace(w, opts.smtpd_conf, conf,
+			    strlen(conf), 0644, NULL);
+		return (0);
+	}
 	path = wfmt(w, "%s.arcana-new", opts.smtpd_conf);
 	if (scope_replace(w, path, conf, strlen(conf), 0644, NULL) != 0) {
 		*errp = wfmt(w, "%s: %s", path, strerror(errno));

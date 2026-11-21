@@ -479,7 +479,10 @@ api_subscription_token(struct http_request *req)
 		return (reply_error(req, 404, "not_found", "no such host"));
 	if (!guard(req, true) || !host_allowed(req, id, true, false))
 		return (WEB_OK);
-	if ((error = servers_notif_token_new(id, token, sizeof(token))) != 0)
+	error = servers_notif_token_new(req, id, token, sizeof(token));
+	if (error == SERVERS_DNS_WAIT)
+		return (WEB_RETRY);
+	if (error != 0)
 		return (reply_error(req, error == ENOENT ? 404 : 500,
 		    error == ENOENT ? "not_found" : "store", error == ENOENT ?
 		    "no such host" : "the token could not be kept"));

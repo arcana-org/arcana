@@ -592,6 +592,218 @@ module arcana-troubleshoot {
         }
       }
     }
+    action ping {
+      description
+        "ping(8) of an address, IPv4 or IPv6, numeric: count echo
+         requests a second apart, each answered within a second or
+         lost; from the host, or from a jail's own network (its
+         ping, by jexec(8)); in a FIB by setfib(1).";
+      input {
+        leaf address {
+          type inet:ip-address-no-zone;
+          mandatory true;
+          description
+            "Where to.";
+        }
+        leaf count {
+          type uint8 {
+            range "1..10";
+          }
+          default "3";
+          description
+            "How many requests.";
+        }
+        leaf size {
+          type uint16 {
+            range "0..8972";
+          }
+          default "56";
+          description
+            "The data's bytes in each.";
+        }
+        leaf source {
+          type inet:ip-address-no-zone;
+          description
+            "The address they are sent from, one of the sender's.";
+        }
+        leaf fib {
+          type uint32;
+          description
+            "The routing table they are sent by; the sender's own when
+             not given.";
+        }
+        leaf jail {
+          type string;
+          description
+            "A jail, with or without a network of its own: sent from
+             it.";
+        }
+      }
+      output {
+        leaf address {
+          type string;
+          description
+            "Where to, as asked.";
+        }
+        leaf family {
+          type enumeration {
+            enum ipv4 {
+              description
+                "IPv4.";
+            }
+            enum ipv6 {
+              description
+                "IPv6.";
+            }
+          }
+          description
+            "Which.";
+        }
+        leaf transmitted {
+          type uint32;
+          description
+            "Requests sent.";
+        }
+        leaf received {
+          type uint32;
+          description
+            "Replies.";
+        }
+        leaf loss {
+          type decimal64 {
+            fraction-digits 1;
+          }
+          units "percent";
+          description
+            "The requests lost.";
+        }
+        leaf rtt-min {
+          type decimal64 {
+            fraction-digits 3;
+          }
+          units "milliseconds";
+          description
+            "The quickest reply.";
+        }
+        leaf rtt-avg {
+          type decimal64 {
+            fraction-digits 3;
+          }
+          units "milliseconds";
+          description
+            "On average.";
+        }
+        leaf rtt-max {
+          type decimal64 {
+            fraction-digits 3;
+          }
+          units "milliseconds";
+          description
+            "The slowest.";
+        }
+        leaf rtt-stddev {
+          type decimal64 {
+            fraction-digits 3;
+          }
+          units "milliseconds";
+          description
+            "How far they were spread.";
+        }
+        list reply {
+          key "sequence";
+          description
+            "Each reply.";
+          leaf sequence {
+            type uint32;
+            description
+              "Its request's number (icmp_seq).";
+          }
+          leaf from {
+            type string;
+            description
+              "Who answered: its address.";
+          }
+          leaf bytes {
+            type uint32;
+            description
+              "Its size.";
+          }
+          leaf ttl {
+            type uint8;
+            description
+              "Its TTL, or IPv6's hop limit.";
+          }
+          leaf rtt {
+            type decimal64 {
+              fraction-digits 3;
+            }
+            units "milliseconds";
+            description
+              "How long it took.";
+          }
+        }
+        leaf-list note {
+          type string;
+          description
+            "What ping said besides its replies (an ICMP error, no
+             route to the host).";
+        }
+      }
+    }
+    action resolvers {
+      description
+        "The DNS resolvers configured, of the host or of a jail:
+         resolv.conf(5)'s, and local-unbound(8)'s forwarders where
+         resolv.conf names it (127.0.0.1 or ::1) and its forward.conf
+         is there.  Only read.";
+      input {
+        leaf jail {
+          type string;
+          description
+            "A jail, with or without a network of its own: its files,
+             beneath its root.";
+        }
+      }
+      output {
+        leaf-list nameserver {
+          type string;
+          description
+            "resolv.conf's nameserver lines, in order.";
+        }
+        leaf-list search {
+          type string;
+          description
+            "Its search list, or its domain.";
+        }
+        leaf-list option {
+          type string;
+          description
+            "Its options.";
+        }
+        leaf local-unbound {
+          type boolean;
+          description
+            "resolv.conf names a resolver on this host's loopback, and
+             local-unbound's configuration is there.";
+        }
+        leaf-list forwarder {
+          type string;
+          description
+            "local-unbound's forwarders (forward.conf's forward-addr),
+             each as unbound has it (address, @port, #name).";
+        }
+        leaf forward-tls {
+          type boolean;
+          description
+            "local-unbound forwards over TLS (forward-tls-upstream).";
+        }
+        leaf-list note {
+          type string;
+          description
+            "What the reader should know: a file not there or unread.";
+        }
+      }
+    }
     action capture {
       nacm:default-deny-all;
       description

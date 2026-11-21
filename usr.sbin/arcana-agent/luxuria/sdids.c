@@ -131,7 +131,7 @@ struct instance {
 	bool	 stopped;		/* stopped by the admin, kept */
 	bool	 netmap;		/* by netmap(4), not pcap(3) */
 	bool	 nooffload;		/* its interfaces' offloading off */
-	off_t	 off;			/* how far its eve.json is read */
+	struct log_cursor eve;		/* which eve.json and how far it is read */
 	char	*alerts[ALERTS_KEPT];	/* a ring, newest at head - 1 */
 	int	 head, nalerts;
 	uint64_t seen;			/* alerts read since it started */
@@ -1118,19 +1118,35 @@ eve_path(struct work *w, const char *name)
 	return (wfmt(w, "%s/eve.json", inst_path(w, name, "d")));
 }
 
-/* How long an instance's eve.json is, 0 when it has none. */
-static off_t
-eve_size(struct work *w, const char *name)
+/* EVE is read from a regular file in the instance's scope. */
+static FILE *
+eve_open(struct work *w, const char *name, struct stat *st)
+{
+	FILE	*fp;
+	int	 fd;
+
+	if ((fd = scope_open_read(w, eve_path(w, name))) == -1)
+		return (NULL);
+	fp = NULL;
+	if (fstat(fd, st) == 0 && S_ISREG(st->st_mode))
+		fp = fdopen(fd, "r");
+	if (fp == NULL)
+		close(fd);
+	return (fp);
+}
+
+/* A newly watched instance starts at the end of its existing EVE log. */
+static struct log_cursor
+eve_end(struct work *w, const char *name)
 {
 	struct stat	 st;
 	FILE		*fp;
-	off_t		 n;
 
-	if ((fp = scope_fopen(w, eve_path(w, name))) == NULL)
-		return (0);
-	n = fstat(fileno(fp), &st) == 0 ? st.st_size : 0;
+	if ((fp = eve_open(w, name, &st)) == NULL)
+		return ((struct log_cursor){ 0 });
 	fclose(fp);
-	return (n);
+	return ((struct log_cursor){ .dev = st.st_dev, .ino = st.st_ino,
+	    .off = st.st_size });
 }
 
 /* What an instance wrote since it was last read: its alerts.  w is
@@ -1145,16 +1161,9 @@ read_eve(struct work *w, struct instance *in)
 	ssize_t		 n;
 	int		 told;
 
-	/* Opened first, then sized: the file read is the file sized. */
-	if ((fp = scope_fopen(w, eve_path(w, in->name))) == NULL)
+	if ((fp = eve_open(w, in->name, &st)) == NULL)
 		return;
-	if (fstat(fileno(fp), &st) != 0) {
-		fclose(fp);
-		return;
-	}
-	if (st.st_size < in->off)	/* turned over, or made anew */
-		in->off = 0;
-	if (st.st_size == in->off || fseeko(fp, in->off, SEEK_SET) != 0) {
+	if (!log_cursor_seek(&in->eve, &st, fp)) {
 		fclose(fp);
 		return;
 	}
@@ -1164,13 +1173,14 @@ read_eve(struct work *w, struct instance *in)
 	while ((n = getline(&line, &cap, fp)) > 0) {
 		if (line[n - 1] != '\n')	/* half written: next time */
 			break;
-		in->off += n;
+		in->eve.off += n;
 		if (n > LINE_MAX_EVE || stats_take(in, line) ||
 		    (a = alert_json(in->name, line)) == NULL)
 			continue;
 		in->seen++;
 		if (told++ < ALERTS_SECOND)
-			event_add("sdwan-ids", "%s", a);
+			event_add_jail(in->jail[0] != '\0' ? in->jail : NULL,
+			    "sdwan-ids", "%s", a);
 		free(in->alerts[in->head]);
 		in->alerts[in->head] = a;
 		in->head = (in->head + 1) % ALERTS_KEPT;
@@ -2014,7 +2024,7 @@ ids_apply(struct work *w, const char *json, bool keepdown,
 		 * it starts: what was there was told before, by this agent
 		 * or one before it.  Those that stay keep where they were
 		 * read to. */
-		ni[k].off = eve_size(w, ni[k].name);
+		ni[k].eve = eve_end(w, ni[k].name);
 		/* Its jail as it runs now: made again later (another
 		 * number, or the same after it went), it is started again
 		 * with it (ids_wants()). */
@@ -2198,7 +2208,7 @@ ids_apply(struct work *w, const char *json, bool keepdown,
 					instances[i].stats = NULL;
 					instances[i].app = NULL;
 					instances[i].nstats = 0;
-					ni[k].off = instances[i].off;
+					ni[k].eve = instances[i].eve;
 					ni[k].seen = instances[i].seen;
 					ni[k].down = instances[i].down &&
 					    ni[k].divert > 0;

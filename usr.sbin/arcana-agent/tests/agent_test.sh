@@ -123,6 +123,15 @@ fi
 [ "\$1" = -f ] && { conf=\$jr\$2; touch "\$conf"; shift 2; }
 ign=no
 [ "\$1" = -i ] && { ign=yes; shift; }
+if [ "\$*" = '-n ifconfig_lo0_alias0' ] && [ -f $(pwd)/fail-carp-read ]; then
+	rm $(pwd)/fail-carp-read
+	echo "could not read saved CARP alias" >&2
+	exit 1
+fi
+if [ "\$1" = 'kld_list+=carp' ] && [ -f $(pwd)/fail-carp-keep ]; then
+	echo "could not update kld_list" >&2
+	exit 1
+fi
 put()
 {
 	grep -v "^\$1=" "\$conf" > "\$conf.new"
@@ -131,7 +140,16 @@ put()
 }
 case "\$1" in
 -a|-A)	sed -e 's/="\(.*\)"\$/: \1/' "\$conf" ;;
--n)	grep -q "^\$2=" "\$conf" || exit 1
+-F)	[ "\$2" = -n ] || exit 2
+	if grep -q "^\$3=" "\$conf"; then
+		echo "\$conf"
+	elif [ -f rc.defaults ] && grep -q "^\$3=" rc.defaults; then
+		echo /etc/defaults/rc.conf
+	else
+		exit 1
+	fi ;;
+-n)	grep -q "^\$2=" "\$conf" || conf=rc.defaults
+	[ -f "\$conf" ] && grep -q "^\$2=" "\$conf" || exit 1
 	sed -n "s/^\$2=\"\(.*\)\"\\\$/\1/p" "\$conf" ;;
 -x)	grep -q "^\$2=" "\$conf" || { [ \$ign = yes ] && exit 0; exit 1; }
 	grep -v "^\$2=" "\$conf" > "\$conf.new"; mv "\$conf.new" "\$conf" ;;
@@ -183,7 +201,11 @@ rcvar)		echo "# \$name"; echo "\${name}_enable=\"NO\""; echo '#   (default: "")'
 # root) that sets it.
 enabled)	cat "\$conf" $(pwd)/root/usr/local/etc/rc.conf.d/arcana 2>/dev/null |
 		grep "^\${name}_enable=" | tail -1 | grep -q '="YES"' ;;
-status|onestatus)	p=\$(cat "running.\$r" 2>/dev/null)
+status|onestatus)	if [ -f $(pwd)/refuse-service-status ]; then
+			echo "service status unavailable" >&2
+			exit 1
+		fi
+		p=\$(cat "running.\$r" 2>/dev/null)
 		[ -n "\$p" ] && ! kill -0 "\$p" 2>/dev/null && { echo "\$r is not running."; exit 1; }
 		[ -f "running.\$r" ] && { echo "\$r is running as pid \${p:-4242}."; exit 0; }
 		echo "\$r is not running."; exit 1 ;;
@@ -288,8 +310,49 @@ cron-next)
 	# cron's next runs: the agent's own helper, the time zone's file
 	# on its standard input.
 	exec "$JGD" --scope-helper 0 cron-next "\$@" ;;
+cron-run)
+	# An entry run now: the host's by the agent's own helper (as the
+	# user that runs the suite); a jail's said, as it would be run
+	# once the helper attached to it.
+	echo "\$jid cron-run \$*" >> $(pwd)/cronrun.log
+	[ "\$jid" = 0 ] && exec "$JGD" --scope-helper 0 cron-run "\$@"
+	echo "ran in jail \$jid as \$1" ;;
 carp-set)
-	echo "carp-set \$* key=\$(cat)" >> $(pwd)/carp.log ;;
+	# The vhid kept as the kernel would, in ./carp.vh.<if>.<vhid>: its
+	# words on the first line, each set replaced where it is, and its
+	# key on the second, as it was when none is given.
+	k=\$(cat)
+	echo "carp-set \$* key=\$k" >> $(pwd)/carp.log
+	f=$(pwd)/carp.vh.\$1.\$2
+	w=\$( [ -f \$f ] && head -1 \$f ); ok=\$( [ -f \$f ] && sed -n 2p \$f )
+	shift 2
+	for a; do
+		if [ "\$a" = clear-key ]; then
+			ok=
+			continue
+		fi
+		if echo " \$w " | grep -q " \${a%%=*}="; then
+			w=\$(echo " \$w " | sed "s/ \${a%%=*}=[^ ]* / \$a /")
+		else
+			w="\$w \$a"
+		fi
+	done
+	[ -n "\$k" ] || k=\$ok
+	printf '%s\\n%s\\n' "\$(echo \$w)" "\$k" > \$f ;;
+carp-get)
+	f=$(pwd)/carp.vh.\$1.\$2
+	[ -f \$f ] || exit 3
+	cat \$f ;;
+carp-address)
+	if [ "\$2" = 0 ]; then
+		for f in $(pwd)/carp.addr."\$1".*."\${3%/*}"; do
+			[ -f "\$f" ] && { cat "\$f"; exit 0; }
+		done
+		exit 3
+	fi
+	f=$(pwd)/carp.addr.\$1.\$2.\${3%/*}
+	[ -f "\$f" ] || { echo "address is not under that vhid" >&2; exit 3; }
+	cat "\$f" ;;
 repo-reach)
 	echo "\$jid \$* env=\$(cat | tr '\\n' ' ')" >> $(pwd)/reach.log
 	[ -f $(pwd)/reach.v4 ] && echo "addrs 2 0" || echo "addrs 0 2"
@@ -1763,6 +1826,10 @@ config_bundle_body()
 	printf 'mysvc_enable="YES"\nmysvc_password="pw0rdA1"\n' > "$r/etc/rc.conf.d/mysvc"
 	printf 'ifconfig_em0_alias0="inet vhid 3 pass carpK3y 10.0.0.1/24"\n' > "$r/etc/rc.conf.d/carp"
 	printf 'arcana_relay_r1_flags="-c -l127.0.0.1:1 -r127.0.0.1:2 -k fecK3y"\n' > "$r/etc/rc.conf.d/relay"
+	mkdir -p "$r/usr/local/etc/rc.conf.d"
+	printf 'arcana_relay_flags="-c -l127.0.0.1:3 -r127.0.0.1:4 -k relayK3y"\n' \
+	    > "$r/usr/local/etc/rc.conf.d/arcana_relay"
+	chmod 600 "$r/usr/local/etc/rc.conf.d/arcana_relay"
 	printf 'protocol bgp p { neighbor 192.0.2.1 as 65001; password "bgpS3cret"; }\n' > arcana/sdwan-bird-sw1.conf
 	DAEMON_ARGS="--root $r -1 $(pwd)/arcana/history.conf"
 	start_daemon
@@ -1783,13 +1850,15 @@ config_bundle_body()
 	atf_check -o match:'"path":"/etc/rc.conf.d/mysvc","mode":"[0-9]+","owner":"[a-z0-9]+","group":"[a-z0-9]+","secret":true\}' \
 	    -o match:'"path":"/etc/rc.conf.d/carp",[^}]*"secret":true\}' \
 	    -o match:'"path":"/etc/rc.conf.d/relay",[^}]*"secret":true\}' \
+	    -o match:'"path":"/usr/local/etc/rc.conf.d/arcana_relay","mode":"0600",[^}]*"secret":true\}' \
 	    -o match:'"path":"/usr/local/etc/arcana/sdwan-bird-sw1.conf",[^}]*"secret":true\}' \
-	    -o not-match:'pw0rdA1|carpK3y|fecK3y|bgpS3cret' cat b.json
+	    -o not-match:'pw0rdA1|carpK3y|fecK3y|relayK3y|bgpS3cret' cat b.json
 	rm "$r/etc/rc.conf.d/mysvc" "$r/etc/rc.conf.d/carp" \
 	    "$r/etc/rc.conf.d/relay" arcana/sdwan-bird-sw1.conf
 	atf_check -o save:b.json "$JGC" -c "$SOCK" config-export
 	# With them, the key's text too.
 	atf_check -o match:'"path":"/usr/local/etc/wireguard/wg0.conf".*"text":"\[Interface\]\\nPrivateKey = c2VjcmV0\\n","secret":true' \
+	    -o match:'"path":"/usr/local/etc/rc.conf.d/arcana_relay"[^}]*-k relayK3y' \
 	    "$JGC" -c "$SOCK" config-export -s
 
 	# Another host's state: rc.conf changed, ntpd's file gone, the key
@@ -2843,6 +2912,9 @@ crash_delete_body()
 	# None of the name: said.
 	atf_check -o match:'^error .*/cores/sh.9.core: No such file' "$c" \
 	    delete sh.9.core
+	# Run dry: the removal said, the core left.
+	atf_check -o inline:'dry\nok\n' env CRASH_DRY=1 "$c" delete sh.4242.core
+	test -f cores/sh.4242.core || atf_fail "a dry run took a core away"
 	# The host's: gone, the jail's of the same name kept.
 	atf_check -o inline:'ok\n' "$c" delete sh.4242.core
 	test ! -e cores/sh.4242.core || atf_fail "the host's core is there"
@@ -2858,6 +2930,108 @@ crash_delete_body()
 	ln -s "$here/cores" "jroot$here/cores"
 	atf_check -o match:'^error ' "$c" delete nginx.812.core web
 	test -f cores/nginx.812.core || atf_fail "a link out of the jail was followed"
+}
+
+atf_test_case crash_dumps
+crash_dumps_head()
+{
+	atf_set "descr" "the kernel's dumps (crashes.c): savecore's files by" \
+	    "number, info.N's summary read, the next number from bounds;" \
+	    "dump-delete takes one dump's files and the .last links naming" \
+	    "them, nothing else; refused for a jail, a number with none, a" \
+	    "name that is no number; run dry, nothing taken"
+}
+crash_dumps_body()
+{
+	local c="$(atf_get_srcdir)/crash"
+	local i
+
+	mkdir crash
+	printf '3\n' > crash/bounds
+	printf '1G\n' > crash/minfree
+	cat > crash/info.1 <<'EOF'
+Dump header from device: /dev/ada0p2
+  Architecture: amd64
+  Dump Length: 1048576
+  Dumptime: 2026-11-20 10:00:00 +0000
+  Hostname: lab
+  Version String: FreeBSD 16.0-CURRENT #0 main-n283000
+  Panic String: page fault while in kernel mode
+  Dump Parity: 1234
+  Bounds: 1
+  Dump Status: good
+EOF
+	printf 'CORE1\n' > crash/vmcore.1
+	printf 'Dump header\n  Panic String: textdump of ddb\n  Dump Status: good\n' > crash/info.2
+	printf 'TEXT2\n' > crash/textdump.tar.2.gz
+	ln -s vmcore.1 crash/vmcore.last
+	ln -s info.1 crash/info.last
+	printf 'notes\n' > crash/notes.txt
+	export DUMPDIR="$(pwd)/crash"
+	atf_check -o save:dumps.out "$c" dumps
+	atf_check -o match:'"bounds":3' \
+	    -o match:'"number":1,"file":\[[^]]*"vmcore.1"' \
+	    -o match:'"panic":"page fault while in kernel mode"' \
+	    -o match:'"version":"FreeBSD 16.0-CURRENT #0 main-n283000"' \
+	    -o match:'"dumped":"2026-11-20 10:00:00 \+0000"' \
+	    -o match:'"status":"good"' \
+	    -o match:'"number":2,[^}]*"textdump":true' \
+	    -o not-match:'notes.txt|minfree' cat dumps.out
+	# Refused: a jail, no number, a number with none.
+	atf_check -o match:"^error the kernel's dumps are the host's" \
+	    "$c" dump-delete 1 web
+	atf_check -o match:'^error name one kernel dump by its number' \
+	    "$c" dump-delete ../x
+	atf_check -o match:'^error .*/crash has no kernel dump 9$' "$c" dump-delete 9
+	# Dry: each file said, none taken.
+	atf_check -o match:'^dry$' -o match:'^ok$' env CRASH_DRY=1 "$c" dump-delete 1
+	test -f crash/vmcore.1 -a -f crash/info.1 || atf_fail "a dry run took a dump"
+	# Dump 1: its files and the links naming them gone, dump 2 kept.
+	atf_check -o inline:'ok\n' "$c" dump-delete 1
+	test ! -e crash/vmcore.1 -a ! -e crash/info.1 -a ! -L crash/vmcore.last \
+	    -a ! -L crash/info.last || atf_fail "dump 1 is there"
+	test -f crash/info.2 -a -f crash/textdump.tar.2.gz -a -f crash/bounds \
+	    -a -f crash/notes.txt || atf_fail "more than dump 1 went"
+
+	# Every listed number can be passed to dump-delete, including a
+	# ten-digit number and the top of the YANG uint32 range.
+	printf 'dump payload\n' > crash/vmcore.1000000000
+	printf 'dump payload\n' > crash/vmcore.4294967295
+	printf 'padded payload\n' > crash/livecore.04294967295
+	printf 'out of range\n' > crash/vmcore.4294967296
+	ln -s vmcore.4294967295 crash/vmcore.last
+	atf_check -o match:'"number":1000000000,' \
+	    -o match:'"number":4294967295,' \
+	    -o not-match:'4294967296' "$c" dumps
+	atf_check -o match:'^error name one kernel dump by its number' \
+	    "$c" dump-delete 4294967296
+	atf_check -o inline:'ok\n' "$c" dump-delete 1000000000
+	atf_check -o inline:'ok\n' "$c" dump-delete 4294967295
+	test ! -e crash/vmcore.1000000000 -a ! -e crash/vmcore.4294967295 \
+	    -a ! -e crash/livecore.04294967295 -a ! -L crash/vmcore.last \
+	    -a -f crash/vmcore.4294967296 ||
+	    atf_fail "dump deletion did not respect the number range"
+
+	# Above the listing limit, keep the highest numbers. The payloads
+	# and headers arrive in opposite orders.
+	mkdir many
+	export DUMPDIR="$(pwd)/many"
+	for i in $(seq 1 70); do
+		printf 'dump payload\n' > "many/vmcore.$i"
+	done
+	for i in $(seq 70 -1 1); do
+		printf '  Panic String: fixture %s\n  Dump Status: good\n' "$i" \
+		    > "many/info.$i"
+	done
+	atf_check -o save:many.out "$c" dumps
+	grep -oE '"number":[0-9]+' many.out | cut -d: -f2 > numbers
+	seq 7 70 > expected
+	atf_check cmp expected numbers
+	atf_check -o match:'"number":70,"file":\[[^]]*"vmcore\.70"[^]]*\]' \
+	    -o match:'"number":70,"file":\[[^]]*"info\.70"[^]]*\]' \
+	    -o match:'"panic":"fixture 70"' \
+	    -o match:'"note":\["Showing the 64 highest-numbered kernel dumps"\]' \
+	    cat many.out
 }
 
 atf_test_case kmsg_tail
@@ -4695,6 +4869,37 @@ EOF
 	    atf_fail "not the oldest first: $(ls a/*)"
 }
 
+atf_test_case archive_large
+archive_large_head()
+{
+	atf_set "descr" "read and resume a daily archive past 64 MiB"
+}
+archive_large_body()
+{
+	local f="$(atf_get_srcdir)/arch" now start last next file
+
+	now=$(date +%s)
+	start=$((now - now % 86400 - 86400))
+	last=$((start + 10230))
+	next=$((last + 10))
+	atf_check "$f" -c class=probe:10:7 large "$(pwd)/a" "$start"
+	file="a/probe/$(date -u -r "$start" +%Y%m%d).arc"
+	[ "$(stat -f %z "$file")" -gt 67108864 ] ||
+	    atf_fail "the test archive did not exceed 64 MiB"
+	# Both the last complete bucket and the resumed write use the
+	# previous values even with an incomplete record after them.
+	printf '\200' >> "$file"
+	atf_check -o match:"^$last 10000000000000 10000000000000 " \
+	    limits -v 32m "$f" -c class=probe:10:7 dump "$(pwd)/a" \
+	    probe target-0 "$last" "$last" 10
+	printf 'probe target-0 %s 2 3 0 1 5 0 0 4 6 7 8\n' "$next" > in
+	atf_check -e match:'1 bytes at its end not whole, cut off' \
+	    limits -v 32m "$f" -c class=probe:10:7 feed "$(pwd)/a" < in
+	atf_check -o match:"^$next 2000 3000 0 1000 5000 0 0 4000 6000 7 8\$" \
+	    limits -v 32m "$f" -c class=probe:10:7 dump "$(pwd)/a" \
+	    probe target-0 "$next" "$next" 10
+}
+
 atf_test_case edit_error_path cleanup
 edit_error_path_head()
 {
@@ -4788,11 +4993,12 @@ archive_agent_body()
 	# The probe target unanswered: every probe lost.
 	atf_check -o match:'"name":"t1","point":\[\{"time":"[^"]*","value":\["-1","-1","10000","-1","-1",' \
 	    "$JGC" -c "$SOCK" action history read-archive class=probe name=t1
-	# Its settings and what it holds.
+	# Its settings and what it holds. A run across UTC midnight can
+	# write both days' files.
 	atf_check -o save:get.json "$JGC" -c "$SOCK" get history
 	atf_check -o match:'"archive":\{"budget":128,"class":\[\{"name":"host","step":10\}\],"enabled":true\}' \
-	    -o match:'"budget":"134217728","bytes":"[1-9][0-9]*","class":\[\{"bytes":"[1-9][0-9]*","files":1,"full":false,"name":"host","oldest":"[0-9-]+T00:00:00Z","retention":30,"series":[0-9]+,"step":10\}' \
-	    -o match:'\{"bytes":"[1-9][0-9]*","files":1,"full":false,"name":"probe","oldest":"[0-9-]+T00:00:00Z","retention":7,"series":[0-9]+,"step":60\}' \
+	    -o match:'"budget":"134217728","bytes":"[1-9][0-9]*","class":\[\{"bytes":"[1-9][0-9]*","files":(1|2),"full":false,"name":"host","oldest":"[0-9-]+T00:00:00Z","retention":30,"series":[0-9]+,"step":10\}' \
+	    -o match:'\{"bytes":"[1-9][0-9]*","files":(1|2),"full":false,"name":"probe","oldest":"[0-9-]+T00:00:00Z","retention":7,"series":[0-9]+,"step":60\}' \
 	    cat get.json
 	# An edit's settings written down for the next start.
 	cat > h.json <<'EOF'
@@ -5151,14 +5357,8 @@ probe_steer_burst_body()
 	local d="$(pwd)" P i n
 
 	stamp_programs
-	P=$(jot -r 1 20000 59999)
-	"$SD" -d -r 0 -R 0 -p $P -P "$d/stampd.pid" > sd.out 2>&1 &
-	echo $! > sd.spid
-	for i in $(seq 1 100); do
-		grep -q started sd.out && break
-		sleep 0.05
-	done
-	grep -q started sd.out || atf_fail "stampd: $(cat sd.out)"
+	stamp_start
+	P=$STAMP_TEST_PORT
 	# ipfw: logged; a change held while ./hold is there.
 	cat > fake-ipfw <<EOS
 #!/bin/sh
@@ -5364,14 +5564,8 @@ probe_reader_late_body()
 
 	command -v python3 >/dev/null || atf_skip "no python3 to read the samples"
 	stamp_programs
-	P=$(jot -r 1 20000 59999)
-	"$SD" -d -r 0 -R 0 -p $P -P "$(pwd)/stampd.pid" > sd.out 2>&1 &
-	echo $! > sd.spid
-	for i in $(seq 1 100); do
-		grep -q started sd.out && break
-		sleep 0.05
-	done
-	grep -q started sd.out || atf_fail "stampd: $(cat sd.out)"
+	stamp_start
+	P=$STAMP_TEST_PORT
 	DAEMON_ARGS="-d --stamp-port $P" start_daemon
 	# Four measured every 10 ms, a hundred probes an eval interval;
 	# sixty more every 100 ms, a sample each 100 ms: what a read builds.
@@ -6706,6 +6900,127 @@ address_persist_cleanup()
 	stop_daemon
 }
 
+atf_test_case address_safe cleanup
+address_safe_head()
+{
+	atf_set "descr" "Safe jail address changes restore file contents and live address order and preserve later edits"
+}
+address_safe_body()
+{
+	local id root
+
+	start_daemon
+	cat > inc/mail.inc <<'EOF'
+mail {
+	ip4.addr = "em0|198.51.100.7/27", "198.51.100.8"; # primary first
+	ip6.addr = "2001:db8::7";
+}
+EOF
+	cp inc/mail.inc before
+	cp etc/jail.conf main.before
+	atf_check -o save:queued.out "$JGC" -q -s -W 60 -c "$SOCK" \
+	    address remove -p mail 198.51.100.7
+	id=$(queued_id queued.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the jail address deletion did not start"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	atf_check -o match:'198\.51\.100\.8' -o not-match:'198\.51\.100\.7' \
+	    cat inc/mail.inc
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone now' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check cmp before inc/mail.inc
+	atf_check cmp main.before etc/jail.conf
+
+	atf_check -o save:queued.out "$JGC" -q -s -W 60 -c "$SOCK" \
+	    address remove -lp mail 198.51.100.7
+	id=$(queued_id queued.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the jail address deletion did not start"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	echo '# an edit while the job was waiting' >> inc/mail.inc
+	cp inc/mail.inc edited
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone:.*changed since' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check cmp edited inc/mail.inc
+	atf_check cmp main.before etc/jail.conf
+
+	# A shared-network jail's address order is restored separately.
+	cp before inc/mail.inc
+	root=$(pwd)/mail-root
+	mkdir "$root"
+	printf 'mail 4 inherit %s 16.0-CURRENT ip4.addr=198.51.100.7,198.51.100.8\n' \
+	    "$root" > jails
+	cp jails live.before
+	atf_check -o save:queued.out "$JGC" -q -s -W 60 -c "$SOCK" \
+	    address remove -lp mail 198.51.100.7
+	id=$(queued_id queued.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the live jail address deletion did not start"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	atf_check -o match:'ip4.addr=198\.51\.100\.8$' cat jails
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone now' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check cmp live.before jails
+	atf_check cmp before inc/mail.inc
+
+	# A configuration verification failure restores both stages.
+	mv fake-jail fake-jail.original
+	cat > fake-jail <<'EOF'
+#!/bin/sh
+if [ -f refuse-edited-config ] && [ "$3" = -e ] &&
+    ! grep -q '198\.51\.100\.7' inc/mail.inc; then
+	echo 'refused the edited configuration' >&2
+	exit 1
+fi
+exec ./fake-jail.original "$@"
+EOF
+	chmod +x fake-jail
+	touch refuse-edited-config
+	atf_check -s exit:1 -o match:'does not read the edited .*: undone' \
+	    "$JGC" -s -c "$SOCK" address remove -lp mail 198.51.100.7
+	atf_check cmp live.before jails
+	atf_check cmp before inc/mail.inc
+	rm refuse-edited-config
+
+	# A later file edit stays while the live list is restored.
+	atf_check -o save:queued.out "$JGC" -q -s -W 60 -c "$SOCK" \
+	    address remove -lp mail 198.51.100.7
+	id=$(queued_id queued.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the live jail address deletion did not start"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	echo '# a later file edit while the jail is running' >> inc/mail.inc
+	cp inc/mail.inc edited
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone:.*changed since' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check cmp live.before jails
+	atf_check cmp edited inc/mail.inc
+	cp before inc/mail.inc
+
+	# A later live edit should survive even when config can be restored.
+	atf_check -o save:queued.out "$JGC" -q -s -W 60 -c "$SOCK" \
+	    address remove -lp mail 198.51.100.7
+	id=$(queued_id queued.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the live jail address deletion did not start"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	sed -i '' 's/ip4.addr=198.51.100.8$/&,198.51.100.9/' jails
+	cp jails live.edited
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:"jail 'mail' changed since the address edit" \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check cmp live.edited jails
+	atf_check cmp before inc/mail.inc
+}
+address_safe_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case address_refused cleanup
 address_refused_head()
 {
@@ -6893,6 +7208,106 @@ EOS
 	atf_check -o match:'Running: no' "$JGC" -c "$SOCK" service sshd stop
 }
 exec_drain_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case service_host_rollback cleanup
+service_host_rollback_head()
+{
+	atf_set descr "Safe host service rollback preserves later edits and config symlinks"
+}
+service_host_rollback_body()
+{
+	local fragment id
+
+	safe_mode_start
+	fragment=root/usr/local/etc/rc.conf.d/arcana
+	printf '# administrator settings\n' > root/etc/rc.conf
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" service \
+	    -a rc-conf-files sshd enable
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the host service edit did not reach confirmation"
+	atf_check -o match:'^sshd_enable="YES"$' cat "$fragment"
+	printf '# later boot edit\n' >> root/etc/rc.conf
+	cp root/etc/rc.conf edited
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: .*rc.conf changed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check cmp edited root/etc/rc.conf
+	atf_check test ! -e "$fragment"
+
+	# A symlink is supported by the host writer. Restore its target.
+	printf 'sshd_flags="-4"\n' > "$fragment.saved"
+	chmod 0640 "$fragment.saved"
+	ln -s arcana.saved "$fragment"
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" service \
+	    sshd config sshd_flags=-6
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the linked service file edit did not reach confirmation"
+	atf_check -o inline:'sshd_flags="-6"\n' cat "$fragment.saved"
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'30 s: undone' "$JGC" -c "$SOCK" \
+	    job "$(safe_settled)"
+	atf_check -o inline:'arcana.saved\n' readlink "$fragment"
+	atf_check -o inline:'sshd_flags="-4"\n' cat "$fragment.saved"
+	atf_check -o inline:'640\n' stat -f %Lp "$fragment.saved"
+}
+service_host_rollback_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case service_host_ledger_rollback cleanup
+service_host_ledger_rollback_head()
+{
+	atf_set descr "Safe host service rollback checks the configuration ledger independently"
+}
+service_host_ledger_rollback_body()
+{
+	local id ledger outcome
+
+	config_files_root
+	printf 'config_files="system"\n' > root/usr/local/etc/arcana/config-files.conf
+	printf 'hostname="fixture"\nsshd_enable="YES"\n' > root/etc/rc.conf
+	printf 'sshd_flags="-4"\n' > root/etc/rc.conf.local
+	cp root/etc/rc.conf rc.was
+	cp root/etc/rc.conf.local local.was
+	ledger=root/var/db/arcana/config-ledger
+	DAEMON_ARGS="--root $(pwd)/root"
+	start_daemon
+
+	for outcome in clean conflict; do
+		atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" \
+		    service -a rc-conf-conflict -a rc-conf-merge sshd config \
+		    sshd_flags=-6 sshd_program=/usr/local/sbin/sshd
+		id=$(queued_id q.out)
+		wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+		    atf_fail "the service and ledger edit did not reach confirmation"
+		atf_check -o inline:'sshd_flags="-6"\n' cat root/etc/rc.conf.local
+		atf_check -o match:'sshd_flags' cat "$ledger"
+		if [ "$outcome" = conflict ]; then
+			printf '# later ledger edit\n' >> "$ledger"
+			cp "$ledger" ledger.edited
+		fi
+		atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+		if [ "$outcome" = conflict ]; then
+			atf_check -s exit:1 \
+			    -o match:'could not be undone: .*config-ledger changed' \
+			    "$JGC" -c "$SOCK" job "$(safe_settled)"
+			atf_check cmp ledger.edited "$ledger"
+		else
+			atf_check -s exit:1 -o match:'30 s: undone' "$JGC" -c "$SOCK" \
+			    job "$(safe_settled)"
+			atf_check test ! -e "$ledger"
+		fi
+		atf_check cmp rc.was root/etc/rc.conf
+		atf_check cmp local.was root/etc/rc.conf.local
+	done
+}
+service_host_ledger_rollback_cleanup()
 {
 	stop_daemon
 }
@@ -8488,6 +8903,10 @@ dry_run_body()
 	chmod +x local/rc.d/arcana_agent
 	atf_check -o match:'arcana-agent restarts; not done: a dry run' \
 	    "$JGC" -n -c "$SOCK" service arcana_agent restart
+	atf_check -s exit:1 -e match:'the agent cannot undo stopping itself' \
+	    "$JGC" -n -s -c "$SOCK" service arcana_agent stop
+	atf_check -s exit:1 -e match:'the agent cannot undo stopping itself' \
+	    "$JGC" -s -c "$SOCK" service arcana_agent stop
 	atf_check -o ignore "$JGC" -c "$SOCK" jobs
 	# Enabled as a commit writes it: what it would write, nothing
 	# written; unaccepted, it would fail as the job would.
@@ -8516,8 +8935,8 @@ dry_run_body()
 	atf_check -s exit:1 test -e audit.log
 	# What cannot be said without being done is refused, nothing run;
 	# arcanactl takes -n with jobs alone.
-	atf_check -s exit:1 -e match:'lo0: set mtu: not previewable' \
-	    "$JGC" -n -c "$SOCK" interface lo0 mtu 9000
+	atf_check -s exit:1 -e match:'not previewable' \
+	    "$JGC" -n -c "$SOCK" ng shutdown x:
 	atf_check -s exit:2 -e match:'-n: ps is no job' "$JGC" -n -c "$SOCK" ps
 	# submit's rights: NACM denies both to another user.
 	atf_check -s exit:1 -e match:'access denied' \
@@ -8546,8 +8965,265 @@ dry_run_body()
 	    "$JGC" -n -c "$SOCK" job-cancel 1
 	# Taken back for real, as cancel does.
 	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	dry_run_kinds
+}
+
+# The kinds the dry run took later, one check a kind: the job's own
+# steps, what changes something said and not done, what only reads
+# run; what the job would refuse, refused.
+dry_run_kinds()
+{
+	local pid d
+
+	stop_daemon
+	cron_fakes
+	mkdir -p root/var/cron/tabs tools smtpd.d
+	printf 'root:*:0:0:Charlie &:/root:/bin/sh\nalice:*:1001:1001:Alice:/home/alice:/bin/sh\n' \
+	    > root/etc/passwd
+	cat > tools/smtpd <<EOS
+#!/bin/sh
+echo "smtpd \$*" >> $(pwd)/smtpd.log
+[ "\$1" = -n ] && { grep -q BROKEN "\$3" && { echo "smtpd: syntax error: BROKEN" >&2; exit 1; }; echo "configuration OK"; exit 0; }
+exit 0
+EOS
+	printf '#!/bin/sh\necho "smtpctl $*" >> %s/smtpctl.log\n' "$(pwd)" > tools/smtpctl
+	printf '#!/bin/sh\necho "zfs $*" >> %s/zfs.log\nexit 0\n' "$(pwd)" > fake-zfs
+	printf '#!/bin/sh\necho "zpool $*" >> %s/zfs.log\nexit 0\n' "$(pwd)" > fake-zpool
+	chmod +x tools/smtpd tools/smtpctl fake-zfs fake-zpool
+	DAEMON_ARGS="--root $(pwd)/root --crontab $(pwd)/fake-crontab -2 $(pwd)/tools --smtpd-conf $(pwd)/smtpd.conf --smtpd-dir $(pwd)/smtpd.d -z $(pwd)/fake-zfs -Z $(pwd)/fake-zpool --exports $(pwd)/exports -h /nonexistent/ipfw -J $(pwd)/fw/ipfw.rules"
+	start_daemon
+	: > crontab.log
+	# process: the signal said, the process left alone; one that is
+	# not there refused.
+	sleep 300 &
+	pid=$!
+	atf_check -o match:"kill\\(2\\): SIGTERM to $pid \\(sleep\\); not done: a dry run" \
+	    "$JGC" -n -c "$SOCK" signal $pid
+	alive $pid || atf_fail "a dry signal stopped the process"
+	kill $pid
+	wait $pid 2>/dev/null
+	atf_check -o match:"would fail: no process $pid" \
+	    "$JGC" -n -c "$SOCK" signal $pid
+	# crash: a core taken away, refused as the job refuses it.
+	atf_check -o match:'would fail: (kern.corefile names no directory|.*No such file)' \
+	    "$JGC" -n -c "$SOCK" crashes delete sh.4242.core
+	# cron: Arcana's file said, not written; a crontab read by
+	# crontab -l and its install said; an unknown user refused.
+	atf_check -o match:'write: /usr/local/etc/cron.d/arcana; not done: a dry run' \
+	    "$JGC" -n -c "$SOCK" cron add '0 1 * * * root /bin/true'
+	atf_check test ! -e root/usr/local/etc/cron.d/arcana
+	atf_check -o match:'fake-crontab -l -u alice' \
+	    -o match:'fake-crontab -u alice -: not run: a dry run' \
+	    "$JGC" -n -c "$SOCK" cron add crontab=alice '0 1 * * * /bin/true'
+	atf_check -o inline:'crontab -l -u alice\n' cat crontab.log
+	atf_check -o match:'would fail: no user bob' \
+	    "$JGC" -n -c "$SOCK" cron add crontab=bob '0 1 * * * /bin/true'
+	# smtpd: the form checked by smtpd -n all the same, read from its
+	# standard input, smtpd.conf said and not written; what smtpd -n
+	# refuses refused.
+	printf '{"listeners":[{"on":"localhost"}],"own":"mta max-deferred 50\\n"}\n' > form.json
+	atf_check -o match:'smtpd -n: the configuration checked, read from standard input' \
+	    -o match:'smtpd.conf.*; not done: a dry run' \
+	    "$JGC" -n -c "$SOCK" smtpd conf form.json
+	atf_check test ! -e smtpd.conf
+	atf_check -o match:'^smtpd -n -f /dev/stdin$' cat smtpd.log
+	printf '{"listeners":[{"on":"localhost"}],"own":"BROKEN\\n"}\n' > bad.json
+	atf_check -o match:'would fail: smtpd does not take it' \
+	    "$JGC" -n -c "$SOCK" smtpd conf bad.json
+	# zfs: a rollback, a clone, a dataset made and a property set, each
+	# said, not run.
+	atf_check -o match:'fake-zfs rollback fakepool/data@a: not run: a dry run' \
+	    "$JGC" -n -c "$SOCK" zfs rollback fakepool/data@a
+	atf_check -o match:'fake-zfs clone fakepool/data@a fakepool/copy: not run: a dry run' \
+	    "$JGC" -n -c "$SOCK" zfs clone fakepool/data@a fakepool/copy
+	atf_check -o match:'fake-zfs create -o compression=lz4 fakepool/new: not run: a dry run' \
+	    "$JGC" -n -c "$SOCK" zfs create fakepool/new compression=lz4
+	atf_check -o match:'fake-zfs set atime=off fakepool/data: not run: a dry run' \
+	    "$JGC" -n -c "$SOCK" zfs set fakepool/data atime=off
+	atf_check -o not-match:'^zfs (rollback|clone|create|set)' cat zfs.log
+	# nfs: nfsd's flags by sysrc, said.
+	: > sysrc.log
+	atf_check -o match:'fake-sysrc nfs_server_flags=-u -t -n 8: not run: a dry run' \
+	    "$JGC" -n -c "$SOCK" nfs server threads=8
+	atf_check -o not-match:'nfs_server_flags=' cat sysrc.log
+	# jail-conf: the defaults read back by jail(8) beside the file,
+	# not written; a jail's file said; what jail(8) refuses refused.
+	d=$(pwd)/etc
+	cp "$d/jail.conf" jail.conf.was
+	printf 'path = "/usr/jails/${name}";\nmount.devfs;\n' > defaults.conf
+	atf_check -o match:"write: $d/jail.conf; not done: a dry run" \
+	    -o match:'\[exec\] .*fake-jail -f .*/\.jail\.conf\.arcana-check\.[^ ]+ -e' \
+	    "$JGC" -n -c "$SOCK" jailconf defaults defaults.conf
+	atf_check cmp -s jail.conf.was "$d/jail.conf"
+	atf_check -o empty find "$d" -name '.*.arcana-check.*'
+	printf 'path = "/usr/jails/${name}";\nbroken {\n' > bad.conf
+	atf_check -o match:'would fail: jail\(8\) does not take it' \
+	    "$JGC" -n -c "$SOCK" jailconf defaults bad.conf
+	printf '.include "%s/jail.conf";\nwww {\n\tip4.addr = "lo0|127.0.0.9";\n}\n' "$d" > www.conf
+	atf_check -o match:"write: $d/jail.conf.d/www.conf; not done: a dry run" \
+	    "$JGC" -n -c "$SOCK" jailconf make www www.conf
+	atf_check test ! -e "$d/jail.conf.d/www.conf"
+	# jail-allow: the file's edit said, not written; on a jail that
+	# does not run, refused.
+	cp "$d/jail.conf.d/vpn.conf" vpn.was
+	atf_check -o match:'jc_write\(3\): .*vpn.conf, [0-9]+ bytes; not done: a dry run' \
+	    "$JGC" -n -p -c "$SOCK" allow vpn allow.raw_sockets=1
+	atf_check cmp -s vpn.was "$d/jail.conf.d/vpn.conf"
+	atf_check -o match:"would fail: jail 'vpn' is not running" \
+	    "$JGC" -n -c "$SOCK" allow vpn allow.raw_sockets=1
+	# if-set: ifconfig said; an interface not there refused.
+	atf_check -o match:'fake-ifconfig lo0 mtu 9000: not run: a dry run' \
+	    "$JGC" -n -c "$SOCK" interface lo0 mtu 9000
+	atf_check -o match:'would fail: no interface nosuch0' \
+	    "$JGC" -n -c "$SOCK" interface nosuch0 mtu 9000
+	# wireguard: a peer's change by wg set, said.
+	atf_check -o match:'fake-wg set wg0 peer xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg= endpoint 192.0.2.9:51820: not run: a dry run' \
+	    "$JGC" -n -c "$SOCK" wg wg0 peer xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg= endpoint 192.0.2.9:51820
+	# ipfw tables: an entry added and deleted, a table made, said;
+	# kept, the kept file said and not written.
+	atf_check -o match:'ipfw -q table T46 add 10.0.0.1: not run: a dry run' \
+	    "$JGC" -n -c "$SOCK" ipfw table T46 add 10.0.0.1
+	atf_check -o match:'ipfw -q table T46 delete 10.0.0.1: not run: a dry run' \
+	    "$JGC" -n -c "$SOCK" ipfw table T46 delete 10.0.0.1
+	atf_check -o match:'ipfw -q table T9 create type addr: not run: a dry run' \
+	    -o match:'ipfw.rules, [0-9]+ bytes, the one before kept beside; not done: a dry run' \
+	    "$JGC" -n -p -c "$SOCK" ipfw table T9 create type addr
+	atf_check test ! -e fw/ipfw.rules
+	atf_check -s exit:1 -e match:'not previewable' \
+	    "$JGC" -n -c "$SOCK" ipfw table T46 flush
 }
 dry_run_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case native_jailconf_dry_run cleanup
+native_jailconf_dry_run_head()
+{
+	atf_set "descr" "The native jail parser validates dry-run files beside the kept configuration"
+	atf_set "require.progs" "/usr/sbin/jail"
+}
+native_jailconf_dry_run_body()
+{
+	local d first status
+
+	d=$(pwd)
+	export FAKE_JAIL_CONF_SAVE=1
+	cat > native-jail <<'EOF'
+#!/bin/sh
+case "$2" in
+*/.jail.conf.arcana-check*)
+	if rmdir parser.hold 2>/dev/null; then
+		: > parser.started
+		for i in $(seq 1 200); do
+			[ -f parser.release ] && break
+			sleep 0.05
+		done
+	fi ;;
+esac
+exec /usr/sbin/jail "$@"
+EOF
+	chmod +x native-jail
+	DAEMON_ARGS="-j $d/native-jail --root $d/root"
+	mkdir -p root/etc
+	start_daemon
+	cp etc/jail.conf before.conf
+	printf 'path = "/";\n' > etc/shared.inc
+	printf '.include "shared.inc";\n' > defaults.conf
+	: > jail-conf-save.fail
+	atf_check -o match:'would fail: .*arcana-check: Input/output error' \
+	    "$JGC" -n -c "$SOCK" jailconf defaults defaults.conf
+	atf_check cmp before.conf etc/jail.conf
+	rm jail-conf-save.fail
+	atf_check -o match:'native-jail -f .*/\.jail\.conf\.arcana-check[^ ]* -e' \
+	    -o match:'write: .*jail.conf; not done: a dry run' \
+	    -o not-match:'would fail' \
+	    "$JGC" -n -c "$SOCK" jailconf defaults defaults.conf
+	atf_check test ! -e jail-conf-save.leaked
+	atf_check cmp before.conf etc/jail.conf
+
+	printf 'broken {\n' > bad.conf
+	# Pause the valid parser after staging its input and check a second,
+	# invalid file before allowing the valid parser to open its file.
+	mkdir parser.hold
+	"$JGC" -n -c "$SOCK" jailconf defaults defaults.conf > good.out &
+	first=$!
+	wait_match . ls parser.started || atf_fail "the first parser did not start"
+	status=0
+	"$JGC" -n -c "$SOCK" jailconf defaults bad.conf > bad.out || status=$?
+	: > parser.release
+	wait "$first" || atf_fail "the first dry run did not finish"
+	atf_check test "$status" -eq 0
+	atf_check -o match:'would fail: jail\(8\) does not take it: .*(syntax error|unexpected EOF)' \
+	    cat bad.out
+	atf_check -o match:'write: .*jail.conf; not done: a dry run' \
+	    -o not-match:'would fail' cat good.out
+	printf 'path = "/";\n' > etc/jail.conf.d/shared.inc
+	printf '.include "shared.inc";\ndryfixture { persist; }\n' > jail-proposed.conf
+	atf_check -o match:'native-jail -f .*/\.dryfixture\.conf\.arcana-check[^ ]* -e' \
+	    -o match:'write: .*jail.conf.d/dryfixture.conf; not done: a dry run' \
+	    -o not-match:'would fail' \
+	    "$JGC" -n -c "$SOCK" jailconf make dryfixture jail-proposed.conf
+	atf_check cmp before.conf etc/jail.conf
+	atf_check -o inline:'jail.conf\njail.conf.d\nshared.inc\n' ls -A etc
+	atf_check -o inline:'shared.inc\nvpn.conf\n' ls -A etc/jail.conf.d
+
+	# A template is checked through a private copy of its includer.
+	printf 'allow.raw_sockets;\n' > etc/jail.conf.d/fixture.inc
+	cp etc/jail.conf.d/fixture.inc before.inc
+	printf 'templated {\npath = "/";\n.include "%s/etc/jail.conf.d/fixture.inc";\n}\n' \
+	    "$d" > etc/jail.conf.d/templated.conf
+	cp etc/jail.conf.d/templated.conf before-template.conf
+	printf 'allow.set_hostname;\n' > valid.inc
+	atf_check -o match:'native-jail -f .*/\.templated\.conf\.arcana-check[^ ]+ -e' \
+	    -o not-match:'would fail' \
+	    "$JGC" -n -c "$SOCK" jailconf template fixture valid.inc
+	printf 'broken {\n' > bad.inc
+	atf_check -o match:'would fail: templated.conf does not read with it' \
+	    "$JGC" -n -c "$SOCK" jailconf template fixture bad.inc
+	atf_check cmp before.inc etc/jail.conf.d/fixture.inc
+	atf_check cmp before-template.conf etc/jail.conf.d/templated.conf
+	atf_check -o empty find etc -name '.*.arcana-check.*'
+}
+native_jailconf_dry_run_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case native_smtpd_dry_run cleanup
+native_smtpd_dry_run_head()
+{
+	atf_set "descr" "The native smtpd -n checks the generated form without saving it"
+	atf_set "require.progs" "/usr/local/sbin/smtpd"
+}
+native_smtpd_dry_run_body()
+{
+	local d
+
+	d=$(pwd)
+	mkdir -p root/etc smtpd.d
+	printf '# Written by arcana-agent: previous fixture\n' > smtpd.conf
+	cp smtpd.conf before.conf
+	printf '{}\n' > smtpd.d/smtpd.json
+	cp smtpd.d/smtpd.json before.json
+	DAEMON_ARGS="--root $d/root --smtpd-conf $d/smtpd.conf --smtpd-dir $d/smtpd.d --smtpd-watch 0"
+	start_daemon
+	: > service.log
+	printf '{"listeners":[{"on":"127.0.0.1","port":2525}],"delivery":{"kind":"mbox"}}\n' > form.json
+	atf_check -o match:'smtpd -n: the configuration checked, read from standard input' \
+	    -o match:'smtpd.conf.*; not done: a dry run' \
+	    -o not-match:'would fail' "$JGC" -n -c "$SOCK" smtpd conf form.json
+	printf '{"listeners":[{"on":"127.0.0.1","port":2525}],"own":"broken-directive\\n"}\n' > bad.json
+	atf_check -o match:'would fail: smtpd does not take it: .*syntax error' \
+	    "$JGC" -n -c "$SOCK" smtpd conf bad.json
+	atf_check cmp before.conf smtpd.conf
+	atf_check cmp before.json smtpd.d/smtpd.json
+	atf_check -o inline:'smtpd.json\n' ls -A smtpd.d
+	atf_check test ! -e smtpd.conf.arcana-new
+	atf_check test ! -e smtpd.conf.arcana-old
+	atf_check -o not-match:'(start|restart)' cat service.log
+}
+native_smtpd_dry_run_cleanup()
 {
 	stop_daemon
 }
@@ -9253,7 +9929,7 @@ EOS
 	test ! -f swanctl/conf.d/arcana-fresh.conf || atf_fail "a refused connection stayed"
 	test ! -f swanctl/pubkey/arcana-fresh.pub || atf_fail "a refused key stayed"
 
-	# Up, down; taken away, its SAs ended first.
+	# Up, down. A successful removal ends any remaining SAs.
 	atf_check -o match:'ipsec up gre12' "$JGC" -c "$SOCK" ipsec up gre12
 	atf_check -o ignore "$JGC" -c "$SOCK" ipsec down gre12
 	atf_check -o match:'^--initiate --child gre12 --timeout 20$' \
@@ -10070,7 +10746,7 @@ exists) case "\$4" in epair91b|wg0|lo0) echo 1 ;; *) echo 0 ;; esac ;;
 up) echo 1 ;;
 sysctl-int) [ -f $(pwd)/fw-on ] && echo 1 || echo 0 ;;
 current) printf '1500\t0\t-1\tto the host' ;;
-prefix) [ "\$5" = 10.99.0.2 ] && echo 10.99.0.2/24 ;;
+prefix|alias-state) [ "\$5" = 10.99.0.2 ] && echo 10.99.0.2/24 ;;
 esac
 exit 0
 EOS
@@ -10102,7 +10778,7 @@ EOS
 	chmod +x fake-jexec fake-helper fake-ifconfig fake-wg fake-birdc fake-bird
 	printf '#!/bin/sh\necho "ipfw $*" >> %s/ipfw.log\nexit 0\n' "$(pwd)" > fake-ipfw
 	chmod +x fake-ipfw
-	DAEMON_ARGS="-h $(pwd)/fake-ipfw"
+	DAEMON_ARGS="-h $(pwd)/fake-ipfw -J /etc/ipfw.rules"
 	start_daemon
 
 	# Its interfaces: read by the helper, which attaches to the jail;
@@ -10143,6 +10819,12 @@ EOS
 	atf_check -o match:'gateway' -o match:'fake-jexec 4 .*/fake-ipfw -q add 100 allow ip from any to any' \
 	    "$JGC" -j gateway -c "$SOCK" ipfw add 100 allow ip from any to any
 	atf_check -o match:'done' "$JGC" -j gateway -c "$SOCK" ipfw table T46 add 10.0.0.1
+	printf 'table T46 create type addr\n' > "$R/etc/ipfw.rules"
+	atf_check -o match:'done' "$JGC" -p -j gateway -c "$SOCK" \
+	    ipfw table T46 add 10.0.0.2
+	atf_check -o inline:'table T46 create type addr\n' \
+	    cat "$R/etc/ipfw.rules.arcana-old"
+	atf_check -o match:'^table T46 add 10.0.0.2$' cat "$R/etc/ipfw.rules"
 	atf_check -o match:'"loaded":true' "$JGC" -j gateway -c "$SOCK" net ipfw
 	# On or off as the jail's own network has it, read inside it.
 	atf_check -o match:'sysctl-int net.inet.ip.fw.enable' cat helper.log
@@ -10401,6 +11083,8 @@ safe_sysctl_head()
 }
 safe_sysctl_body()
 {
+	local id r
+
 	# sysctl -n answers from a file of values; a set rewrites it, and
 	# net.fibs takes no smaller value, as the kernel refuses some.
 	cat > fake-sysctl <<EOS
@@ -10414,6 +11098,7 @@ if [ "\$1" = -n ]; then
 fi
 name=\${1%%=*}
 val=\${1#*=}
+[ "\$val" != 04096 ] || val=4096
 cur=\$(sed -n "s/^\$name=//p" $(pwd)/sysctl.values)
 [ -n "\$cur" ] || { echo "sysctl: unknown oid '\$name'" >&2; exit 1; }
 if [ "\$name" = net.fibs ] && [ "\$val" -lt "\$cur" ]; then
@@ -10486,6 +11171,93 @@ EOS
 	done
 	atf_check -s exit:1 -o match:'it was so before, and is left so' \
 	    "$JGC" -c "$SOCK" job 6
+
+	# A safe write to sysctl.conf fails after sysctl has taken effect.
+	# The old file can still be read, but its staging path is blocked.
+	cp sysctl.conf sysctl.conf.before
+	mkdir sysctl.conf.arcana-new
+	: > sysctl.log
+	atf_check -s exit:1 -o match:'sysctl\.conf\.arcana-new.*: undone' \
+	    -o not-match:'could not be undone' \
+	    "$JGC" -s -p -c "$SOCK" sysctl kern.ipc.somaxconn=4096
+	atf_check -o match:'^sysctl kern.ipc.somaxconn=4096$' \
+	    -o match:'^sysctl kern.ipc.somaxconn=1024$' cat sysctl.log
+	atf_check -o match:'^kern.ipc.somaxconn=1024$' cat sysctl.values
+	atf_check cmp sysctl.conf.before sysctl.conf
+	rmdir sysctl.conf.arcana-new
+
+	# An initial kernel refusal has not changed anything to restore.
+	: > sysctl.log
+	atf_check -s exit:1 -o match:'Invalid argument' \
+	    "$JGC" -s -p -c "$SOCK" sysctl net.fibs=3
+	atf_check -o match:'^sysctl net.fibs=3$' \
+	    -o not-match:'^sysctl net.fibs=4$' cat sysctl.log
+
+	# A directory at the target cannot be snapshotted before the job.
+	r=$(pwd)/sysctl-jail
+	mkdir -p "$r/etc/sysctl.conf"
+	touch "$r/etc/sysctl.conf/sentinel"
+	printf 'gateway 4 new %s\n' "$r" > jails
+	cat > fake-jexec <<'EOF'
+#!/bin/sh
+echo "$*" >> jexec.log
+shift
+exec "$@"
+EOF
+	chmod +x fake-jexec
+	: > jexec.log
+	atf_check -s exit:1 -o match:'could not be read.*sysctl.conf' \
+	    "$JGC" -s -p -j gateway -c "$SOCK" sysctl net.inet.tcp.blackhole=2
+	atf_check -o not-match:'fake-sysctl net.inet.tcp.blackhole=2' cat jexec.log
+	atf_check test -f "$r/etc/sysctl.conf/sentinel"
+
+	# A readable file in a read-only directory lets the live write run
+	# and then refuses the saved write.
+	rm "$r/etc/sysctl.conf/sentinel"
+	rmdir "$r/etc/sysctl.conf"
+	printf '# jail configuration\n' > "$r/etc/sysctl.conf"
+	chmod 0555 "$r/etc"
+	atf_check -s exit:1 -o match:"gateway's /etc/sysctl.conf.*: undone" \
+	    "$JGC" -s -p -j gateway -c "$SOCK" sysctl net.inet.tcp.blackhole=2
+	chmod 0755 "$r/etc"
+	atf_check -o match:'^net.inet.tcp.blackhole=0$' cat sysctl.values
+	atf_check -o match:'^4 .*fake-sysctl net.inet.tcp.blackhole=2$' \
+	    -o match:'^4 .*fake-sysctl net.inet.tcp.blackhole=0$' cat jexec.log
+	atf_check -o inline:'# jail configuration\n' cat "$r/etc/sysctl.conf"
+	atf_check cmp sysctl.conf.before sysctl.conf
+
+	# Preserve a later live value and restore the original saved line.
+	printf '  kern.ipc.somaxconn = "1024" # keep this comment\n' > sysctl.conf
+	printf '  kern.ipc.somaxconn = "1024" # keep this comment\n# later comment\n' \
+	    > want
+	atf_check -o save:q.out "$JGC" -q -s -p -W 30 -c "$SOCK" \
+	    sysctl kern.ipc.somaxconn=04096
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the sysctl edit did not reach confirmation"
+	atf_check -o match:'^kern.ipc.somaxconn=4096$' cat sysctl.values
+	./fake-sysctl kern.ipc.somaxconn=2048
+	printf '# later comment\n' >> sysctl.conf
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: .*live value changed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o match:'^kern.ipc.somaxconn=2048$' cat sysctl.values
+	atf_check cmp want sysctl.conf
+
+	# The kernel's normalized value still belongs to the job. An
+	# intervening edit of the saved line must be preserved separately.
+	atf_check -o save:q.out "$JGC" -q -s -p -W 30 -c "$SOCK" \
+	    sysctl kern.ipc.somaxconn=04096
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the sysctl edit did not reach confirmation"
+	printf 'kern.ipc.somaxconn=8192 # administrator edit\n' > sysctl.conf
+	cp sysctl.conf want
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: .*sysctl.conf.*changed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o match:'^kern.ipc.somaxconn=2048$' cat sysctl.values
+	atf_check cmp want sysctl.conf
 }
 safe_sysctl_cleanup()
 {
@@ -10566,35 +11338,43 @@ out_of_memory_cleanup()
 atf_test_case safe_route_delete cleanup
 safe_route_delete_head()
 {
-	atf_set "descr" "A route deleted without its gateway in safe mode is put back as the kernel listed it; a route of several ways, or none, is not deleted"
+	atf_set "descr" "Safe route deletion restores the path and its attributes and refuses an ambiguous or unreadable selection"
 }
 safe_route_delete_body()
 {
-	# The kernel's routes, as a file of lines; a FIB's (\$2), those a
-	# filter (\$3) matches.
-	cat > routes.json <<EOS
+	local id i
+
+	# The kernel lists routes of this family and FIB covering the
+	# address passed to the helper.
+	cat > routes.json <<'EOF'
 {"destination":"10.78.0.0/16","gateway":"10.0.0.1","flags":"UGS","nhop":1,"mtu":1500,"interface-name":"em0","metric":3,"weight":1,"fib":0,"prefixlen":16,"source":"10.0.0.9"}
 {"destination":"10.0.0.0/24","gateway":"link#1","flags":"U","nhop":2,"mtu":16384,"interface-name":"lo0","metric":1,"weight":1,"fib":0,"prefixlen":24}
 {"destination":"default","gateway":"10.1.0.1","flags":"UGS","nhop":3,"mtu":1500,"interface-name":"em1","metric":1,"weight":1,"fib":1,"prefixlen":0}
-{"destination":"10.80.0.0/16","gateway":"10.0.0.1","flags":"UGS","nhop":4,"mtu":1500,"interface-name":"em0","metric":1,"weight":1,"fib":0,"prefixlen":16,"path":1,"paths":2}
-{"destination":"10.80.0.0/16","gateway":"10.0.0.2","flags":"UGS","nhop":5,"mtu":1500,"interface-name":"em0","metric":1,"weight":1,"fib":0,"prefixlen":16,"path":2,"paths":2}
-EOS
-	cat > fake-helper <<EOS
+{"destination":"default","gateway":"2001:db8::1","flags":"UGS","nhop":6,"interface-name":"em1","metric":4,"weight":9,"fib":1,"prefixlen":0,"source":"2001:db8::4"}
+{"destination":"10.80.0.0/16","gateway":"10.0.0.1","flags":"UGS","nhop":4,"mtu":1500,"interface-name":"em0","metric":6,"weight":11,"fib":0,"prefixlen":16,"source":"10.0.0.9","path":1,"paths":2}
+{"destination":"10.80.0.0/16","gateway":"10.0.0.2","flags":"UGS","nhop":5,"mtu":1500,"interface-name":"em0","metric":1,"weight":1,"fib":0,"prefixlen":16,"path":2,"paths":2,"path-details-missing":true}
+EOF
+	cat > fake-helper <<'EOF'
 #!/bin/sh
-echo "fake-helper \$*" >&2
-shift
-jid=\$1 verb=\$2
-shift 2
-case "\$verb" in
-routes)
-	grep -e "\\"fib\\":\$2," $(pwd)/routes.json | grep -e "\${3#-}"
-	echo "#total 5" ;;
+jid=$2 verb=$3
+shift 3
+case "$verb" in
+route-snapshot)
+	case "$4" in
+	0.0.0.0|::) dst=default ;;
+	*) dst=$4 ;;
+	esac
+	awk -v f="\"fib\":$2," -v d="\"destination\":\"$dst" -v af="$1" '
+	    index($0, f) && (index($0, d "/") || index($0, d "\"")) &&
+	    (af == 6) == ($0 ~ /"gateway":"[^"]*:/) { print }
+	' routes.json
+	[ -f truncate-routes ] || echo "#total 6" ;;
 route-add|route-del)
-	echo "\$jid \$verb \$*" >> $(pwd)/route.log ;;
+	echo "$jid $verb $*" >> route.log ;;
 exists) echo 1 ;;
 esac
 exit 0
-EOS
+EOF
 	chmod +x fake-helper
 	start_daemon
 	printf 'static_routes="arc_10_78_0_0_16"\nroute_arc_10_78_0_0_16="10.78.0.0/16 10.0.0.1 -ifa 10.0.0.9 -metric 3"\n' >> rc.conf
@@ -10637,12 +11417,56 @@ EOS
 	done
 	atf_check -o match:'^0 route-del 0.0.0.0/0 - - 1 0$' \
 	    -o match:'^0 route-add 0.0.0.0/0 10.1.0.1 - 1 1 0 -$' cat route.log
+	: > route.log
+	atf_check -o save:qualified.out "$JGC" -q -s -F 1 -c "$SOCK" \
+	    route delete default 2001:0db8:0:0:0:0:0:1
+	id=$(queued_id qualified.out)
+	wait_match "^ *$id failed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the IPv6 default route deletion did not finish rollback"
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check -o match:'^0 route-del ::/0 2001:0db8:0:0:0:0:0:1 - 1 0$' \
+	    -o match:'^0 route-add ::/0 2001:db8::1 - 1 4 9 2001:db8::4$' \
+	    cat route.log
 
 	# A route of two ways is not deleted: it could not be put back.
 	: > route.log
 	atf_check -s exit:1 -o match:'not changed: it could not be put back: 10.80.0.0/16 in FIB 0 has 2 ways' \
 	    "$JGC" -s -c "$SOCK" route delete 10.80.0.0/16
 	atf_check -o empty cat route.log
+
+	# One selected path comes back with its old cost, share and source.
+	atf_check -o save:qualified.out "$JGC" -q -s -c "$SOCK" \
+	    route delete 10.80.0.0/16 10.0.0.1
+	id=$(queued_id qualified.out)
+	wait_match "^ *$id failed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the gateway-specific route deletion did not finish rollback"
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check -o match:'^0 route-del 10\.80\.0\.0/16 10\.0\.0\.1 - 0 0$' \
+	    -o match:'^0 route-add 10\.80\.0\.0/16 10\.0\.0\.1 - 0 6 11 10\.0\.0\.9$' \
+	    cat route.log
+	: > route.log
+	atf_check -s exit:1 -o match:'the kernel did not identify the selected nexthop' \
+	    "$JGC" -s -c "$SOCK" route delete 10.80.0.0/16 10.0.0.2
+	atf_check -o empty cat route.log
+
+	# A cost can disambiguate two paths to the same gateway.
+	echo '{"destination":"10.80.0.0/16","gateway":"10.0.0.1","interface-name":"em0","metric":9,"weight":1,"fib":0,"prefixlen":16}' >> routes.json
+	: > route.log
+	atf_check -s exit:1 -o match:'has 2 ways matching the delete' \
+	    "$JGC" -s -c "$SOCK" route delete 10.80.0.0/16 10.0.0.1
+	atf_check -o empty cat route.log
+	atf_check -o match:'confirmed: it stays' "$JGC" -s -c "$SOCK" \
+	    route delete 10.80.0.0/16 10.0.0.1 metric 9
+	atf_check -o inline:'0 route-del 10.80.0.0/16 10.0.0.1 - 0 9\n' cat route.log
+
+	: > route.log
+	touch truncate-routes
+	atf_check -s exit:1 -o match:'the kernel did not list its routes' \
+	    "$JGC" -s -c "$SOCK" route delete 10.78.0.0/16
+	atf_check -o empty cat route.log
+	rm truncate-routes
 
 	# Confirmed: it stays gone.
 	atf_check -o match:'done' -o match:'confirmed: it stays' \
@@ -10651,6 +11475,240 @@ EOS
 	    -o not-match:'route-add' cat route.log
 }
 safe_route_delete_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_route_persist cleanup
+safe_route_persist_head()
+{
+	atf_set "descr" "Safe routes restore saved settings after partial writes and preserve a live route that existed before the job"
+}
+safe_route_persist_body()
+{
+	local i r
+
+	cat > fake-helper <<'EOF'
+#!/bin/sh
+jid=$2
+live=route.live
+[ "$jid" = 0 ] || live=route.$jid.live
+shift 2
+verb=$1
+shift
+echo "$jid $verb" >> route.calls
+case "$verb" in
+route-snapshot)
+	if [ -f "$live" ]; then
+		read -r gw metric weight source < "$live"
+		printf '{"destination":"192.0.2.0/24","gateway":"%s","metric":%s,"weight":%s,"source":"%s","prefixlen":24}\n' \
+		    "$gw" "$metric" "$weight" "$source"
+	fi
+	echo '#total 1' ;;
+route-add)
+	if [ -f "$live" ]; then
+		echo 'the route is there already' >&2
+		exit 1
+	fi
+	printf '%s %s %s %s\n' "$2" "$5" "$6" "$7" > "$live" ;;
+route-del) rm -f "$live" ;;
+esac
+EOF
+	chmod +x fake-helper
+	start_daemon
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+case "$*" in
+static_routes+=trial|'-j 4 static_routes+=trial')
+	if [ -f refuse-list ]; then
+		echo 'refused to update the route list' >&2
+		exit 1
+	fi ;;
+esac
+if [ -f refuse-unset ] && [ "$*" = '-i -x route_manual' ]; then
+	exit 1
+fi
+exec "${0%/*}/fake-sysrc.original" "$@"
+EOF
+	chmod +x fake-sysrc
+	cat >> rc.conf <<'EOF'
+static_routes="unrelated"
+route_unrelated="203.0.113.0/24 198.51.100.9"
+EOF
+	sort rc.conf > rc.before
+
+	# The kernel add and the first sysrc write succeeded. The route
+	# list failed to save, so the new live route and its name must go.
+	touch refuse-list
+	atf_check -s exit:1 -o match:'refused to update the route list.*: undone' \
+	    "$JGC" -s -p -c "$SOCK" route add 192.0.2.0/24 198.51.100.1 name trial
+	atf_check -s exit:1 test -f route.live
+	sort rc.conf > rc.after
+	atf_check cmp rc.before rc.after
+	rm refuse-list
+
+	# The next add only renames a route that was already live.
+	printf '198.51.100.1 3 2 198.51.100.2\n' > route.before
+	cp route.before route.live
+	sed -i '' 's/^static_routes=.*/static_routes="unrelated manual"/' rc.conf
+	echo 'route_manual="192.0.2.0/24 198.51.100.1 -mtu 1400 -metric 3"' >> rc.conf
+	sort rc.conf > rc.before
+	atf_check -o match:'queued' "$JGC" -q -s -p -c "$SOCK" \
+	    route add 192.0.2.0/24 198.51.100.1 name trial
+	for i in $(seq 1 200); do
+		"$JGC" -c "$SOCK" jobs | grep -q 'unconfirmed\|queued\|running' ||
+		    break
+		sleep 0.1
+	done
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    "$JGC" -c "$SOCK" job 2
+	atf_check cmp route.before route.live
+	sort rc.conf > rc.after
+	atf_check cmp rc.before rc.after
+
+	# Deletion changes the live table and the list before unsetting
+	# the route's name. An unset failure must put both back.
+	touch refuse-unset
+	atf_check -s exit:1 -o match:'could not unset route_manual: undone' \
+	    "$JGC" -s -p -c "$SOCK" route delete 192.0.2.0/24
+	atf_check cmp route.before route.live
+	sort rc.conf > rc.after
+	atf_check cmp rc.before rc.after
+
+	# A failed save in a vnet jail uses its own routing table and
+	# rc.conf. The host still has the route left by the earlier test.
+	r=$(pwd)/route-jail
+	mkdir -p "$r/etc"
+	printf 'gateway 4 new %s\n' "$r" > jails
+	printf '# jail settings\n' > jail.rc.before
+	cp jail.rc.before "$r/etc/rc.conf"
+	touch refuse-list
+	atf_check -s exit:1 -o match:'refused to update the route list.*: undone' \
+	    "$JGC" -s -p -j gateway -c "$SOCK" route add 192.0.2.0/24 198.51.100.1 name trial
+	atf_check -o match:'^4 route-add$' -o match:'^4 route-del$' cat route.calls
+	atf_check -s exit:1 test -f route.4.live
+	atf_check cmp jail.rc.before "$r/etc/rc.conf"
+	atf_check cmp route.before route.live
+	sort rc.conf > rc.after
+	atf_check cmp rc.before rc.after
+}
+safe_route_persist_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_route_ecmp cleanup
+safe_route_ecmp_head()
+{
+	atf_set "descr" "Safe multipath additions undo only their own nexthops and refuse ambiguous selectors"
+}
+safe_route_ecmp_body()
+{
+	local gw id i r
+
+	# A netlink stand-in that appends weighted nexthops and deletes by
+	# destination, gateway, FIB and optional metric. Columns in its live
+	# table are jail, FIB, destination, gateway, metric and weight.
+	cat > fake-helper <<'EOF'
+#!/bin/sh
+jid=$2 verb=$3
+shift 3
+case "$verb" in
+routes)
+	[ ! -f refuse-dump ] || exit 1
+	awk -v j="$jid" -v f="$2" -v af="$1" '
+	    $1 == j && $2 == f && (af == 0 || (af == 6) == ($3 ~ /:/)) {
+		dst = $3 == "::/0" || $3 == "0.0.0.0/0" ? "default" : $3
+		prefixlen = split($3, p, "/") == 2 ? p[2] : (af == 6 ? 128 : 32)
+		printf "{\"destination\":\"%s\",\"gateway\":\"%s\",\"prefixlen\":%d,\"metric\":%d,\"weight\":%d}\n", dst, $4, prefixlen, $5, $6
+	    }' nhops
+	[ ! -f truncate-dump ] || exit 0
+	echo '#total 3' ;;
+route-add)
+	[ "$3" = - ] || exit 1
+	for gw in $(echo "$2" | tr ',' ' '); do
+		weight=${gw#*@}
+		[ "$weight" != "$gw" ] || weight=1
+		printf '%s %s %s %s %s %s\n' "$jid" "$4" "$1" "${gw%@*}" "$5" "$weight" >> nhops
+	done ;;
+route-del)
+	case "$2" in -|*,*|*@*) exit 1 ;; esac
+	awk -v j="$jid" -v f="$4" -v d="$1" -v g="$2" -v m="$5" \
+	    '!($1 == j && $2 == f && $3 == d && $4 == g && (m == 0 || $5 == m))' nhops > nhops.next
+	mv nhops.next nhops ;;
+esac
+EOF
+	chmod +x fake-helper
+	r=$(pwd)/ecmp-jail
+	mkdir -p "$r"
+	printf 'gateway 4 new %s\n' "$r" > jails
+	cat > nhops.before <<'EOF'
+4 3 192.0.2.0/24 198.51.100.254 5 1
+4 3 192.0.2.0/24 198.51.100.2 7 1
+4 2 192.0.2.0/24 198.51.100.2 5 1
+0 3 192.0.2.0/24 198.51.100.2 5 1
+4 3 ::/1 2001:db8::2 5 1
+EOF
+	cp nhops.before nhops
+	start_daemon
+	gw=198.51.100.2@3,198.51.100.3@8
+	atf_check -o match:'queued' "$JGC" -q -s -j gateway -F 3 -c "$SOCK" \
+	    route add 192.0.2.0/24 "$gw" metric 5
+	for i in $(seq 1 200); do
+		"$JGC" -c "$SOCK" jobs | grep -q 'unconfirmed\|queued\|running' ||
+		    break
+		sleep 0.1
+	done
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    "$JGC" -c "$SOCK" job 1
+	atf_check cmp nhops.before nhops
+
+	# Metric zero is a wildcard when deleting. The pre-existing gateway
+	# at another metric would then share the job's delete selector.
+	atf_check -s exit:1 -o match:'cannot distinguish.*198.51.100.2' \
+	    "$JGC" -s -j gateway -F 3 -c "$SOCK" route add 192.0.2.0/24 "$gw"
+	atf_check cmp nhops.before nhops
+	touch refuse-dump
+	atf_check -s exit:1 -o match:'did not list its nexthops' \
+	    "$JGC" -s -j gateway -F 3 -c "$SOCK" route add 192.0.2.0/24 "$gw" metric 5
+	atf_check cmp nhops.before nhops
+	rm refuse-dump
+	touch truncate-dump
+	atf_check -s exit:1 -o match:'did not list its nexthops' \
+	    "$JGC" -s -j gateway -F 3 -c "$SOCK" route add default \
+	    2001:db8::2@2,2001:db8::3 metric 5
+	atf_check cmp nhops.before nhops
+	rm truncate-dump
+	atf_check -o save:queued.out "$JGC" -q -s -j gateway -F 3 -c "$SOCK" \
+	    route add default 2001:db8::2@2,2001:db8::3 metric 5
+	id=$(awk '/queued/ {print $1; exit}' queued.out)
+	wait_match "^ *$id failed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the IPv6 default route job did not finish rollback"
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check cmp nhops.before nhops
+
+	# An external route writer adds a matching path during confirmation.
+	# Cancel restores the other path and reports the ambiguous selector.
+	atf_check -o save:queued.out "$JGC" -q -s -W 60 -j gateway -F 3 -c "$SOCK" \
+	    route add 192.0.2.0/24 "$gw" metric 5
+	id=$(awk '/queued/ {print $1; exit}' queued.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the multipath job did not reach confirmation"
+	atf_check -o match:'^4 3 192\.0\.2\.0/24 198\.51\.100\.2 5 3$' \
+	    -o match:'^4 3 192\.0\.2\.0/24 198\.51\.100\.3 5 8$' cat nhops
+	echo '4 3 192.0.2.0/24 198.51.100.2 5 11' >> nhops
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	wait_match "^ *$id (failed|cancelled)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the cancelled job did not finish rollback"
+	atf_check -s exit:1 -o match:'could not be undone:.*198.51.100.2' \
+	    "$JGC" -c "$SOCK" job "$id"
+	cat nhops.before > nhops.after
+	printf '4 3 192.0.2.0/24 198.51.100.2 5 3\n4 3 192.0.2.0/24 198.51.100.2 5 11\n' >> nhops.after
+	atf_check cmp nhops.after nhops
+}
+safe_route_ecmp_cleanup()
 {
 	stop_daemon
 }
@@ -10671,9 +11729,31 @@ echo "\$*" >> $(pwd)/birdc.log
 printf 'BIRD 3.1.2 ready.\n'
 case "\$*" in
 "show status") printf 'BIRD 3.1.2\nDaemon is up and running\n' ;;
-"show protocols "*) [ -f $(pwd)/proto.\$3 ] && printf 'Name       Proto      Table      State  Since         Info\n%s   BGP        ---        %s     12:01:02.345  Established\n' "\$3" "\$(cat $(pwd)/proto.\$3)" || echo "No protocols match" ;;
-"enable "*) echo up > $(pwd)/proto.\$2; echo "\$2: enabled" ;;
-"disable "*) echo down > $(pwd)/proto.\$2; echo "\$2: disabled" ;;
+"show protocols "*)
+	if [ -f $(pwd)/proto.\$3 ]; then
+		state=\$(cat $(pwd)/proto.\$3)
+		[ ! -f $(pwd)/proto.\$3.unreachable ] || state=down
+		printf 'Name       Proto      Table      State  Since         Info\n%s   BGP        ---        %s     12:01:02.345\n' "\$3" "\$state"
+	else
+		echo "No protocols match"
+	fi ;;
+"enable "*|"disable "*)
+	if [ ! -f $(pwd)/proto.\$2 ]; then
+		echo "No protocols match"
+	elif [ -f $(pwd)/bird.silent ]; then
+		exit 0
+	else
+		case "\$1" in
+		enable) desired=up ;;
+		disable) desired=down ;;
+		esac
+		if [ "\$(cat $(pwd)/proto.\$2)" = "\$desired" ]; then
+			echo "\$2: already \${1}d"
+		else
+			echo "\$desired" > $(pwd)/proto.\$2
+			echo "\$2: \${1}d"
+		fi
+	fi ;;
 "reload "*|"restart "*) echo "\$2: reloading" ;;
 "configure timeout "*) touch $(pwd)/bird.timer; printf 'Reading configuration from bird.conf\nReconfigured\n' ;;
 "configure confirm") if [ -f $(pwd)/bird.timer ] && [ ! -f $(pwd)/bird.late ]; then rm $(pwd)/bird.timer; echo "Reconfiguration confirmed"; else echo "Nothing to do"; fi ;;
@@ -10722,9 +11802,12 @@ EOS
 	atf_check -s exit:1 -o match:'not confirmed within 2 s; a reload is not undone: there is nothing to put back' \
 	    "$JGC" -c "$SOCK" job 4
 	atf_check -o not-match:'^enable' cat birdc.log
-	atf_check -s exit:1 -o match:'not changed: its state now could not be read, so it could not be put back: BIRD has no protocol nosuch' \
+	atf_check -s exit:1 -o match:'BIRD did not acknowledge enable for nosuch: No protocols match' \
 	    "$JGC" -s -c "$SOCK" bird enable nosuch
-	atf_check -o not-match:'^enable nosuch' cat birdc.log
+	atf_check test ! -e proto.nosuch
+	atf_check -s exit:1 -o match:'safe mode requires one named BIRD protocol' \
+	    "$JGC" -s -c "$SOCK" bird disable all
+	atf_check -o not-match:'^disable all$' cat birdc.log
 
 	# configure: BIRD's own timer, 5 s past the job's wait; confirmed,
 	# BIRD is told to keep it.
@@ -10735,14 +11818,14 @@ EOS
 	atf_check test ! -f bird.timer
 	# Not confirmed: BIRD is told to take it back.
 	: > birdc.log
-	atf_check -o match:'queued' "$JGC" -q -s -c "$SOCK" bird configure
+	atf_check -o save:q.out "$JGC" -q -s -c "$SOCK" bird configure
 	for i in $(seq 1 200); do
 		"$JGC" -c "$SOCK" jobs | grep -q 'unconfirmed\|queued\|running' ||
 		    break
 		sleep 0.1
 	done
 	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
-	    "$JGC" -c "$SOCK" job 7
+	    "$JGC" -c "$SOCK" job "$(queued_id q.out)"
 	atf_check -o match:'^configure timeout 7$' -o match:'^configure undo$' cat birdc.log
 	# Confirmed too late for BIRD: the change is gone, and the job
 	# says so.
@@ -10768,6 +11851,46 @@ EOS
 	done
 	atf_check -o match:'^configure undo$' cat birdc.log
 	atf_check -o match:'done' "$JGC" -c "$SOCK" bird configure
+
+	# BIRD can show "down" for an enabled protocol. Canceling a
+	# disable must enable it again, even if it is still down.
+	echo up > proto.bgp_core
+	touch proto.bgp_core.unreachable
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" bird disable bgp_core
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the disable did not reach confirmation"
+	atf_check -o inline:'down\n' cat proto.bgp_core
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	id=$(safe_settled)
+	atf_check -o inline:'up\n' cat proto.bgp_core
+	atf_check -s exit:1 -o match:'undone' "$JGC" -c "$SOCK" job "$id"
+
+	# Enabling it again is a no-op, even with the same "down" state.
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" bird enable bgp_core
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the enable did not reach confirmation"
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	id=$(safe_settled)
+	atf_check -o inline:'up\n' cat proto.bgp_core
+	atf_check -s exit:1 -o match:'it was so before, and is left so' \
+	    "$JGC" -c "$SOCK" job "$id"
+
+	touch bird.silent
+	atf_check -s exit:1 -o match:'BIRD did not acknowledge disable' \
+	    "$JGC" -s -c "$SOCK" bird disable bgp_core
+	atf_check -o inline:'up\n' cat proto.bgp_core
+	rm bird.silent
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" bird disable bgp_core
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the disable did not reach confirmation"
+	touch bird.silent
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: BIRD did not acknowledge enable' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o inline:'down\n' cat proto.bgp_core
 }
 safe_bird_cleanup()
 {
@@ -10781,6 +11904,8 @@ safe_wireguard_head()
 }
 safe_wireguard_body()
 {
+	local r
+
 	PEER='xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg='
 	mkdir wg
 	printf '#!/bin/sh\necho "$*" >> %s/ifconfig.log\n' "$(pwd)" > fake-ifconfig
@@ -10795,6 +11920,10 @@ case "\$1 \$2 \$3" in
 	printf 'wg0\tSECRETKEY\tPUBKEY\t51820\toff\n' ;;
 "show wg0 private-key") echo SECRETKEY ;;
 "showconf wg0 ")
+	if [ -f \$d/fail-save ] && [ -s \$d/peers ]; then
+		echo 'could not read live settings for the save' >&2
+		exit 1
+	fi
 	printf '[Interface]\nListenPort = 51820\nPrivateKey = SECRETKEY\n'
 	cat \$d/peers ;;
 "set wg0 peer") printf '\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.9.9.2/32\n' "\$4" >> \$d/peers ;;
@@ -10863,6 +11992,79 @@ EOS
 	atf_check -o match:'^wireguard_interfaces="wg0"$' \
 	    -o match:'^wireguard_enable="YES"$' cat rc.conf
 
+	# A failure reading the new interface for wg-quick comes after the
+	# peer change and before any boot settings are written.
+	cp wg/wg0.conf wg0.before
+	cp rc.conf rc.before
+	touch fail-save
+	atf_check -s exit:1 -o match:'could not read live settings for the save.*: undone' \
+	    "$JGC" -s -p -c "$SOCK" wg wg0 peer $PEER
+	atf_check -o empty cat peers
+	atf_check cmp wg0.before wg/wg0.conf
+	atf_check cmp rc.before rc.conf
+	rm fail-save
+
+	# A late rc.conf failure follows publication of wg-quick's file
+	# and removal of the old clone settings, including addresses.
+	sed -i '' -e 's/^wireguard_enable=.*/wireguard_enable="NO"/' \
+	    -e 's/^wireguard_interfaces=.*/wireguard_interfaces="wg1"/' rc.conf
+	cat >> rc.conf <<'EOF'
+cloned_interfaces="wg0 epair0"
+ifconfig_wg0="inet 192.0.2.1/24"
+ifconfig_wg0_descr="lab tunnel"
+ifconfig_wg0_ipv6="inet6 2001:db8::1/64"
+create_args_wg0="mtu 1420"
+ifconfig_wg0_alias0="inet 198.51.100.1/24"
+ifconfig_wg0_alias1="inet 203.0.113.1/24"
+EOF
+	sort rc.conf > rc.before
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+if [ "$*" = wireguard_enable=YES ]; then
+	echo 'refused to enable WireGuard at boot' >&2
+	exit 1
+fi
+exec "${0%/*}/fake-sysrc.original" "$@"
+EOF
+	chmod +x fake-sysrc
+	atf_check -s exit:1 -o match:'refused to enable WireGuard at boot.*: undone' \
+	    -o not-match:'SECRETKEY' "$JGC" -s -p -c "$SOCK" wg wg0 peer $PEER
+	atf_check -o empty cat peers
+	atf_check cmp wg0.before wg/wg0.conf
+	sort rc.conf > rc.after
+	atf_check cmp rc.before rc.after
+
+	# The live rollback and its configuration file stay in the VNET
+	# jail. The stand-in jexec resolves the temporary file there.
+	r=$(pwd)/wg-jail
+	mkdir -p "$r/etc" "$r$(pwd)/wg"
+	printf 'wireguard_enable="NO"\n' > jail.rc.before
+	cp jail.rc.before "$r/etc/rc.conf"
+	printf '[Interface]\n# jail configuration\n' > jail.wg.before
+	cp jail.wg.before "$r$(pwd)/wg/wg0.conf"
+	printf 'gateway 4 new %s\n' "$r" > jails
+	cat > fake-jexec <<'EOF'
+#!/bin/sh
+echo "$*" >> jexec.log
+shift
+if [ "$2" = syncconf ]; then
+	exec "$1" "$2" "$3" "$(pwd)/wg-jail$4"
+fi
+exec "$@"
+EOF
+	chmod +x fake-jexec
+	touch fail-save
+	atf_check -s exit:1 -o match:'could not read live settings for the save.*: undone' \
+	    -o not-match:'SECRETKEY' "$JGC" -s -p -j gateway -c "$SOCK" wg wg0 peer $PEER
+	atf_check -o match:'^4 .*fake-wg set wg0 peer ' \
+	    -o match:'^4 .*fake-wg syncconf wg0 ' cat jexec.log
+	atf_check -o empty cat peers
+	atf_check cmp jail.rc.before "$r/etc/rc.conf"
+	atf_check cmp jail.wg.before "$r$(pwd)/wg/wg0.conf"
+	atf_check cmp wg0.before wg/wg0.conf
+	rm fail-save
+
 	# One wg cannot show is not changed.
 	atf_check -s exit:1 -o match:'not changed: wg9 could not be read, so it could not be put back' \
 	    "$JGC" -s -c "$SOCK" wg wg9 peer $PEER
@@ -10880,6 +12082,8 @@ safe_ipsec_head()
 }
 safe_ipsec_body()
 {
+	local id
+
 	mkdir -p swanctl/conf.d swanctl/pkcs8 swanctl/pubkey
 	printf '#!/bin/sh\necho "$*" >> %s/ifconfig.log\n' "$(pwd)" > fake-ifconfig
 	cat > fake-swanctl <<EOS
@@ -10952,6 +12156,7 @@ EOS
 	atf_check cmp t1.conf.was swanctl/conf.d/arcana-t1.conf
 	atf_check cmp t1.json.was swanctl/conf.d/arcana-t1.json
 	atf_check test -f swanctl/pubkey/arcana-t1.pub
+	atf_check -o not-match:'--terminate' cat swanctl.log
 	atf_check -o inline:'--load-all --noprompt\n' tail -1 swanctl.log
 
 	# up not confirmed is down again, and down up again.
@@ -10964,8 +12169,289 @@ EOS
 		sleep 0.1
 	done
 	atf_check -o inline:'--initiate --child t1 --timeout 20\n--terminate --ike t1 --timeout 10\n--terminate --ike t1 --timeout 10\n--initiate --child t1 --timeout 20\n' cat swanctl.log
+
+	: > swanctl.log
+	atf_check -o match:'confirmed: it stays' "$JGC" -s -c "$SOCK" ipsec unconn t1
+	atf_check -o inline:'--load-all --noprompt\n--terminate --ike t1 --force\n' \
+	    cat swanctl.log
+	atf_check -o empty ls swanctl/conf.d
+
+	# Cancelling removal of a connection that had no saved definition
+	# must not terminate SAs already using the name.
+	: > swanctl.log
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" ipsec unconn t1
+	id=$(queued_id q.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the empty removal did not reach confirmation"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'30 s: undone' "$JGC" -c "$SOCK" \
+	    job "$(safe_settled)"
+	atf_check -o not-match:'--terminate' cat swanctl.log
 }
+
 safe_ipsec_cleanup()
+{
+	stop_daemon
+}
+
+safe_ipsec_reload_start()
+{
+	local pub
+
+	mkdir -p swanctl/conf.d swanctl/pkcs8 swanctl/pubkey swanctl/x509
+	printf 'certificate fixture\n' > swanctl/x509/peer.pem
+	cat > fake-swanctl <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> commands
+case "$1" in
+--list-conns|--list-sas) ;;
+--load-all)
+	conf=swanctl/conf.d/arcana-t1.conf
+	if [ -f refuse-removal ] && [ ! -f "$conf" ]; then
+		echo 'refused connection removal' >&2
+		exit 1
+	fi
+	if [ -f refuse-cert ] && grep -q 'peer.pem' "$conf"; then
+		echo 'refused certificate update' >&2
+		exit 1
+	fi
+	if [ -f "$conf" ] && [ -f swanctl/pubkey/arcana-t1.pub ]; then
+		echo 'connection and key loaded' >> accepted
+	fi ;;
+--terminate)
+	if [ -f refuse-termination ]; then
+		echo 'terminate failed: terminating SA failed' >&2
+		exit 1
+	fi
+	if [ -f no-matching-sa ]; then
+		echo 'terminate failed: no matching SAs to terminate found' >&2
+		exit 1
+	fi ;;
+--load-creds|--initiate|--stats) ;;
+*) exit 2 ;;
+esac
+EOF
+	chmod +x fake-swanctl
+	start_daemon
+	atf_check -o ignore "$JGC" -c "$SOCK" ipsec init
+	pub=$(sed -e '/-----/d' swanctl/pubkey/arcana.pub | tr -d '\n')
+	atf_check -o match:'confirmed: it stays' "$JGC" -s -c "$SOCK" \
+	    ipsec conn t1 192.0.2.1 192.0.2.2 mode transport pubkey "$pub"
+	cp swanctl/conf.d/arcana-t1.conf conf.was
+	cp swanctl/conf.d/arcana-t1.json model.was
+	cp swanctl/pubkey/arcana-t1.pub key.was
+	: > accepted
+	: > commands
+}
+
+safe_ipsec_files_check()
+{
+	atf_check cmp conf.was swanctl/conf.d/arcana-t1.conf
+	atf_check cmp model.was swanctl/conf.d/arcana-t1.json
+	atf_check cmp key.was swanctl/pubkey/arcana-t1.pub
+}
+
+atf_test_case safe_ipsec_remove_refused cleanup
+safe_ipsec_remove_refused_head()
+{
+	atf_set descr "A refused safe IPsec connection removal restores its configuration"
+}
+safe_ipsec_remove_refused_body()
+{
+	safe_ipsec_reload_start
+	touch refuse-removal
+	atf_check -s exit:1 -o match:'refused connection removal' "$JGC" -s \
+	    -c "$SOCK" ipsec unconn t1
+	safe_ipsec_files_check
+	atf_check -o match:'connection and key loaded' cat accepted
+	atf_check -o not-match:'--terminate' cat commands
+}
+safe_ipsec_remove_refused_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_ipsec_switch_refused cleanup
+safe_ipsec_switch_refused_head()
+{
+	atf_set descr "A refused switch to certificate authentication restores the peer key"
+}
+safe_ipsec_switch_refused_body()
+{
+	safe_ipsec_reload_start
+	touch refuse-cert
+	atf_check -s exit:1 -o match:'refused certificate update' "$JGC" -s \
+	    -c "$SOCK" ipsec conn t1 192.0.2.1 192.0.2.2 remote-cert peer.pem
+	safe_ipsec_files_check
+	atf_check -o match:'connection and key loaded' cat accepted
+}
+safe_ipsec_switch_refused_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_ipsec_undo_file_conflict cleanup
+safe_ipsec_undo_file_conflict_head()
+{
+	atf_set descr "IPsec rollback preserves a later edit and restores the other files"
+}
+safe_ipsec_undo_file_conflict_body()
+{
+	local conf id issue key pattern
+
+	safe_ipsec_reload_start
+	conf=swanctl/conf.d/arcana-t1.conf
+	key=swanctl/pubkey/arcana-t1.pub
+	for issue in edit directory; do
+		atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" \
+		    ipsec unconn t1
+		id=$(queued_id q.out)
+		wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+		    atf_fail "the connection removal did not reach confirmation"
+		atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+		atf_check test ! -e "$conf" -a ! -e swanctl/conf.d/arcana-t1.json \
+		    -a ! -e "$key"
+		if [ "$issue" = edit ]; then
+			printf '# administrator edit\n' > "$conf"
+			pattern='changed since the IPsec edit'
+		else
+			mkdir "$conf"
+			pattern='could not be checked for rollback'
+		fi
+		: > commands
+		atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+		atf_check -s exit:1 -o match:"could not be undone: .*$pattern" \
+		    "$JGC" -c "$SOCK" job "$(safe_settled)"
+		atf_check cmp model.was swanctl/conf.d/arcana-t1.json
+		atf_check cmp key.was "$key"
+		atf_check -o not-match:'--load-all|--terminate' cat commands
+		if [ "$issue" = edit ]; then
+			atf_check -o inline:'# administrator edit\n' cat "$conf"
+			cp conf.was "$conf"
+		else
+			atf_check test -d "$conf"
+		fi
+	done
+
+	# A child edit leaves the key alone. A later change to that key
+	# must survive and must not be loaded along with the restored model.
+	rmdir "$conf"
+	cp conf.was "$conf"
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" \
+	    ipsec child t1 c2 tunnel
+	id=$(queued_id q.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the child edit did not reach confirmation"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	atf_check -o match:'c2' cat "$conf"
+	printf 'later peer key fixture\n' > "$key"
+	: > commands
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: .*pub.*changed since the IPsec edit' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check cmp conf.was "$conf"
+	atf_check cmp model.was swanctl/conf.d/arcana-t1.json
+	atf_check -o inline:'later peer key fixture\n' cat "$key"
+	atf_check -o not-match:'--load-all|--terminate' cat commands
+}
+safe_ipsec_undo_file_conflict_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_termination_status cleanup
+ipsec_termination_status_head()
+{
+	atf_set descr "IPsec removal and rollback report live termination errors"
+}
+ipsec_termination_status_body()
+{
+	local conf id key model pub
+
+	safe_ipsec_reload_start
+	conf=swanctl/conf.d/arcana-t1.conf
+	model=swanctl/conf.d/arcana-t1.json
+	key=swanctl/pubkey/arcana-t1.pub
+	touch refuse-termination
+	atf_check -s exit:1 -o match:'saved connection removed.*terminating SA failed' \
+	    "$JGC" -s -c "$SOCK" ipsec unconn t1
+	atf_check test ! -e "$conf" -a ! -e "$model" -a ! -e "$key"
+	atf_check -o inline:'--load-all --noprompt\n--terminate --ike t1 --force\n' \
+	    cat commands
+
+	cp conf.was "$conf"
+	cp model.was "$model"
+	cp key.was "$key"
+	atf_check -s exit:1 -o match:'saved connection removed.*terminating SA failed' \
+	    "$JGC" -c "$SOCK" ipsec unconn t1
+	atf_check test ! -e "$conf" -a ! -e "$model" -a ! -e "$key"
+
+	cp conf.was "$conf"
+	cp model.was "$model"
+	cp key.was "$key"
+	rm refuse-termination
+	touch no-matching-sa
+	atf_check -o match:'done .*unconn t1' "$JGC" -s -c "$SOCK" ipsec unconn t1
+	atf_check test ! -e "$conf" -a ! -e "$model" -a ! -e "$key"
+
+	rm no-matching-sa
+	pub=$(sed -e '/-----/d' swanctl/pubkey/arcana.pub | tr -d '\n')
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" \
+	    ipsec conn t1 192.0.2.1 192.0.2.2 mode transport pubkey "$pub"
+	id=$(queued_id q.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the new connection did not reach confirmation"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	touch refuse-termination
+	: > commands
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: .*terminating SA failed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check test ! -e "$conf" -a ! -e "$model" -a ! -e "$key"
+	atf_check -o inline:'--terminate --ike t1 --force\n--load-all --noprompt\n' \
+	    cat commands
+}
+ipsec_termination_status_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_remove_backup_failure cleanup
+ipsec_remove_backup_failure_head()
+{
+	atf_set descr "A failed removal backup restores earlier IPsec file changes"
+}
+ipsec_remove_backup_failure_body()
+{
+	safe_ipsec_reload_start
+	mkdir swanctl/conf.d/.arcana-t1.json.was
+	atf_check -s exit:1 -o match:'arcana-t1.json.*directory' \
+	    "$JGC" -c "$SOCK" ipsec unconn t1
+	safe_ipsec_files_check
+	atf_check -o not-match:'--load-all|--terminate' cat commands
+}
+ipsec_remove_backup_failure_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_remove_retained_backup cleanup
+ipsec_remove_retained_backup_head()
+{
+	atf_set descr "Unconn removes a file whose previous backup is already linked to it"
+}
+ipsec_remove_retained_backup_body()
+{
+	safe_ipsec_reload_start
+	ln swanctl/conf.d/arcana-t1.conf swanctl/conf.d/.arcana-t1.conf.was
+	atf_check -o match:'done .*unconn t1' "$JGC" -c "$SOCK" ipsec unconn t1
+	atf_check test ! -e swanctl/conf.d/arcana-t1.conf
+	atf_check test ! -e swanctl/conf.d/.arcana-t1.conf.was
+	atf_check test ! -e swanctl/conf.d/arcana-t1.json
+	atf_check test ! -e swanctl/pubkey/arcana-t1.pub
+}
+ipsec_remove_retained_backup_cleanup()
 {
 	stop_daemon
 }
@@ -11039,6 +12525,317 @@ safe_sysfile_cleanup()
 	stop_daemon
 }
 
+# Refuse the second write while allowing the first and its restoration.
+safe_sysfile_partial_start()
+{
+	safe_mode_start
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+if [ -f refuse-setting-read ] && [ "$*" = "-i -n kern_securelevel" ]; then
+	echo "refused setting read" >&2
+	exit 1
+fi
+for arg; do
+	case "$arg" in
+	kern_securelevel=2|daily_status_disks_enable=NO)
+		if [ -f write-then-fail ]; then
+			./fake-sysrc.original "$@" || exit 1
+		fi
+		echo "refused second setting" >&2
+		exit 1 ;;
+	esac
+done
+exec ./fake-sysrc.original "$@"
+EOF
+	chmod +x fake-sysrc
+}
+
+atf_test_case safe_sysfile_partial_rc cleanup
+safe_sysfile_partial_rc_head()
+{
+	atf_set descr "A refused securelevel assignment restores prior boot settings"
+}
+safe_sysfile_partial_rc_body()
+{
+	local earlier
+
+	safe_sysfile_partial_start
+	printf 'kern_securelevel_enable="NO"\nkern_securelevel="1"\n' >> rc.conf
+	sort rc.conf > before
+	atf_check -s exit:1 -o match:'refused second setting' "$JGC" -s \
+	    -c "$SOCK" sysfile rc kern_securelevel_enable=YES kern_securelevel=2
+	atf_check -o match:'^kern_securelevel_enable=YES$' \
+	    -o not-match:'^kern_securelevel=1$' cat sysrc.log
+	sort rc.conf > after
+	atf_check cmp before after
+	touch write-then-fail
+	for earlier in "" kern_securelevel_enable=YES kern_securelevel=0; do
+		atf_check -s exit:1 -o match:'refused second setting' "$JGC" -s \
+		    -c "$SOCK" sysfile rc ${earlier:+"$earlier"} kern_securelevel=2
+		sort rc.conf > after
+		atf_check cmp before after
+	done
+}
+safe_sysfile_partial_rc_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_sysfile_partial_periodic cleanup
+safe_sysfile_partial_periodic_head()
+{
+	atf_set descr "A refused periodic assignment restores the original file"
+}
+safe_sysfile_partial_periodic_body()
+{
+	local jail conf earlier
+
+	safe_sysfile_partial_start
+	jail=$(pwd)/periodic-jail
+	mkdir -p "$jail/etc"
+	printf 'edge 7 no %s\n' "$jail" > jails
+	for conf in root/etc/periodic.conf "$jail/etc/periodic.conf"; do
+		set --
+		[ "$conf" != "$jail/etc/periodic.conf" ] || set -- -j edge
+		printf '# retain comments\ndaily_status_disks_enable="YES"\n' \
+		    > "$conf"
+		chmod 0640 "$conf"
+		cp "$conf" before
+		atf_check -s exit:1 -o match:'refused second setting' "$JGC" -s "$@" \
+		    -c "$SOCK" sysfile periodic daily_clean_tmps_enable=YES \
+		    daily_status_disks_enable=NO
+		atf_check cmp before "$conf"
+		atf_check -o inline:'640\n' stat -f '%Lp' "$conf"
+		touch write-then-fail
+		for earlier in "" daily_clean_tmps_enable=YES; do
+			atf_check -s exit:1 -o match:'refused second setting' "$JGC" -s "$@" \
+			    -c "$SOCK" sysfile periodic ${earlier:+"$earlier"} daily_status_disks_enable=NO
+			atf_check cmp before "$conf"
+			atf_check -o inline:'640\n' stat -f '%Lp' "$conf"
+		done
+		rm write-then-fail
+	done
+	atf_check -o match:'^-f .* daily_clean_tmps_enable=YES$' \
+	    -o match:'^-j 7 -f /etc/\.periodic\.conf\.[[:alnum:]]+ daily_clean_tmps_enable=YES$' \
+	    cat sysrc.log
+}
+safe_sysfile_partial_periodic_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_sysfile_read_failure cleanup
+safe_sysfile_read_failure_head()
+{
+	atf_set descr "An unreadable boot variable stops a safe batch before it writes"
+}
+safe_sysfile_read_failure_body()
+{
+	safe_sysfile_partial_start
+	touch refuse-setting-read
+	cp rc.conf before
+	atf_check -s exit:1 -o match:'refused setting read' "$JGC" -s \
+	    -c "$SOCK" sysfile rc kern_securelevel_enable=YES kern_securelevel=3
+	atf_check cmp before rc.conf
+	atf_check -o not-match:'^kern_securelevel(_enable)?=' cat sysrc.log
+}
+safe_sysfile_read_failure_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case sysfile_reload_new_failure cleanup
+sysfile_reload_new_failure_head()
+{
+	atf_set descr "A daemon refusal restores the previous file or its absence"
+}
+sysfile_reload_new_failure_body()
+{
+	local jail
+
+	safe_mode_start
+	printf '#!/bin/sh\n' > rc.d/syslogd
+	chmod +x rc.d/syslogd
+	touch running.syslogd noreload.syslogd
+	jail=$(pwd)/logger-jail
+	mkdir -p "$jail/etc"
+	printf 'edge 7 inherit %s\n' "$jail" > jails
+	touch "$jail/running.syslogd" "$jail/noreload.syslogd"
+	jail_service
+	printf '*.err\t/var/log/errors\n' > syslog.new
+
+	atf_check -s exit:1 -o match:'syslogd did not take it' \
+	    "$JGC" -c "$SOCK" sysfile syslog.conf syslog.new
+	atf_check test ! -e root/etc/syslog.conf
+	atf_check -s exit:1 -o match:'syslogd in edge did not take it' \
+	    "$JGC" -s -j edge -c "$SOCK" sysfile syslog.conf syslog.new
+	atf_check test ! -e "$jail/etc/syslog.conf"
+
+	printf '*.*\t/var/log/all\n' > root/etc/syslog.conf
+	chmod 0640 root/etc/syslog.conf
+	cp root/etc/syslog.conf before
+	atf_check -s exit:1 -o match:'previous file was put back' \
+	    "$JGC" -c "$SOCK" sysfile syslog.conf syslog.new
+	atf_check cmp before root/etc/syslog.conf
+	atf_check -o inline:'640\n' stat -f '%Lp' root/etc/syslog.conf
+}
+sysfile_reload_new_failure_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case sysfile_unavailable_backup cleanup
+sysfile_unavailable_backup_head()
+{
+	atf_set descr "A system file stays in place if its backup cannot be saved"
+}
+sysfile_unavailable_backup_body()
+{
+	safe_mode_start
+	printf '*.err\t/var/log/errors\n' > syslog.new
+	printf '*.*\t/var/log/all\n' > root/etc/syslog.conf
+	cp root/etc/syslog.conf before
+	mkdir root/etc/syslog.conf.arcana-old
+
+	atf_check -s exit:1 -o match:'syslog.conf.*(directory|File exists)' \
+	    "$JGC" -c "$SOCK" sysfile syslog.conf syslog.new
+	atf_check cmp before root/etc/syslog.conf
+	atf_check test -d root/etc/syslog.conf.arcana-old
+}
+sysfile_unavailable_backup_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_sysfile_conflict cleanup
+safe_sysfile_conflict_head()
+{
+	atf_set descr "Safe system-file jobs preserve intervening file and boot edits"
+}
+safe_sysfile_conflict_body()
+{
+	local file id jail
+
+	safe_mode_start
+	printf '#!/bin/sh\n' > rc.d/syslogd
+	chmod +x rc.d/syslogd
+	touch running.syslogd
+	file=root/etc/syslog.conf
+	printf '*.*\t/var/log/all\n' > "$file"
+	printf '*.err\t/var/log/errors\n' > syslog.new
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" \
+	    sysfile syslog.conf syslog.new
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the syslog edit did not reach confirmation"
+	printf '# later edit\n' >> "$file"
+	cp "$file" edited
+	: > service.log
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: .*syslog.conf changed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check cmp edited "$file"
+	atf_check -o not-match:'^syslogd (one)?reload$' cat service.log
+
+	# A mode-only edit also belongs to the administrator.
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" \
+	    sysfile syslog.conf syslog.new
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the syslog replacement did not reach confirmation"
+	chmod 0600 "$file"
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: .*syslog.conf changed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check cmp syslog.new "$file"
+	atf_check -o inline:'600\n' stat -f %Lp "$file"
+
+	file=root/etc/periodic.conf
+	printf '# original periodic file\n' > "$file"
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" \
+	    sysfile periodic daily_clean_tmps_enable=YES
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the periodic edit did not reach confirmation"
+	printf '# later periodic edit\n' >> "$file"
+	cp "$file" edited
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: .*periodic.conf changed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check cmp edited "$file"
+
+	# Restore the inherited setting without touching a later override.
+	printf 'kern_securelevel_enable="NO"\n' > rc.defaults
+	printf 'kern_securelevel="1"\n' >> rc.conf
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" \
+	    sysfile rc kern_securelevel=0 kern_securelevel_enable=YES kern_securelevel=2
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the securelevel edit did not reach confirmation"
+	./fake-sysrc kern_securelevel=3
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: kern_securelevel changed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o match:'^kern_securelevel="3"$' \
+	    -o not-match:'^kern_securelevel_enable=' cat rc.conf
+
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" \
+	    sysfile rc kern_securelevel=1 kern_securelevel=2
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the repeated securelevel edit did not reach confirmation"
+	atf_check -o match:'^kern_securelevel="2"$' cat rc.conf
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'30 s: undone' "$JGC" -c "$SOCK" \
+	    job "$(safe_settled)"
+	atf_check -o match:'^kern_securelevel="3"$' cat rc.conf
+
+	# A refusal during reload must also preserve the later file.
+	mv fake-service fake-service.original
+	cat > fake-service <<'EOF'
+#!/bin/sh
+case "$1:$2" in
+syslogd:reload|syslogd:onereload)
+	printf '# changed during reload\n' >> root/etc/syslog.conf
+	echo 'syslog reload refused' >&2
+	exit 1 ;;
+esac
+exec ./fake-service.original "$@"
+EOF
+	chmod +x fake-service
+	file=root/etc/syslog.conf
+	printf '*.*\t/var/log/all\n' > "$file"
+	atf_check -s exit:1 -o match:'syslogd did not take it.*' \
+	    -o match:'syslog.conf changed or could not be checked' "$JGC" \
+	    -c "$SOCK" sysfile syslog.conf syslog.new
+	{ cat syslog.new; printf '# changed during reload\n'; } > edited
+	atf_check cmp edited "$file"
+	atf_check -o inline:'*.*\t/var/log/all\n' cat "$file.arcana-old"
+	mv -f fake-service.original fake-service
+
+	jail_service
+	jail=$(pwd)/logger-jail
+	mkdir -p "$jail/etc" replacement/etc
+	printf 'edge 7 inherit %s\n' "$jail" > jails
+	printf '*.*\t/var/log/all\n' > "$jail/etc/syslog.conf"
+	atf_check -o save:q.out "$JGC" -j edge -q -s -W 30 -c "$SOCK" \
+	    sysfile syslog.conf syslog.new
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the jail syslog edit did not reach confirmation"
+	cp syslog.new replacement/etc/syslog.conf
+	printf 'edge 8 inherit %s/replacement\n' "$(pwd)" > jails
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: jail edge changed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check cmp syslog.new replacement/etc/syslog.conf
+}
+safe_sysfile_conflict_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case safe_if_destroy cleanup
 safe_if_destroy_head()
 {
@@ -11046,13 +12843,45 @@ safe_if_destroy_head()
 }
 safe_if_destroy_body()
 {
-	printf '#!/bin/sh\necho "$*" >> %s/ifconfig.log\n' "$(pwd)" > fake-ifconfig
+	local name n r
+
+	cat > fake-ifconfig <<'EOF'
+#!/bin/sh
+echo "$*" >> ifconfig.log
+if [ "$1" = -j ]; then
+	[ "$2" = 4 ] || exit 1
+	shift 2
+fi
+case "$*" in
+'lo0 destroy') rm -f lo0.live ;;
+'lo0 create')
+	if [ -f refuse-recreate ]; then
+		echo 'refused to recreate loopback' >&2
+		exit 1
+	fi
+	touch lo0.live ;;
+gre9\ *|tun9\ *)
+	name=$1
+	shift
+	case "$1" in
+	destroy) rm -f "$name.live" ;;
+	create) : > "$name.live" ;;
+	*) [ -f "$name.live" ] || exit 1
+	   printf '%s\n' "$*" >> "$name.live" ;;
+	esac ;;
+esac
+EOF
 	chmod +x fake-ifconfig
 	start_daemon
 
 	# lo0 is here to be read; ifconfig is a fake, so nothing happens
 	# to it: what the undo would run is in its log.
+	touch lo0.live
 	printf 'cloned_interfaces="lo0"\nifconfig_lo0="inet 127.0.0.1/8 mtu 16384 up"\nifconfig_lo0_descr="the loopback"\n' >> rc.conf
+	for n in $(seq 0 5); do
+		printf 'ifconfig_lo0_alias%d="inet 192.0.2.%d/32"\n' "$n" "$((n + 1))"
+	done >> rc.conf
+	sort rc.conf > rc.before
 	atf_check -o match:'queued' "$JGC" -q -s -p -c "$SOCK" interface lo0 destroy
 	for i in $(seq 1 200); do
 		"$JGC" -c "$SOCK" jobs | grep -q 'unconfirmed\|queued\|running' ||
@@ -11067,6 +12896,9 @@ safe_if_destroy_body()
 	atf_check -o match:'^cloned_interfaces="lo0"$' \
 	    -o match:'^ifconfig_lo0="inet 127.0.0.1/8 mtu 16384 up"$' \
 	    -o match:'^ifconfig_lo0_descr="the loopback"$' cat rc.conf
+	atf_check test -f lo0.live
+	sort rc.conf > rc.after
+	atf_check cmp rc.before rc.after
 
 	# What cannot be made again as it was is refused; what was not
 	# listed is destroyed as asked, with nothing to make again.
@@ -11084,6 +12916,103 @@ safe_if_destroy_body()
 	atf_check -s exit:1 -o match:'gif9 was not listed before: there is nothing to make again' \
 	    "$JGC" -c "$SOCK" job 2
 	atf_check -o inline:'gif9 destroy\n' cat ifconfig.log
+
+	# A boot cleanup error after the live destroy rolls back the clone
+	# and every alias. The fake refuses only removal of the description.
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+if [ "$*" = '-i -x ifconfig_lo0_descr' ]; then
+	exit 1
+fi
+exec "${0%/*}/fake-sysrc.original" "$@"
+EOF
+	chmod +x fake-sysrc
+	: > ifconfig.log
+	atf_check -s exit:1 -o match:'could not unset ifconfig_lo0_descr: undone' \
+	    "$JGC" -s -p -c "$SOCK" interface lo0 destroy
+	atf_check -o match:'^lo0 destroy$' -o match:'^lo0 create$' cat ifconfig.log
+	atf_check test -f lo0.live
+	sort rc.conf > rc.after
+	atf_check cmp rc.before rc.after
+	mv fake-sysrc.original fake-sysrc
+
+	# Restore the boot settings even if the live recreation is refused.
+	touch refuse-recreate
+	atf_check -o match:'queued' "$JGC" -q -s -p -c "$SOCK" interface lo0 destroy
+	for n in $(seq 1 200); do
+		"$JGC" -c "$SOCK" jobs | grep -q 'unconfirmed\|queued\|running' ||
+		    break
+		sleep 0.1
+	done
+	atf_check -s exit:1 -o match:'could not be undone:.*refused to recreate' \
+	    "$JGC" -c "$SOCK" job 4
+	atf_check -s exit:1 test -f lo0.live
+	sort rc.conf > rc.after
+	atf_check cmp rc.before rc.after
+
+	# An unreadable jail inventory cannot serve as a rollback snapshot.
+	r=$(pwd)/destroy-jail
+	mkdir -p "$r"
+	printf 'gateway 4 new %s\n' "$r" > jails
+	mv fake-helper fake-helper.original
+	cat > fake-helper <<'EOF'
+#!/bin/sh
+case "$3" in
+interfaces) [ -f inventory.json ] || exit 1; cat inventory.json; exit ;;
+exists)
+	case "$4" in gre9|tun9)
+		if [ -f "$4.live" ]; then echo 1; else echo 0; fi
+		exit 0 ;;
+	esac ;;
+esac
+exec "${0%/*}/fake-helper.original" "$@"
+EOF
+	cat > fake-jexec <<'EOF'
+#!/bin/sh
+shift
+exec "$@"
+EOF
+	chmod +x fake-helper fake-jexec
+	: > ifconfig.log
+	atf_check -s exit:1 -o match:'interface inventory could not be read' \
+	    "$JGC" -s -j gateway -c "$SOCK" interface lo0 destroy
+	atf_check -o empty cat ifconfig.log
+
+	# Rollback of an unconfigured tunnel and of a point-to-point link
+	# with several addresses. The stand-ins expose each recreated
+	# interface and the arguments that changed its live state.
+	cat > inventory.json <<'EOF'
+{"interfaces":[{"name":"gre9","up":false,"mtu":1372,"fib":1,"tunnelfib":2,"addresses":[]},{"name":"tun9","up":true,"mtu":1400,"addresses":[{"family":"inet","address":"192.0.2.1","prefixlen":32,"destination":"192.0.2.2"},{"family":"inet6","address":"2001:db8::1","prefixlen":128,"destination":"2001:db8::2"},{"family":"inet6","address":"2001:db8:1::1","prefixlen":128,"destination":"fe80::2%11"},{"family":"inet","address":"198.51.100.1","prefixlen":31,"destination":"198.51.100.0"}]}]}
+EOF
+	for name in gre9 tun9; do
+		touch "$name.live"
+		atf_check -o match:'queued' "$JGC" -q -s -j gateway \
+		    -c "$SOCK" interface "$name" destroy
+	done
+	for n in $(seq 1 200); do
+		"$JGC" -c "$SOCK" jobs | grep -q 'unconfirmed\|queued\|running' ||
+		    break
+		sleep 0.1
+	done
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    "$JGC" -c "$SOCK" job 7
+	cat > tun9.after <<'EOF'
+inet 192.0.2.1/32 192.0.2.2
+mtu 1400
+inet6 2001:db8::1 2001:db8::2 prefixlen 128 alias
+inet6 2001:db8:1::1 fe80::2%tun9 prefixlen 128 alias
+inet 198.51.100.1/31 198.51.100.0 alias
+up
+EOF
+	atf_check cmp tun9.after tun9.live
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    "$JGC" -c "$SOCK" job 6
+	atf_check -o inline:'fib 1\ntunnelfib 2\nmtu 1372\ndown\n' cat gre9.live
+	atf_check -o match:'^-j 4 gre9 destroy$' -o match:'^-j 4 gre9 create$' \
+	    -o match:'^-j 4 tun9 destroy$' -o match:'^-j 4 tun9 create$' cat ifconfig.log
+	atf_check -s exit:1 -o match:'a tunnel needs both its ends' \
+	    "$JGC" -c "$SOCK" interface gre8 create
 }
 safe_if_destroy_cleanup()
 {
@@ -11097,17 +13026,39 @@ safe_l2_head()
 }
 safe_l2_body()
 {
-	printf '#!/bin/sh\necho "$*" >> %s/ifconfig.log\n' "$(pwd)" > fake-ifconfig
-	chmod +x fake-ifconfig
-	start_daemon
-	printf 'ifconfig_bridge0="addm em1 up"\n' >> rc.conf
+	local boot root
 
-	atf_check -o match:'queued' "$JGC" -q -s -p -c "$SOCK" bridge bridge0 addm tap9
-	atf_check -o match:'queued' "$JGC" -q -s -c "$SOCK" bridge bridge0 deletem em1
-	atf_check -o match:'queued' "$JGC" -q -s -c "$SOCK" bridge bridge0 vlanfilter on
-	atf_check -o match:'queued' "$JGC" -q -s -c "$SOCK" bridge bridge0 flag tap9 -stp
-	atf_check -o match:'queued' "$JGC" -q -s -c "$SOCK" bridge bridge0 static tap9 00:11:22:33:44:55
-	atf_check -o match:'queued' "$JGC" -q -s -p -c "$SOCK" geneve geneve7 create id 7 local 192.0.2.1 remote 192.0.2.2
+	root=$(pwd)/edge-root
+	mkdir -p "$root/etc"
+	printf 'edge 4 new %s\n' "$root" > jails
+	boot=$root/etc/rc.conf
+	cat > fake-helper <<'EOF'
+#!/bin/sh
+[ "$2" = 4 ] || exit 1
+case "$3 $4" in
+"up tap9") echo 0 ;;
+"exists tap9") echo 1 ;;
+esac
+EOF
+	cat > fake-ifconfig <<'EOF'
+#!/bin/sh
+[ "$1 $2" = '-j 4' ] || exit 0
+shift 2
+if [ "$*" = bridge0 ]; then
+	printf '\tbridge flags=0<>\n\tmember: tap9 flags=4<STP>\n'
+fi
+printf '%s\n' "$*" >> ifconfig.log
+EOF
+	chmod +x fake-helper fake-ifconfig
+	start_daemon
+	printf 'ifconfig_bridge0="addm em1 up"\n' > "$boot"
+
+	atf_check -o match:'queued' "$JGC" -q -s -p -j edge -c "$SOCK" bridge bridge0 addm tap9
+	atf_check -o match:'queued' "$JGC" -q -s -j edge -c "$SOCK" bridge bridge0 deletem em1
+	atf_check -o match:'queued' "$JGC" -q -s -j edge -c "$SOCK" bridge bridge0 vlanfilter on
+	atf_check -o match:'queued' "$JGC" -q -s -j edge -c "$SOCK" bridge bridge0 flag tap9 -stp
+	atf_check -o match:'queued' "$JGC" -q -s -j edge -c "$SOCK" bridge bridge0 static tap9 00:11:22:33:44:55
+	atf_check -o match:'queued' "$JGC" -q -s -p -j edge -c "$SOCK" geneve geneve7 create id 7 local 192.0.2.1 remote 192.0.2.2
 	for i in $(seq 1 300); do
 		"$JGC" -c "$SOCK" jobs | grep -q 'unconfirmed\|queued\|running' ||
 		    break
@@ -11123,26 +13074,254 @@ safe_l2_body()
 	    -o match:'^bridge0 -stp tap9$' -o match:'^bridge0 stp tap9$' \
 	    -o match:'^bridge0 static tap9 00:11:22:33:44:55$' \
 	    -o match:'^bridge0 deladdr 00:11:22:33:44:55$' \
-	    -o match:'^geneve7 create geneveid 7 genevelocal 192.0.2.1 geneveremote 192.0.2.2 up$' \
+	    -o match:'^geneve7 create$' \
+	    -o match:'^geneve7 geneveid 7 genevelocal 192.0.2.1 geneveremote 192.0.2.2 up$' \
 	    -o match:'^geneve7 destroy$' cat ifconfig.log
 	atf_check -o match:'^ifconfig_bridge0="addm em1 up"$' -o not-match:'geneve7' \
-	    -o not-match:'cloned_interfaces' -o not-match:'ifconfig_tap9' cat rc.conf
+	    -o not-match:'cloned_interfaces' -o not-match:'ifconfig_tap9' cat "$boot"
 
 	# Confirmed: it stays, in rc.conf too.
 	atf_check -o match:'done' -o match:'confirmed: it stays' \
-	    "$JGC" -s -p -c "$SOCK" bridge bridge0 addm tap9
+	    "$JGC" -s -p -j edge -c "$SOCK" bridge bridge0 addm tap9
 	atf_check -o match:'^ifconfig_bridge0="addm em1 up addm tap9"$' \
-	    -o match:'^ifconfig_tap9="up"$' cat rc.conf
+	    -o match:'^ifconfig_tap9="up"$' cat "$boot"
 
 	# What sets a value over another, or forgets what was learned, is
 	# not taken back.
 	for c in "bridge bridge0 set proto stp" "bridge bridge0 access tap9 20" \
 	    "bridge bridge0 flush" "geneve geneve7 set learn off"; do
 		atf_check -s exit:1 -o ignore -e match:'not in safe mode' \
-		    "$JGC" -s -c "$SOCK" $c
+		    "$JGC" -s -j edge -c "$SOCK" $c
 	done
 }
 safe_l2_cleanup()
+{
+	stop_daemon
+}
+
+bridge_recovery_start()
+{
+	local root
+
+	root=$(pwd)/edge-root
+	mkdir -p "$root/etc"
+	printf 'edge 4 new %s\n' "$root" > jails
+	cat > "$root/etc/rc.conf" <<'EOF'
+ifconfig_bridge7="up"
+ifconfig_tap9="mtu 1400 down"
+EOF
+	sort "$root/etc/rc.conf" > before
+	echo down > member-state
+	cat > fake-helper <<'EOF'
+#!/bin/sh
+[ "$2" = 4 ] || exit 1
+case "$3 $4" in
+"up tap9")
+	if [ "$(cat member-state)" = up ]; then
+		echo 1
+	else
+		echo 0
+	fi ;;
+"exists tap9"|"exists bridge7") echo 1 ;;
+esac
+EOF
+	chmod +x fake-helper
+	cat > fake-ifconfig <<'EOF'
+#!/bin/sh
+[ "$1 $2" = '-j 4' ] || exit 0
+shift 2
+bridge_status()
+{
+	printf 'bridge7: flags=41<UP,RUNNING> mtu 1500\n'
+	printf '\tid 00:00:00:00:00:00 priority 32768 hellotime 2 fwddelay 15\n'
+	if [ -f vlan-filtered ]; then
+		printf '\tbridge flags=1<VLANFILTER> defuntagged=1\n'
+	else
+		printf '\tbridge flags=0<> defuntagged=1\n'
+	fi
+	if [ -f member-attached ]; then
+		printf '\tmember: tap9 flags=143<LEARNING,DISCOVER,AUTOEDGE,AUTOPTP'
+		[ ! -f member-stp ] || printf ',STP'
+		printf '>\n'
+	fi
+}
+member_status()
+{
+	if [ "$(cat member-state)" = up ]; then
+		echo 'tap9: flags=41<UP,RUNNING> mtu 1400'
+	else
+		echo 'tap9: flags=40<RUNNING> mtu 1400'
+	fi
+}
+case "$*" in
+	-av) bridge_status; member_status ;;
+	'bridge7'|'bridge7 -v') bridge_status ;;
+	'tap9'|'tap9 -v') member_status ;;
+	'bridge7 addm tap9') touch member-attached ;;
+	'bridge7 deletem tap9') rm -f member-attached ;;
+	'bridge7 vlanfilter') touch vlan-filtered ;;
+	'bridge7 -vlanfilter') rm -f vlan-filtered ;;
+	'bridge7 stp tap9') touch member-stp ;;
+	'bridge7 -stp tap9') rm -f member-stp ;;
+	'tap9 up')
+		if [ -f refuse-up ]; then
+			echo 'refused to bring member up' >&2
+			exit 1
+		fi
+		echo up > member-state ;;
+	'tap9 down') echo down > member-state ;;
+	'geneve7 create'|'geneve7 create genevemode l3') touch tunnel-exists ;;
+	'geneve7 create '*|'geneve7 geneveid '*)
+		touch tunnel-exists
+		echo 'refused to configure the tunnel' >&2
+		exit 1 ;;
+	'geneve7 destroy') rm -f tunnel-exists ;;
+esac
+exit 0
+EOF
+	chmod +x fake-ifconfig
+	start_daemon
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+if [ -f refuse-save ] && [ "$*" = '-j 4 ifconfig_bridge7=up addm tap9' ]; then
+	echo 'refused to save bridge members' >&2
+	exit 1
+fi
+exec ./fake-sysrc.original "$@"
+EOF
+	chmod +x fake-sysrc
+}
+
+bridge_recovery_check()
+{
+	atf_check -s exit:1 test -f member-attached
+	atf_check -o inline:'down\n' cat member-state
+	sort edge-root/etc/rc.conf > after
+	atf_check cmp before after
+}
+
+atf_test_case bridge_recovery_up cleanup
+bridge_recovery_up_head()
+{
+	atf_set descr 'A failed member-up command takes back the bridge addition'
+}
+bridge_recovery_up_body()
+{
+	bridge_recovery_start
+	touch refuse-up
+	atf_check -s exit:1 -o match:'refused to bring member up' \
+	    "$JGC" -s -p -j edge -c "$SOCK" bridge bridge7 addm tap9
+	bridge_recovery_check
+}
+bridge_recovery_up_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case bridge_recovery_save cleanup
+bridge_recovery_save_head()
+{
+	atf_set descr 'A failed bridge save restores the live member and all completed boot writes'
+}
+bridge_recovery_save_body()
+{
+	bridge_recovery_start
+	touch refuse-save
+	atf_check -s exit:1 -o match:'refused to save bridge members' \
+	    "$JGC" -s -p -j edge -c "$SOCK" bridge bridge7 addm tap9
+	bridge_recovery_check
+}
+bridge_recovery_save_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case bridge_recovery_timeout cleanup
+bridge_recovery_timeout_head()
+{
+	atf_set descr 'An unconfirmed bridge addition restores the original member state'
+}
+bridge_recovery_timeout_body()
+{
+	local id
+
+	bridge_recovery_start
+	atf_check -o save:queued.out "$JGC" -q -s -p -j edge -c "$SOCK" \
+	    bridge bridge7 addm tap9
+	id=$(queued_id queued.out)
+	wait_match "^ *$id failed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the bridge addition did not finish rollback"
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    "$JGC" -c "$SOCK" job "$id"
+	bridge_recovery_check
+}
+bridge_recovery_timeout_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case bridge_noop_vlanfilter cleanup
+bridge_noop_vlanfilter_head()
+{
+	atf_set descr "An already-enabled bridge VLAN filter stays enabled after timeout"
+}
+bridge_noop_vlanfilter_body()
+{
+	local id
+
+	bridge_recovery_start
+	touch vlan-filtered
+	atf_check -o save:queued.out "$JGC" -q -s -j edge -c "$SOCK" \
+	    bridge bridge7 vlanfilter on
+	id=$(queued_id queued.out)
+	wait_match "^ *$id failed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the bridge job did not finish"
+	atf_check test -f vlan-filtered
+}
+bridge_noop_vlanfilter_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case bridge_noop_flag cleanup
+bridge_noop_flag_head()
+{
+	atf_set descr "An already-disabled STP flag stays disabled after timeout"
+}
+bridge_noop_flag_body()
+{
+	local id
+
+	bridge_recovery_start
+	touch member-attached
+	atf_check -o save:queued.out "$JGC" -q -s -j edge -c "$SOCK" \
+	    bridge bridge7 flag tap9 -stp
+	id=$(queued_id queued.out)
+	wait_match "^ *$id failed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the bridge job did not finish"
+	atf_check -s exit:1 test -f member-stp
+}
+bridge_noop_flag_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case geneve_recovery_partial cleanup
+geneve_recovery_partial_head()
+{
+	atf_set descr 'A safe Geneve creation rolls back a clone left by failed configuration'
+}
+geneve_recovery_partial_body()
+{
+	bridge_recovery_start
+	atf_check -s exit:1 -o match:'refused to configure the tunnel' \
+	    "$JGC" -s -p -j edge -c "$SOCK" geneve geneve7 create \
+	    mode l3 id 7 local 192.0.2.1 remote 192.0.2.2
+	atf_check -s exit:1 test -f tunnel-exists
+	bridge_recovery_check
+}
+geneve_recovery_partial_cleanup()
 {
 	stop_daemon
 }
@@ -11162,6 +13341,694 @@ safe_mode_start()
 	cp root/etc/rc.conf rc.conf.root
 	DAEMON_ARGS="--root $(pwd)/root"
 	start_daemon
+}
+
+safe_alias_start()
+{
+	local root
+	root=$(pwd)/edge-root
+	mkdir -p "$root/etc"
+	printf 'edge 4 new %s\n' "$root" > jails
+	cat > "$root/etc/rc.conf" <<'EOF'
+ifconfig_edge0_alias0="inet 198.51.100.10/27"
+ifconfig_edge0_alias1="inet6 2001:db8::5/64"
+ifconfig_edge0_alias2="inet 203.0.113.14/27"
+EOF
+	printf '198.51.100.10/26\n' > live-address
+	sort "$root/etc/rc.conf" > before-boot
+	cat > fake-helper <<'EOF'
+#!/bin/sh
+[ "$2" = 4 ] || exit 1
+case "$3 $4" in
+"exists edge0") echo 1 ;;
+"alias-state edge0")
+	[ ! -f refuse-live-read ] || exit 1
+	if [ -s live-address ] && [ -f live-peer ]; then
+		printf '%s\t%s\n' "$(cat live-address)" "$(cat live-peer)"
+	else
+		cat live-address
+	fi ;;
+esac
+EOF
+	cat > fake-ifconfig <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> if-address.calls
+[ "$1 $2 $3 $4" = '-j 4 edge0 inet' ] || exit 1
+case "$6" in
+-alias) : > live-address ;;
+alias)
+	if [ -f refuse-live-update ] && [ "$5" = 198.51.100.10/25 ]; then
+		: > live-address
+		echo 'live alias replacement failed after removing the old one' >&2
+		exit 1
+	fi
+	printf '%s\n' "$5" > live-address ;;
+*) [ -f live-peer ] && [ "$6" = "$(cat live-peer)" ] &&
+    [ "$7" = alias ] || exit 1
+    printf '%s\n' "$5" > live-address ;;
+esac
+EOF
+	chmod +x fake-helper fake-ifconfig
+	start_daemon
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+if [ -f refuse-second ] &&
+    [ "$*" = '-j 4 ifconfig_edge0_alias1=inet 203.0.113.14/27' ]; then
+	echo 'second alias write refused' >&2
+	exit 1
+fi
+exec ./fake-sysrc.original "$@"
+EOF
+	chmod +x fake-sysrc
+}
+
+safe_alias_expect_unchanged()
+{
+	sort edge-root/etc/rc.conf > after-boot
+	atf_check -o inline:'198.51.100.10/26\n' cat live-address
+	atf_check cmp before-boot after-boot
+}
+
+atf_test_case safe_alias_partial cleanup
+safe_alias_partial_head()
+{
+	atf_set descr 'A failed persisted address removal restores the live prefix and displaced boot alias'
+}
+safe_alias_partial_body()
+{
+	safe_alias_start
+	touch refuse-second
+	atf_check -s exit:1 -o match:'second alias write refused' "$JGC" -s -p -j edge -c "$SOCK" \
+	    interface edge0 remove 198.51.100.10
+	safe_alias_expect_unchanged
+
+	: > if-address.calls
+	touch refuse-live-read
+	atf_check -s exit:1 -o match:'the live address could not be read' \
+	    "$JGC" -s -p -j edge -c "$SOCK" interface edge0 remove 198.51.100.10
+	atf_check -o empty cat if-address.calls
+	safe_alias_expect_unchanged
+	rm refuse-live-read
+
+	touch refuse-live-update
+	atf_check -s exit:1 -o match:'live alias replacement failed.*: undone' \
+	    "$JGC" -s -p -j edge -c "$SOCK" interface edge0 add 198.51.100.10/25
+	safe_alias_expect_unchanged
+}
+safe_alias_partial_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_alias_timeout cleanup
+safe_alias_timeout_head()
+{
+	atf_set descr 'An unconfirmed removal puts the aliases back in their original slots'
+}
+safe_alias_timeout_body()
+{
+	local id
+
+	safe_alias_start
+	printf '198.51.100.50\n' > live-peer
+	atf_check -o save:queued.out "$JGC" -q -s -p -j edge -c "$SOCK" \
+	    interface edge0 remove 198.51.100.10
+	id=$(queued_id queued.out)
+	wait_match "^ *$id failed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the address removal did not finish rollback"
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    "$JGC" -c "$SOCK" job "$id"
+	safe_alias_expect_unchanged
+	atf_check -o match:'^-j 4 edge0 inet 198\.51\.100\.10/26 198\.51\.100\.50 alias$' \
+	    cat if-address.calls
+}
+safe_alias_timeout_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_alias_keep cleanup
+safe_alias_keep_head()
+{
+	atf_set descr 'A safe address already live rolls back its new boot alias on timeout'
+}
+safe_alias_keep_body()
+{
+	local id
+
+	safe_alias_start
+	sed -i '' '/^ifconfig_edge0_alias[0-9]*=/d' edge-root/etc/rc.conf
+	sort edge-root/etc/rc.conf > before-boot
+	: > if-address.calls
+	atf_check -o save:queued.out "$JGC" -q -s -p -j edge -c "$SOCK" \
+	    interface edge0 add 198.51.100.10/26
+	id=$(queued_id queued.out)
+	wait_match "^ *$id failed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the address save did not finish rollback"
+	safe_alias_expect_unchanged
+	atf_check -o not-match:'^-j 4 edge0 inet .* alias$' \
+	    -o not-match:'^-j 4 edge0 inet .* -alias$' cat if-address.calls
+}
+safe_alias_keep_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_if_set_partial cleanup
+safe_if_set_partial_head()
+{
+	atf_set "descr" "A partially failed safe if-set restores the live and saved MTU"
+}
+safe_if_set_partial_body()
+{
+	local mtu id submit
+
+	safe_mode_start
+	mtu=$(/sbin/ifconfig lo0 | awk 'NR == 1 {print $NF}')
+	[ "$mtu" -ge 68 ] || atf_fail "the loopback MTU could not be read"
+	printf '%s\n' "$mtu" > live-mtu
+	printf '%s\n' 'ifconfig_lo0="inet 127.0.0.1/8 mtu 1472 up"' >> rc.conf
+	cat > fake-ifconfig <<'EOF'
+#!/bin/sh
+echo "$*" >> ifconfig.log
+live=live-mtu
+if [ "$1" = -j ]; then
+	live=live-jail-mtu
+	shift 2
+fi
+case "$2" in
+	mtu) if [ "$3" != 1380 ] && [ -f refuse-restore ]; then
+		echo 'MTU restore refused' >&2
+		exit 1
+	fi
+	printf '%s\n' "$3" > "$live" ;;
+	description) echo 'description refused' >&2; exit 1 ;;
+esac
+EOF
+	submit="$(atf_get_srcdir)/ysubmit"
+	atf_check -o save:job.id "$submit" "$SOCK" --if-set lo0 1380 refused
+	id=$(cat job.id)
+	atf_check -s exit:1 -o match:'description refused: undone' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check -o match:'^lo0 mtu 1380$' cat ifconfig.log
+	atf_check -o inline:"$mtu\n" cat live-mtu
+	atf_check -o match:'^ifconfig_lo0="inet 127.0.0.1/8 mtu 1472 up"$' cat rc.conf
+
+	# A refused live undo still restores the saved value, including
+	# the distinction between an empty variable and an unset one.
+	sed -i '' 's/^ifconfig_lo0=.*/ifconfig_lo0=""/' rc.conf
+	touch refuse-restore
+	atf_check -o save:job.id "$submit" "$SOCK" --if-set lo0 1380 refused
+	id=$(cat job.id)
+	atf_check -s exit:1 -o match:'description refused.*could not be undone: .*MTU restore refused' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check -o inline:'1380\n' cat live-mtu
+	atf_check -o match:'^ifconfig_lo0=""$' cat rc.conf
+	rm refuse-restore
+
+	# A read error is distinct from a variable that is absent.
+	mv fake-sysrc fake-sysrc.orig
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+if [ "$*" = "-i -n ifconfig_lo0" ]; then
+	echo 'saved MTU unavailable' >&2
+	exit 1
+fi
+exec ./fake-sysrc.orig "$@"
+EOF
+	chmod +x fake-sysrc
+	: > ifconfig.log
+	atf_check -o save:job.id "$submit" "$SOCK" --if-set lo0 1380 refused
+	id=$(cat job.id)
+	atf_check -s exit:1 -o match:'not changed: .*saved MTU unavailable' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check -o empty cat ifconfig.log
+	mv -f fake-sysrc.orig fake-sysrc
+
+	# The live and saved values are read and restored in the vnet jail.
+	mkdir -p edge/etc
+	printf 'gw 7 new %s/edge 16.0-CURRENT\n' "$(pwd)" > jails
+	printf '%s\n' 'ifconfig_lo0="mtu 1492 up"' > edge/etc/rc.conf
+	printf '1500\n' > live-jail-mtu
+	mv fake-helper fake-helper.orig
+	cat > fake-helper <<'EOF'
+#!/bin/sh
+case "$2 $3 $4" in
+	'7 exists lo0') echo 1 ;;
+	'7 current lo0') printf '%s\t0\t-1\t\n' "$(cat live-jail-mtu)" ;;
+	*) exec ./fake-helper.orig "$@" ;;
+esac
+EOF
+	chmod +x fake-helper
+	atf_check -o save:job.id "$submit" "$SOCK" --if-set lo0 1380 refused gw
+	id=$(cat job.id)
+	atf_check -s exit:1 -o match:'description refused: undone' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check -o match:'^-j 7 lo0 mtu 1380$' \
+	    -o match:'^-j 7 lo0 mtu 1500$' cat ifconfig.log
+	atf_check -o inline:'1500\n' cat live-jail-mtu
+	atf_check -o match:'^ifconfig_lo0="mtu 1492 up"$' cat edge/etc/rc.conf
+	atf_check -o match:'^ifconfig_lo0=""$' cat rc.conf
+}
+safe_if_set_partial_cleanup()
+{
+	stop_daemon
+}
+
+safe_clone_fixture()
+{
+	local root
+
+	root=$(pwd)/edge-root
+	mkdir -p "$root/etc"
+	printf 'edge 4 new %s\n' "$root" > jails
+	cat > "$root/etc/rc.conf" <<'EOF'
+cloned_interfaces="lo8 tap9"
+ifconfig_tap9_alias0="inet 198.51.100.20/24"
+ifconfig_tap9_descr="Saved port"
+EOF
+	sort "$root/etc/rc.conf" > before
+	cat > fake-ifconfig <<'EOF'
+#!/bin/sh
+case "$*" in
+'-j 4 tap9 create') touch live-clone ;;
+'-j 4 tap create') touch live-clone; echo tap9 ;;
+'-j 4 tap9 destroy')
+	if [ -f refuse-destroy ]; then
+		echo 'refused clone destroy' >&2
+		exit 1
+	fi
+	rm -f live-clone ;;
+esac
+exit 0
+EOF
+	chmod +x fake-ifconfig
+	start_daemon
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+if [ -f refuse-save ] && [ "$*" = '-j 4 ifconfig_tap9=up' ]; then
+	echo 'refused interface save' >&2
+	exit 1
+fi
+exec ./fake-sysrc.original "$@"
+EOF
+	chmod +x fake-sysrc
+}
+
+safe_clone_check()
+{
+	atf_check test ! -f live-clone
+	sort edge-root/etc/rc.conf > after
+	atf_check cmp before after
+}
+
+atf_test_case safe_clone_failed_save cleanup
+safe_clone_failed_save_head()
+{
+	atf_set descr "A failed clone save preserves the old boot settings"
+}
+safe_clone_failed_save_body()
+{
+	safe_clone_fixture
+	touch refuse-save
+	atf_check -s exit:1 -o match:'refused interface save' "$JGC" -s -p \
+	    -j edge -c "$SOCK" interface tap9 create
+	safe_clone_check
+}
+safe_clone_failed_save_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_clone_cancel cleanup
+safe_clone_cancel_head()
+{
+	atf_set descr "Cancelling clone creation restores prior boot settings"
+}
+safe_clone_cancel_body()
+{
+	local id
+
+	safe_clone_fixture
+	atf_check -o save:queued.out "$JGC" -q -s -W 60 -p -j edge -c "$SOCK" \
+	    interface tap create address 198.51.100.99/24 description 'New port'
+	id=$(queued_id queued.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the clone job did not run"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	atf_check test -f live-clone
+	atf_check -o match:'^ifconfig_tap9="up"$' \
+	    -o match:'^ifconfig_tap9_alias0="inet 198\.51\.100\.99/24"$' \
+	    -o match:'^ifconfig_tap9_descr="New port"$' cat edge-root/etc/rc.conf
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'cancelled.*undone' "$JGC" -c "$SOCK" \
+	    job -w "$id"
+	safe_clone_check
+}
+safe_clone_cancel_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_clone_destroy_refused cleanup
+safe_clone_destroy_refused_head()
+{
+	atf_set descr "A failed clone destroy still restores its boot settings"
+}
+safe_clone_destroy_refused_body()
+{
+	local id
+
+	safe_clone_fixture
+	atf_check -o save:queued.out "$JGC" -q -s -W 60 -p -j edge -c "$SOCK" \
+	    interface tap9 create description 'New port'
+	id=$(queued_id queued.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the clone job did not run"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	touch refuse-destroy
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone:.*refused clone destroy' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check test -f live-clone
+	sort edge-root/etc/rc.conf > after
+	atf_check cmp before after
+}
+safe_clone_destroy_refused_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_epair_give_failed cleanup
+safe_epair_give_failed_head()
+{
+	atf_set descr "A failed epair assignment preserves earlier boot settings"
+}
+safe_epair_give_failed_body()
+{
+	local root
+
+	root=$(pwd)/vpn-root
+	mkdir -p "$root/etc"
+	printf 'vpn 4 new %s\n' "$root" > jails
+	cat > fake-ifconfig <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> commands
+case "$*" in
+'epair create') touch live-pair; echo epair3491a ;;
+'epair3491a destroy') rm -f live-pair ;;
+'epair3491b vnet 4') echo 'refused epair move' >&2; exit 1 ;;
+esac
+exit 0
+EOF
+	cat > fake-helper <<'EOF'
+#!/bin/sh
+case "$3" in exists) echo 0 ;; esac
+EOF
+	chmod +x fake-ifconfig fake-helper
+	start_daemon
+	cat >> rc.conf <<'EOF'
+cloned_interfaces="lo8 epair3491"
+ifconfig_epair3491a_descr="Saved endpoint"
+ifconfig_epair3491b_alias0="inet 198.51.100.20/24"
+EOF
+	sort rc.conf > before
+	atf_check -s exit:1 \
+	    -o match:'the host has no interface epair3491b|refused epair move' \
+	    "$JGC" -s -p -c "$SOCK" interface epair give vpn
+	atf_check test ! -f live-pair
+	atf_check -o match:'^epair3491a destroy$' cat commands
+	sort rc.conf > after
+	atf_check cmp before after
+}
+safe_epair_give_failed_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_epair_give_cancel cleanup
+safe_epair_give_cancel_head()
+{
+	atf_set descr "Cancelling a safe epair assignment restores jail and host boot settings"
+}
+safe_epair_give_cancel_body()
+{
+	local conf id
+
+	mkdir -p vpn-root
+	printf 'vpn 4 new %s/vpn-root\n' "$(pwd)" > jails
+	cat > fake-helper <<'EOF'
+#!/bin/sh
+[ "$2 $3 $4" = '4 exists epair3491b' ] || exit 1
+if [ -f live-jail ]; then
+	echo 1
+else
+	echo 0
+fi
+EOF
+	cat > fake-ifconfig <<'EOF'
+#!/bin/sh
+case "$*" in
+'epair create') touch live-pair; echo epair3491a ;;
+'epair3491a up') test -f live-pair ;;
+'bridge0 addm epair3491a') touch live-bridge ;;
+'epair3491b vnet 4') touch live-jail ;;
+'epair3491b -vnet 4') rm live-jail ;;
+'epair3491a destroy')
+	[ ! -e live-jail ] || exit 1
+	rm -f live-pair live-bridge
+	;;
+*) exit 1 ;;
+esac
+EOF
+	chmod +x fake-helper fake-ifconfig
+	export FAKEIFS='epair3491b'
+	start_daemon
+	conf=etc/jail.conf.d/vpn.conf
+	cp "$conf" saved.before
+	sort rc.conf > rc.before
+
+	# The bridge had no saved override before the assignment.
+	atf_check -o save:q.out "$JGC" -q -s -p -W 30 -c "$SOCK" \
+	    interface epair give vpn bridge0
+	id=$(queued_id q.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the epair assignment did not reach confirmation"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	atf_check test -f live-pair -a -f live-bridge -a -f live-jail
+	atf_check -o match:'epair3491b' cat "$conf"
+	atf_check -o match:'^ifconfig_bridge0="addm epair3491a up"$' cat rc.conf
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'30 s: undone' "$JGC" -c "$SOCK" \
+	    job "$(safe_settled)"
+	atf_check test ! -e live-pair -a ! -e live-bridge -a ! -e live-jail
+	atf_check cmp saved.before "$conf"
+	atf_check -o file:rc.before sort rc.conf
+
+	# An administrator changed the saved bridge while the job waited.
+	atf_check -o save:q.out "$JGC" -q -s -p -W 30 -c "$SOCK" \
+	    interface epair give vpn bridge0
+	id=$(queued_id q.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the second epair assignment did not reach confirmation"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	sed -i '' 's/^ifconfig_bridge0=.*/ifconfig_bridge0="addm em0 up"/' rc.conf
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: .*changed since the epair was added' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o match:'^ifconfig_bridge0="addm em0 up"$' cat rc.conf
+	atf_check test ! -e live-pair -a ! -e live-bridge -a ! -e live-jail
+	atf_check cmp saved.before "$conf"
+
+	# A refused bridge save undoes the pair and its saved jail entry.
+	sort rc.conf > rc.before
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+case "$*" in
+'ifconfig_bridge0=addm epair3491a addm em0 up')
+	echo 'bridge setting refused' >&2
+	exit 1
+	;;
+esac
+exec "./fake-sysrc.original" "$@"
+EOF
+	chmod +x fake-sysrc
+	atf_check -s exit:1 -o match:'bridge setting refused: undone' \
+	    "$JGC" -s -p -c "$SOCK" interface epair give vpn bridge0
+	atf_check test ! -e live-pair -a ! -e live-bridge -a ! -e live-jail
+	atf_check cmp saved.before "$conf"
+	atf_check -o file:rc.before sort rc.conf
+}
+safe_epair_give_cancel_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_vnet_move cleanup
+safe_vnet_move_head()
+{
+	atf_set descr "Safe vnet moves preserve the original jail configuration"
+}
+safe_vnet_move_body()
+{
+	local conf id
+
+	mkdir -p vpn-root
+	printf 'vpn 4 new %s/vpn-root\n' "$(pwd)" > jails
+	printf 'host\n' > live.owner
+	cat > fake-helper <<'EOF'
+#!/bin/sh
+[ "$2 $3 $4" = '4 exists lo0' ] || exit 1
+if grep -qx jail live.owner; then
+	echo 1
+else
+	echo 0
+fi
+EOF
+	cat > fake-ifconfig <<'EOF'
+#!/bin/sh
+case "$*" in
+'lo0 vnet 4')
+	grep -qx host live.owner || exit 1
+	echo jail > live.owner
+	;;
+'lo0 -vnet 4')
+	grep -qx jail live.owner || exit 1
+	if [ -f refuse-live-undo ]; then
+		echo 'vnet rollback refused' >&2
+		exit 1
+	fi
+	echo host > live.owner
+	;;
+*) exit 1 ;;
+esac
+EOF
+	chmod +x fake-helper fake-ifconfig
+	start_daemon
+	conf=etc/jail.conf.d/vpn.conf
+	cat > "$conf" <<'EOF'
+# Kept by the administrator
+vpn {
+	vnet;
+	vnet.interface = "lo0"; # reserve this at boot
+}
+EOF
+	cp "$conf" saved.before
+	atf_check -o match:'queued' "$JGC" -q -s -p -c "$SOCK" \
+	    interface lo0 give vpn
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o inline:'host\n' cat live.owner
+	atf_check cmp saved.before "$conf"
+
+	# A refused live undo still restores a saved edit, byte for byte.
+	sed -i '' '/vnet.interface/d' "$conf"
+	cp "$conf" saved.before
+	touch refuse-live-undo
+	atf_check -o match:'queued' "$JGC" -q -s -p -c "$SOCK" \
+	    interface lo0 give vpn
+	atf_check -s exit:1 -o match:'could not be undone: .*vnet rollback refused' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o inline:'jail\n' cat live.owner
+	atf_check cmp saved.before "$conf"
+	rm refuse-live-undo
+
+	# Taking back a live-only interface must not create a boot entry.
+	atf_check -o match:'queued' "$JGC" -q -s -p -c "$SOCK" \
+	    interface lo0 take vpn
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o inline:'jail\n' cat live.owner
+	atf_check cmp saved.before "$conf"
+
+	# A refused backup undoes the live move and leaves the file alone.
+	printf 'host\n' > live.owner
+	rm -f "$conf.arcana.bak"
+	mkdir "$conf.arcana.bak"
+	atf_check -s exit:1 -o match:'vpn.conf.arcana.bak: .*: undone' \
+	    "$JGC" -s -p -c "$SOCK" interface lo0 give vpn
+	atf_check -o inline:'host\n' cat live.owner
+	atf_check cmp saved.before "$conf"
+	rmdir "$conf.arcana.bak"
+
+	# An intervening edit stays in place, while the interface moves back.
+	atf_check -o save:q.out "$JGC" -q -s -p -W 30 -c "$SOCK" \
+	    interface lo0 give vpn
+	id=$(queued_id q.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the interface move did not reach confirmation"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	printf '# a later edit\n' >> "$conf"
+	cp "$conf" saved.edited
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	wait_match "^ *$id (failed|cancelled)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the cancelled interface move did not finish rollback"
+	atf_check -s exit:1 -o match:'could not be undone: .*changed since the interface move' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check -o inline:'host\n' cat live.owner
+	atf_check cmp saved.edited "$conf"
+
+	# The name of a replacement jail cannot authorize a live undo.
+	cp saved.before "$conf"
+	atf_check -o save:q.out "$JGC" -q -s -p -W 30 -c "$SOCK" \
+	    interface lo0 give vpn
+	id=$(queued_id q.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the second interface move did not reach confirmation"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	printf 'vpn 5 new %s/vpn-root\n' "$(pwd)" > jails
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: .*was replaced' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o inline:'jail\n' cat live.owner
+	atf_check cmp saved.before "$conf"
+}
+safe_vnet_move_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_if_state_read_failure cleanup
+safe_if_state_read_failure_head()
+{
+	atf_set descr "A safe interface job refuses to change an unreadable up/down state"
+}
+safe_if_state_read_failure_body()
+{
+	local root
+
+	root=$(pwd)/edge-root
+	mkdir -p "$root/etc"
+	printf 'edge 4 new %s\n' "$root" > jails
+	echo down > live-state
+	cat > fake-helper <<'EOF'
+#!/bin/sh
+[ "$2" = 4 ] || exit 1
+case "$3 $4" in
+"exists tap9") echo 1 ;;
+"up tap9") exit 1 ;;
+esac
+EOF
+	cat > fake-ifconfig <<'EOF'
+#!/bin/sh
+case "$*" in
+'-j 4 tap9 up') echo up > live-state ;;
+'-j 4 tap9 down') echo down > live-state ;;
+esac
+EOF
+	chmod +x fake-helper fake-ifconfig
+	start_daemon
+	atf_check -s ignore -o save:job.out "$JGC" -s -j edge -c "$SOCK" \
+	    interface tap9 up
+	atf_check -o inline:'down\n' cat live-state
+	atf_check -o match:'failed.*interface state could not be read' cat job.out
+}
+safe_if_state_read_failure_cleanup()
+{
+	stop_daemon
 }
 
 atf_test_case safe_mode_confirm cleanup
@@ -11236,6 +14103,19 @@ safe_mode_undo_head()
 safe_mode_undo_body()
 {
 	safe_mode_start
+	mv fake-helper fake-helper.original
+	cat > fake-helper <<'EOF'
+#!/bin/sh
+if [ "$3" = route-snapshot ]; then
+	if [ "$7" = 10.78.0.0 ]; then
+		echo '{"destination":"10.78.0.0/16","gateway":"10.0.0.1","prefixlen":16,"metric":0,"weight":1}'
+	fi
+	echo '#total 1'
+	exit 0
+fi
+exec ./fake-helper.original "$@"
+EOF
+	chmod +x fake-helper
 
 	# One that is not heard from again: each change is taken back.
 	atf_check -o match:'queued' -o save:q1.out "$JGC" -q -s -c "$SOCK" \
@@ -11353,6 +14233,14 @@ safe_mode_restore_body()
 	atf_check test -f running.sshd
 	atf_check -o match:'it was so before, and is left so' \
 	    "$JGC" -c "$SOCK" jobs
+	# A failed status probe must not stand in for a stopped service.
+	: > service.log
+	touch refuse-service-status
+	atf_check -s exit:1 -o match:'current service status could not be read' \
+	    "$JGC" -s -c "$SOCK" service sshd start
+	atf_check -o not-match:'^sshd (start|stop)$' cat service.log
+	atf_check test -f running.sshd
+	rm refuse-service-status
 	# Addressing undone: as it was before the change (SLAAC by
 	# rc.conf), not static.
 	echo 'ifconfig_lo0_ipv6="inet6 accept_rtadv"' >> rc.conf
@@ -11854,6 +14742,110 @@ services_watch_cleanup()
 	stop_daemon
 }
 
+atf_test_case services_jail_rollback cleanup
+services_jail_rollback_head()
+{
+	atf_set descr "Safe service jobs preserve later jail settings and recover from a partial start"
+}
+services_jail_rollback_body()
+{
+	local id
+
+	mkdir -p jroot/etc/rc.d replacement/etc/rc.d
+	printf '#!/bin/sh\n' > jroot/etc/rc.d/sshd
+	chmod +x jroot/etc/rc.d/sshd
+	cp -p jroot/etc/rc.d/sshd replacement/etc/rc.d/sshd
+	printf 'sshd_enable="NO"\nsshd_flags="-4"\nsshd_extra="kept"\n' \
+	    > jroot/etc/rc.conf
+	printf 'edge 7 new %s/jroot\n' "$(pwd)" > jails
+	start_daemon
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" \
+	    service -j edge sshd config sshd_flags=-6 -x sshd_extra
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the service settings did not reach confirmation"
+	./fake-sysrc -j 7 sshd_flags=-u
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: sshd_flags changed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o match:'^sshd_flags="-u"$' \
+	    -o match:'^sshd_extra="kept"$' cat jroot/etc/rc.conf
+
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+if [ "$*" = '-j 7 sshd_extra=partial' ]; then
+	./fake-sysrc.original "$@"
+	echo 'service setting failed after writing' >&2
+	exit 1
+fi
+if [ "$*" = '-j 7 -i -x sshd_flags' ]; then
+	echo 'service setting removal refused' >&2
+	exit 1
+fi
+exec ./fake-sysrc.original "$@"
+EOF
+	chmod +x fake-sysrc
+	atf_check -s exit:1 -o match:'service setting failed after writing.*undone' \
+	    "$JGC" -s -c "$SOCK" service -j edge sshd config sshd_flags=-6 \
+	    sshd_extra=partial
+	atf_check -o match:'^sshd_flags="-u"$' \
+	    -o match:'^sshd_extra="kept"$' cat jroot/etc/rc.conf
+	atf_check -s exit:1 -o match:'could not unset sshd_flags: undone' \
+	    "$JGC" -s -c "$SOCK" service -j edge sshd config sshd_flags=-6 \
+	    -x sshd_flags
+	atf_check -o match:'^sshd_flags="-u"$' cat jroot/etc/rc.conf
+	mv -f fake-sysrc.original fake-sysrc
+
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" \
+	    service -j edge sshd enable
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the service enable did not reach confirmation"
+	./fake-sysrc -j 7 sshd_enable=on
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: sshd_enable changed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o match:'^sshd_enable="on"$' cat jroot/etc/rc.conf
+
+	mv fake-service fake-service.original
+	cat > fake-service <<'EOF'
+#!/bin/sh
+if [ "$*" = '-j 7 sshd start' ] && [ -f refuse-after-start ]; then
+	./fake-service.original "$@"
+	echo 'service failed after starting' >&2
+	exit 1
+fi
+exec ./fake-service.original "$@"
+EOF
+	chmod +x fake-service
+	touch refuse-after-start
+	atf_check -s exit:1 -o match:'service failed after starting.*undone' \
+	    "$JGC" -s -c "$SOCK" service -j edge sshd start
+	atf_check test ! -e jroot/running.sshd
+	atf_check -o match:'^-j 7 sshd stop$' cat jail-service.log
+	rm refuse-after-start
+
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" \
+	    service -j edge sshd start
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the service start did not reach confirmation"
+	atf_check test -f jroot/running.sshd
+	touch replacement/running.sshd
+	printf 'edge 8 new %s/replacement\n' "$(pwd)" > jails
+	: > jail-service.log
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: jail edge changed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check test -f replacement/running.sshd
+	atf_check -o not-match:'^-j [78] sshd stop$' cat jail-service.log
+}
+services_jail_rollback_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case services_jail cleanup
 services_jail_head()
 {
@@ -11914,6 +14906,21 @@ services_jail_body()
 	    crowdsec stop
 	atf_check -o match:'^-j 7 crowdsec restart$' \
 	    -o match:'^-j 7 crowdsec stop$' cat jail-service.log
+	# The same refusal leaves a running service in its jail alone.
+	touch jroot/running.crowdsec refuse-service-status
+	: > jail-service.log
+	atf_check -s exit:1 -o match:'current service status could not be read' \
+	    "$JGC" -s -c "$SOCK" service -j svcj crowdsec stop
+	atf_check -o match:'^-j 7 crowdsec status$' \
+	    -o not-match:'^-j 7 crowdsec (start|stop)$' cat jail-service.log
+	atf_check test -f jroot/running.crowdsec
+	rm jroot/running.crowdsec refuse-service-status
+	# A service with the Agent's name can still be stopped in a jail.
+	cp jroot/etc/rc.d/sshd jroot/etc/rc.d/arcana_agent
+	touch jroot/running.arcana_agent
+	atf_check -o match:'confirmed: it stays' "$JGC" -s -c "$SOCK" \
+	    service -j svcj arcana_agent stop
+	atf_check test ! -e jroot/running.arcana_agent
 	# Enabled and disabled in the jail's rc.conf, by sysrc -j.
 	atf_check -o match:'Enabled: yes' "$JGC" -c "$SOCK" service -j svcj \
 	    sshd enable
@@ -11944,6 +14951,57 @@ services_jail_body()
 	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
 	    "$JGC" -c "$SOCK" job "$id"
 	atf_check -o match:'^sshd_enable="NO"$' cat jroot/etc/rc.conf
+
+	# A failed safe batch restores the writes it already made.
+	printf 'crowdsec_flags=""\n' >> jroot/etc/rc.conf
+	printf 'crowdsec_saved="keep"\n' >> jroot/etc/rc.conf
+	sort jroot/etc/rc.conf > jail.rc.sorted
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+case "$*" in
+"-j 7 crowdsec_extra=refused")
+	echo "second service write refused" >&2
+	exit 1
+	;;
+"-j 7 -i -n crowdsec_flags")
+	if [ -f refuse-service-snapshot ]; then
+		echo "saved service setting unavailable" >&2
+		exit 1
+	fi
+	;;
+"-j 7 -i -x crowdsec_missing")
+	exit 1
+	;;
+"-j 7 -i -x crowdsec_saved")
+	echo "service setting removal refused" >&2
+	exit 1
+	;;
+esac
+exec ./fake-sysrc.original "$@"
+EOF
+	chmod +x fake-sysrc
+	atf_check -s exit:1 -o match:'second service write refused' \
+	    "$JGC" -s -c "$SOCK" service -j svcj crowdsec config \
+	    crowdsec_flags=-v crowdsec_extra=refused crowdsec_untouched=yes
+	atf_check -o file:jail.rc.sorted sort jroot/etc/rc.conf
+	atf_check -o match:'^-j 7 crowdsec_flags=-v$' \
+	    -o not-match:'^-j 7 (crowdsec_untouched=|-i -x crowdsec_untouched)' \
+	    cat sysrc.log
+	# Native sysrc reports an absent variable with status 1 and no output.
+	atf_check -o match:'confirmed: it stays' "$JGC" -s -c "$SOCK" service \
+	    -j svcj crowdsec config -x crowdsec_missing
+	atf_check -s exit:1 -o match:'could not unset crowdsec_saved: undone' \
+	    "$JGC" -s -c "$SOCK" service -j svcj crowdsec config \
+	    crowdsec_flags=-v -x crowdsec_saved
+	atf_check -o file:jail.rc.sorted sort jroot/etc/rc.conf
+	touch refuse-service-snapshot
+	atf_check -s exit:1 -o match:'not changed: crowdsec_flags' \
+	    "$JGC" -s -c "$SOCK" service -j svcj crowdsec config crowdsec_flags=-v
+	atf_check -o file:jail.rc.sorted sort jroot/etc/rc.conf
+	atf_check cmp rc.conf.before rc.conf
+	mv -f fake-sysrc.original fake-sysrc
+
 	# Refused: a jail not running, a script it has not, its pidfile.
 	atf_check -s exit:1 -o match:'the jail gone is not running' \
 	    "$JGC" -c "$SOCK" service -j gone crowdsec start
@@ -12051,6 +15109,79 @@ EOS
 services_jail_cleanup()
 {
 	[ -f sub.pid ] && kill "$(cat sub.pid)" 2>/dev/null
+	[ -f procs ] && kill $(cat procs) 2>/dev/null
+	stop_daemon
+}
+
+atf_test_case services_jail_watch cleanup
+services_jail_watch_head()
+{
+	atf_set "descr" "A service started by hand in a jail is found from" \
+	    "its pidfile and emits the jailed service-state event"
+}
+services_jail_watch_body()
+{
+	local other sp
+
+	mkdir -p jroot/etc/rc.d jroot/var/run other-root
+	printf 'standd_enable="YES"\n' > jroot/etc/rc.conf
+	printf '# rc.subr for the fixture\n' > jroot/etc/rc.subr
+	cat > jroot/etc/rc.d/standd <<EOS
+#!/bin/sh
+name=standd
+pidfile=/var/run/standd.pid
+command=$(pwd)/standd
+run_rc_command "\$1"
+EOS
+	chmod +x jroot/etc/rc.d/standd
+	printf 'lab 7 new %s/jroot\nother 8 new %s/other-root\n' \
+	    "$(pwd)" "$(pwd)" > jails
+	export FAKEPROCJIDS="$(pwd)/pid-jails"
+	start_daemon
+	cat > fake-jexec <<EOS
+#!/bin/sh
+[ "\$1" = 7 -a "\$2" = /bin/sh -a "\$3" = -c ] || exit 1
+r=$(pwd)/jroot
+exec /bin/sh -c "\$4" "\$5" "\$r\$6" "\$r\$7"
+EOS
+	chmod +x fake-jexec
+	cp /bin/sleep standd
+	atf_check -o match:'^standd +enabled +stopped' \
+	    "$JGC" -c "$SOCK" services -j lab
+
+	# The same command in another jail is no reason to refresh status.
+	"$(pwd)/standd" 300 &
+	other=$!
+	echo "$other" > procs
+	echo "$other 8" > pid-jails
+	echo "$other" > jroot/running.standd
+	echo "$other" > jroot/var/run/standd.pid
+	sleep 2
+	atf_check -o match:'^standd +enabled +stopped' \
+	    "$JGC" -c "$SOCK" -u viewer services -j lab
+	kill "$other"
+	wait "$other" 2>/dev/null
+
+	"$(pwd)/standd" 300 &
+	sp=$!
+	echo "$sp" > procs
+	echo "$sp 7" > pid-jails
+	echo "$sp" > jroot/running.standd
+	echo "$sp" > jroot/var/run/standd.pid
+	soon_match "^standd +enabled +running +$sp" \
+	    "$JGC" -c "$SOCK" -u viewer services -j lab ||
+	    atf_fail "the watcher did not find the jail service's new pidfile"
+	atf_check -o match:"\"kind\":\"service-state\",\"data\":\{\"service\":\"standd\",\"state\":\"running\",\"pid\":$sp,\"jail\":\"lab\"\}" \
+	    "$JGC" -c "$SOCK" events
+	kill "$sp"
+	soon_match '^standd +enabled +stopped' \
+	    "$JGC" -c "$SOCK" -u viewer services -j lab ||
+	    atf_fail "the watcher did not see the jail service exit"
+	atf_check -o match:'"kind":"service-state","data":\{"service":"standd","state":"stopped","jail":"lab"\}' \
+	    "$JGC" -c "$SOCK" events
+}
+services_jail_watch_cleanup()
+{
 	[ -f procs ] && kill $(cat procs) 2>/dev/null
 	stop_daemon
 }
@@ -12234,6 +15365,7 @@ sdwan_start()
 	cat > fake-ipfw <<EOS
 #!/bin/sh
 echo "ipfw \$*" >> $(pwd)/ipfw.log
+[ "\$*" = "-q -f delete set 30" ] && [ -f $(pwd)/fail-set-clear ] && { echo "cannot clear firewall set" >&2; exit 1; }
 [ "\$1" = -q ] && [ -f "\$2" ] && cat "\$2" >> $(pwd)/ipfw.log
 [ "\$*" = "-S show" ] && printf '00012      2      168 set 30 deny log tcp from any to table(sw1_s0d4) 80,443\n00100      1        1 set 0 allow ip from any to any\n00999      5      500 set 30 count ip from any to any\n'
 [ "\$1" = list ] && [ -f $(pwd)/diverting ] && echo "00100 divert 8001 ip from any to any"
@@ -12772,6 +15904,33 @@ stamp_programs()
 	[ -x "$SD" ] || atf_skip "no stampd (the submodule stamp/)"
 }
 
+# Let stampd bind the candidate port, and retry only a UDP bind collision.
+stamp_start()
+{
+	local attempt i pid port
+
+	for attempt in 1 2 3 4 5; do
+		port=$(jot -r 1 20000 59999)
+		LC_ALL=C "$SD" -d -r 0 -R 0 -p "$port" -P "$(pwd)/stampd.pid" \
+		    > sd.out 2>&1 &
+		pid=$!
+		echo "$pid" > sd.spid
+		for i in $(seq 1 100); do
+			if grep -q started sd.out; then
+				STAMP_TEST_PORT=$port
+				return
+			fi
+			alive "$pid" || break
+			sleep 0.05
+		done
+		grep -q "UDP $port .*Address already in use$" sd.out ||
+		    atf_fail "stampd: $(cat sd.out)"
+		wait "$pid" || :
+		rm -f sd.spid
+	done
+	atf_fail "stampd: $(cat sd.out)"
+}
+
 atf_test_case stamp_kind cleanup
 stamp_kind_head()
 {
@@ -12787,17 +15946,11 @@ stamp_kind_head()
 }
 stamp_kind_body()
 {
-	local P i
+	local P
 
 	stamp_programs
-	P=$(jot -r 1 20000 59999)
-	"$SD" -d -r 0 -R 0 -p $P -P "$(pwd)/stampd.pid" > sd.out 2>&1 &
-	echo $! > sd.spid
-	for i in $(seq 1 100); do
-		grep -q started sd.out && break
-		sleep 0.05
-	done
-	grep -q started sd.out || atf_fail "stampd: $(cat sd.out)"
+	stamp_start
+	P=$STAMP_TEST_PORT
 	DAEMON_ARGS="--stamp-port $P" start_daemon
 	atf_check -s exit:1 -e match:'kind' -o ignore "$JGC" -c "$SOCK" \
 	    sdwan probes '[{"id":"x","address":"127.0.0.1","kind":"twamp"}]'
@@ -13099,18 +16252,12 @@ sdwan_pm_head()
 }
 sdwan_pm_body()
 {
-	local P i
+	local P
 
 	stamp_programs
 	pm_check_tool
-	P=$(jot -r 1 20000 59999)
-	"$SD" -d -r 0 -R 0 -p $P -P "$(pwd)/stampd.pid" > sd.out 2>&1 &
-	echo $! > sd.spid
-	for i in $(seq 1 100); do
-		grep -q started sd.out && break
-		sleep 0.05
-	done
-	grep -q started sd.out || atf_fail "stampd: $(cat sd.out)"
+	stamp_start
+	P=$STAMP_TEST_PORT
 	DAEMON_ARGS="--stamp-port $P" start_daemon
 	atf_check -s exit:1 -e match:'percentile' -o ignore \
 	    "$JGC" -c "$SOCK" sdwan probes \
@@ -13163,18 +16310,12 @@ sdwan_classes_head()
 }
 sdwan_classes_body()
 {
-	local P i c
+	local P c
 
 	stamp_programs
 	pm_check_tool
-	P=$(jot -r 1 20000 59999)
-	"$SD" -d -r 0 -R 0 -p $P -P "$(pwd)/stampd.pid" > sd.out 2>&1 &
-	echo $! > sd.spid
-	for i in $(seq 1 100); do
-		grep -q started sd.out && break
-		sleep 0.05
-	done
-	grep -q started sd.out || atf_fail "stampd: $(cat sd.out)"
+	stamp_start
+	P=$STAMP_TEST_PORT
 	DAEMON_ARGS="--stamp-port $P" start_daemon
 	atf_check -s exit:1 -e match:"dscp 0 is the target's own" -o ignore \
 	    "$JGC" -c "$SOCK" sdwan probes \
@@ -13420,20 +16561,14 @@ sdwan_underlay_head()
 }
 sdwan_underlay_body()
 {
-	local P i A U
+	local P A U
 
 	stamp_programs
 	pm_check_tool
 	stampd_root
 	stampd_script
-	P=$(jot -r 1 20000 59999)
-	"$SD" -d -r 0 -R 0 -p $P -P "$(pwd)/stampd.pid" > sd.out 2>&1 &
-	echo $! > sd.spid
-	for i in $(seq 1 100); do
-		grep -q started sd.out && break
-		sleep 0.05
-	done
-	grep -q started sd.out || atf_fail "stampd: $(cat sd.out)"
+	stamp_start
+	P=$STAMP_TEST_PORT
 	DAEMON_ARGS="$DAEMON_ARGS --stamp-port $P" start_daemon
 	A=root/usr/local/etc/rc.conf.d/arcana
 	U='underlay:a-inet,b-inet'
@@ -13518,6 +16653,18 @@ sdwan_rules_body()
 	atf_check -o match:'set disable 30$' sh -c "grep 'set 30\\|set disable 30\\|set enable 30' ipfw.log | head -1"
 	atf_check -o match:'"rules":\{"set":30,"rules":4,"tables":\["sw1_zone","sw1_z0p0_4"\],"objects":0,"counters":' \
 	    "$JGC" -c "$SOCK" sdwan
+	cp sdwan-rules.json rules.before
+	mkdir sdwan-rules.json.load
+	: > ipfw.log
+	atf_check -s exit:1 -e match:'sdwan-rules.json.load' -o ignore \
+	    "$JGC" -c "$SOCK" sdwan rules \
+	    '{"set":30,"tables":[],"rules":["20 count ip from any to any"]}'
+	# The commit may read the firewall, but it must not change it.
+	atf_check -s exit:1 -o empty grep -Ev \
+	    '^ipfw ((-S|-D|pipe|sched|queue) show|table all info|nat show config)$' \
+	    ipfw.log
+	atf_check cmp rules.before sdwan-rules.json
+	rmdir sdwan-rules.json.load
 	atf_check -s exit:1 -e match:'not one of the rules' -o ignore "$JGC" -c "$SOCK" sdwan steer \
 	    '{"entries":[{"table":"nowhere","prefix":"10.20.0.0/24","candidates":[{"id":"t1","via":"100.64.0.1"}]}]}'
 	# The steering: the first candidate not down goes in, beside the
@@ -13632,7 +16779,7 @@ sdwan_rules_cleanup()
 	stop_daemon
 }
 
-atf_test_case sdwan_altmark cleanup
+atf_test_case sdwan_flowexp cleanup
 sdwan_flowexp_head()
 {
 	atf_set "descr" "Flow records (PLAN-SDN-YANG 5.6.1): each service's ngtee rules at rule 9 of the set, both ways of each tunnel, sampled by prob; its ng_netflow node made by ngctl (two hooks of ng_ipfw, DLT_RAW, the timeouts, an ng_ksocket to the IPv4 collector), the node there before shut down, none left with the set; refused without ng_ipfw, an IPv6 collector, a sampling of 0"
@@ -13646,10 +16793,13 @@ sdwan_flowexp_body()
 #!/bin/sh
 echo "ngctl \$*" >> $(pwd)/ngctl.log
 [ "\$1" = -f ] && cat >> $(pwd)/ngctl.log
-[ "\$1" = list ] && printf 'There are 2 total nodes:\n  Name: arcnf0          Type: netflow         ID: 00000020   Num hooks: 3\n  Name: arcnf0x         Type: ksocket         ID: 00000021   Num hooks: 1\n'
+[ "\$1" = -f ] && [ -f $(pwd)/fail-flowexp ] && { echo "cannot attach flow export" >&2; exit 1; }
+[ "\$1" = list ] && [ -f $(pwd)/fail-flow-list ] && { echo "cannot list flow nodes" >&2; exit 1; }
+[ "\$1" = list ] && printf 'There are 4 total nodes:\n  Name: arcnf0          Type: netflow         ID: 00000020   Num hooks: 3\n  Name: arcnf0x         Type: ksocket         ID: 00000021   Num hooks: 1\n  Name: arcnf1 Type: socket ID: 00000022 Num hooks: 1\n  Name: arcnf-lab Type: netflow ID: 00000023 Num hooks: 1\n'
 exit 0
 EOS
 	chmod +x fake-ngctl
+	export FAKENGIPFW="$(pwd)/ng-ipfw-ready"
 	sdwan_start
 	R='"tables":[{"name":"sw1_zone","valtype":"skipto"}],"rules":["10 skipto tablearg ip from table(sw1_zone) to any in recv lo1","99 count ip from any to any"]'
 	FE='{"service":"sw1","collector":"192.0.2.10","sampling":100,"inactive_timeout":10,"tunnels":[{"id":"sw1/a-b","interface":"gre100"},{"id":"sw1/a-c","interface":"gre101"}]}'
@@ -13663,12 +16813,30 @@ EOS
 	: > ipfw.log
 	: > ngctl.log
 	# Without ng_ipfw an ngtee rule drops what it matches: refused.
-	if ! /sbin/kldstat -q -m ng_ipfw; then
-		atf_check -s exit:1 -e match:'ng_ipfw' -o ignore "$JGC" -c "$SOCK" \
-		    sdwan rules "{\"set\":30,$R,\"flowexp\":[$FE]}"
-		atf_check -o empty cat ngctl.log
-		return
-	fi
+	atf_check -s exit:1 -e match:'ng_ipfw' -o ignore "$JGC" -c "$SOCK" \
+	    sdwan rules "{\"set\":30,$R,\"flowexp\":[$FE]}"
+	atf_check -o empty cat ngctl.log
+	: > ng-ipfw-ready
+	: > fail-set-clear
+	atf_check -s exit:1 -e match:'cannot clear firewall set' -o ignore \
+	    "$JGC" -c "$SOCK" sdwan rules "{\"set\":30,$R,\"flowexp\":[$FE]}"
+	atf_check -o not-match:'set enable 30|ngtee|\.load' cat ipfw.log
+	atf_check -o not-match:'ngctl -f' cat ngctl.log
+	unlink fail-set-clear
+	: > fail-flow-list
+	atf_check -s exit:1 -e match:'cannot list flow nodes' -o ignore \
+	    "$JGC" -c "$SOCK" sdwan rules "{\"set\":30,$R,\"flowexp\":[$FE]}"
+	atf_check -o not-match:'set enable 30' cat ipfw.log
+	atf_check -o not-match:'ngctl -f' cat ngctl.log
+	unlink fail-flow-list
+	: > fail-flowexp
+	atf_check -s exit:1 -e match:'cannot attach flow export' -o ignore \
+	    "$JGC" -c "$SOCK" sdwan rules "{\"set\":30,$R,\"flowexp\":[$FE]}"
+	atf_check -o not-match:'set enable 30' cat ipfw.log
+	atf_check -o not-match:'"flowexp"' cat sdwan-rules.json
+	unlink fail-flowexp
+	: > ipfw.log
+	: > ngctl.log
 	atf_check -o empty "$JGC" -c "$SOCK" sdwan rules \
 	    "{\"set\":30,$R,\"flowexp\":[$FE]}"
 	# The copies at 9, before the console's rules, one in 100.
@@ -13680,7 +16848,8 @@ EOS
 	# The graph: what was there shut down (its ksocket goes with it),
 	# then the service's node, its hooks raw IP, its timeouts, its
 	# ksocket to the collector on 2055.
-	atf_check -o match:'^shutdown arcnf0:$' -o not-match:'^shutdown arcnf0x:' \
+	atf_check -o match:'^shutdown arcnf0:$' \
+	    -o not-match:'^shutdown (arcnf0x|arcnf1|arcnf-lab):' \
 	    -o match:'^mkpeer ipfw: netflow 61000 iface0$' \
 	    -o match:'^name ipfw:61000 arcnf0$' \
 	    -o match:'^connect ipfw: arcnf0: 61001 iface1$' \
@@ -13705,6 +16874,7 @@ sdwan_flowexp_cleanup()
 	stop_daemon
 }
 
+atf_test_case sdwan_altmark cleanup
 sdwan_altmark_head()
 {
 	atf_set "descr" "Alternate marking (RFC 9341, PLAN-SDN-YANG 5.5.1 and 5.5.2): the count and unmark rules of the way out of a tunnel first in the SD-WAN set, the colour and count rules of the way in after the console's rules that only count and before its queue, the outer rule by the tunnel's kind, the colour tables swapped at each block's start, the counters read by IP_FW3 in the middle of the block after (libfakejail's), each block's gain with its number, its timing in the guard band, told as sdwan-altmark; taken away with the set"
@@ -14012,6 +17182,20 @@ EOS
 	    -o match:'^jexec 7 .*fake-setfib -F 1 .*fake-bird -c /var/run/arcana-sdwan-bird-sw1-gw.conf -s /var/run/arcana-sdwan-bird-sw1-gw.ctl -P /var/run/arcana-sdwan-bird-sw1-gw.pid$' \
 	    -o match:'^jexec 7 .*fake-birdc -s /var/run/arcana-sdwan-bird-sw1-gw.ctl show status$' cat jexec.log
 	atf_check -o match:'^router id 100.64.0.2;$' cat "$R/var/run/arcana-sdwan-bird-sw1-gw.conf"
+	atf_check -o match:'"conf":"[^"]*router id 100.64.0.2;' \
+	    -o not-match:'router id 100.64.0.0;' "$JGC" -c "$SOCK" get \
+	    -x "/arcana-sdwan:sdwan/jail[name='gw']/bird-instance" sdwan
+	atf_check -o match:'"name":"sw1-gw"' -o not-match:'"conf":' \
+	    "$JGC" -c "$SOCK" get -d running \
+	    -x "/arcana-sdwan:sdwan/jail[name='gw']/bird-instance" sdwan
+	# Only the jail's regular, rendered file is read.
+	kept="$R/var/run/arcana-sdwan-bird-sw1-gw.conf"
+	mv "$kept" "$kept.orig"
+	ln -s "$(dirname "$f")/sdwan-bird-sw1.conf" "$kept"
+	atf_check -o match:'"name":"sw1-gw"' -o not-match:'"conf":' \
+	    "$JGC" -c "$SOCK" get \
+	    -x "/arcana-sdwan:sdwan/jail[name='gw']/bird-instance" sdwan
+	mv -f "$kept.orig" "$kept"
 	atf_check -o match:'"name":"sw1","fib":1,"running":true' -o match:'"name":"sw1-gw","fib":1,"jail":"gw","running":true' \
 	    "$JGC" -c "$SOCK" sdwan
 	test -f "$(dirname "$f")/sdwan-bird@gw.json" || atf_fail "the jail's instances are not kept"
@@ -14077,6 +17261,76 @@ EOS
 	atf_check -o match:'"bird":\[\]' "$JGC" -c "$SOCK" sdwan
 }
 sdwan_bird_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case sdwan_bird_faults cleanup
+sdwan_bird_faults_head()
+{
+	atf_set "descr" "BGP faults follow each SD-WAN BIRD instance even when another does not answer"
+	atf_set "timeout" "150"
+}
+sdwan_bird_faults_body()
+{
+	local gone open now sw1 sw2
+
+	sdwan_start
+	sw1='{"name":"sw1","fib":1,"spec":{"router_id":"100.64.0.1"}}'
+	sw2='{"name":"sw2","fib":2,"spec":{"router_id":"100.64.0.2"}}'
+	atf_check -o empty "$JGC" -c "$SOCK" sdwan bird \
+	    "{\"instances\":[$sw1,$sw2]}"
+	stop_daemon
+
+	# The older agent left both peers down. Only sw1 has an inventory
+	# after restart, and it no longer lists its peer.
+	now=$(date +%s)
+	cat > "$(dirname "$f")/sdwan-faults.json" <<EOF
+[{"t":$now,"type":"bgp-neighbor","was":"Major","object":"sw1/uni_hq_0","by":"bird","description":"peer down","cleared":false},{"t":$now,"type":"bgp-neighbor","was":"Major","object":"sw2/uni_hq_0","by":"bird","description":"peer down","cleared":false}]
+EOF
+	mv fake-birdc fake-birdc.original
+	cat > fake-birdc <<'EOF'
+#!/bin/sh
+case "$2:$3:$4" in
+*sw2.ctl:show:protocols) exit 1 ;;
+*sw1.ctl:show:protocols)
+	if [ -f peer.gone ]; then
+		printf 'BIRD 3.3.2 ready.\nName       Proto      Table      State  Since         Info\n'
+		exit 0
+	fi
+	"$(dirname "$0")/fake-birdc.original" "$@" || exit $?
+	[ ! -f bgp.up ] || touch peer.read
+	exit 0 ;;
+esac
+exec "$(dirname "$0")/fake-birdc.original" "$@"
+EOF
+	chmod +x fake-birdc
+	touch peer.gone
+	start_daemon
+	gone='"object":"sw1/uni_hq_0","by":"bird","description":"[^"]*","cleared":true'
+	open='"object":"sw2/uni_hq_0","by":"bird","description":"peer down","cleared":false'
+	wait_match "$gone" "$JGC" -c "$SOCK" sdwan ||
+	    atf_fail "the peer absent at restart still has an open fault"
+	atf_check -o match:"$open" \
+	    -o match:'"type":"bird-instance","severity":"Critical","was":"Critical","object":"sw2"' \
+	    "$JGC" -c "$SOCK" sdwan
+
+	# A peer that goes down while the agent runs raises a new fault.
+	# Removing its instance clears it even while sw2 is unreadable.
+	touch bgp.up
+	rm peer.gone
+	wait_match . ls peer.read || atf_fail "sw1's peer was not read"
+	rm bgp.up
+	wait_match '"object":"sw1/uni_hq_0","by":"bird","description":"[^"]*","cleared":false' \
+	    "$JGC" -c "$SOCK" sdwan || atf_fail "sw1's peer was not reported down"
+	atf_check -o empty "$JGC" -c "$SOCK" sdwan bird "{\"instances\":[$sw2]}"
+	wait_match "$gone.*$gone" "$JGC" -c "$SOCK" sdwan ||
+	    atf_fail "the removed instance's peer fault stayed open"
+	atf_check -o match:"$open" \
+	    -o not-match:'"object":"sw1/uni_hq_0","by":"bird","description":"[^"]*","cleared":false' \
+	    "$JGC" -c "$SOCK" sdwan
+}
+sdwan_bird_faults_cleanup()
 {
 	stop_daemon
 }
@@ -14343,6 +17597,11 @@ EOS
 	    -o match:'tls-service-key: "/var/db/arcana-sdwan-dns-sw1-gw.tls.key"$' \
 	    cat "$R/var/run/arcana-sdwan-dns-sw1-gw.conf"
 	atf_check -o match:'^bad.example CNAME \.$' cat "$R/var/run/arcana-sdwan-dns-sw1-gw.rpz-z0"
+	atf_check -o match:'"conf":"[^"]*interface=lo3' "$JGC" -c "$SOCK" get \
+	    -x "/arcana-sdwan:sdwan/jail[name='gw']/dhcp-instance" sdwan
+	atf_check -o match:'"conf":".*/var/run/arcana-sdwan-dns-sw1-gw.pid' \
+	    "$JGC" -c "$SOCK" get \
+	    -x "/arcana-sdwan:sdwan/jail[name='gw']/dns-instance" sdwan
 	atf_check -o match:'^jexec 7 .*fake-local-unbound-checkconf /var/run/arcana-sdwan-dns-sw1-gw.conf$' \
 	    -o match:'^jexec 7 /usr/bin/openssl req ' \
 	    -o match:'^jexec 7 .*fake-setfib -F 1 .*fake-local-unbound -c /var/run/arcana-sdwan-dns-sw1-gw.conf$' \
@@ -14354,7 +17613,7 @@ EOS
 	# What it blocked, from its log beneath the jail's root.
 	echo '[1792000000] unbound[123:0] info: ads.example. always_nxdomain 10.2.0.9@5353 www.ads.example. A IN' \
 	    >> "$R/var/log/arcana-sdwan-dns-sw1-gw.log"
-	wait_match '"kind":"sdwan-block","data":\{"name":"sw1-gw","daemon":"unbound","time":"1792000000","src":"10.2.0.9","function":"dnf"' \
+	wait_match '"kind":"sdwan-block","jail":"gw","data":\{"name":"sw1-gw","daemon":"unbound","time":"1792000000","src":"10.2.0.9","function":"dnf"' \
 	    "$JGC" -c "$SOCK" events || atf_fail "$("$JGC" -c "$SOCK" events)"
 	# A restart: the jail's applied again from its own kept files.
 	stop_daemon
@@ -14426,6 +17685,8 @@ sdwan_blocks_head()
 }
 sdwan_blocks_body()
 {
+	local squidlog proxy
+
 	mkdir -p logs/squid logs/c-icap
 	SDWAN_ARGS="-v $(pwd)/logs"
 	sdwan_start
@@ -14461,7 +17722,7 @@ EOS
 	# Squid's access log in the arcana format, c-icap's server log,
 	# where the configurations say (beneath -v).
 	atf_check -o empty "$JGC" -c "$SOCK" sdwan proxy \
-	    '{"instances":[{"name":"sw1","fib":1,"mode":"sni","host":"edge-a","spec":{"flavor":"sdwan","service":"acme","fib":1,"listen":[],"icap":true,"zones":[{"name":"z0","prefixes":["10.1.0.0/24"],"dnf":["host.*.tld"],"dnf_id":"g-dnf","urlf":{"id":"g-urlf","no-match":"block","block":["bad.example/path*"],"allow":["good.example"]},"mdr":{"id":"g-mdr","block":["44d88612fea8a8f36de82e1278abb02f:68"]}},{"name":"z1","prefixes":["10.2.0.0/24"],"mbsf":{"id":"g-mbsf","unencrypted":"block"}}]}}]}'
+	    '{"instances":[{"name":"sw1","fib":1,"mode":"sni","host":"edge-a","lists":{"z0-block":"# a comment\n.named.example # a domain and its subdomains\n.sub.named.example\n.shared.example\n# arcana quarantine\n.quarantine.example\n.shared.example\n","z0-allow":"allow.named.example\n.invalid.example\n","z1-block":".secure.example\n"},"spec":{"flavor":"sdwan","service":"acme","fib":1,"listen":[],"icap":true,"zones":[{"name":"z0","prefixes":["10.1.0.0/24"],"dnf":["host.*.tld"],"dnf_id":"g-dnf","urlf":{"id":"g-urlf","no-match":"block","block":["bad.example/path*","quarantine.example/*"],"allow":["good.example"]},"mdr":{"id":"g-mdr","block":["44d88612fea8a8f36de82e1278abb02f:68"]}},{"name":"z1","prefixes":["10.2.0.0/24"],"mbsf":{"id":"g-mbsf","unencrypted":"block"},"urlf":{"id":"g-urlf-inspect","no-match":"allow"}}]}}]}'
 	atf_check -o match:'^logformat arcana %ts.%03tu %>a %Ss/%03>Hs %rm %ru %ssl::>sni %ssl::bump_mode$' \
 	    -o match:"^access_log $(pwd)/logs/squid/sdwan-sw1-access.log arcana\$" \
 	    cat "$d/sdwan-proxy-sw1.conf"
@@ -14472,6 +17733,14 @@ EOS
 1792000011.000 10.1.0.9 TCP_DENIED/403 GET http://other.example/ - -
 1792000012.000 10.1.0.9 NONE_NONE/200 CONNECT 192.0.2.1:443 host.a.tld terminate
 1792000013.000 10.1.0.9 TCP_MISS/200 GET http://good.example/ - -
+1792000013.100 10.1.0.9 TCP_DENIED/403 GET http://WWW.Sub.Named.example/ - -
+1792000013.200 10.1.0.9 NONE_NONE/200 CONNECT 192.0.2.1:443 quarantine.example terminate
+1792000013.300 10.1.0.9 TCP_DENIED/403 GET http://shared.example/ - -
+1792000013.400 10.1.0.9 TCP_DENIED/403 GET http://notnamed.example/ - -
+1792000013.500 10.1.0.9 TCP_DENIED/403 GET http://allow.named.example/ - -
+1792000013.600 10.1.0.9 TCP_DENIED/403 GET http://child.allow.named.example/ - -
+1792000013.650 10.1.0.9 TCP_DENIED/403 GET http://.invalid.example/ - -
+1792000013.700 10.2.0.9 TCP_DENIED/403 GET https://secure.example/ gateway.example bump
 1792000014.000 10.2.0.9 TCP_DENIED/403 GET http://plain.example/ - -
 EOS
 	cat >> logs/c-icap/sdwan-sw1-server.log <<'EOS'
@@ -14486,11 +17755,18 @@ EOS
 	"$JGC" -c "$SOCK" events > ev.json
 	atf_check -o match:'"daemon":"squid","time":"1792000010.123","src":"10.1.0.9","function":"urlf","service":"acme","policy":"g-urlf","list":"block","target":"http://bad.example/path/x","action":"TCP_DENIED/403","detail":"bad.example/path\*"' \
 	    -o match:'"function":"urlf","service":"acme","policy":"g-urlf","list":"no-match","target":"http://other.example/"' \
+	    -o match:'"list":"block","target":"http://WWW.Sub.Named.example/","action":"TCP_DENIED/403","detail":"\.named.example"' \
+	    -o match:'"list":"quarantine","target":"quarantine.example","action":"terminate","detail":"\.quarantine.example"' \
+	    -o match:'"list":"block","target":"http://shared.example/","action":"TCP_DENIED/403","detail":"\.shared.example"' \
+	    -o match:'"list":"no-match","target":"http://notnamed.example/","action":"TCP_DENIED/403","detail":""' \
+	    -o match:'"list":"no-match","target":"http://\.invalid.example/"' \
+	    -o match:'"list":"block","target":"http://child.allow.named.example/"' \
+	    -o match:'"function":"urlf","service":"acme","policy":"g-urlf-inspect","list":"block","target":"https://secure.example/","action":"bump","detail":"\.secure.example"' \
 	    -o match:'"function":"dnf","service":"acme","policy":"g-dnf","list":"block","target":"host.a.tld","action":"terminate","detail":"host.\*.tld"' \
 	    -o match:'"src":"10.2.0.9","function":"mbsf","service":"acme","policy":"g-mbsf","list":"unencrypted","target":"http://plain.example/"' \
 	    -o match:'"daemon":"c-icap","time":"","src":"10.1.0.9","function":"mdr","service":"acme","policy":"g-mdr","list":"block","target":"http://files.example/x.exe","action":"Arcana.acme.g-mdr.block.UNOFFICIAL"' \
 	    -o match:'"function":"mdr","service":"acme","policy":"g-mdr","list":"malware","target":"http://files.example/eicar.com","action":"Eicar-Signature"' \
-	    -o not-match:'good.example' cat ev.json
+	    -o not-match:'good.example|"target":"http://allow.named.example/"' cat ev.json
 	# What was there before a log is watched is not told again: the
 	# instances applied anew, the logs read on from where they were.
 	n=$(grep -o '"kind":"sdwan-block"' ev.json | wc -l | tr -d ' ')
@@ -14498,6 +17774,40 @@ EOS
 	atf_check -o empty "$JGC" -c "$SOCK" sdwan proxy "$(cat sdwan-proxy.json)"
 	sleep 2
 	atf_check -o inline:"$n\n" sh -c "\"$JGC\" -c \"$SOCK\" events | grep -o '\"kind\":\"sdwan-block\"' | wc -l | tr -d ' '"
+	# A replacement can already be larger than the old cursor. Its
+	# first denial still belongs to the new log.
+	squidlog=logs/squid/sdwan-sw1-access.log
+	{
+		echo '1792000015.000 10.1.0.9 TCP_DENIED/403 GET http://bad.example/path/rotated - -'
+		sed 's/^/# /' "$squidlog"
+		echo '1792000016.000 10.1.0.9 TCP_DENIED/403 GET http://bad.example/path/rotated-end - -'
+	} > "$squidlog.new"
+	mv "$squidlog.new" "$squidlog"
+	wait_match '"target":"http://bad.example/path/rotated-end"' \
+	    "$JGC" -c "$SOCK" events || atf_fail "the rotated host log was not read"
+	atf_check -o match:'"target":"http://bad.example/path/rotated"' \
+	    "$JGC" -c "$SOCK" events
+	atf_check -o inline:"$((n + 2))\n" sh -c "\"$JGC\" -c \"$SOCK\" events | grep -o '\"kind\":\"sdwan-block\"' | wc -l | tr -d ' '"
+	# Refresh the named URLF domains and select which denials to report.
+	# A muted DNF or URLF match is final.
+	proxy=$(sed -e 's/"dnf":\["host\.\*\.tld"\]/"dnf":["host.*.tld","twice.*.tld","quar.*.tld","twice.a.*"],"dnf_report":{"quarantine":["quar.*.tld","twice.a.*"],"notify":["quarantine"]}/' \
+	    -e 's/"id":"g-urlf"/"id":"g-urlf","notify":["block"]/' \
+	    -e 's/\.named\.example/.fresh.example/g' sdwan-proxy.json)
+	atf_check -o empty "$JGC" -c "$SOCK" sdwan proxy "$proxy"
+	cat >> "$squidlog" <<'EOS'
+1792000017.000 10.1.0.9 NONE_NONE/200 CONNECT 192.0.2.1:443 host.muted.tld terminate
+1792000018.000 10.1.0.9 TCP_DENIED/403 GET http://twice.a.tld/path - -
+1792000018.100 10.1.0.9 NONE_NONE/200 CONNECT 192.0.2.1:443 mute.quarantine.example terminate
+1792000018.200 10.1.0.9 TCP_DENIED/403 GET http://old.named.example/ - -
+1792000018.300 10.1.0.9 TCP_DENIED/403 GET http://new.fresh.example/ - -
+1792000019.000 10.1.0.9 NONE_NONE/200 CONNECT 192.0.2.1:443 quar.a.tld terminate
+EOS
+	wait_match '"target":"quar.a.tld"' "$JGC" -c "$SOCK" events ||
+	    atf_fail "no notification for the quarantined wildcard"
+	atf_check -o match:'"function":"dnf","service":"acme","policy":"g-dnf","list":"quarantine","target":"quar.a.tld","action":"terminate","detail":"quar.\*.tld"' \
+	    -o match:'"list":"block","target":"http://new.fresh.example/","action":"TCP_DENIED/403","detail":"\.fresh.example"' \
+	    -o not-match:'host.muted.tld|twice.a.tld|mute.quarantine.example|old.named.example' \
+	    "$JGC" -c "$SOCK" events
 }
 sdwan_blocks_cleanup()
 {
@@ -14777,6 +18087,27 @@ sdwan_ids_body()
 	atf_check -o match:'"ids":\[\{"name":"sec-lan"' "$JGC" -c "$SOCK" sdwan
 	atf_check -o empty "$JGC" -c "$SOCK" sdwan ids '{"group":"security","instances":[]}'
 	atf_check -o match:'"ids":\[\]' "$JGC" -c "$SOCK" sdwan
+
+	# A kept IPS fault clears when the agent starts its instance again.
+	# Removing that instance while faulted clears the next fault too.
+	touch diverting
+	atf_check -o empty "$JGC" -c "$SOCK" sdwan ids "$ipsd"
+	ipspid="$(dirname "$f")/sdwan-ids-sw1.pid"
+	open='"object":"sw1","by":"suricata","description":"[^"]*","cleared":false'
+	kill "$(cat "$ipspid")"
+	wait_match "$open" cat "$(dirname "$f")/sdwan-faults.json" ||
+	    atf_fail "the IPS fault was not saved"
+	stop_daemon
+	rm -f "$ipspid"
+	start_daemon
+	atf_check -o match:'"object":"sw1","by":"suricata","description":"Suricata runs, or prevents nothing","cleared":true' \
+	    -o not-match:"$open" "$JGC" -c "$SOCK" sdwan
+	kill "$(cat "$ipspid")"
+	wait_match "$open" "$JGC" -c "$SOCK" sdwan ||
+	    atf_fail "the IPS fault was not raised again"
+	atf_check -o empty "$JGC" -c "$SOCK" sdwan ids '{"instances":[]}'
+	atf_check -o match:'"object":"sw1","by":"suricata","description":"Suricata sw1 taken away","cleared":true' \
+	    -o not-match:"$open" "$JGC" -c "$SOCK" sdwan
 }
 sdwan_ids_cleanup()
 {
@@ -14958,7 +18289,10 @@ EOS
 	# by itself; the same number back is the jail again.
 	spid=$(cat "$J/sdwan-ids-sec-j.pid")
 	cp jails jails.all
-	grep -v '^gw ' jails.all > jails
+	# Publish a complete list at each change so polling cannot see web
+	# or bare disappear while the file is being rewritten.
+	grep -v '^gw ' jails.all > jails.next
+	mv jails.next jails
 	kill "$spid"
 	wait_match '"kind":"jail-state","data":\{"jail":"gw","state":"stopped","jid":7\}' \
 	    "$JGC" -c "$SOCK" events || atf_fail "gw is not told stopped"
@@ -14966,7 +18300,7 @@ EOS
 	    atf_fail "sec-j is still said to run"
 	: > jexec.log
 	: > ifconfig.log
-	cp jails.all jails
+	mv jails.all jails
 	wait_match '"kind":"jail-state","data":\{"jail":"gw","state":"running","jid":7\}' \
 	    "$JGC" -c "$SOCK" events || atf_fail "gw is not told running again"
 	# Made, but epair0b not in it yet: waited for, not started.
@@ -14979,6 +18313,8 @@ EOS
 	    atf_fail "sec-j is not started again: $(cat jexec.log)"
 	wait_match '"name":"sec-j","jail":"gw",[^}]*"running":true' "$JGC" -c "$SOCK" sdwan ||
 	    atf_fail "sec-j does not run again"
+	atf_check -o not-match:'"jail":"(web|bare)","state":"stopped"' \
+	    "$JGC" -c "$SOCK" events
 	spid=$(cat "$J/sdwan-ids-sec-j.pid")
 	alive "$spid" || atf_fail "suricata sec-j does not run"
 	# Prevention there: run on its divert port, the divert rule placed
@@ -15095,12 +18431,13 @@ EOS
 	# by EVFILT_JAIL (the stand-in's), Squid started there again by
 	# itself, a jail of the host's network settled at once.
 	cp jails jails.all
-	grep -v '^web ' jails.all > jails
+	grep -v '^web ' jails.all > jails.next
+	mv jails.next jails
 	kill "$qpid"
 	wait_match '"kind":"jail-state","data":\{"jail":"web","state":"stopped","jid":8\}' \
 	    "$JGC" -c "$SOCK" events || atf_fail "web is not told stopped"
 	: > jexec.log
-	cp jails.all jails
+	mv jails.all jails
 	wait_match '^jexec 8 /usr/local/sbin/squid -f /var/db/arcana-security/sdwan-proxy-sec-jw.conf$' cat jexec.log ||
 	    atf_fail "squid sec-jw is not started again with its jail: $(cat jexec.log)"
 	for i in 1 2 3 4 5 6 7 8 9 10; do
@@ -15173,7 +18510,7 @@ sdwan_jail_proxy_ids_head()
 }
 sdwan_jail_proxy_ids_body()
 {
-	local G W E
+	local G W E eve
 
 	sdwan_start
 	G=$(pwd)/jg
@@ -15264,8 +18601,18 @@ EOS
 	# What it blocked, from its log beneath the jail's root.
 	echo '1792000010.123 10.2.0.9 TCP_DENIED/403 GET http://bad.example/x - -' \
 	    >> "$G/var/log/squid/sdwan-sw2-access.log"
-	wait_match '"kind":"sdwan-block","data":\{"name":"sw2-gw","daemon":"squid","time":"1792000010.123","src":"10.2.0.9","function":"urlf"' \
+	wait_match '"kind":"sdwan-block","jail":"gw","data":\{"name":"sw2-gw","daemon":"squid","time":"1792000010.123","src":"10.2.0.9","function":"urlf"' \
 	    "$JGC" -c "$SOCK" events || atf_fail "$("$JGC" -c "$SOCK" events)"
+	# Rotate within the jail, leaving a longer first record in the new log.
+	cat > "$G/var/log/squid/sdwan-sw2-access.new" <<'EOS'
+1792000011.123 10.2.0.9 TCP_DENIED/403 GET http://bad.example/rotated-jail - -
+1792000012.123 10.2.0.9 TCP_DENIED/403 GET http://bad.example/rotated-jail-end - -
+EOS
+	mv "$G/var/log/squid/sdwan-sw2-access.new" "$G/var/log/squid/sdwan-sw2-access.log"
+	wait_match '"target":"http://bad.example/rotated-jail-end"' \
+	    "$JGC" -c "$SOCK" events || atf_fail "the rotated jail log was not read"
+	atf_check -o match:'"jail":"gw","data":\{"name":"sw2-gw","daemon":"squid","time":"1792000011.123".*"target":"http://bad.example/rotated-jail"' \
+	    "$JGC" -c "$SOCK" events
 	# The host's list applied: the jail's left as it is.
 	atf_check -o empty "$JGC" -c "$SOCK" sdwan proxy '{"instances":[]}'
 	alive "$qpid" || atf_fail "the jail's squid was stopped by the host's list"
@@ -15297,6 +18644,21 @@ EOS
 	test ! -e "$(dirname "$f")/sdwan-ids-sw2-gw.yaml" || atf_fail "written on the host"
 	wait_match '"alerts_seen":1,' "$JGC" -c "$SOCK" sdwan
 	atf_check -o match:'"ids":\[\{"name":"sw2-gw","jail":"gw","interfaces":\["epair0b"\],"mode":"prevent","divert":8002,"running":true,"alerts_seen":1,' \
+	    "$JGC" -c "$SOCK" sdwan
+	# The new EVE file has an alert before the old cursor and one after it.
+	eve="$E/sdwan-ids-sw2-gw.d/eve.json"
+	{
+		sed -n '/"signature_id":1000001/s/1000001/1000021/p' "$eve"
+		sed -n '/"event_type":"flow"/p' "$eve"
+		sed -n '/"signature_id":1000001/s/1000001/1000022/p' "$eve"
+	} > "$eve.new"
+	mv "$eve.new" "$eve"
+	wait_match '"sid":1000022,' "$JGC" -c "$SOCK" events ||
+	    atf_fail "the replacement EVE log was not read"
+	atf_check -o match:'"sid":1000021,' "$JGC" -c "$SOCK" events
+	atf_check -o match:'"kind":"sdwan-ids","jail":"gw","data":\{"name":"sw2-gw",[^}]*"sid":1000021,' \
+	    "$JGC" -c "$SOCK" events
+	atf_check -o match:'"ids":\[\{"name":"sw2-gw","jail":"gw","interfaces":\["epair0b"\],"mode":"prevent","divert":8002,"running":true,"alerts_seen":3,' \
 	    "$JGC" -c "$SOCK" sdwan
 	spid=$(cat "$E/sdwan-ids-sw2-gw.pid")
 	atf_check -s exit:1 -e match:'the edge web: the jail has no network of its own' -o ignore \
@@ -16443,6 +19805,58 @@ smtpd_watch_unread_cleanup()
 	stop_daemon
 }
 
+atf_test_case smtpd_watch_jail_gone cleanup
+smtpd_watch_jail_gone_head()
+{
+	atf_set "descr" "Mail faults stay open in running jails and clear when their jails stop"
+}
+smtpd_watch_jail_gone_body()
+{
+	local gone i open r
+
+	r=$(pwd)/mailroot
+	mkdir -p "$r/etc" "$r/usr/local/sbin"
+	echo 'smtpd_enable="YES"' > "$r/etc/rc.conf"
+	printf '#!/bin/sh\nexit 0\n' > "$r/usr/local/sbin/smtpd"
+	chmod +x "$r/usr/local/sbin/smtpd"
+	# More running mail jails than there are in-memory statistics rings.
+	for i in $(seq 1 18); do
+		printf 'mail%02d %d new %s\n' "$i" "$((100 + i))" "$r"
+	done > jails
+	printf 'shared 119 inherit %s\n' "$r" >> jails
+	cat > fake-jexec <<'EOF'
+#!/bin/sh
+[ "$3:$4" = smtpd:onestatus ] && echo "$1" >> mail-status.log
+exit 1
+EOF
+	chmod +x fake-jexec
+	DAEMON_ARGS="--smtpd-watch 1" start_daemon
+	wait_match '^[2-9][0-9]*$' grep -c '^118$' mail-status.log ||
+	    atf_fail "mail18 was not watched twice"
+	open='"object":"jail:mail18/smtpd","by":"smtpd","description":"[^"]*","cleared":false'
+	gone='"object":"jail:mail18/smtpd","by":"smtpd","description":"jail:mail18/smtpd: smtpd is watched there no more[^"]*","cleared":true'
+	atf_check -o match:"$open" -o not-match:"$gone" "$JGC" -c "$SOCK" sdwan
+
+	sed '/^mail18 /d' jails > jails.next
+	mv jails.next jails
+	wait_match "$gone" "$JGC" -c "$SOCK" sdwan ||
+	    atf_fail "the stopped jail's mail fault was not cleared"
+	atf_check -o not-match:"$open" \
+	    -o match:'"object":"jail:mail01/smtpd","by":"smtpd","description":"[^"]*","cleared":false' \
+	    -o match:'"object":"jail:shared/smtpd","by":"smtpd","description":"[^"]*","cleared":false' \
+	    "$JGC" -c "$SOCK" sdwan
+	: > jails.next
+	mv jails.next jails
+	wait_match '"object":"jail:shared/smtpd","by":"smtpd","description":"[^"]*","cleared":true' \
+	    "$JGC" -c "$SOCK" sdwan || atf_fail "mail faults stayed after the last jail stopped"
+	atf_check -o not-match:'"object":"jail:[^"]*/smtpd","by":"smtpd","description":"[^"]*","cleared":false' \
+	    "$JGC" -c "$SOCK" sdwan
+}
+smtpd_watch_jail_gone_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case speeder cleanup
 speeder_head()
 {
@@ -16450,6 +19864,8 @@ speeder_head()
 }
 speeder_body()
 {
+	local report_at log_stamp
+
 	mkdir -p tools
 	printf '#!/bin/sh\nexit 0\n' > tools/speederv2
 	chmod +x tools/speederv2
@@ -16460,7 +19876,8 @@ Oct 23 14:22:49 h arcana_relay[44253]: [2026-10-23 14:22:49][INFO][report]client
 Oct 23 14:22:59 h arcana_relay[44253]: [2026-10-23 14:22:59][INFO][report]client-->server:(original:200 pkt;200000 byte) (fec:300 pkt,330000 byte)  server-->client:(original:100 pkt;80000 byte) (fec:160 pkt;120000 byte)
 Oct 23 14:23:00 h speederv2[9]: [2026-10-23 14:23:00][INFO]fec_inner_parameter=5:2
 EOM
-	DAEMON_ARGS="-2 $(pwd)/tools --speederv2-log $(pwd)/messages"
+	DAEMON_ARGS="-2 $(pwd)/tools --speederv2-log $(pwd)/messages --root $(pwd)/root"
+	relay=root/usr/local/etc/rc.conf.d/arcana_relay
 	start_daemon
 	printf '#!/bin/sh\n' > rc.d/arcana_relay
 	chmod +x rc.d/arcana_relay
@@ -16477,24 +19894,34 @@ EOM
 	    -o match:'"series":\[\[[0-9]+,70(\.0*)?,50(\.0*)?,10000(\.0*)?,4000(\.0*)?\]\]' \
 	    "$JGC" -c "$SOCK" speeder
 
-	# The flags, word by word; the key in rc.conf alone.
+	# The flags, word by word, in the private service file.
 	atf_check -o match:'done +speederv2: conf, a client from 127.0.0.1:51821 to 192.0.2.1:14350' \
 	    "$JGC" -c "$SOCK" speeder conf role=client listen=127.0.0.1:51821 \
 	    remote=192.0.2.1:14350 mode=1 mtu=1456 fec=1:2,2:3,8:4,20:10 report=10 \
 	    fifo=$(pwd)/fifo key=s3cr3tkey 'extra=--sock-buf 2048'
 	atf_check -o match:'^arcana_relay_flags="-c -l127.0.0.1:51821 -r192.0.2.1:14350 -k s3cr3tkey --mode 1 --mtu 1456 -f1:2,2:3,8:4,20:10 --report 10 --fifo .*/fifo --sock-buf 2048"$' \
-	    cat rc.conf
+	    cat "$relay"
+	atf_check -o inline:'600\n' stat -f %Lp "$relay"
+	atf_check -o not-match:'arcana_relay_flags|s3cr3tkey' cat rc.conf
 	atf_check -o match:'"key":true' -o match:'-k <hidden>' -o not-match:'s3cr3tkey' \
 	    -o match:'"role":"client"' -o match:'"mtu":1456' -o match:'"extra":"--sock-buf 2048"' \
 	    "$JGC" -c "$SOCK" speeder
-	atf_check -o match:'<hidden>' -o not-match:'s3cr3tkey' "$JGC" -c "$SOCK" job 1
+	atf_check -o match:'rc.conf.d/arcana_relay' -o not-match:'s3cr3tkey' \
+	    "$JGC" -c "$SOCK" job 1
+	# An older agent stored the flags in rc.conf. The next conf moves
+	# them, retaining the old key when the job does not supply one.
+	cat "$relay" >> rc.conf
+	rm "$relay"
+	atf_check -o match:'"key":true' -o not-match:'s3cr3tkey' \
+	    "$JGC" -c "$SOCK" speeder
 	# Kept when not given; nokey takes it away.
 	atf_check -o match:done "$JGC" -c "$SOCK" speeder conf role=client \
 	    listen=127.0.0.1:51821 remote=192.0.2.1:14350 fifo=$(pwd)/fifo
-	atf_check -o match:'-k s3cr3tkey --fifo' cat rc.conf
+	atf_check -o match:'-k s3cr3tkey --fifo' cat "$relay"
+	atf_check -o not-match:'arcana_relay_flags|s3cr3tkey' cat rc.conf
 	atf_check -o match:done "$JGC" -c "$SOCK" speeder conf role=client \
 	    listen=127.0.0.1:51821 remote=192.0.2.1:14350 fifo=$(pwd)/fifo nokey
-	atf_check -o not-match:'s3cr3tkey' cat rc.conf
+	atf_check -o not-match:'s3cr3tkey' cat "$relay"
 	# What a shell would take, and options not passed on, refused.
 	atf_check -s exit:1 -e match:'listen is an address' -o ignore "$JGC" -c "$SOCK" \
 	    speeder conf role=client 'listen=127.0.0.1:1;reboot' remote=192.0.2.1:1
@@ -16514,10 +19941,12 @@ EOM
 	: > fifo
 	atf_check -o match:done "$JGC" -c "$SOCK" speeder fec 1:3,10:8
 	atf_check -o inline:'fec 1:3,10:8\n' cat fifo
-	atf_check -o match:'-f1:3,10:8' cat rc.conf
+	atf_check -o match:'-f1:3,10:8' cat "$relay"
 
-	# Safe: a conf not confirmed is undone, the flags as they were and
-	# the relay running again.
+	# Safe: restore flags that came from rc.conf to the private file.
+	# The relay runs again with its previous settings.
+	cat "$relay" >> rc.conf
+	rm "$relay"
 	atf_check -o match:'queued' "$JGC" -q -s -c "$SOCK" speeder conf role=server \
 	    listen=192.0.2.2:14350 remote=127.0.0.1:51820
 	for i in $(seq 1 200); do
@@ -16527,7 +19956,9 @@ EOM
 	done
 	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
 	    "$JGC" -c "$SOCK" job 6
-	atf_check -o match:'^arcana_relay_flags="-c -l127.0.0.1:51821' cat rc.conf
+	atf_check -o match:'^arcana_relay_flags="-c -l127.0.0.1:51821' cat "$relay"
+	atf_check -o match:'-f1:3,10:8' cat "$relay"
+	atf_check -o not-match:'^arcana_relay_flags=' cat rc.conf
 	atf_check test -f running.arcana_relay
 	# Disabled: stopped.
 	atf_check -o match:done "$JGC" -c "$SOCK" speeder disable
@@ -16545,9 +19976,9 @@ EOM
 	atf_check -o not-match:'speederv2_' cat rc.conf
 	atf_check -o match:done "$JGC" -c "$SOCK" speeder conf profile=c \
 	    role=client listen=127.0.0.1:51823 remote=192.0.2.3:14352
-	atf_check -o match:'^arcana_relay_profiles="b c"$' \
-	    -o match:'^arcana_relay_b_flags="-s -l192.0.2.2:14351 -r127.0.0.1:51822 -k bkey' \
-	    -o match:'^arcana_relay_c_flags="-c -l127.0.0.1:51823' cat rc.conf
+	atf_check -o match:'^arcana_relay_profiles="b c"$' cat rc.conf
+	atf_check -o match:'^arcana_relay_b_flags="-s -l192.0.2.2:14351 -r127.0.0.1:51822 -k bkey' \
+	    -o match:'^arcana_relay_c_flags="-c -l127.0.0.1:51823' cat "$relay"
 	atf_check -o match:done "$JGC" -c "$SOCK" speeder start profile=b
 	atf_check test -f running.arcana_relay_b
 	# In rc.subr's service jail, held to its addresses: a running relay
@@ -16559,9 +19990,8 @@ EOM
 	    svcj=yes svcj_ipaddrs=192.0.2.2,127.0.0.1
 	atf_check -o match:'^arcana_relay_b_svcj="YES"$' \
 	    -o match:'^arcana_relay_b_svcj_options="net_basic"$' \
-	    -o match:'^arcana_relay_b_svcj_ipaddrs="192.0.2.2 127.0.0.1"$' \
-	    -o match:'^arcana_relay_b_flags="-s -l192.0.2.2:14351 -r127.0.0.1:51822 -k bkey' \
-	    cat rc.conf
+	    -o match:'^arcana_relay_b_svcj_ipaddrs="192.0.2.2 127.0.0.1"$' cat rc.conf
+	atf_check -o match:'^arcana_relay_b_flags="-s -l192.0.2.2:14351 -r127.0.0.1:51822 -k bkey' cat "$relay"
 	atf_check -o inline:'onestatus arcana_relay_b\nonestop arcana_relay_b\nonestart arcana_relay_b\n' \
 	    cat arcana_relay.verbs
 	: > arcana_relay.verbs
@@ -16611,14 +20041,15 @@ EOM
 	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
 	    -o match:'speederv2 b: remove' "$JGC" -c "$SOCK" job 13
 	atf_check -o match:'^arcana_relay_profiles="b c"$' \
-	    -o match:'^arcana_relay_b_flags="-s ' \
-	    -o match:'^arcana_relay_b_svcj_ipaddrs="192.0.2.2 127.0.0.1"$' cat rc.conf
+		    -o match:'^arcana_relay_b_svcj_ipaddrs="192.0.2.2 127.0.0.1"$' cat rc.conf
+	atf_check -o match:'^arcana_relay_b_flags="-s ' cat "$relay"
 	atf_check test -f running.arcana_relay_b
 	# Taken away for good.  Enabled: every listed relay started, the
 	# admin's left alone.
 	atf_check -o match:done "$JGC" -c "$SOCK" speeder remove profile=b
 	atf_check -o match:'^arcana_relay_profiles="c"$' -o not-match:'arcana_relay_b_' \
 	    cat rc.conf
+	atf_check -o not-match:'^arcana_relay_b_flags=' cat "$relay"
 	atf_check test ! -f running.arcana_relay_b
 	: > arcana_relay.verbs
 	atf_check -o match:done "$JGC" -c "$SOCK" speeder enable
@@ -16635,10 +20066,13 @@ EOM
 	# The admin's relay by its tag as well.
 	atf_check -o ignore "$JGC" -c "$SOCK" history set 1 20
 	sleep 1.5
+	# Both reports use the same clock reading for a ten-second interval.
+	report_at=$(date +%s)
+	log_stamp=$(date -r "$report_at" '+%b %e %T')
 	printf '%s h speederv2[7]: [%s][INFO][report]client-->server:(original:100 pkt;100000 byte) (fec:150 pkt,160000 byte)  server-->client:(original:50 pkt;40000 byte) (fec:80 pkt;60000 byte)\n' \
-	    "$(date '+%b %e %T')" "$(date -v-10S '+%Y-%m-%d %H:%M:%S')" >> messages
+	    "$log_stamp" "$(date -r "$((report_at - 10))" '+%Y-%m-%d %H:%M:%S')" >> messages
 	printf '%s h speederv2[7]: [%s][INFO][report]client-->server:(original:200 pkt;200000 byte) (fec:300 pkt,330000 byte)  server-->client:(original:100 pkt;80000 byte) (fec:160 pkt;120000 byte)\n' \
-	    "$(date '+%b %e %T')" "$(date '+%Y-%m-%d %H:%M:%S')" >> messages
+	    "$log_stamp" "$(date -r "$report_at" '+%Y-%m-%d %H:%M:%S')" >> messages
 	for i in $(seq 1 100); do
 		"$JGC" -c "$SOCK" history > h.json
 		grep -q ',14000,9000\]\]' h.json && break
@@ -16669,6 +20103,7 @@ esac
 EOS
 	chmod +x fake-jexec
 	cp rc.conf rc.conf.host
+	cp "$relay" relay.host
 	atf_check -o match:done "$JGC" -j web -c "$SOCK" speeder conf \
 	    role=client listen=127.0.0.1:51830 remote=192.0.2.5:14360
 	atf_check -o match:done "$JGC" -j web -c "$SOCK" speeder start
@@ -16684,8 +20119,11 @@ EOS
 	    -o match:'speederv2: conf' "$JGC" -c "$SOCK" job $("$JGC" -c \
 	    "$SOCK" jobs | awk '$1 ~ /^[0-9]+$/ {print $1}' | sort -n | tail -1)
 	atf_check -o match:'^arcana_relay_flags="-c -l127.0.0.1:51830 -r192.0.2.5:14360' \
-	    cat jroot/etc/rc.conf
+	    cat "jroot/usr/local/etc/rc.conf.d/arcana_relay"
+	atf_check -o inline:'600\n' stat -f %Lp "jroot/usr/local/etc/rc.conf.d/arcana_relay"
+	atf_check -o not-match:'arcana_relay_flags' cat jroot/etc/rc.conf
 	atf_check cmp rc.conf rc.conf.host
+	atf_check cmp "$relay" relay.host
 	atf_check test -f jroot/running.arcana_relay
 	atf_check test ! -f running.arcana_relay
 
@@ -16703,8 +20141,300 @@ EOS
 	done
 	atf_check -o match:'"relays":\["arcana_relay_b","speederv2","web:arcana_relay"\]' \
 	    -o match:',3000,1200\]\]\}$' cat h.json
+
+	# The jail's service file cannot redirect an agent read or write
+	# to the host's fixture. A failed read leaves the old relay alone.
+	jrelay=jroot/usr/local/etc/rc.conf.d/arcana_relay
+	mv "$jrelay" "$jrelay.before"
+	ln -s "$(pwd)/$relay" "$jrelay"
+	atf_check -s exit:1 -o match:'rc.conf.d/arcana_relay' -e ignore \
+	    "$JGC" -j web -c "$SOCK" speeder conf role=client \
+	    listen=127.0.0.1:51832 remote=192.0.2.7:14362
+	atf_check test -L "$jrelay"
+	atf_check cmp "$relay" relay.host
+	atf_check test -f jroot/running.arcana_relay
 }
 speeder_cleanup()
+{
+	stop_daemon
+}
+
+speeder_group_start()
+{
+	mkdir -p tools
+	printf '#!/bin/sh\nexit 0\n' > tools/speederv2
+	chmod +x tools/speederv2
+	DAEMON_ARGS="-2 $(pwd)/tools --root $(pwd)/root"
+	start_daemon
+	printf '#!/bin/sh\n' > rc.d/arcana_relay
+	chmod +x rc.d/arcana_relay
+	mv fake-service fake-service.original
+	cat > fake-service <<'EOF'
+#!/bin/sh
+case "$1:$2:$3" in
+arcana_relay:onerestart:a)
+	if [ -f refuse-relay-restart ] &&
+	    grep -q '51829' root/usr/local/etc/rc.conf.d/arcana_relay; then
+		rm -f running.arcana_relay_a
+		echo 'relay restart refused the new configuration' >&2
+		exit 1
+	fi ;;
+arcana_relay:onestatus:c)
+	if [ -f refuse-relay-status ]; then
+		echo 'relay status unavailable' >&2
+		exit 1
+	fi ;;
+arcana_relay:onestart:c)
+	if [ -f refuse-relay-start ]; then
+		./fake-service.original "$@"
+		echo 'relay failed after starting' >&2
+		exit 1
+	fi ;;
+arcana_relay:onestop:b)
+	if [ -f refuse-relay-stop ]; then
+		echo 'relay stop refused' >&2
+		exit 1
+	fi ;;
+esac
+exec ./fake-service.original "$@"
+EOF
+	chmod +x fake-service
+}
+
+atf_test_case speeder_safe_enable cleanup
+speeder_safe_enable_head()
+{
+	atf_set descr "Safe relay enable restores every profile and the boot override"
+}
+speeder_safe_enable_body()
+{
+	local id
+
+	speeder_group_start
+	printf 'arcana_relay_enable="NO"\n' > rc.defaults
+	printf 'arcana_relay_profiles="a b c"\n' >> rc.conf
+	touch running.arcana_relay_a
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" speeder enable
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the relay enable did not reach confirmation"
+	atf_check -o match:'^arcana_relay_enable="YES"$' cat rc.conf
+	atf_check test -f running.arcana_relay_a -a -f running.arcana_relay_b \
+	    -a -f running.arcana_relay_c
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'30 s: undone' "$JGC" -c "$SOCK" \
+	    job "$(safe_settled)"
+	atf_check test -f running.arcana_relay_a -a ! -e running.arcana_relay_b \
+	    -a ! -e running.arcana_relay_c
+	atf_check -o not-match:'^arcana_relay_enable=' cat rc.conf
+	atf_check -o not-match:'^one(start|stop|restart) arcana_relay(_a)?$' \
+	    cat arcana_relay.verbs
+
+	# Even the profile whose start returned an error can be running.
+	touch refuse-relay-start
+	atf_check -s exit:1 -o match:'relay failed after starting' \
+	    -o match:'undone' "$JGC" -s -c "$SOCK" speeder enable
+	atf_check test -f running.arcana_relay_a -a ! -e running.arcana_relay_b \
+	    -a ! -e running.arcana_relay_c
+	atf_check -o not-match:'^arcana_relay_enable=' cat rc.conf
+	rm refuse-relay-start
+
+	# An unreadable status must stop the job before any write.
+	touch refuse-relay-status
+	: > arcana_relay.verbs
+	atf_check -s exit:1 -o match:'relay status unavailable' \
+	    "$JGC" -s -c "$SOCK" speeder enable
+	atf_check -o not-match:'^arcana_relay_enable=' cat rc.conf
+	atf_check -o not-match:'^one(start|stop|restart)' cat arcana_relay.verbs
+	rm refuse-relay-status
+
+	# A refused stop leaves one relay up. Restore the other relay and
+	# the saved override, and tell the operator what could not be undone.
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" speeder enable
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the relay enable did not reach confirmation"
+	touch refuse-relay-stop
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: .*relay stop refused' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check test -f running.arcana_relay_a -a -f running.arcana_relay_b \
+	    -a ! -e running.arcana_relay_c
+	atf_check -o not-match:'^arcana_relay_enable=' cat rc.conf
+	rm refuse-relay-stop running.arcana_relay_b
+
+	# An intervening boot edit survives. Live restoration is still safe.
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" speeder enable
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the relay enable did not reach confirmation"
+	./fake-sysrc arcana_relay_enable=on
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: arcana_relay_enable changed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o match:'^arcana_relay_enable="on"$' cat rc.conf
+	atf_check test -f running.arcana_relay_a -a ! -e running.arcana_relay_b \
+	    -a ! -e running.arcana_relay_c
+}
+speeder_safe_enable_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case speeder_safe_disable_jail cleanup
+speeder_safe_disable_jail_head()
+{
+	atf_set descr "Safe relay disable restores the running profiles in its jail"
+}
+speeder_safe_disable_jail_body()
+{
+	local id root
+
+	speeder_group_start
+	nfsj_jexec
+	root=$(pwd)/relay-root
+	mkdir -p "$root/etc"
+	printf 'edge 4 new %s\n' "$root" > jails
+	printf 'arcana_relay_enable="YES"\narcana_relay_profiles="a b c"\n' \
+	    > "$root/etc/rc.conf"
+	touch running.arcana_relay_a running.arcana_relay_c
+	atf_check -o save:q.out "$JGC" -j edge -q -s -W 30 -c "$SOCK" speeder disable
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the relay disable did not reach confirmation"
+	atf_check -o match:'^arcana_relay_enable="NO"$' cat "$root/etc/rc.conf"
+	atf_check test ! -e running.arcana_relay_a -a ! -e running.arcana_relay_b \
+	    -a ! -e running.arcana_relay_c
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'30 s: undone' "$JGC" -c "$SOCK" \
+	    job "$(safe_settled)"
+	atf_check test -f running.arcana_relay_a -a ! -e running.arcana_relay_b \
+	    -a -f running.arcana_relay_c
+	atf_check -o match:'^arcana_relay_enable="YES"$' cat "$root/etc/rc.conf"
+	atf_check -o not-match:'^arcana_relay_enable=' cat rc.conf
+	atf_check -o match:'^jexec 4 .*fake-service arcana_relay onestart a$' \
+	    -o match:'^jexec 4 .*fake-service arcana_relay onestart c$' cat jexec.log
+
+	# The rc script would now interpret a named command as a plain relay
+	# command. Boot restoration is still possible.
+	atf_check -o save:q.out "$JGC" -j edge -q -s -W 30 -c "$SOCK" speeder disable
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the relay disable did not reach confirmation"
+	./fake-sysrc -j 4 -x arcana_relay_profiles
+	: > jexec.log
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: arcana_relay_profiles changed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o match:'^arcana_relay_enable="YES"$' \
+	    -o not-match:'^arcana_relay_profiles=' cat "$root/etc/rc.conf"
+	atf_check -o not-match:'^jexec 4 .*fake-service arcana_relay ' cat jexec.log
+}
+speeder_safe_disable_jail_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case speeder_safe_profile cleanup
+speeder_safe_profile_head()
+{
+	atf_set descr "Safe relay profile edits restore saved and live state"
+}
+speeder_safe_profile_body()
+{
+	local id relay
+
+	speeder_group_start
+	relay=root/usr/local/etc/rc.conf.d/arcana_relay
+	atf_check -o ignore "$JGC" -c "$SOCK" speeder conf profile=a \
+	    role=client listen=127.0.0.1:51821 remote=192.0.2.1:14350 \
+	    key=fixture_relay_key
+	printf 'arcana_relay_a_user="nobody"\narcana_relay_a_enable="NO"\n' >> rc.conf
+	touch running.arcana_relay_a refuse-relay-restart
+	cp "$relay" relay.was
+	atf_check -s exit:1 -o match:'relay restart refused the new configuration' \
+	    -o not-match:'fixture_relay_key' "$JGC" -s -c "$SOCK" speeder conf \
+	    profile=a role=client listen=127.0.0.1:51829 remote=192.0.2.1:14350
+	atf_check cmp relay.was "$relay"
+	atf_check test -f running.arcana_relay_a
+	rm refuse-relay-restart
+
+	# A service-jail change stops the relay before writing. Failure
+	# on the second rc setting must restore the completed stages.
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+if [ "$*" = 'arcana_relay_a_svcj_options=net_basic' ]; then
+	echo 'relay service-jail options refused' >&2
+	exit 1
+fi
+exec ./fake-sysrc.original "$@"
+EOF
+	chmod +x fake-sysrc
+	atf_check -s exit:1 -o match:'relay service-jail options refused' \
+	    -o match:'undone' -o not-match:'fixture_relay_key' \
+	    "$JGC" -s -c "$SOCK" speeder conf profile=a role=client \
+	    listen=127.0.0.1:51829 remote=192.0.2.1:14350 svcj=yes
+	atf_check cmp relay.was "$relay"
+	atf_check -o not-match:'^arcana_relay_a_svcj' cat rc.conf
+	atf_check test -f running.arcana_relay_a
+	mv -f fake-sysrc.original fake-sysrc
+
+	# Removing the last profile changes how the rc script interprets
+	# a named service action. Restore its settings before starting it.
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" speeder remove profile=a
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the relay removal did not reach confirmation"
+	atf_check -o not-match:'^arcana_relay_(a_|profiles=)' cat rc.conf
+	atf_check test ! -e running.arcana_relay_a
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'30 s: undone' -o not-match:'fixture_relay_key' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check cmp relay.was "$relay"
+	atf_check -o match:'^arcana_relay_profiles="a"$' \
+	    -o match:'^arcana_relay_a_user="nobody"$' \
+	    -o match:'^arcana_relay_a_enable="NO"$' cat rc.conf
+	atf_check test -f running.arcana_relay_a
+
+	# Keep the legacy profile until the replacement is confirmed.
+	printf 'speederv2_profiles="b"\nspeederv2_b_flags="-s -l192.0.2.2:14351 -r127.0.0.1:51822"\n' \
+	    >> rc.conf
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" speeder conf \
+	    profile=b role=server listen=192.0.2.2:14351 remote=127.0.0.1:51822
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the relay migration did not reach confirmation"
+	atf_check -o match:'^speederv2_profiles="b"$' \
+	    -o match:'^speederv2_b_flags=' cat rc.conf
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'30 s: undone' "$JGC" -c "$SOCK" \
+	    job "$(safe_settled)"
+	atf_check -o match:'^speederv2_profiles="b"$' \
+	    -o match:'^speederv2_b_flags=' cat rc.conf
+	atf_check -o match:'confirmed: it stays' "$JGC" -s -c "$SOCK" speeder conf \
+	    profile=b role=server listen=192.0.2.2:14351 remote=127.0.0.1:51822
+	atf_check -o not-match:'^speederv2_' cat rc.conf
+	atf_check -o match:'^arcana_relay_profiles="a b"$' cat rc.conf
+
+	# An administrator's later flags survive. Other settings can still
+	# be restored, and the relay is not started with conflicting flags.
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" speeder conf \
+	    profile=a role=client listen=127.0.0.1:51829 remote=192.0.2.1:14350 \
+	    svcj=yes
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the relay move did not reach confirmation"
+	sed -i '' 's/51829/51831/' "$relay"
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: arcana_relay_a flags changed' \
+	    -o not-match:'fixture_relay_key' "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o match:'^arcana_relay_a_flags=.*51831' \
+	    -o match:'^arcana_relay_b_flags=' cat "$relay"
+	atf_check -o not-match:'^arcana_relay_a_svcj' cat rc.conf
+	atf_check test ! -e running.arcana_relay_a
+}
+speeder_safe_profile_cleanup()
 {
 	stop_daemon
 }
@@ -16729,9 +20459,16 @@ relay_rc_body()
 	export arcana_relay_enable=YES arcana_relay_user=
 	export arcana_relay_speederv2="$(pwd)/fake-speederv2"
 	export arcana_relay_profiles="p q"
-	export arcana_relay_p_flags="-c -l127.0.0.1:51821 -r192.0.2.1:14350 -f20:10"
+	export local_startup="$(pwd)/local/etc/rc.d"
+	relay_conf="$(pwd)/local/etc/rc.conf.d/arcana_relay"
+	mkdir -p "$local_startup" "${relay_conf%/*}"
+	export arcana_relay_p_flags="-c -l127.0.0.1:3 -r127.0.0.1:4"
+	cat > "$relay_conf" <<'EOS'
+arcana_relay_p_flags="-c -l127.0.0.1:51821 -r192.0.2.1:14350 -f20:10"
+arcana_relay_q_flags="-s -l127.0.0.1:1 -r127.0.0.1:2"
+EOS
+	chmod 600 "$relay_conf"
 	export arcana_relay_p_pidfile="$(pwd)/run/p.pid" arcana_relay_p_limits="$lim"
-	export arcana_relay_q_flags="-s -l127.0.0.1:1 -r127.0.0.1:2"
 	export arcana_relay_q_pidfile="$(pwd)/run/q.pid" arcana_relay_q_limits="$lim"
 	export arcana_relay_q_enable=NO
 	# A profile: its rcvar from the service's, or its own.
@@ -16770,7 +20507,8 @@ relay_rc_body()
 	export arcana_relay_pidfile="$(pwd)/run/plain.pid" arcana_relay_limits="$lim"
 	atf_check -s exit:1 -o ignore -e match:'arcana_relay_flags is not set' \
 	    /bin/sh "$script" start
-	export arcana_relay_flags="-c -l127.0.0.1:3 -r127.0.0.1:4"
+	printf 'arcana_relay_flags="-c -l127.0.0.1:3 -r127.0.0.1:4"\n' \
+	    >> "$relay_conf"
 	atf_check -o match:'Starting arcana_relay\.' \
 	    -e match:'daemon +-S -T arcana_relay -r -R 5 -P .*/run/plain.pid' \
 	    /bin/sh "$script" start
@@ -17175,7 +20913,8 @@ EOF
 		sleep 0.2
 	done
 	atf_check -o inline:'20\n' sh -c 'grep -c "^7 27 " fw.state'
-	atf_check -o match:'sslproxy: ipfw set 27 held none of its fwd rules' cat daemon.out
+	wait_match 'sslproxy: ipfw set 27 held none of its fwd rules' \
+	    cat daemon.out || atf_fail "no notice of the reloaded host fwd rules"
 	# Not while an admin's rule is at 7 of another set: the admin's left.
 	sed -i '' '/^7 27 /d' fw.state
 	echo '7 0 count ip from any to any' >> fw.state
@@ -17346,7 +21085,8 @@ EOF
 		sleep 0.2
 	done
 	atf_check -o inline:'2\n' sh -c "grep -c '^7 27 ' $R1/fw.state"
-	atf_check -o match:"sslproxy: the jail gw's ipfw set 27 held none" cat daemon.out
+	wait_match "sslproxy: the jail gw's ipfw set 27 held none" \
+	    cat daemon.out || atf_fail "no notice of the reloaded jail fwd rules"
 	# An admin's rule in the jail's set 27: refused, left as it was.
 	echo '500 27 allow ip from any to any' >> "$R1/fw.state"
 	atf_check -s exit:1 -o save:o -e save:e "$JGC" -c "$SOCK" -j gw sslproxy restart
@@ -17758,6 +21498,106 @@ netstore_cleanup()
 	stop_daemon
 }
 
+atf_test_case nfs_server_rollback cleanup
+nfs_server_rollback_head()
+{
+	atf_set descr "A refused NFS server edit restores its boot settings and live minor version"
+}
+nfs_server_rollback_body()
+{
+	cat > fake-sysctl <<'EOF'
+#!/bin/sh
+case "$*" in
+'-n vfs.nfsd.server_max_minorversion') cat nfs.minor ;;
+vfs.nfsd.server_max_minorversion=*) printf '%s\n' "${1#*=}" > nfs.minor ;;
+*) exit 1 ;;
+esac
+EOF
+	chmod +x fake-sysctl
+	printf '1\n' > nfs.minor
+	printf '# nfs\nvfs.nfsd.server_max_minorversion=1\n' > sysctl.conf
+	chmod 0600 sysctl.conf
+	cp sysctl.conf sysctl.before
+	DAEMON_ARGS="-Q $(pwd)/fake-sysctl -O $(pwd)/sysctl.conf"
+	start_daemon
+	printf '#!/bin/sh\n' > rc.d/nfsd
+	chmod +x rc.d/nfsd
+	cat >> rc.conf <<'EOF'
+nfs_server_enable="NO"
+nfs_server_flags="-t -n 4"
+nfsv4_server_only="NO"
+EOF
+	sort rc.conf > rc.before
+
+	# The invalid mirror combination leaves the live and saved minor version alone.
+	atf_check -s exit:1 -o match:'mirror needs pNFS' \
+	    "$JGC" -c "$SOCK" nfs server minor=2 mirror=2
+	atf_check -o inline:'1\n' cat nfs.minor
+	atf_check cmp sysctl.before sysctl.conf
+	atf_check -o file:rc.before sort rc.conf
+
+	# sysrc can report an error after it has written the value.
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+if [ "$*" = 'nfsv4_server_only=YES' ]; then
+	./fake-sysrc.original "$@"
+	echo 'NFS boot setting refused' >&2
+	exit 1
+fi
+exec ./fake-sysrc.original "$@"
+EOF
+	chmod +x fake-sysrc
+	atf_check -s exit:1 -o match:'NFS boot setting refused' \
+	    "$JGC" -c "$SOCK" nfs server enable=yes minor=2 threads=8
+	atf_check -o inline:'1\n' cat nfs.minor
+	atf_check cmp sysctl.before sysctl.conf
+	atf_check -o inline:'600\n' stat -f '%Lp' sysctl.conf
+	atf_check -o file:rc.before sort rc.conf
+	atf_check test ! -e running.nfsd
+
+	# A failed restart can stop a previously running daemon.
+	touch running.nfsd
+	mv fake-service fake-service.original
+	cat > fake-service <<'EOF'
+#!/bin/sh
+case "$*" in
+'nfsd restart'|'nfsd onerestart')
+	if grep -q '^nfs_server_flags=.*-n 8' rc.conf; then
+		rm -f running.nfsd
+		touch running.mountd
+		if [ -f later-nfs-edit ]; then
+			./fake-sysrc.original 'nfs_server_flags=-t -n 9'
+		fi
+		echo 'NFS restart refused' >&2
+		exit 1
+	fi ;;
+esac
+exec ./fake-service.original "$@"
+EOF
+	chmod +x fake-service
+	atf_check -s exit:1 -o match:'NFS restart refused' \
+	    "$JGC" -c "$SOCK" nfs server minor=2 threads=8
+	atf_check -o inline:'1\n' cat nfs.minor
+	atf_check cmp sysctl.before sysctl.conf
+	atf_check -o file:rc.before sort rc.conf
+	atf_check test -f running.nfsd
+	atf_check test ! -e running.mountd
+
+	# A later boot edit survives. The independent sysctl is restored.
+	: > later-nfs-edit
+	atf_check -s exit:1 -o match:'NFS restart refused' \
+	    -o match:'nfs_server_flags changed during the NFS server edit' \
+	    "$JGC" -c "$SOCK" nfs server minor=2 threads=8
+	atf_check -o match:'^nfs_server_flags="-t -n 9"$' cat rc.conf
+	atf_check -o inline:'1\n' cat nfs.minor
+	atf_check cmp sysctl.before sysctl.conf
+}
+nfs_server_rollback_cleanup()
+{
+	stop_daemon
+}
+
 # A stand-in for jexec(8): what it runs noted, run here, in the test's
 # directory (the jail's root is ./jroot, where the agent writes).
 nfsj_jexec()
@@ -17875,6 +21715,28 @@ netstore_jail_body()
 	atf_check -o match:'done' "$JGC" -j gw -c "$SOCK" nfs server enable=no
 	atf_check -o match:'^nfs_server_enable="NO"$' cat "$R/etc/rc.conf"
 	atf_check -o match:'^jexec 4 .*fake-service nfsd onestop$' cat jexec.log
+
+	# A failed jail start can start both services before returning an error.
+	sort "$R/etc/rc.conf" > jail.rc.before
+	cp rc.conf host.rc.before
+	mv fake-service fake-service.original
+	cat > fake-service <<'EOF'
+#!/bin/sh
+if [ "$*" = 'nfsd onerestart' ]; then
+	touch running.nfsd running.mountd
+	echo 'jail NFS start refused' >&2
+	exit 1
+fi
+exec ./fake-service.original "$@"
+EOF
+	chmod +x fake-service
+	rm -f running.mountd
+	atf_check -s exit:1 -o match:'jail NFS start refused' \
+	    "$JGC" -j gw -c "$SOCK" nfs server enable=yes threads=7
+	atf_check -o file:jail.rc.before sort "$R/etc/rc.conf"
+	atf_check cmp host.rc.before rc.conf
+	atf_check test ! -e running.nfsd
+	atf_check test ! -e running.mountd
 }
 netstore_jail_cleanup()
 {
@@ -17912,6 +21774,17 @@ rtadvd_jail_body()
 	atf_check -o not-match:'epair0b' cat "$R$(pwd)/rtadvd.conf"
 	atf_check -o match:'^rtadvd_enable="NO"$' cat "$R/etc/rc.conf"
 	atf_check -o match:'^jexec 4 .*fake-service rtadvd onestop$' cat jexec.log
+	# Automatic interface selection belongs to this jail.
+	printf 'rtadvd_enable="YES"\nrtadvd_interfaces="auto"\n' > "$R/etc/rc.conf"
+	cp "$R/etc/rc.conf" rc.jail.before
+	atf_check -o ignore "$JGC" -j gw -c "$SOCK" -p rtadvd epair0b 2001:db8:8::/64
+	atf_check cmp rc.jail.before "$R/etc/rc.conf"
+	atf_check -o match:'2001:db8:8::' cat "$R$(pwd)/rtadvd.conf"
+	atf_check -s exit:1 -o match:'rtadvd_interfaces is auto' \
+	    "$JGC" -j gw -c "$SOCK" -p rtadvd epair0b remove
+	atf_check -o match:'2001:db8:8::' cat "$R$(pwd)/rtadvd.conf"
+	atf_check cmp rc.jail.before "$R/etc/rc.conf"
+	atf_check -o not-match:'rtadvd' cat rc.conf
 	# Refused: a jail with the host's network, one not running.
 	atf_check -s exit:1 -o match:"failed.*the jail web has no network of its own: rtadvd advertises on a vnet jail's own interfaces; set vnet" \
 	    "$JGC" -j web -c "$SOCK" rtadvd epair0b 2001:db8:7::/64
@@ -18265,7 +22138,11 @@ w)	if [ -f "\$r/crontab.fail" ]; then
 		exit 1
 	fi
 	mkdir -p "\${t%/*}"
-	cat > "\$t" ;;
+	cat > "\$t"
+	if [ -f "\$r/crontab.fail-after" ] && grep -q 'pending-cron' "\$t"; then
+		echo "crontab: failed after installing" >&2
+		exit 1
+	fi ;;
 r)	[ -f "\$t" ] || { echo "no crontab for \$u" >&2; exit 1; }
 	rm "\$t" ;;
 esac
@@ -18312,6 +22189,8 @@ cron_entries_head()
 }
 cron_entries_body()
 {
+	local row dst flags mode
+
 	mkdir -p root/etc/cron.d root/var/cron/tabs root/usr/local/etc
 	cat > root/etc/crontab <<'EOF'
 SHELL=/bin/sh
@@ -18362,6 +22241,18 @@ EOF
 	    -o match:'"schedule":"1,31 0-5 \* \* \*",[^}]*"next_run":\["20[0-9-]{8}T0[0-5]:[03]1:00\+05:30",' \
 	    cat read.json
 	atf_check -o match:'cron-next .*1,31 0-5 \* \* \*' cat helper.log
+	# rc appends -s by default. With cron_dst disabled, the last
+	# explicit switch wins, and options with arguments consume them.
+	for row in 'NO|-J 15 -s -o|-o' 'NO|-nso -s|-s' \
+	    'NO|-m -s|-o' 'YES|-o|-s'; do
+		IFS='|' read -r dst flags mode <<EOF
+$row
+EOF
+		printf 'cron_dst="%s"\ncron_flags="%s"\n' "$dst" "$flags" > rc.conf
+		: > helper.log
+		atf_check -o ignore "$JGC" -c "$SOCK" cron
+		atf_check -o match:"cron-next $mode " cat helper.log
+	done
 	# Arcana's file: made with its head, the entry and its comment.
 	atf_check -o match:'done' "$JGC" -c "$SOCK" cron add \
 	    'comment=newsyslog, forced' '0 3 * * * root /usr/sbin/newsyslog -F'
@@ -18464,6 +22355,45 @@ EOF
 cron_entries_cleanup()
 {
 	stop_daemon
+}
+
+atf_test_case cron_dst
+cron_dst_head()
+{
+	atf_set "descr" "cron next runs across skipped and repeated times"
+}
+cron_dst_body()
+{
+	local zone=/usr/share/zoneinfo/America/New_York now
+
+	programs
+	now=$(date -ju -f '%Y-%m-%d %H:%M:%S' '2026-03-08 06:59:00' +%s)
+	atf_check \
+	    -o match:'^0 2026-03-08T03:30:00-04:00 2026-03-09T02:30:00-04:00 ' \
+	    -o match:'^1 2026-03-08T03:30:00-04:00 2026-03-08T04:30:00-04:00 ' \
+	    -o match:'^2 2026-03-08T01:59:01-05:00 2026-03-08T01:59:02-05:00 ' \
+	    "$JGD" --scope-helper 0 cron-next -s -t "$now" \
+	    '30 2 * * *' '30 * * * *' '@every_second' < "$zone"
+	atf_check -o match:'^0 2026-03-09T02:30:00-04:00 ' \
+	    "$JGD" --scope-helper 0 cron-next -s -o -t "$now" '30 2 * * *' < "$zone"
+
+	now=$(date -ju -f '%Y-%m-%d %H:%M:%S' '2026-11-01 04:59:00' +%s)
+	atf_check \
+	    -o match:'^0 2026-11-01T01:30:00-04:00 2026-11-02T01:30:00-05:00 ' \
+	    -o match:'^1 2026-11-01T01:00:00-04:00 2026-11-01T01:30:00-04:00 2026-11-01T01:00:00-05:00$' \
+	    "$JGD" --scope-helper 0 cron-next -s -t "$now" \
+	    '30 1 * * *' '0,30 * * * *' < "$zone"
+	atf_check \
+	    -o match:'^0 2026-11-01T01:30:00-04:00 2026-11-01T01:30:00-05:00 ' \
+	    "$JGD" --scope-helper 0 cron-next -o -t "$now" '30 1 * * *' < "$zone"
+	now=$((now + 66 * 60))
+	atf_check -o match:'^0 2026-11-02T01:30:00-05:00 ' \
+	    "$JGD" --scope-helper 0 cron-next -s -t "$now" '30 1 * * *' < "$zone"
+
+	now=$(date -ju -f '%Y-%m-%d %H:%M:%S' '2026-10-03 15:29:00' +%s)
+	atf_check -o match:'^0 2026-10-04T02:45:00\+11:00 ' \
+	    "$JGD" --scope-helper 0 cron-next -s -t "$now" '15 2 * * *' \
+	    < /usr/share/zoneinfo/Australia/Lord_Howe
 }
 
 atf_test_case cron_crontab cleanup
@@ -18578,6 +22508,314 @@ cron_crontab_cleanup()
 	stop_daemon
 }
 
+atf_test_case cron_rollback_guard cleanup
+cron_rollback_guard_head()
+{
+	atf_set descr "Cron edits preserve complete input and refuse to overwrite later changes"
+}
+cron_rollback_guard_body()
+{
+	local file id tab
+
+	mkdir -p root/etc root/usr/local/etc/cron.d root/var/cron/tabs
+	printf 'root:*:0:0::/root:/bin/sh\nalice:*:1001:1001::/home/alice:/bin/sh\n' \
+	    > root/etc/passwd
+	file=root/usr/local/etc/cron.d/arcana
+	tab=root/var/cron/tabs/alice
+	printf '# original file\n' > "$file"
+	printf '# original crontab\n' > "$tab"
+	DAEMON_ARGS="--root $(pwd)/root --crontab $(pwd)/fake-crontab"
+	start_daemon
+	cron_fakes
+
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" cron setvar MAILTO=root
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the cron file edit did not reach confirmation"
+	printf '# later file edit\n' >> "$file"
+	cp "$file" edited
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: .*cron.d/arcana changed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check cmp edited "$file"
+
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" cron add \
+	    crontab=alice '@daily /bin/true'
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the crontab edit did not reach confirmation"
+	printf '@weekly /bin/true\n' >> "$tab"
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'30 s: undone' "$JGC" -c "$SOCK" \
+	    job "$(safe_settled)"
+	atf_check -o inline:'# original crontab\n\n@weekly /bin/true\n' cat "$tab"
+
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" cron add \
+	    crontab=alice '@daily /bin/true'
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the crontab edit did not reach confirmation"
+	sed -i '' 's|^@daily /bin/true|@daily /bin/false|' "$tab"
+	cp "$tab" edited
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: alice.s crontab changed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check cmp edited "$tab"
+
+	# Empty and absent crontabs are distinct during safe rollback.
+	: > "$tab"
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" cron add \
+	    crontab=alice '@daily /bin/true'
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the crontab creation did not reach confirmation"
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'30 s: undone' "$JGC" -c "$SOCK" \
+	    job "$(safe_settled)"
+	atf_check test -f "$tab" -a ! -s "$tab"
+
+	touch root/crontab.fail-after
+	printf '# original crontab\n' > "$tab"
+	cp "$tab" tab.was
+	atf_check -s exit:1 -o match:'failed after installing.*undone' \
+	    "$JGC" -s -c "$SOCK" cron add crontab=alice '@daily /bin/echo pending-cron'
+	atf_check cmp tab.was "$tab"
+
+	# A bounded read cannot be used as the source for a replacement.
+	awk 'BEGIN { for (i = 0; i < 6000; i++) printf "# %060d\n", i }' > large
+	cp large "$file"
+	cp large "$tab"
+	atf_check -s exit:1 -o match:'cron.d/arcana.*too large' \
+	    "$JGC" -c "$SOCK" cron setvar MAILTO=root
+	atf_check cmp large "$file"
+	atf_check -s exit:1 -o match:'alice.s crontab.*too large' \
+	    "$JGC" -c "$SOCK" cron add crontab=alice '@daily /bin/true'
+	atf_check cmp large "$tab"
+}
+cron_rollback_guard_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case cron_run cleanup
+cron_run_head()
+{
+	atf_set "descr" "cron's run now: an entry as the read lists it (its file and line), its command run by the helper as its user with cron's environment and the file's variables above it, its % lines its input, what it says the job's; a crontab's entry too, a jail's in the jail; run dry, said; a line that is no entry, a file cron does not read and safe mode refused"
+}
+cron_run_body()
+{
+	local me id R owner
+
+	me=$(id -un)
+	R="$(pwd)/web"
+	mkdir -p root/etc/cron.d root/var/cron/tabs root/usr/local/etc \
+	    "$R/etc" "$R/var/cron/tabs"
+	cat > root/etc/crontab <<EOF
+SHELL=/bin/sh
+GREETING=hello from cron
+# say it
+0 1 * * * $me echo "\$GREETING, \$LOGNAME"
+5 1 * * * $me cat%line one%line two
+6 1 * * * $me -q cat%one line%
+HOME=$R
+LOGNAME=ignored
+USER=ignored
+7 1 * * * $me pwd; echo "\$LOGNAME,\$USER"
+EOF
+	printf 'root:*:0:0::/root:/bin/sh\n%s:*:%s:%s::%s:/bin/sh\n' "$me" \
+	    "$(id -u)" "$(id -g)" "$HOME" > root/etc/passwd
+	printf '0 9 * * * echo from my tab\n' > "root/var/cron/tabs/$me"
+	printf '0 4 * * * %s /usr/local/bin/jail-job\n' "$me" > "$R/etc/crontab"
+	cp root/etc/passwd "$R/etc/passwd"
+	DAEMON_ARGS="--root $(pwd)/root --crontab $(pwd)/fake-crontab"
+	start_daemon
+	cron_fakes
+	# The entry at line 4: run as its user, GREETING from above it.
+	atf_check -o match:'done +cron run: /etc/crontab, line 4' \
+	    "$JGC" -c "$SOCK" cron run /etc/crontab 4
+	id=$(cron_last)
+	atf_check -o match:"\"output\":\"hello from cron, $me\\\\n\"" \
+	    "$JGC" --libxo json -c "$SOCK" job "$id"
+	atf_check -o match:"^0 cron-run $me SHELL=/bin/sh GREETING=hello from cron -- echo" \
+	    cat cronrun.log
+	# Its % lines its standard input.
+	atf_check -o match:'done' "$JGC" -c "$SOCK" cron run /etc/crontab 5
+	atf_check -o match:'"output":"line one\\nline two\\n"' \
+	    "$JGC" --libxo json -c "$SOCK" job "$(cron_last)"
+	# Cron's -q does not go to the shell and a final percent is a
+	# single newline. A declared HOME sets the working directory.
+	atf_check -o match:'done' "$JGC" -c "$SOCK" cron run /etc/crontab 6
+	atf_check -o match:'"output":"one line\\n"' \
+	    "$JGC" --libxo json -c "$SOCK" job "$(cron_last)"
+	atf_check -o match:'done' "$JGC" -c "$SOCK" cron run /etc/crontab 10
+	atf_check -o match:"\"output\":\"$R\\\\n$me,$me\\\\n\"" \
+	    "$JGC" --libxo json -c "$SOCK" job "$(cron_last)"
+	# A crontab's, read by crontab -l.
+	atf_check -o match:'done' "$JGC" -c "$SOCK" cron run "/var/cron/tabs/$me" 1
+	atf_check -o match:'"output":"from my tab\\n"' \
+	    "$JGC" --libxo json -c "$SOCK" job "$(cron_last)"
+	# Run dry: the helper's run said, nothing run.
+	: > cronrun.log
+	atf_check -o match:'cron-run .* -- echo .*: not run: a dry run' \
+	    "$JGC" -n -c "$SOCK" cron run /etc/crontab 4
+	atf_check -o empty cat cronrun.log
+	# A jail's, read beneath its root, run by the helper attached to it.
+	printf 'web 7 inherit %s 16.0-CURRENT\n' "$R" > jails
+	atf_check -o match:'done' "$JGC" -j web -c "$SOCK" cron run /etc/crontab 1 \
+	    "0 4 * * * $me /usr/local/bin/jail-job"
+	atf_check -o inline:"7 cron-run $me -- /usr/local/bin/jail-job\n" cat cronrun.log
+	# A spool owner's name is independent of the system table labels.
+	for owner in system cron-d; do
+		printf '%s:*:1001:1001::/:/bin/sh\n' "$owner" >> "$R/etc/passwd"
+		printf '0 4 * * * echo hello\n' > "$R/var/cron/tabs/$owner"
+		atf_check -o match:'done' "$JGC" -j web -c "$SOCK" cron run \
+		    "/var/cron/tabs/$owner" 1
+		atf_check -o match:"^7 cron-run $owner -- echo hello$" cat cronrun.log
+	done
+	: > cronrun.log
+	# A queued request may still describe the previous contents of the line.
+	printf '0 4 * * * %s /usr/local/bin/different-job\n' "$me" > "$R/etc/crontab"
+	atf_check -s exit:1 -o match:'line 1 has changed' \
+	    "$JGC" -j web -c "$SOCK" cron run /etc/crontab 1 \
+	    "0 4 * * * $me /usr/local/bin/jail-job"
+	atf_check -o empty cat cronrun.log
+	# Refused: no entry there, a file cron does not read, safe mode.
+	atf_check -s exit:1 -o match:'has no entry at line 3' \
+	    "$JGC" -c "$SOCK" cron run /etc/crontab 3
+	atf_check -s exit:1 -e match:'a cron run names an entry' -o ignore \
+	    "$JGC" -c "$SOCK" cron run /etc/passwd 1
+	atf_check -s exit:1 -e match:'not taken back' -o ignore \
+	    "$JGC" -s -c "$SOCK" cron run /etc/crontab 4
+}
+cron_run_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case troubleshoot_ping cleanup
+troubleshoot_ping_head()
+{
+	atf_set "descr" "arcana-troubleshoot's ping, numeric, IPv4 and IPv6: its replies and statistics, a source, a FIB by setfib, from a jail by jexec, no reply said; the DNS resolvers configured, resolv.conf's and local-unbound's forwarders, a jail's beneath its root; the kernel's dumps read and one taken away, dry first"
+}
+troubleshoot_ping_body()
+{
+	local R
+
+	R="$(pwd)/web"
+	mkdir -p tools root/etc root/var/unbound "$R/etc" crash
+	cat > tools/ping <<EOS
+#!/bin/sh
+echo "ping \$*" >> $(pwd)/ping.log
+for a; do last=\$a; done
+case "\$last" in
+192.0.2.1) cat <<EOP
+PING 192.0.2.1 (192.0.2.1): 56 data bytes
+64 bytes from 192.0.2.1: icmp_seq=0 ttl=63 time=1.234 ms
+64 bytes from 192.0.2.1: icmp_seq=2 ttl=63 time=2.000 ms
+
+--- 192.0.2.1 ping statistics ---
+3 packets transmitted, 2 packets received, 33.3% packet loss
+round-trip min/avg/max/stddev = 1.234/1.617/2.000/0.383 ms
+EOP
+	;;
+2001:db8::) cat <<EOP
+PING(56=40+8+8 bytes) 2001:db8::9 --> 2001:db8::
+16 bytes from 2001:db8::, icmp_seq=0 hlim=64 time=0.500 ms
+
+--- 2001:db8:: ping statistics ---
+1 packets transmitted, 1 packets received, 0.0% packet loss
+round-trip min/avg/max/std-dev = 0.500/0.500/0.500/0.000 ms
+EOP
+	;;
+*)	echo "ping: sendto: No route to host" >&2
+	printf 'PING x\\n\\n--- x ping statistics ---\\n1 packets transmitted, 0 packets received, 100.0%% packet loss\\n'
+	exit 2 ;;
+esac
+EOS
+	printf '#!/bin/sh\necho "setfib $*" >> %s/setfib.log\nshift 2\nexec "$@"\n' \
+	    "$(pwd)" > tools/setfib
+	printf '#!/bin/sh\necho "jexec $*" >> %s/jexec.log\nshift\nexec "$@"\n' \
+	    "$(pwd)" > fake-jexec
+	chmod +x tools/ping tools/setfib fake-jexec
+	printf 'search lab.example\nnameserver 127.0.0.1\nnameserver ::1\noptions edns0\n' \
+	    > root/etc/resolv.conf
+	printf 'server:\n' > root/var/unbound/unbound.conf
+	printf 'forward-zone:\n  name: .\n  forward-tls-upstream: yes\n  forward-addr: 192.0.2.53@853#dns.example\n  forward-addr: 2001:db8::53\n' \
+	    > root/var/unbound/forward.conf
+	printf 'nameserver 192.0.2.1\ndomain jail.example\n' > "$R/etc/resolv.conf"
+	printf 'Dump header from device: /dev/ada0p2\n  Panic String: page fault\n  Dump Status: good\n' \
+	    > crash/info.1
+	printf 'CORE\n' > crash/vmcore.1
+	ln -s vmcore.1 crash/vmcore.last
+	ln -s vmcore.1 crash/local.last
+	ln -s vmcore.1 crash/info.last
+	mkfifo crash/bounds
+	DAEMON_ARGS="-2 $(pwd)/tools --root $(pwd)/root"
+	start_daemon
+	printf 'dumpdir="%s/crash"\n' "$(pwd)" >> rc.conf
+	# IPv4: each reply, the statistics.
+	atf_check -o save:p4.json "$JGC" -c "$SOCK" ping 192.0.2.1
+	atf_check -o match:'"family": ?"ipv4"' -o match:'"transmitted": ?3' \
+	    -o match:'"received": ?2' -o match:'"loss": ?33.3' \
+	    -o match:'"rtt_avg": ?1.617' -o match:'"sequence": ?2' \
+	    -o match:'"ttl": ?63' -o match:'"rtt": ?1.234' cat p4.json
+	atf_check -o inline:'ping -4 -n -c 3 -s 56 -W 1000 192.0.2.1\n' cat ping.log
+	# IPv6, a source, a size, a FIB by setfib.
+	atf_check -o match:'"family": ?"ipv6"' -o match:'"ttl": ?64' \
+	    -o match:'"from": ?"2001:db8::"' \
+	    "$JGC" -c "$SOCK" ping -c 1 -s 100 -S 2001:db8::9 -F 2 2001:db8::
+	atf_check -o match:'^setfib -F 2 .*/tools/ping -6 -n -c 1 -s 100 -W 1000 -S 2001:db8::9 2001:db8::$' \
+	    cat setfib.log
+	# No reply: said, not failed.
+	atf_check -o match:'"received": ?0' -o match:'No route to host' \
+	    "$JGC" -c "$SOCK" ping 198.51.100.7
+	# From a jail: its own ping, by jexec.
+	printf 'web 7 inherit %s 16.0-CURRENT\n' "$R" > jails
+	atf_check -o match:'"received": ?2' "$JGC" -j web -c "$SOCK" ping 192.0.2.1
+	atf_check -o match:'^jexec 7 .*/tools/ping -4 -n -c 3 ' cat jexec.log
+	atf_check -o match:'"received": ?2' \
+	    "$JGC" -j web -c "$SOCK" ping -c 1 -F 2 192.0.2.1
+	atf_check -o match:'^jexec 7 .*/tools/setfib -F 2 .*/tools/ping -4 -n -c 1 ' \
+	    cat jexec.log
+	# What is not one refused.
+	atf_check -s exit:1 -e match:'does not match pattern' -o ignore \
+	    "$JGC" -c "$SOCK" ping nohost.example
+	atf_check -s exit:1 -e match:'count 11' -o ignore \
+	    "$JGC" -c "$SOCK" ping -c 11 192.0.2.1
+	# The resolvers: resolv.conf's, local_unbound's forwarders over TLS.
+	atf_check -o match:'"nameserver": ?\["127.0.0.1", ?"::1"\]' \
+	    -o match:'"search": ?\["lab.example"\]' -o match:'"option": ?\["edns0"\]' \
+	    -o match:'"local_unbound": ?true' -o match:'"forward_tls": ?true' \
+	    -o match:'"forwarder": ?\["192.0.2.53@853#dns.example", ?"2001:db8::53"\]' \
+	    "$JGC" -c "$SOCK" resolvers
+	printf 'forward-zone:\n  name: .\n  forward-tls-upstream: no # yes would require TLS\n' \
+	    > root/var/unbound/forward.conf
+	atf_check -o match:'"forward_tls": ?false' "$JGC" -c "$SOCK" resolvers
+	atf_check -o match:'"nameserver": ?\["192.0.2.1"\]' \
+	    -o match:'"search": ?\["jail.example"\]' -o match:'"local_unbound": ?false' \
+	    -o not-match:'lab.example' "$JGC" -j web -c "$SOCK" resolvers
+	# The kernel's dumps: read; one taken away, dry first.
+	atf_check -o match:'"directory": ?"[^"]*/crash"' -o match:'"number": ?1' \
+	    -o match:'"panic": ?"page fault"' "$JGC" -c "$SOCK" crashes dumps
+	atf_check -o match:'remove: .*/crash/vmcore.1; not done: a dry run' \
+	    "$JGC" -n -c "$SOCK" crashes dump-delete 1
+	atf_check test -f crash/vmcore.1
+	atf_check -o match:'done +kernel dump 1 taken away' \
+	    "$JGC" -c "$SOCK" crashes dump-delete 1
+	atf_check test ! -e crash/vmcore.1 -a ! -e crash/info.1
+	atf_check test ! -L crash/vmcore.last
+	atf_check test -L crash/local.last -a -L crash/info.last
+	atf_check test -p crash/bounds
+	atf_check -s exit:1 -o match:'has no kernel dump 1' \
+	    "$JGC" -c "$SOCK" crashes dump-delete 1
+	atf_check -s exit:2 -e match:"the kernel's dumps are the host's" \
+	    "$JGC" -j web -c "$SOCK" crashes dumps
+}
+troubleshoot_ping_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case cron_jail cleanup
 cron_jail_head()
 {
@@ -18585,6 +22823,8 @@ cron_jail_head()
 }
 cron_jail_body()
 {
+	local id
+
 	R="$(pwd)/web"
 	mkdir -p "$R/etc/cron.d" "$R/var/cron/tabs" "$R/usr/local/etc" \
 	    root/etc root/var/cron/tabs outside
@@ -18670,6 +22910,22 @@ cron_jail_body()
 	    "$JGC" -j nope -c "$SOCK" cron
 	atf_check -s exit:1 -o match:'the jail nope is not running' \
 	    "$JGC" -j nope -c "$SOCK" cron add '@daily root /bin/true'
+	atf_check -o save:q.out "$JGC" -j web -q -s -W 30 -c "$SOCK" cron add \
+	    crontab=www '@daily /bin/true'
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the jail crontab edit did not reach confirmation"
+	mkdir -p replacement/etc replacement/var/cron/tabs
+	cp "$R/etc/passwd" replacement/etc/passwd
+	cp "$R/var/cron/tabs/www" replacement/var/cron/tabs/www
+	cp replacement/var/cron/tabs/www replacement.was
+	printf 'web 8 inherit %s/replacement\n' "$(pwd)" > jails
+	: > crontab.log
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: jail web changed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check cmp replacement.was replacement/var/cron/tabs/www
+	atf_check -o not-match:'^crontab -u www' cat crontab.log
 }
 cron_jail_cleanup()
 {
@@ -19576,6 +23832,288 @@ kernel_cleanup()
 	stop_daemon
 }
 
+atf_test_case kmod_keep_refused cleanup
+kmod_keep_refused_head()
+{
+	atf_set descr "Kernel module keep preserves the boot list if the list cannot be read"
+}
+kmod_keep_refused_body()
+{
+	start_daemon
+	printf 'kld_list="if_bridge.ko"\n' >> rc.conf
+	cp rc.conf before
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+if [ "$*" = '-i -n kld_list' ]; then
+	echo 'refused reading the boot module list' >&2
+	exit 1
+fi
+exec ./fake-sysrc.original "$@"
+EOF
+	chmod +x fake-sysrc
+	atf_check -s exit:1 -o match:'refused reading the boot module list' \
+	    "$JGC" -c "$SOCK" kmod keep if_lab
+	atf_check cmp before rc.conf
+}
+kmod_keep_refused_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case kmod_forget_refused cleanup
+kmod_forget_refused_head()
+{
+	atf_set descr "Kernel module forget reports a failure to remove the last boot module"
+}
+kmod_forget_refused_body()
+{
+	start_daemon
+	printf 'kld_list="if_bridge.ko"\n' >> rc.conf
+	cp rc.conf before
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+if [ "$*" = '-i -x kld_list' ]; then
+	echo 'refused clearing the boot module list' >&2
+	exit 1
+fi
+exec ./fake-sysrc.original "$@"
+EOF
+	chmod +x fake-sysrc
+	atf_check -s exit:1 -o match:'could not unset kld_list' \
+	    "$JGC" -c "$SOCK" kmod forget if_bridge
+	atf_check cmp before rc.conf
+	# Forgetting an absent module leaves the list alone.
+	atf_check -o ignore "$JGC" -c "$SOCK" kmod forget if_lab
+	atf_check cmp before rc.conf
+	mv fake-sysrc.original fake-sysrc
+	atf_check -o ignore "$JGC" -c "$SOCK" kmod forget if_bridge
+	atf_check -o not-match:'^kld_list=' cat rc.conf
+}
+kmod_forget_refused_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_kmod_forget_timeout cleanup
+safe_kmod_forget_timeout_head()
+{
+	atf_set descr "An unconfirmed forget restores the order and spelling of boot modules"
+}
+safe_kmod_forget_timeout_body()
+{
+	local id
+
+	start_daemon
+	printf 'kld_list="if_epair if_bridge.ko pf if_bridge dummynet"\n' >> rc.conf
+	cp rc.conf before
+	atf_check -o save:queued.out "$JGC" -q -s -c "$SOCK" kmod forget if_bridge
+	id=$(queued_id queued.out)
+	wait_match "^ *$id failed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the module removal did not finish rollback"
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check cmp before rc.conf
+	# The last module leaves an empty override while the job waits.
+	./fake-sysrc 'kld_list=if_bridge.ko' > /dev/null
+	cp rc.conf before
+	atf_check -o save:queued.out "$JGC" -q -s -W 60 -c "$SOCK" \
+	    kmod forget if_bridge
+	id=$(queued_id queued.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the module removal did not run"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	atf_check -o match:'kld_list=if_bridge\.ko: not run: a dry run' \
+	    "$JGC" -n -c "$SOCK" job-cancel "$id"
+	atf_check -o match:'^kld_list=""$' cat rc.conf
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'cancelled.*undone' "$JGC" -c "$SOCK" \
+	    job -w "$id"
+	atf_check cmp before rc.conf
+}
+safe_kmod_forget_timeout_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_kmod_forget_read_failure cleanup
+safe_kmod_forget_read_failure_head()
+{
+	atf_set descr "A safe module forget refuses before a write if its initial read failed"
+}
+safe_kmod_forget_read_failure_body()
+{
+	local id
+
+	start_daemon
+	printf 'kld_list="if_epair if_bridge.ko pf"\n' >> rc.conf
+	cp rc.conf before
+	: > sysrc.log
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+if [ "$*" = '-i -n kld_list' ] && [ ! -e read-refused ]; then
+	touch read-refused
+	echo 'refused the original boot module list' >&2
+	exit 1
+fi
+exec ./fake-sysrc.original "$@"
+EOF
+	chmod +x fake-sysrc
+	atf_check -o save:queued.out "$JGC" -q -s -c "$SOCK" kmod forget if_bridge
+	id=$(queued_id queued.out)
+	wait_match "^ *$id failed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the module removal did not finish"
+	atf_check -s exit:1 -o match:'refused the original boot module list' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check cmp before rc.conf
+	atf_check -o not-match:'^kld_list(=|\+=|-=)|^-i -x kld_list$' cat sysrc.log
+}
+safe_kmod_forget_read_failure_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_kmod_keep_timeout cleanup
+safe_kmod_keep_timeout_head()
+{
+	atf_set descr "An unconfirmed keep restores an inherited boot list"
+}
+safe_kmod_keep_timeout_body()
+{
+	local id
+
+	start_daemon
+	printf 'kld_list=""\n' > rc.defaults
+	cp rc.conf before
+	atf_check -o save:queued.out "$JGC" -q -s -c "$SOCK" kmod keep if_lab
+	id=$(queued_id queued.out)
+	wait_match "^ *$id failed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the module keep did not finish rollback"
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check cmp before rc.conf
+}
+safe_kmod_keep_timeout_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_kmod_changed_list cleanup
+safe_kmod_changed_list_head()
+{
+	atf_set descr "Safe module rollback preserves a boot list edited while waiting"
+}
+safe_kmod_changed_list_body()
+{
+	local id
+
+	start_daemon
+	printf 'kld_list="if_epair if_bridge.ko pf"\n' >> rc.conf
+	atf_check -o save:queued.out "$JGC" -q -s -W 60 -c "$SOCK" \
+	    kmod forget if_bridge
+	id=$(queued_id queued.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the module removal did not run"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	atf_check -o match:'^kld_list="if_epair pf"$' cat rc.conf
+	./fake-sysrc 'kld_list=pf if_epair dummynet' > /dev/null
+	cp rc.conf edited
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'kld_list changed after the job wrote it' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check cmp edited rc.conf
+}
+safe_kmod_changed_list_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_kmod_live_save_refused cleanup
+safe_kmod_live_save_refused_head()
+{
+	atf_set descr "A failed kernel module save takes back a completed load or unload"
+}
+safe_kmod_live_save_refused_body()
+{
+	export FAKENGIPFW="$(pwd)/loaded"
+	cat > fake-kldload <<'EOF'
+#!/bin/sh
+[ "$*" = '-n arcana_testmod' ] || [ "$*" = '-n ng_ipfw' ] || exit 2
+touch loaded
+EOF
+	cat > fake-kldunload <<'EOF'
+#!/bin/sh
+[ "$*" = arcana_testmod ] || [ "$*" = ng_ipfw ] || exit 2
+test -f loaded && rm loaded && touch unloaded
+EOF
+	chmod +x fake-kldload fake-kldunload
+	start_daemon
+	cp rc.conf before
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+case "$1" in
+kld_list=*|kld_list+=*|kld_list-=*)
+	echo 'refused boot module save' >&2
+	exit 1 ;;
+esac
+exec ./fake-sysrc.original "$@"
+EOF
+	chmod +x fake-sysrc
+	atf_check -s exit:1 -o match:'refused boot module save.*undone' \
+	    "$JGC" -s -p -c "$SOCK" kmod load arcana_testmod
+	atf_check test -f unloaded
+	atf_check test ! -e loaded
+	atf_check cmp before rc.conf
+
+	./fake-sysrc.original 'kld_list=ng_ipfw.ko' > /dev/null
+	cp rc.conf before
+	rm unloaded
+	touch loaded
+	atf_check -s exit:1 -o match:'refused boot module save.*undone' \
+	    "$JGC" -s -p -c "$SOCK" kmod unload ng_ipfw
+	atf_check test -f unloaded
+	atf_check test -f loaded
+	atf_check cmp before rc.conf
+}
+safe_kmod_live_save_refused_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_kmod_loaded_boot_timeout cleanup
+safe_kmod_loaded_boot_timeout_head()
+{
+	atf_set descr "An already loaded module's new boot entry is still rolled back"
+}
+safe_kmod_loaded_boot_timeout_body()
+{
+	local id
+
+	export FAKENGIPFW="$(pwd)/loaded"
+	touch loaded
+	printf '#!/bin/sh\nexit 0\n' > fake-kldload
+	printf '#!/bin/sh\ntouch unloaded\nexit 0\n' > fake-kldunload
+	chmod +x fake-kldload fake-kldunload
+	start_daemon
+	cp rc.conf before
+	atf_check -o save:queued.out "$JGC" -q -s -p -c "$SOCK" kmod load ng_ipfw
+	id=$(queued_id queued.out)
+	wait_match "^ *$id failed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the module load did not finish rollback"
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check test ! -e unloaded
+	atf_check cmp before rc.conf
+}
+safe_kmod_loaded_boot_timeout_cleanup()
+{
+	stop_daemon
+}
+
+
 atf_test_case l2 cleanup
 l2_head()
 {
@@ -19583,7 +24121,7 @@ l2_head()
 }
 l2_body()
 {
-	# ifconfig(8): -a says what there is, the rest is logged.
+	# ifconfig(8): -a says what there is; track the bridge's VLAN filter.
 	cat > fake-ifconfig <<EOS
 #!/bin/sh
 if [ "\$*" = "-av" ]; then cat $(pwd)/ifconfig.out; exit 0; fi
@@ -19591,6 +24129,15 @@ if [ "\$2" = addr ]; then
 	[ "\$1" = bridge0 ] && printf '\t02:00:00:00:00:01 Vlan10 epair0a 1193 flags=0<>\n\t02:00:00:00:00:02 Vlan1 em1 0 flags=1<STATIC>\n'
 	exit 0
 fi
+case "\$*" in
+	bridge0)
+		flags='0<>'
+		[ ! -f live-vlanfilter ] || flags='1<VLANFILTER>'
+		printf '\tbridge flags=%s defuntagged=1\n' "\$flags"
+		exit 0 ;;
+	'bridge0 vlanfilter') touch live-vlanfilter ;;
+	'bridge0 -vlanfilter') rm -f live-vlanfilter ;;
+esac
 echo "\$*" >> $(pwd)/ifconfig.log
 case " \$* " in *" nosuch0 "*) echo "ifconfig: BRDGADD nosuch0: No such file or directory" >&2; exit 1 ;; esac
 exit 0
@@ -19634,6 +24181,7 @@ EOS
 	    '		group: [ff08::db8:1]:6081, dev: em0' \
 	    '		portrange: 49152-65535, ttl: inherit, dscp: inherit, df: inherit' \
 	    > ifconfig.out
+	touch live-vlanfilter
 	start_daemon
 
 	# A bridge: its spanning tree, and each member's place in it; who
@@ -19999,8 +24547,6 @@ observe_ps_body()
 	atf_check -o match:"^\{\"pid\":$pid,\"comm\":\"sleep\",\"files\":\[" \
 	    -o match:'"threads":\[\{"tid":[0-9]+,"name":"sleep","state":"sleep","wait":"nanslp","pri":-?[0-9]+,"wcpu":[0-9.]+,"time":[0-9.]+,"cpu":[0-9]+\}\]' \
 	    cat one.json
-	atf_check -s exit:1 -e match:'no process 99998' -o ignore "$JGC" -c "$SOCK" ps 99998
-
 	# A nice value, and a signal; with when it started, only that one.
 	atf_check -o match:"done +renice 5 $pid\$" \
 	    "$JGC" -c "$SOCK" renice $pid 5
@@ -20016,8 +24562,11 @@ observe_ps_body()
 	atf_check -o match:"done +kill -TERM $pid\$" \
 	    "$JGC" -c "$SOCK" signal $pid
 	wait $pid
-	atf_check -s exit:1 -o match:"no process $pid" \
-	    "$JGC" -c "$SOCK" signal $pid KILL
+	# Use the child we reaped. A fixed PID may belong to a live process.
+	atf_check -s exit:1 -e match:"no process $pid" -o ignore \
+	    "$JGC" -c "$SOCK" ps "$pid"
+	atf_check -o match:"would fail: no process $pid" \
+	    "$JGC" -n -c "$SOCK" signal "$pid" KILL
 	# Not init, no group, not the agent, not the kernel's own; a signal
 	# there is, a nice value there can be; nothing is taken back.
 	for bad in 1 0 -1 x 100000; do
@@ -20079,6 +24628,19 @@ observe_log_body()
 	atf_check -o match:'"name":"auth.log"' -o match:'"tag":"su","text":"BAD SU' \
 	    -o match:'"time":"Oct  5 11:00:01","level":"auth.info","host":"web1","pid":"80","tag":"sshd"' \
 	    "$JGC" -c "$SOCK" log auth.log
+	# By program (syslog's tag), in either case; by severity, by the
+	# level syslogd -v wrote, the lines with none left out and counted.
+	atf_check -o match:'"lines":\[\{[^]]*"tag":"sshd"[^]]*\}\]' \
+	    -o not-match:'"tag":"kernel"' -o not-match:'"tag":"cron"' \
+	    "$JGC" -c "$SOCK" log -t SSHD
+	atf_check -o match:'"lines":\[\{"time":"Oct  5 11:00:01","level":"auth.info"[^}]*\}\]' \
+	    -o match:'"unleveled":1' "$JGC" -c "$SOCK" log -s info auth.log
+	atf_check -o match:'"lines":\[\]' -o match:'"unleveled":1' \
+	    "$JGC" -c "$SOCK" log -s err auth.log
+	atf_check -o match:'"lines":\[\{[^}]*"tag":"su"[^}]*\}\]' \
+	    "$JGC" -c "$SOCK" log -t su auth.log
+	atf_check -s exit:1 -e match:'severity loud' -o ignore \
+	    "$JGC" -c "$SOCK" log -s loud
 	# A packed log is unpacked to be read; the kernel's own messages.
 	atf_check -o match:'"name":"messages.0.bz2","size":[0-9]+,"mtime":[0-9]+,"packed":true' \
 	    -o match:'"tag":"kernel","text":"an older day"' \
@@ -20284,6 +24846,8 @@ observe_keep_head()
 }
 observe_keep_body()
 {
+	local i
+
 	observe_start
 
 	# How it samples is set, and written down for the next start: fewer
@@ -20299,22 +24863,34 @@ observe_keep_body()
 		atf_check -s exit:1 -e match:'unprivileged_read_msgbuf=1' -o ignore \
 		    "$JGC" -c "$SOCK" log @dmesg
 	fi
-	# All there: the older are thinned, not dropped; the newest half
-	# keeps every look, the oldest are further apart.
+	# After filling the buffer, a new look replaces one of the older
+	# looks, while the oldest stays. Sample spacing can vary.
 	atf_check -o ignore "$JGC" -c "$SOCK" history set 1 8
-	# Thinned once the eight are full and more came: a loaded run
-	# samples late, so a minute at most, not a guess of when.
 	for i in $(seq 1 60); do
-		sleep 1
 		"$JGC" -c "$SOCK" history > h3.json
 		grep -o '\[[0-9][0-9]*,' h3.json | tr -d '[,' > t3
-		[ "$(awk 'NR > 1 { g[NR - 1] = $1 - p } { p = $1 }
-		    END { print (g[1] >= 2 && g[7] <= 2 && g[1] > g[7]) ? "ok" : "no" }' \
-		    t3)" = ok ] && break
+		if [ "$(wc -l < t3)" -eq 8 ]; then
+			if [ ! -f t3.full ]; then
+				cp t3 t3.full
+			elif ! cmp -s t3.full t3; then
+				break
+			fi
+		fi
+		sleep 1
 	done
-	atf_check -o inline:'8\n' sh -c "wc -l < t3 | tr -d ' '"
-	atf_check -o inline:'ok\n' awk 'NR > 1 { g[NR - 1] = $1 - p } { p = $1 }
-	    END { print (g[1] >= 2 && g[7] <= 2 && g[1] > g[7]) ? "ok" : "gaps " g[1] " " g[7] }' t3
+	atf_check test -f t3.full
+	atf_check -o inline:'thinned\n' awk '
+	    NR == FNR { was[FNR] = $1; before[$1]++; next }
+	    FNR == 1 { oldest = $1 }
+	    { after[$1]++ }
+	    END {
+		if (FNR == 8 && oldest == was[1] && $1 > was[8] &&
+		    (after[was[2]] < before[was[2]] ||
+		    after[was[3]] < before[was[3]]))
+			print "thinned"
+		else
+			print "samples did not thin while keeping the oldest"
+	    }' t3.full t3
 }
 observe_keep_cleanup()
 {
@@ -20610,13 +25186,17 @@ firewall_apply_head()
 }
 firewall_apply_body()
 {
+	local d id jailroot
+
+	d=$(pwd)
+	jailroot=$d/edge
 	# ipfw(8) with named objects a set each: setN.KIND holds their
 	# names.  Listed and destroyed by set; made by the load, which
 	# stops where the name is in the set already; swapped with the
 	# rules.  One in busy is used by a rule.
 	cat > fake-ipfw <<EOS
 #!/bin/sh
-d=$(pwd)
+d=\$(pwd)
 echo "ipfw \$*" >> \$d/ipfw.log
 case "\$*" in
 # SD-WAN's table in its set, as tables_sets=1 has it.
@@ -20630,6 +25210,18 @@ case "\$*" in
 	for n in \$(cat \$d/set1.\$3 2>/dev/null); do echo "set 1 \$3 \$n"; done ;;
 # Set 1's rules, of the admin's: set1.rules.
 "set 1 list") cat \$d/set1.rules 2>/dev/null ;;
+"-q -f set 1 flush")
+	if [ -f \$d/refuse-flush ]; then
+		echo 'ipfw: cannot flush set 1' >&2
+		exit 71
+	fi
+	rm -f \$d/set1.rules ;;
+"-q -f delete set 1")
+	if [ -f \$d/refuse-delete ]; then
+		echo 'ipfw: cannot delete set 1' >&2
+		exit 71
+	fi
+	rm -f \$d/set1.rules ;;
 "-q set 1 "*" destroy")
 	if grep -qx "\$4 \$5" \$d/busy 2>/dev/null; then
 		echo "ipfw: failed to destroy \$4 instance \$5: Device busy" >&2
@@ -20637,7 +25229,12 @@ case "\$*" in
 	fi
 	grep -vx "\$5" \$d/set1.\$4 > \$d/t.tmp; mv \$d/t.tmp \$d/set1.\$4 ;;
 "-q "*.arcana-load)
-	cat "\$2" > \$d/loaded.rules
+	cat "\$2" > \$d/loaded.rules || exit 71
+	if [ -f \$d/refuse-load ]; then
+		echo 'ipfw: cannot load staged rules' >&2
+		exit 71
+	fi
+	sed -En 's/^add ([0-9]+) set 1 (.*)$/\1 \2/p' "\$2" > \$d/set1.rules
 	l=0
 	while read -r a b kind name verb rest; do
 		l=\$((l + 1))
@@ -20649,7 +25246,7 @@ case "\$*" in
 		echo "\$name" >> \$d/set1.\$kind
 	done < "\$2" ;;
 "-q set swap 0 1")
-	for k in nat64lsn nat64stl nat64clat nptv6 table; do
+	for k in rules nat64lsn nat64stl nat64clat nptv6 table; do
 		touch \$d/set0.\$k \$d/set1.\$k
 		mv \$d/set0.\$k \$d/t.tmp; mv \$d/set1.\$k \$d/set0.\$k
 		mv \$d/t.tmp \$d/set1.\$k
@@ -20672,7 +25269,25 @@ EOF
 	echo NAT64 > set0.nat64lsn
 	echo NAT64 > set1.nat64lsn
 	echo CLAT > set1.nat64clat
-	DAEMON_ARGS="-h $(pwd)/fake-ipfw -J $(pwd)/fw/ipfw.rules -Q $(pwd)/fake-sysctl"
+	mkdir -p "$jailroot$d/fw"
+	printf 'edge 4 new %s\n' "$jailroot" > jails
+	cat > fake-helper <<'EOF'
+#!/bin/sh
+[ "$2 $3 $4" = '4 sysctl-int net.inet.ip.fw.dyn_keep_states' ] || exit 1
+echo 1
+EOF
+	cat > fake-jexec <<EOS
+#!/bin/sh
+[ "\$1" = 4 ] || exit 1
+shift
+case "\$3" in
+*.arcana-load) set -- "\$1" "\$2" "$jailroot\$3" ;;
+esac
+cd "$jailroot" || exit 1
+exec "\$@"
+EOS
+	chmod +x fake-helper fake-jexec
+	DAEMON_ARGS="-h $d/fake-ipfw -J $d/fw/ipfw.rules -Q $d/fake-sysctl --alloc-fault $d/alloc-fault"
 	start_daemon
 
 	# What Apply needs, read: states kept, always; tables a set each
@@ -20715,6 +25330,16 @@ EOF
 	atf_check -o not-match:'flush|disable|destroy|delete' cat ipfw.log
 	atf_check -o inline:'NAT64\n' cat set1.nat64lsn
 	atf_check -o inline:'CLAT\n' cat set1.nat64clat
+	# Acceptance permits clearing the set, but the load needs a clean set.
+	: > refuse-flush
+	: > ipfw.log
+	atf_check -s exit:1 -o match:'cannot flush set 1' \
+	    "$JGC" -c "$SOCK" ipfw apply -a ipfw-set1
+	atf_check -o match:'^ipfw -q -f set 1 flush$' \
+	    -o not-match:'destroy|arcana-load|set swap' cat ipfw.log
+	atf_check -o inline:'00500 allow ip from 192.0.2.1 to any\n' cat set1.rules
+	atf_check test ! -e loaded.rules
+	rm refuse-flush
 	rm set1.rules
 
 	# Accepted (-a ipfw-set1): set 1's NAT64 is used by a rule still,
@@ -20772,6 +25397,68 @@ EOF
 	atf_check -o inline:'NAT64\n' cat set0.nat64lsn
 	atf_check -o empty cat set1.nat64lsn set1.nat64clat
 
+	# A successful swap changes the rules even if deleting set 1 fails.
+	echo '00700 allow ip from 192.0.2.1 to any' > set0.rules
+	cp set0.rules prior.rules
+	: > refuse-delete
+	: > ipfw.log
+	atf_check -s exit:1 -o match:'new firewall rules are active in set 0' \
+	    -o match:'cannot delete set 1' "$JGC" -c "$SOCK" ipfw apply
+	atf_check -o match:'^00999 allow ip from any to any$' cat set0.rules
+	atf_check cmp prior.rules set1.rules
+	atf_check -o not-match:' destroy$' cat ipfw.log
+
+	# A confirmed safe apply reports the same failure and keeps the new set.
+	echo 'add 00998 allow ip from any to any' > fw/ipfw.rules
+	atf_check -s exit:1 -o match:'new firewall rules are active in set 0' \
+	    -o match:'cannot delete set 1' \
+	    "$JGC" -s -c "$SOCK" ipfw apply -a ipfw-set1
+	atf_check -o match:'^00998 allow ip from any to any$' cat set0.rules
+	atf_check -o match:'^00999 allow ip from any to any$' cat set1.rules
+
+	# A timed-out safe apply restores the prior active rules first.
+	echo 'add 00997 allow ip from any to any' > fw/ipfw.rules
+	atf_check -o match:'queued' "$JGC" -q -s -c "$SOCK" ipfw apply -a ipfw-set1
+	id=$(safe_settled)
+	atf_check -s exit:1 -o match:'not confirmed' \
+	    -o match:'Firewall rollback incomplete' \
+	    -o match:'previous firewall rules are active in set 0' \
+	    -o match:'cannot delete set 1' "$JGC" -c "$SOCK" job "$id"
+	atf_check -o match:'^00998 allow ip from any to any$' cat set0.rules
+	atf_check -o match:'^00997 allow ip from any to any$' cat set1.rules
+	rm refuse-delete
+
+	# Allocation failure during preparation must never swap either set.
+	cp set0.rules prior.rules
+	cp set1.rules staged.rules
+	: > ipfw.log
+	echo 'job 1' > alloc-fault
+	atf_check -s exit:1 -o match:'out of memory' \
+	    -o match:'Firewall rules in set 0 were left in place' \
+	    "$JGC" -s -c "$SOCK" ipfw apply -a ipfw-set1
+	atf_check -o not-match:'set swap 0 1' cat ipfw.log
+	atf_check cmp prior.rules set0.rules
+	atf_check cmp staged.rules set1.rules
+
+	# The temporary load is inside the jail, even when the host has a
+	# file of the same name. Clean it up on success and after a refusal.
+	printf 'add 00999 allow ip from any to any\n' > "$jailroot$d/fw/ipfw.rules"
+	echo 'host file' > fw/ipfw.rules.arcana-load
+	atf_check -o match:'done +edge: ipfw apply' \
+	    "$JGC" -c "$SOCK" -j edge ipfw apply
+	atf_check -o inline:'add 00999 set 1 allow ip from any to any\n' \
+	    cat "$jailroot/loaded.rules"
+	atf_check -o inline:'host file\n' cat fw/ipfw.rules.arcana-load
+	atf_check test ! -e "$jailroot$d/fw/ipfw.rules.arcana-load"
+	: > "$jailroot/refuse-load"
+	: > "$jailroot/ipfw.log"
+	atf_check -s exit:1 -o match:'cannot load staged rules' \
+	    "$JGC" -c "$SOCK" -j edge ipfw apply
+	atf_check -o match:'^ipfw -q -f set 1 flush$' \
+	    -o not-match:'set swap 0 1' cat "$jailroot/ipfw.log"
+	atf_check -o inline:'host file\n' cat fw/ipfw.rules.arcana-load
+	atf_check test ! -e "$jailroot$d/fw/ipfw.rules.arcana-load"
+
 	# A table of another set (SD-WAN's) read in its own set.
 	atf_check -o match:'"table":\[\{"count":1,"entry":\[\{"key":"10.1.0.0/24","value":"0"\}\],"name":"sw1_known","type":"addr","set":30\}\]' \
 	    "$JGC" -c "$SOCK" net ipfw
@@ -20812,7 +25499,12 @@ if [ "\$1" = set ] && [ "\$2" != swap ] && [ "\$2" != disable ] &&
 	s=\$2; hs=1; shift 2
 fi
 case "\$*" in
-*.arcana-load) cat "\$1" > \$d/loaded.rules ;;
+*.arcana-load)
+	cat "\$1" > \$d/loaded.rules
+	while read -r a b kind name verb rest; do
+		[ "\$a \$b \$kind \$verb" = 'set 1 table create' ] || continue
+		: > \$d/t/1.\$name
+	done < "\$1" ;;
 *.load|/dev/stdin)
 	while read -r a b c d2 rest; do
 		if [ "\$a" = set ]; then ls=\$b; n=\$d2; v=\$(echo "\$rest" | cut -d' ' -f1); r=\$(echo "\$rest" | cut -d' ' -f2-)
@@ -20838,6 +25530,10 @@ case "\$*" in
 	rm \$d/t/\$s.\$2 ;;
 "table "*" flush") : > \$d/t/\$s.\$2 ;;
 "table "*" swap "*)
+	if [ "\$s" = 1 ] && [ -f \$d/refuse-feed-swap ]; then
+		echo 'ipfw: cannot swap staged feed table' >&2
+		exit 71
+	fi
 	mv \$d/t/\$s.\$2 \$d/t/x; mv \$d/t/\$s.\$4 \$d/t/\$s.\$2; mv \$d/t/x \$d/t/\$s.\$4 ;;
 "set swap 0 1")
 	for f in \$d/t/0.* \$d/t/1.*; do [ -f "\$f" ] && b=\${f##*/} && mv \$f \$d/t/s\$b; done
@@ -20854,6 +25550,7 @@ EOS
 	mkdir -p root/var/run
 	printf '10.9.0.0/16\n' > t/0.own
 	DAEMON_ARGS="-h $(pwd)/fake-ipfw -J $(pwd)/fw/ipfw.rules -Q $(pwd)/fake-sysctl --root $(pwd)/root"
+	export FAKE_AGENT_FEED_SAVE=1
 	start_daemon
 
 	printf '# a feed\n192.0.2.0/24\n2001:db8::/32\n198.51.100.7\n192.0.2.9/24 ; again\n\n' > list
@@ -20902,11 +25599,23 @@ EOS
 	    -o match:'^198.51.100.7/32$' cat fw/feeds/feed_drop
 	atf_check -o match:'"name":"feed_drop","type":"addr","feed":"spamhaus-drop"' \
 	    -o match:'"count":3' "$JGC" -c "$SOCK" net ipfw
-	# Updated: what came and went counted.
+	# A failed save leaves the previous file and live table in place.
+	cp fw/feeds/feed_drop feed.before
+	cp t/0.feed_drop table.before
+	replacement=$(printf '192.0.2.0/24\n2001:db8::/32\n203.0.113.0/24\n')
+	: > agent-feed-save.fail
+	atf_check -s exit:1 -e match:'feed_drop: Input/output error' \
+	    "$JGC" -c "$SOCK" action firewall feed-load name=feed_drop \
+	    feed=spamhaus-drop entries="$replacement"
+	atf_check cmp feed.before fw/feeds/feed_drop
+	atf_check cmp table.before t/0.feed_drop
+	atf_check -o inline:'feed_drop\n' ls -A fw/feeds
+	rm agent-feed-save.fail
+	# A retry succeeds and the descriptor for the failed save is closed.
 	atf_check -o match:'"added":1' -o match:'"removed":1' \
 	    -o match:'"count":3' "$JGC" -c "$SOCK" action firewall \
-	    feed-load name=feed_drop feed=spamhaus-drop \
-	    entries="$(printf '192.0.2.0/24\n2001:db8::/32\n203.0.113.0/24\n')"
+	    feed-load name=feed_drop feed=spamhaus-drop entries="$replacement"
+	atf_check test ! -e agent-feed-save.leaked
 	atf_check -o inline:'192.0.2.0/24\n2001:db8::/32\n203.0.113.0/24\n' \
 	    sort t/0.feed_drop
 	# A table of the scratch's name, the host's own with its entries:
@@ -20928,7 +25637,23 @@ EOS
 	# Apply with tables_sets=1 swaps the tables with the sets: the
 	# feed's is made in set 1 from its file before the swap.
 	fw_sysctl 1 1
-	printf 'add 00100 deny ip from table(feed_drop) to any in\nadd 00999 allow ip from any to any\n' > fw/ipfw.rules
+	cat > fw/ipfw.rules <<'EOF'
+table feed_drop create type addr
+add 00100 deny ip from table(feed_drop) to any in
+add 00999 allow ip from any to any
+EOF
+	# Refused staging keeps the live table in place and clears staged objects.
+	cp t/0.feed_drop table.before
+	: > refuse-feed-swap
+	: > ipfw.log
+	atf_check -s exit:1 -o match:'feed_drop:.*cannot swap staged feed table' \
+	    "$JGC" -c "$SOCK" ipfw apply
+	atf_check -o match:'^ipfw -q set 1 table feed_drop destroy$' \
+	    -o not-match:'set swap 0 1' cat ipfw.log
+	atf_check cmp table.before t/0.feed_drop
+	atf_check test ! -e t/1.feed_drop
+	atf_check test ! -e t/1.feed_drop_load
+	rm refuse-feed-swap
 	: > ipfw.log
 	atf_check -o match:'done' "$JGC" -c "$SOCK" ipfw apply
 	atf_check -o match:'^ipfw -q set 1 table feed_drop swap feed_drop_load$' \
@@ -21111,6 +25836,8 @@ firewall_head()
 }
 firewall_body()
 {
+	local id
+
 	# ipfw(8): what it has is canned, what it is told is logged; a file
 	# it is given is read, and refused when it has the word bogus.
 	cat > fake-ipfw <<EOS
@@ -21136,8 +25863,20 @@ case "\$*" in
 "-q add "*) n="\${*#-q add }"; printf '%05d set 0 %s\n' "\${n%% *}" "\${n#* }" >> $(pwd)/live.rules ;;
 "list 1001") printf '01001 allow tcp from any to me6 22 in\n' ;;
 # set 0's rules, as they are now: live.rules.
-"-S list") [ -f $(pwd)/live.rules ] && cat $(pwd)/live.rules ;;
-"-S list "*) if [ -f $(pwd)/live.rules ] && grep -qE "^0*\$3 " $(pwd)/live.rules; then grep -E "^0*\$3 " $(pwd)/live.rules; else echo "ipfw: rule \$3 does not exist" >&2; fi ;;
+"-S list") if [ -f $(pwd)/list-truncated ]; then
+	jot -b '00001 set 0 count ip from any to any' 500000
+	elif [ -f $(pwd)/live.rules ]; then cat $(pwd)/live.rules; fi ;;
+"-S list "*)
+	if [ -f $(pwd)/refuse-live-rule-read ]; then
+		echo "ipfw: could not read live rules" >&2
+		exit 1
+	fi
+	if [ -f $(pwd)/live.rules ] && grep -qE "^0*\$3 " $(pwd)/live.rules; then
+		grep -E "^0*\$3 " $(pwd)/live.rules
+	else
+		echo "ipfw: rule \$3 does not exist" >&2
+	fi
+	;;
 # The words as ipfw writes them back (all is ip), a line out for each
 # line in, as ipfw does: it writes while it reads.
 "-n /dev/stdin") tee $(pwd)/n.in | sed -e '/bogus/q' -e 's/^add \([0-9]*\) /\1 /' -e 's/ all / ip /g' -e 's/^\([0-9]*\) all /\1 ip /' | grep -v bogus
@@ -21171,6 +25910,12 @@ EOS
 	atf_check test ! -e fw
 	atf_check -o not-match:'ipfw -q' -o not-match:'enable' \
 	    sh -c 'cat ipfw.log 2>/dev/null; true'
+	# The first saved rule must never turn a partial listing into a ruleset.
+	: > list-truncated
+	atf_check -s exit:1 -o match:'initial kept ruleset' \
+	    "$JGC" -c "$SOCK" ipfw keep add 1001 allow tcp from any to me6 22 in
+	atf_check test ! -e fw/ipfw.rules
+	unlink list-truncated
 
 	# What the firewall has: each rule with its set and counters, one
 	# of a disabled set marked so; no kept rules yet.
@@ -21283,6 +26028,28 @@ add 01001 allow tcp from any to me6 22 in
 	    "$JGC" -p -c "$SOCK" ipfw add 1002 allow tcp from any to me6 443 in
 	atf_check -o match:'^ipfw -q add 1002 allow' tail -1 ipfw.log
 	atf_check -o match:'^add 01002 allow tcp from any to me6 443 in$' cat fw/ipfw.rules
+	mv fw/ipfw.rules.arcana-old fw/backup.was
+	mkdir fw/ipfw.rules.arcana-old
+	cp fw/ipfw.rules kept.was
+	cp live.rules live.was
+	atf_check -s exit:1 -o match:'live deletion undone' \
+	    "$JGC" -p -c "$SOCK" ipfw delete 1002
+	atf_check cmp kept.was fw/ipfw.rules
+	atf_check cmp live.was live.rules
+	atf_check -s exit:1 -o match:'live replacement undone' \
+	    "$JGC" -p -c "$SOCK" ipfw replace 1002 1003 count ip from any to any
+	atf_check cmp kept.was fw/ipfw.rules
+	atf_check cmp live.was live.rules
+	atf_check -s exit:1 -o match:'earlier live moves undone' \
+	    "$JGC" -p -c "$SOCK" ipfw renumber 1002 1003 1003 1004
+	atf_check cmp kept.was fw/ipfw.rules
+	atf_check cmp live.was live.rules
+	rmdir fw/ipfw.rules.arcana-old
+	mv fw/backup.was fw/ipfw.rules.arcana-old
+	atf_check -o match:'done' "$JGC" -p -c "$SOCK" \
+	    ipfw replace 1002 1002 count ip from any to any
+	atf_check cmp kept.was fw/ipfw.rules.arcana-old
+	atf_check -o match:'^add 01002 count ip from any to any$' cat fw/ipfw.rules
 	atf_check -o ignore "$JGC" -p -c "$SOCK" ipfw delete 1002
 	atf_check -o not-match:'01002' cat fw/ipfw.rules
 	# Each kept rule with ipfw's own wording beside, as the kernel's
@@ -21579,6 +26346,40 @@ add 00010 set 1 allow ip from table(T46) to any
 	printf 'table T1 create type addr\n' > tbl.rules
 	atf_check -o ignore "$JGC" -c "$SOCK" ipfw rules -w tbl.rules
 	printf '00010 set 0 allow ip from any to any via lo0\n00500 set 30 count ip from any to any\n00600 set 0 allow tcp from any to me 22 in\n' > live.rules
+	# An expired first addition restores the original file, including
+	# its mode, and any boot module settings the new rule needed.
+	chmod 640 fw/ipfw.rules
+	sed -i '' '/^firewall_nat_enable=/d' rc.conf
+	sort rc.conf > rc.before
+	cp live.rules live.before
+	atf_check -o match:'queued' "$JGC" -q -s -p -c "$SOCK" \
+	    ipfw add 1700 nat 1 ip from any to any
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check cmp tbl.rules fw/ipfw.rules
+	atf_check -o inline:'640\n' stat -f %Lp fw/ipfw.rules
+	atf_check cmp live.before live.rules
+	atf_check -o file:rc.before sort rc.conf
+
+	# Refusal of a required boot setting also rolls back a kept-only add.
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOS'
+#!/bin/sh
+if [ "$*" = 'firewall_nat_enable=YES' ]; then
+	echo "boot NAT setting refused" >&2
+	exit 1
+fi
+exec "${0%/*}/fake-sysrc.original" "$@"
+EOS
+	chmod +x fake-sysrc
+	atf_check -s exit:1 -o match:'boot NAT setting refused: undone' \
+	    "$JGC" -s -c "$SOCK" ipfw keep add 1700 nat 1 ip from any to any
+	atf_check cmp tbl.rules fw/ipfw.rules
+	atf_check -o inline:'640\n' stat -f %Lp fw/ipfw.rules
+	atf_check cmp live.before live.rules
+	atf_check -o file:rc.before sort rc.conf
+	mv -f fake-sysrc.original fake-sysrc
+
 	atf_check -o match:'now, and kept' "$JGC" -p -c "$SOCK" ipfw add 700 deny ip from any to any
 	atf_check -o inline:"table T1 create type addr
 # The kernel's rules when the first rule was kept, by Arcana: the kept rules are the whole ruleset once applied.
@@ -21606,6 +26407,38 @@ add 00700 deny ip from any to any
 	atf_check -o empty cat ipfw.log
 	atf_check -s exit:1 -o match:'unrecognised option refuse' \
 	    "$JGC" -c "$SOCK" ipfw add 10 allow refuse from any to any
+
+	# The boot file can still be restored when the live rule cannot
+	# be read for rollback. The job must report the live failure.
+	cp fw/ipfw.rules kept.before
+	touch refuse-live-rule-read
+	atf_check -o match:'queued' "$JGC" -q -s -p -c "$SOCK" \
+	    ipfw add 1700 count ip from any to any
+	atf_check -s exit:1 -o match:'could not be undone: .*read the live rules' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o inline:'01700 set 0 count ip from any to any\n' cat live.rules
+	atf_check cmp kept.before fw/ipfw.rules
+
+	# A manual edit while waiting for confirmation must not be lost.
+	rm refuse-live-rule-read
+	atf_check -o ignore "$JGC" -c "$SOCK" ipfw delete 1700
+	atf_check -o save:q.out "$JGC" -q -s -p -W 30 -c "$SOCK" \
+	    ipfw add 1701 count ip from any to any
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the firewall rule did not reach confirmation"
+	printf '# saved by the administrator\n' >> fw/ipfw.rules
+	cp fw/ipfw.rules kept.edited
+	atf_check -o match:'undo would fail: .*kept rules changed' \
+	    "$JGC" -n -c "$SOCK" job-cancel "$id"
+	atf_check -o inline:'01701 set 0 count ip from any to any\n' cat live.rules
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	wait_match "^ *$id (failed|cancelled)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the cancelled job did not finish rollback"
+	atf_check -s exit:1 -o match:'could not be undone: .*kept rules changed' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check cmp kept.edited fw/ipfw.rules
+	atf_check -o empty cat live.rules
 }
 firewall_cleanup()
 {
@@ -21903,9 +26736,11 @@ zfs rename fakepool/data@b.resnap fakepool/data@b
 	    "$JGC" -n -c "$SOCK" zfs destroy fakepool/data@a
 	atf_check -s exit:1 -e match:'boot environments' -o ignore \
 	    "$JGC" -n -c "$SOCK" zfs destroy fakepool/ROOT/default
-	atf_check -s exit:1 -e match:'not previewable' \
+	atf_check -o match:'fake-zfs rollback fakepool/data@a: not run: a dry run' \
 	    "$JGC" -n -c "$SOCK" zfs rollback fakepool/data@a
-	atf_check -o not-match:'^zpool scrub|^zfs (snapshot|destroy|rollback)' cat storage.log
+	atf_check -s exit:1 -e match:'not previewable' \
+	    "$JGC" -n -c "$SOCK" zfs rename fakepool/data fakepool/data2
+	atf_check -o not-match:'^zpool scrub|^zfs (snapshot|destroy|rollback|rename)' cat storage.log
 	atf_check -o match:'done +zpool offline fakepool ada2p1' \
 	    "$JGC" -c "$SOCK" zpool offline fakepool ada2p1
 	atf_check -o match:'done +zpool online fakepool gpt/disk2' \
@@ -22070,6 +26905,346 @@ ntp_cleanup()
 	stop_daemon
 }
 
+atf_test_case ntp_failed_save cleanup
+ntp_failed_save_head()
+{
+	atf_set descr "Failed NTP boot edits restore the file and attempted setting"
+}
+ntp_failed_save_body()
+{
+	start_daemon
+	printf 'server old.example.org iburst\n' > ntp.conf
+	chmod 0600 ntp.conf
+	cp ntp.conf before
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+if [ "$*" = 'ntpd_enable=YES' ]; then
+	if [ -e write-then-fail ]; then
+		./fake-sysrc.original "$@" || exit 1
+	fi
+	echo 'refused NTP enable' >&2
+	exit 1
+fi
+exec ./fake-sysrc.original "$@"
+EOF
+	chmod +x fake-sysrc
+	atf_check -s exit:1 -o match:'refused NTP enable' "$JGC" -p -c "$SOCK" \
+	    ntp new.example.org
+	atf_check cmp before ntp.conf
+	atf_check -o inline:'600\n' stat -f '%Lp' ntp.conf
+	rm ntp.conf
+	atf_check -s exit:1 -o match:'refused NTP enable' "$JGC" -p \
+	    -c "$SOCK" ntp new.example.org
+	atf_check test ! -e ntp.conf
+	printf 'ntpd_enable="NO"\n' > rc.conf
+	: > write-then-fail
+	atf_check -s exit:1 -o match:'refused NTP enable' "$JGC" -p \
+	    -c "$SOCK" ntp new.example.org
+	atf_check -o inline:'ntpd_enable="NO"\n' cat rc.conf
+	atf_check test ! -e ntp.conf
+	atf_check test ! -e running.ntpd
+}
+ntp_failed_save_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case rtadvd_failed_save cleanup
+rtadvd_failed_save_head()
+{
+	atf_set descr "Failed RA writes restore the previous vnet jail configuration"
+}
+rtadvd_failed_save_body()
+{
+	local root conf
+
+	start_daemon
+	nfsj_jexec
+	root=$(pwd)/edge-root
+	mkdir -p "$root/etc" "$root$(pwd)"
+	: > "$root/etc/rc.conf"
+	printf 'edge 4 new %s\n' "$root" > jails
+	conf="$root$(pwd)/rtadvd.conf"
+	atf_check -o ignore "$JGC" -j edge -p -c "$SOCK" rtadvd tap9 2001:db8:7::/64
+	# The daemon is running, but the next addition must enable it at boot.
+	sed -i '' 's/^rtadvd_enable="YES"$/rtadvd_enable="NO"/' "$root/etc/rc.conf"
+	cp "$conf" before
+	sort "$root/etc/rc.conf" > rc.before
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+if [ "$*" = '-j 4 -i -n rtadvd_interfaces' ] && [ -e change-after-read ]; then
+	rm change-after-read
+	./fake-sysrc.original "$@" || exit 1
+	./fake-sysrc.original -j 4 'rtadvd_interfaces=tap9 tap12' > /dev/null
+	exit $?
+fi
+if [ "$*" = '-j 4 rtadvd_enable=YES' ]; then
+	if [ -e intervening-interfaces ]; then
+		./fake-sysrc.original -j 4 'rtadvd_interfaces=tap9 tap11' || exit 1
+	fi
+	echo 'refused RA enable' >&2
+	exit 1
+fi
+case "$*" in
+'-j 4 rtadvd_interfaces+=tap10'|'-j 4 rtadvd_interfaces=tap9 tap10')
+	if [ -e fail-interfaces ]; then
+		./fake-sysrc.original "$@" || exit 1
+		echo 'refused RA interfaces after writing' >&2
+		exit 1
+	fi
+	;;
+esac
+exec ./fake-sysrc.original "$@"
+EOF
+	chmod +x fake-sysrc
+	atf_check -s exit:1 -o match:'refused RA enable' "$JGC" -j edge -p \
+	    -c "$SOCK" rtadvd tap10 2001:db8:8::/64
+	atf_check cmp before "$conf"
+	sort "$root/etc/rc.conf" > rc.after
+	atf_check cmp rc.before rc.after
+	atf_check test -f running.rtadvd
+	atf_check test ! -f rtadvd.conf
+	: > fail-interfaces
+	atf_check -s exit:1 -o match:'refused RA interfaces after writing' \
+	    "$JGC" -j edge -s -p -c "$SOCK" rtadvd tap10 2001:db8:8::/64
+	atf_check cmp before "$conf"
+	atf_check -o file:rc.before sort "$root/etc/rc.conf"
+	atf_check test -f running.rtadvd
+	rm fail-interfaces
+	: > intervening-interfaces
+	atf_check -s exit:1 -o match:'rtadvd_interfaces changed since the job' \
+	    "$JGC" -j edge -p -c "$SOCK" rtadvd tap10 2001:db8:8::/64
+	atf_check cmp before "$conf"
+	atf_check -o match:'^rtadvd_enable="NO"$' \
+	    -o match:'^rtadvd_interfaces="tap9 tap11"$' cat "$root/etc/rc.conf"
+	atf_check test -f running.rtadvd
+	rm intervening-interfaces
+	: > change-after-read
+	atf_check -s exit:1 -o match:'rtadvd_interfaces changed before the job' \
+	    "$JGC" -j edge -p -c "$SOCK" rtadvd tap10 2001:db8:8::/64
+	atf_check cmp before "$conf"
+	atf_check -o match:'^rtadvd_enable="NO"$' \
+	    -o match:'^rtadvd_interfaces="tap9 tap12"$' cat "$root/etc/rc.conf"
+}
+rtadvd_failed_save_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ntp_restart_refused cleanup
+ntp_restart_refused_head()
+{
+	atf_set descr "A failed NTP restart restores the old servers and the running daemon"
+}
+ntp_restart_refused_body()
+{
+	start_daemon
+	atf_check -o ignore "$JGC" -c "$SOCK" ntp old.example.org
+	cp ntp.conf before
+	mv fake-service fake-service.original
+	cat > fake-service <<'EOF'
+#!/bin/sh
+if [ "$1" = ntpd ] && { [ "$2" = restart ] || [ "$2" = onerestart ]; } &&
+    grep -q '^server new.example.org ' ntp.conf; then
+	if [ -f fail-after-start ]; then
+		touch running.ntpd
+	else
+		rm -f running.ntpd
+	fi
+	echo 'refused NTP restart' >&2
+	exit 1
+fi
+exec ./fake-service.original "$@"
+EOF
+	chmod +x fake-service
+	atf_check -s exit:1 -o match:'refused NTP restart' "$JGC" -p \
+	    -c "$SOCK" ntp new.example.org
+	atf_check cmp before ntp.conf
+	atf_check -o match:'^ntpd_enable="NO"$' cat rc.conf
+	atf_check test -f running.ntpd
+	atf_check -s exit:1 -o match:'refused NTP restart.*: undone' \
+	    "$JGC" -s -p -c "$SOCK" ntp new.example.org
+	atf_check cmp before ntp.conf
+	atf_check -o match:'^ntpd_enable="NO"$' cat rc.conf
+	atf_check test -f running.ntpd
+	# An inherited default remains inherited, and a failed start is stopped.
+	./fake-sysrc -x ntpd_enable
+	printf 'ntpd_enable="NO"\n' > rc.defaults
+	rm running.ntpd
+	touch fail-after-start
+	atf_check -s exit:1 -o match:'refused NTP restart' "$JGC" -p \
+	    -c "$SOCK" ntp new.example.org
+	atf_check cmp before ntp.conf
+	atf_check -o not-match:'^ntpd_enable=' cat rc.conf
+	atf_check test ! -e running.ntpd
+}
+ntp_restart_refused_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ntp_safe cleanup
+ntp_safe_head()
+{
+	atf_set descr "Safe NTP edits restore the prior server list, boot setting and daemon state"
+}
+ntp_safe_body()
+{
+	local id
+
+	start_daemon
+	atf_check -o ignore "$JGC" -c "$SOCK" ntp old.example.org
+	chmod 0600 ntp.conf
+	cp ntp.conf before
+	./fake-sysrc -x ntpd_enable
+	printf 'ntpd_enable="NO"\n' > rc.defaults
+	atf_check -o match:'queued' "$JGC" -q -s -p -c "$SOCK" ntp new.example.org
+	atf_check -s exit:1 -o match:'not confirmed.*: undone' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check cmp before ntp.conf
+	atf_check -o inline:'600\n' stat -f '%Lp' ntp.conf
+	atf_check -o not-match:'^ntpd_enable=' cat rc.conf
+	atf_check test -f running.ntpd
+
+	# Removing an existing list can stop the daemon while confirmation waits.
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" ntp remove
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the NTP removal did not reach confirmation"
+	atf_check test ! -e running.ntpd
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:': undone' "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check cmp before ntp.conf
+	atf_check test -f running.ntpd
+
+	# Keep an intervening file edit and restore the independent boot setting.
+	atf_check -o save:q.out "$JGC" -q -s -p -W 30 -c "$SOCK" ntp new.example.org
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the NTP edit did not reach confirmation"
+	printf 'server later.example.org iburst\n' > ntp.conf
+	cp ntp.conf later
+	: > service.log
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: .*ntp.conf.*changed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check cmp later ntp.conf
+	atf_check -o not-match:'^ntpd_enable=' cat rc.conf
+	atf_check -o not-match:'^ntpd one(restart|stop)$' cat service.log
+
+	# A first configuration removes its new file and stops its daemon.
+	rm ntp.conf running.ntpd
+	atf_check -o save:q.out "$JGC" -q -s -p -W 30 -c "$SOCK" ntp new.example.org
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the first NTP edit did not reach confirmation"
+	atf_check test -f running.ntpd
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:': undone' "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check test ! -e ntp.conf
+	atf_check test ! -e running.ntpd
+	atf_check -o not-match:'^ntpd_enable=' cat rc.conf
+}
+ntp_safe_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case rtadvd_safe cleanup
+rtadvd_safe_head()
+{
+	atf_set descr "Safe RA removal restores advertisements, boot settings and the daemon in a vnet jail"
+}
+rtadvd_safe_body()
+{
+	local root conf id replacement
+
+	start_daemon
+	nfsj_jexec
+	root=$(pwd)/edge-root
+	mkdir -p "$root/etc" "$root$(pwd)"
+	: > "$root/etc/rc.conf"
+	printf 'edge 4 new %s\n' "$root" > jails
+	conf="$root$(pwd)/rtadvd.conf"
+	atf_check -o ignore "$JGC" -j edge -p -c "$SOCK" rtadvd tap9 2001:db8:7::/64
+	cp "$conf" before
+	sort "$root/etc/rc.conf" > rc.before
+	atf_check -o save:q.out "$JGC" -j edge -q -s -p -W 30 -c "$SOCK" rtadvd tap9 remove
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the RA removal did not reach confirmation"
+	atf_check -o match:'rtadvd\.conf' -o match:'rtadvd onerestart' \
+	    "$JGC" -n -c "$SOCK" job-cancel "$id"
+	atf_check -o not-match:'^tap9:' cat "$conf"
+	atf_check test ! -e running.rtadvd
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:': undone' "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check cmp before "$conf"
+	atf_check -o file:rc.before sort "$root/etc/rc.conf"
+	atf_check test -f running.rtadvd
+	atf_check -o match:'^jexec 4 .*fake-service rtadvd onerestart$' cat jexec.log
+	atf_check test ! -e rtadvd.conf
+
+	# The jail name and jid can be reused with a different root.
+	replacement=$(pwd)/replacement
+	mkdir -p "$replacement/etc" "$replacement$(pwd)"
+	echo '# replacement' > "$replacement$(pwd)/rtadvd.conf"
+	echo 'rtadvd_enable="NO"' > "$replacement/etc/rc.conf"
+	atf_check -o save:q.out "$JGC" -j edge -q -s -p -W 30 -c "$SOCK" rtadvd tap9 2001:db8:8::/64
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the RA edit did not reach confirmation"
+	printf 'edge 4 new %s\n' "$replacement" > jails
+	: > jexec.log
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: jail edge changed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o match:'2001:db8:8::' cat "$conf"
+	atf_check -o inline:'# replacement\n' cat "$replacement$(pwd)/rtadvd.conf"
+	atf_check -o inline:'rtadvd_enable="NO"\n' cat "$replacement/etc/rc.conf"
+	atf_check -o not-match:'fake-service rtadvd' cat jexec.log
+}
+rtadvd_safe_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case rtadvd_stop_refused cleanup
+rtadvd_stop_refused_head()
+{
+	atf_set descr "A failed RA stop restores the advertisements and starts the daemon again"
+}
+rtadvd_stop_refused_body()
+{
+	start_daemon
+	atf_check -o ignore "$JGC" -p -c "$SOCK" rtadvd tap9 2001:db8:7::/64
+	cp rtadvd.conf before
+	sort rc.conf > rc.before
+	mv fake-service fake-service.original
+	cat > fake-service <<'EOF'
+#!/bin/sh
+if [ "$1:$2" = rtadvd:onestop ]; then
+	rm -f running.rtadvd
+	echo 'refused RA stop' >&2
+	exit 1
+fi
+exec ./fake-service.original "$@"
+EOF
+	chmod +x fake-service
+	atf_check -s exit:1 -o match:'refused RA stop' "$JGC" -p \
+	    -c "$SOCK" rtadvd tap9 remove
+	atf_check cmp before rtadvd.conf
+	sort rc.conf > rc.after
+	atf_check cmp rc.before rc.after
+	atf_check test -f running.rtadvd
+}
+rtadvd_stop_refused_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case sadb_news cleanup
 sadb_news_head()
 {
@@ -22146,7 +27321,7 @@ ikeless_lists_head()
 }
 ikeless_lists_body()
 {
-	local i
+	local i next
 
 	write_rc
 	start_pfkey seed
@@ -22375,12 +27550,32 @@ EOF
 	    /ietf-i2nsf-ikeless:ipsec-ikeless @uc.json
 	atf_check -o match:'^add 192\.0\.2\.1 192\.0\.2\.2 esp 0x[0-9a-f]+ -m tunnel -u 7 .*-E aes-cbc 0x[0-9a-f]{64} -A [a-z0-9-]+ 0x[0-9a-f]{64} ;$' \
 	    cat pfkey.log
-	# All taken out: the SAs, then the pairs' files.
+	# A rotation can add its next SA alongside the old ones. Refuse
+	# that add while the current SAs are still installed.
+	next=$(usa uswe.ipsec7.out.next 7 12 \
+	    ',"integrity":{"integrity-algorithm":12}' \
+	    192.0.2.1 192.0.2.2 ipsec7 "$P8" outbound | \
+	    sed 's/"direction":"outbound"/&,"epoch":1/')
+	uswe cbc ",$next" | sed -E \
+	    -e 's/"name":"(ipsec[78])"/"name":"\1","generation":1/g' > ur.json
+	: > pfkey.log
+	touch pfkey.refuse
+	atf_check -s exit:1 -o ignore -e match:'Invalid argument' \
+	    "$JGC" -c "$SOCK" set /ietf-i2nsf-ikeless:ipsec-ikeless @ur.json
+	rm pfkey.refuse
+	atf_check -o ignore "$JGC" -c "$SOCK" action discard-changes
+	atf_check -o not-match:'^delete ' cat pfkey.log
+	atf_check -o match:'"object":"ipsec7","by":"arcana-agent","description":"the keys of ipsec7 were not turned[^"]*","cleared":false' \
+	    "$JGC" -c "$SOCK" sdwan
+	# Deletion removes the SAs, then the pairs' files and open faults.
 	: > pfkey.log
 	atf_check -o match:'committed and confirmed' "$JGC" -c "$SOCK" set -x \
 	    /ietf-i2nsf-ikeless:ipsec-ikeless
 	atf_check -o inline:'2\n' sh -c "grep -c '^delete ' pfkey.log"
 	atf_check -o empty find . -name 'sdwan-key-ipsec[78]*'
+	atf_check -o match:'"object":"ipsec7","by":"arcana-agent","description":"ipsec7: its manual IPsec keys are gone","cleared":true' \
+	    -o not-match:'"object":"ipsec7","by":"arcana-agent","description":"[^"]*","cleared":false' \
+	    "$JGC" -c "$SOCK" sdwan
 }
 ikeless_lists_cleanup()
 {
@@ -22502,6 +27697,52 @@ rtadvd_body()
 	atf_check -o match:'^rtadvd_enable="NO"$' cat rc.conf
 }
 rtadvd_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case rtadvd_rc_interfaces cleanup
+rtadvd_rc_interfaces_head()
+{
+	atf_set descr "RA jobs preserve auto and interfaces outside Arcana's block"
+}
+rtadvd_rc_interfaces_body()
+{
+	write_rc
+	start_daemon
+	for value in unset '' AuTo; do
+		printf 'rtadvd_enable="YES"\n' > rc.conf
+		if [ "$value" != unset ]; then
+			printf 'rtadvd_interfaces="%s"\n' "$value" >> rc.conf
+		fi
+		cp rc.conf rc.before
+		atf_check -o ignore "$JGC" -c "$SOCK" -p rtadvd gre100 2001:db8:1::/64
+		atf_check cmp rc.before rc.conf
+		atf_check -o match:'^gre100:' -o match:'2001:db8:1::' cat rtadvd.conf
+		cp rtadvd.conf before
+		cp service.log service.before
+		atf_check -s exit:1 -o match:'rtadvd_interfaces is auto' \
+		    "$JGC" -c "$SOCK" -p rtadvd gre100 remove
+		atf_check -s exit:1 -o match:'rtadvd_interfaces is auto' \
+		    "$JGC" -c "$SOCK" -p rtadvd lo0 2001:db8:2::/64
+		atf_check cmp rc.before rc.conf
+		atf_check cmp before rtadvd.conf
+		atf_check cmp service.before service.log
+	done
+	printf 'rtadvd_enable="YES"\nrtadvd_interfaces="gre100 em0"\n' > rc.conf
+	atf_check -o ignore "$JGC" -c "$SOCK" -p rtadvd gre100 remove
+	atf_check -o match:'^rtadvd_enable="YES"$' \
+	    -o match:'^rtadvd_interfaces="em0"$' cat rc.conf
+	atf_check -o not-match:'^gre100:' cat rtadvd.conf
+	atf_check test -f running.rtadvd
+	rm running.rtadvd
+	atf_check -o ignore "$JGC" -c "$SOCK" -p rtadvd gre100 remove
+	atf_check test ! -f running.rtadvd
+	printf 'rtadvd_enable="YES"\nrtadvd_interfaces="NoNe"\n' > rc.conf
+	atf_check -o ignore "$JGC" -c "$SOCK" -p rtadvd gre100 2001:db8:3::/64
+	atf_check -o match:'^rtadvd_interfaces="gre100"$' cat rc.conf
+}
+rtadvd_rc_interfaces_cleanup()
 {
 	stop_daemon
 }
@@ -22671,6 +27912,97 @@ jail_allow_cleanup()
 	stop_daemon
 }
 
+jail_allow_start()
+{
+	local dir
+
+	dir=$(pwd)/jail-root
+	mkdir -p "$dir"
+	start_daemon
+	printf 'vpn 4 new %s 16.0-CURRENT allow.chflags=0\n' "$dir" > jails
+}
+
+# Both the saved configuration and the running jail have been changed.
+jail_allow_pending()
+{
+	atf_check -o save:queued.out "$JGC" -q -s -p -W 60 -c "$SOCK" \
+	    allow vpn allow.chflags=1
+	allow_id=$(queued_id queued.out)
+	wait_match "^ *$allow_id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the jail permission update did not run"
+	atf_check -o match:"^ *$allow_id unconfirmed" "$JGC" -c "$SOCK" jobs
+	atf_check -o match:'allow.chflags=1' cat jails
+	atf_check -o match:'allow.chflags = 1;' cat etc/jail.conf.d/vpn.conf
+}
+
+atf_test_case jail_allow_partial cleanup
+jail_allow_partial_head()
+{
+	atf_set descr "A refused live jail update restores the saved jail configuration"
+}
+jail_allow_partial_body()
+{
+	jail_allow_start
+	cp jails jails.was
+	cp etc/jail.conf.d/vpn.conf vpn.was
+	mkdir "jails.fj$(cat daemon.pid)"
+
+	atf_check -s exit:1 -o match:'failed' -o match:'jc_write' \
+	    -o match:'jailparam_set' "$JGC" -t -s -p -c "$SOCK" \
+	    allow vpn allow.chflags=1
+	atf_check cmp jails.was jails
+	atf_check cmp vpn.was etc/jail.conf.d/vpn.conf
+}
+jail_allow_partial_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case jail_allow_undo_file_failure cleanup
+jail_allow_undo_file_failure_head()
+{
+	atf_set descr "A blocked file restore still restores the live jail's permissions"
+}
+jail_allow_undo_file_failure_body()
+{
+	jail_allow_start
+	jail_allow_pending
+	mv etc/jail.conf.d/vpn.conf vpn.new
+	mkdir etc/jail.conf.d/vpn.conf
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$allow_id"
+	atf_check -s exit:1 -o match:'could not be undone:.*vpn.conf' \
+	    "$JGC" -c "$SOCK" job -w "$allow_id"
+	atf_check test -d etc/jail.conf.d/vpn.conf
+	atf_check -o match:'allow.chflags=0' cat jails
+}
+jail_allow_undo_file_failure_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case jail_allow_restarted cleanup
+jail_allow_restarted_head()
+{
+	atf_set descr "Rollback preserves permissions on a replacement jail with the same name"
+}
+jail_allow_restarted_body()
+{
+	jail_allow_start
+	cp etc/jail.conf.d/vpn.conf vpn.was
+	jail_allow_pending
+	printf 'vpn 5 new %s 16.0-CURRENT allow.chflags=1\n' "$(pwd)/jail-root" > jails
+	cp jails replacement
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$allow_id"
+	atf_check -s exit:1 -o match:'could not be undone:.*jail ID changed' \
+	    "$JGC" -c "$SOCK" job -w "$allow_id"
+	atf_check cmp vpn.was etc/jail.conf.d/vpn.conf
+	atf_check cmp replacement jails
+}
+jail_allow_restarted_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case carp cleanup
 carp_head()
 {
@@ -22701,6 +28033,19 @@ EOS
 	    "$JGC" -p -c "$SOCK" carp set lo0 vhid=3 advskew=40 state=backup
 	atf_check -o match:'^carp-set lo0 3 advskew=40 state=backup key=$' tail -1 carp.log
 	atf_check -o match:'^ifconfig_lo0_alias0="inet vhid 3 advskew 40 pass sekrit 10.0.0.100/24"$' cat rc.conf
+	printf '10.0.0.100/24\n' > carp.addr.lo0.3.10.0.0.100
+	cp carp.log carp.before
+	cp ifconfig.log ifconfig.before
+	cp rc.conf rc.before
+	atf_check -s exit:1 -o match:'already on lo0' \
+	    "$JGC" -p -c "$SOCK" carp add lo0 10.0.0.100 vhid=4
+	atf_check -s exit:1 -o match:'address is not under that vhid' \
+	    "$JGC" -p -c "$SOCK" carp remove lo0 10.0.0.100 vhid=4
+	atf_check -o match:'would fail: .*already on lo0' \
+	    "$JGC" -n -s -c "$SOCK" carp add lo0 10.0.0.100 vhid=4
+	atf_check cmp carp.before carp.log
+	atf_check cmp ifconfig.before ifconfig.log
+	atf_check cmp rc.before rc.conf
 	# Taken away, from rc.conf too.
 	atf_check -o match:'done +lo0: carp remove vhid 3 10.0.0.100' \
 	    "$JGC" -p -c "$SOCK" carp remove lo0 10.0.0.100 vhid=3
@@ -22714,12 +28059,407 @@ EOS
 	echo 'a key with spaces' > stdin.in
 	atf_check < stdin.in -s exit:1 -e match:'19 characters at most' -o ignore \
 	    "$JGC" -c "$SOCK" carp add lo0 10.0.0.100/24 vhid=3 key
-	atf_check -s exit:1 -e match:'not in safe mode' -o ignore \
-	    "$JGC" -s -c "$SOCK" carp set lo0 vhid=3 advskew=1
+	atf_check -s exit:1 -o match:'vhid 9 is not on lo0: a set would make it.*not in safe mode' \
+	    "$JGC" -s -c "$SOCK" carp set lo0 vhid=9 advskew=1
 	atf_check -s exit:1 -e match:'state master or backup' -o ignore \
 	    "$JGC" -c "$SOCK" carp set lo0 vhid=3 state=init
 }
 carp_cleanup()
+{
+	stop_daemon
+}
+
+# The newest job's number, once none is queued, running or waiting to
+# be confirmed: a safe change left to its timer has been undone.
+safe_settled()
+{
+	local i
+
+	for i in $(seq 1 300); do
+		"$JGC" -c "$SOCK" jobs | \
+		    grep -Eq '^ *[0-9]+ +(unconfirmed|queued|running) ' ||
+		    break
+		sleep 0.1
+	done
+	"$JGC" -c "$SOCK" jobs | awk '$1 ~ /^[0-9]+$/ { print $1 }' |
+	    sort -n | tail -1
+}
+
+atf_test_case safe_carp cleanup
+safe_carp_head()
+{
+	atf_set "descr" "carp(4) in safe mode: a vhid set, and an address of it taken off, not confirmed: the vhid's words and key as they were (read by the helper beforehand), the address under it again, rc.conf's alias lines back; the key in no trace"
+}
+safe_carp_body()
+{
+	local id
+
+	cat > fake-ifconfig <<EOS
+#!/bin/sh
+echo "\$*" >> $(pwd)/ifconfig.log
+if [ "\$*" = "lo0 inet 10.0.0.102 -alias" ] &&
+    [ -f refuse-carp-undo ]; then
+	echo "CARP alias rollback refused" >&2
+	exit 1
+fi
+exit 0
+EOS
+	chmod +x fake-ifconfig
+	start_daemon
+	# The vhid as the kernel has it, and as rc.conf keeps it.
+	printf 'version=2 advbase=1 advskew=20 prio=100 interval=100 state=backup peer=192.0.2.2 peer6=ff02::12\nsekrit\n' \
+	    > carp.vh.lo0.3
+	printf '10.0.0.100/24\n' > carp.addr.lo0.3.10.0.0.100
+	cp carp.vh.lo0.3 vh.was
+	printf 'ifconfig_lo0_alias0="inet vhid 3 advskew 20 pass sekrit 10.0.0.100/24"\n' \
+	    >> rc.conf
+	printf 'ifconfig_lo0_alias1="inet vhid 4 pass --other-key 10.0.0.101/24"\n' \
+	    >> rc.conf
+	cp rc.conf rc.was
+	printf 'kld_list="if_bridge"\n' > rc.defaults
+	# A read failure cannot stand for an absent saved alias.
+	touch fail-carp-read
+	: > carp.log
+	atf_check -s exit:1 \
+	    -o match:'not changed: ifconfig_lo0_alias0 could not be read for rollback' \
+	    "$JGC" -s -p -c "$SOCK" carp set lo0 vhid=3 advskew=40
+	atf_check -o empty cat carp.log
+	atf_check cmp vh.was carp.vh.lo0.3
+	atf_check cmp rc.was rc.conf
+	# Set, not confirmed: set back with the words and key it had, its
+	# state too, the job having set one; rc.conf as it was.
+	atf_check -o match:'queued' "$JGC" -q -s -p -c "$SOCK" carp set lo0 \
+	    vhid=3 advskew=40 state=master
+	id=$(safe_settled)
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check -o match:'^carp-set lo0 3 advskew=40 state=master key=$' \
+	    -o match:'^carp-set lo0 3 version=2 advbase=1 advskew=20 prio=100 interval=100 state=backup peer=192.0.2.2 peer6=ff02::12 key=sekrit$' \
+	    cat carp.log
+	atf_check cmp vh.was carp.vh.lo0.3
+	atf_check cmp rc.was rc.conf
+	# A persistence failure after the live add is taken back too.
+	: > fail-carp-keep
+	atf_check -s exit:1 -o match:'could not update kld_list: undone' \
+	    "$JGC" -s -p -c "$SOCK" carp add lo0 10.0.0.102/24 vhid=3 advskew=60
+	unlink fail-carp-keep
+	atf_check cmp vh.was carp.vh.lo0.3
+	atf_check cmp rc.was rc.conf
+	atf_check -s exit:1 -o not-match:'sekrit|other-key' \
+	    "$JGC" --libxo json -c "$SOCK" job "$id"
+	# A second address on the VHID changes its timings until rollback.
+	: > ifconfig.log
+	atf_check -s exit:1 -o match:'already on lo0' \
+	    "$JGC" -s -c "$SOCK" carp add lo0 10.0.0.100 vhid=3
+	atf_check -o empty cat ifconfig.log
+	atf_check -o match:'queued' "$JGC" -q -s -p -c "$SOCK" carp add lo0 \
+	    10.0.0.102/24 vhid=3 advskew=60
+	id=$(safe_settled)
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check -o match:'^lo0 inet 10.0.0.102/24 vhid 3 alias$' \
+	    -o match:'^lo0 inet 10.0.0.102 -alias$' cat ifconfig.log
+	atf_check cmp vh.was carp.vh.lo0.3
+	atf_check cmp rc.was rc.conf
+	# The saved aliases still come back after a refused live undo.
+	touch refuse-carp-undo
+	printf 'updated-key\n' > stdin.in
+	atf_check < stdin.in -o match:'queued' "$JGC" -q -s -p -c "$SOCK" carp add \
+	    lo0 10.0.0.102/24 vhid=3 advskew=60 key
+	id=$(safe_settled)
+	atf_check -s exit:1 -o match:'could not be undone: .*CARP alias rollback refused' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check -o match:'advskew=60' head -1 carp.vh.lo0.3
+	atf_check cmp rc.was rc.conf
+	atf_check -s exit:1 -o not-match:'sekrit|other-key|updated-key' \
+	    "$JGC" --libxo json -c "$SOCK" job "$id"
+	unlink refuse-carp-undo
+	cp vh.was carp.vh.lo0.3
+	# An address taken off, not confirmed: the vhid as it was (no
+	# state forced on it), then the address under it again.
+	: > ifconfig.log
+	atf_check -s exit:1 -o match:'address is not under that vhid' \
+	    "$JGC" -s -p -c "$SOCK" carp remove lo0 10.0.0.100 vhid=4
+	atf_check -o empty cat ifconfig.log
+	atf_check -o match:'queued' "$JGC" -q -s -p -c "$SOCK" carp remove lo0 \
+	    10.0.0.100 vhid=3
+	id=$(safe_settled)
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check -o match:'^lo0 inet 10.0.0.100 -alias$' \
+	    -o match:'^lo0 inet 10.0.0.100/24 vhid 3 alias$' cat ifconfig.log
+	atf_check -o match:'^carp-set lo0 3 version=2 advbase=1 advskew=20 prio=100 interval=100 peer=192.0.2.2 peer6=ff02::12 key=sekrit$' \
+	    tail -1 carp.log
+	atf_check cmp rc.was rc.conf
+	atf_check -s exit:1 -o not-match:'sekrit|other-key' \
+	    "$JGC" --libxo json -c "$SOCK" job "$id"
+	# Confirmed, it stays.
+	atf_check -o match:'confirmed: it stays' "$JGC" -s -c "$SOCK" carp set \
+	    lo0 vhid=3 advskew=60
+	atf_check -o match:'advskew=60' head -1 carp.vh.lo0.3
+	# Rolling back a newly set key clears it when there was none.
+	printf 'version=2 advbase=1 advskew=20 prio=100 interval=100\n\n' \
+	    > carp.vh.lo0.3
+	cp carp.vh.lo0.3 vh.was
+	printf 'temporary-key\n' > stdin.in
+	atf_check < stdin.in -o match:'queued' "$JGC" -q -s -c "$SOCK" \
+	    carp set lo0 vhid=3 key
+	id=$(safe_settled)
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check cmp vh.was carp.vh.lo0.3
+}
+safe_carp_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_ipfw_table cleanup
+safe_ipfw_table_head()
+{
+	atf_set "descr" "ipfw tables in safe mode, not confirmed: an entry added is deleted, one deleted added back with the value it had, a table made destroyed, the kept file as it was; one entry a job; confirmed, it stays"
+}
+safe_ipfw_table_body()
+{
+	local id
+
+	# ipfw(8)'s tables, each a file of ./tbl: its entries, key and
+	# value; what it refuses as ipfw does; what it is told logged.
+	mkdir tbl
+	cat > fake-ipfw <<EOS
+#!/bin/sh
+echo "ipfw \$*" >> $(pwd)/ipfw.log
+q=
+[ "\$1" = -q ] && { q=1; shift; }
+[ "\$1" = table ] || exit 0
+t=$(pwd)/tbl/\$2 k=\$4
+case "\$k" in */*|"") ;; *:*) k=\$k/128 ;; *.*) k=\$k/32 ;; esac
+case "\$3" in
+info)	[ -f \$t ] || { echo "ipfw: table \$2 does not exist" >&2; exit 71; } ;;
+list)	[ -f \$t ] || { echo "ipfw: table \$2 does not exist" >&2; exit 71; }
+	echo "--- table(\$2), set(0) ---"; cat \$t ;;
+create)	[ -f \$t ] && { echo "ipfw: Table creation failed: File exists" >&2; exit 71; }
+	: > \$t ;;
+destroy) rm \$t ;;
+add)	[ -f \$t ] || : > \$t
+	if grep -q "^\$k " \$t; then
+		[ -n "\$q" ] || { echo "ipfw: Adding record failed: record already exists" >&2; exit 71; }
+		grep -v "^\$k " \$t > \$t.new; mv \$t.new \$t
+	fi
+	echo "\$k \${5:-0}" >> \$t ;;
+delete)	grep -q "^\$k " \$t || { echo "ipfw: Deleting record failed: record not found" >&2; exit 71; }
+	if [ "\$k" = 192.0.2.19/32 ] && [ -f refuse-table-undo ]; then
+		echo "ipfw: table rollback refused" >&2
+		exit 71
+	fi
+	grep -v "^\$k " \$t > \$t.new; mv \$t.new \$t ;;
+esac
+exit 0
+EOS
+	chmod +x fake-ipfw
+	printf '10.0.0.0/8 0\n192.0.2.7/32 42\n' > tbl/T46
+	cp tbl/T46 T46.was
+	DAEMON_ARGS="-h $(pwd)/fake-ipfw -J $(pwd)/fw/ipfw.rules"
+	start_daemon
+	# An entry added, kept too: deleted again, the kept file as it was
+	# (none).
+	atf_check -o match:'queued' "$JGC" -q -s -p -c "$SOCK" ipfw table T46 add 10.9.9.9 7
+	id=$(safe_settled)
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    -o match:'ipfw table T46 delete 10.9.9.9' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check cmp T46.was tbl/T46
+	atf_check test ! -e fw/ipfw.rules
+	# An entry deleted: added back with the value it had.
+	atf_check -o match:'queued' "$JGC" -q -s -c "$SOCK" ipfw table T46 delete 192.0.2.7
+	id=$(safe_settled)
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check -o match:'^ipfw table T46 add 192.0.2.7 42$' tail -1 ipfw.log
+	atf_check -o inline:'10.0.0.0/8 0\n192.0.2.7/32 42\n' sort tbl/T46
+	# A table made: destroyed.
+	atf_check -o match:'queued' "$JGC" -q -s -c "$SOCK" ipfw table T9 create type addr
+	id=$(safe_settled)
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check -o match:'^ipfw table T9 destroy$' tail -1 ipfw.log
+	atf_check test ! -e tbl/T9
+	# A refused add leaves the old entry intact and creates no table.
+	atf_check -s exit:1 -o match:'record already exists' \
+	    "$JGC" -s -c "$SOCK" ipfw table T46 add 192.0.2.7 1
+	atf_check -s exit:1 -o match:'does not exist' \
+	    "$JGC" -s -c "$SOCK" ipfw table T9 add 10.9.9.9 7
+	atf_check -o inline:'10.0.0.0/8 0\n192.0.2.7/32 42\n' sort tbl/T46
+	atf_check test ! -e tbl/T9
+	# A blocked backup takes back the live change and leaves the kept file.
+	mkdir -p fw/ipfw.rules.arcana-old
+	printf 'table T46 add 192.0.2.7/32 42\n' > fw/ipfw.rules
+	cp fw/ipfw.rules kept.was
+	atf_check -s exit:1 -o match:'live change undone' \
+	    "$JGC" -s -p -c "$SOCK" ipfw table T46 add 10.9.9.9 7
+	atf_check -o inline:'10.0.0.0/8 0\n192.0.2.7/32 42\n' sort tbl/T46
+	atf_check cmp kept.was fw/ipfw.rules
+	atf_check -s exit:1 -o match:'live change undone' \
+	    "$JGC" -s -p -c "$SOCK" ipfw table T46 delete 192.0.2.7
+	atf_check -o inline:'10.0.0.0/8 0\n192.0.2.7/32 42\n' sort tbl/T46
+	atf_check cmp kept.was fw/ipfw.rules
+	rmdir fw/ipfw.rules.arcana-old
+	atf_check -o match:'confirmed: it stays' "$JGC" -s -p -c "$SOCK" \
+	    ipfw table T46 delete 192.0.2.7
+	atf_check -o not-match:'192.0.2.7' cat tbl/T46 fw/ipfw.rules
+	# One entry a job in safe mode; a flush is not taken back.
+	atf_check -s exit:1 -e match:'one a job' -o ignore \
+	    "$JGC" -s -c "$SOCK" ipfw table T46 add 10.1.1.1 1 10.1.1.2 2
+	atf_check -s exit:1 -e match:'not taken back by itself' -o ignore \
+	    "$JGC" -s -c "$SOCK" ipfw table T46 flush
+	# Confirmed, it stays; the kept file has it.
+	atf_check -o match:'confirmed: it stays' "$JGC" -s -p -c "$SOCK" ipfw table T46 add 10.9.9.9 7
+	atf_check -o match:'^10.9.9.9/32 7$' cat tbl/T46
+	atf_check -o match:'^table T46 add 10.9.9.9 7$' cat fw/ipfw.rules
+	# A refused live undo still restores the file used at boot.
+	cp fw/ipfw.rules kept.was
+	touch refuse-table-undo
+	atf_check -o match:'queued' "$JGC" -q -s -p -c "$SOCK" \
+	    ipfw table T46 add 192.0.2.19 7
+	id=$(safe_settled)
+	atf_check -s exit:1 -o match:'could not be undone: .*table rollback refused' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check -o match:'^192\.0\.2\.19/32 7$' cat tbl/T46
+	atf_check cmp kept.was fw/ipfw.rules
+	# A non-regular kept file is refused without waiting for a writer.
+	mv fw/ipfw.rules fw/ipfw.rules.saved
+	mkfifo fw/ipfw.rules
+	atf_check -s exit:1 -o match:'fw/ipfw.rules' timeout 5 "$JGC" \
+	    -c "$SOCK" ipfw alias example addr 192.0.2.0/24
+	atf_check test -p fw/ipfw.rules
+}
+safe_ipfw_table_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_ipfw_switch cleanup
+safe_ipfw_switch_head()
+{
+	atf_set descr "Safe firewall switches restore the live and boot settings in their own scope"
+}
+safe_ipfw_switch_body()
+{
+	local d id
+
+	d=$(pwd)
+	mkdir -p edge/etc
+	printf 'edge 4 new %s/edge\n' "$d" > jails
+	printf '1\n' > firewall.live
+	printf '0\n' > firewall.jail
+	cat > fake-sysctl <<'EOF'
+#!/bin/sh
+[ "$*" = "-n net.inet.ip.fw.enable" ] || exit 1
+[ ! -f refuse-firewall-read ] || exit 1
+cat firewall.live
+EOF
+	cat > fake-helper <<'EOF'
+#!/bin/sh
+[ "$2 $3 $4" = "4 sysctl-int net.inet.ip.fw.enable" ] || exit 1
+cat firewall.jail
+EOF
+	cat > fake-jexec <<'EOF'
+#!/bin/sh
+[ "$1" = 4 ] || exit 1
+shift
+export FIREWALL_FIXTURE=firewall.jail
+exec "$@"
+EOF
+	cat > fake-ipfw <<'EOF'
+#!/bin/sh
+state=${FIREWALL_FIXTURE:-firewall.live}
+case "$*" in
+"-q enable firewall") echo 1 > "$state" ;;
+"-q disable firewall")
+	if [ -f refuse-firewall-undo ]; then
+		echo "firewall switch rollback refused" >&2
+		exit 1
+	fi
+	echo 0 > "$state"
+	;;
+esac
+EOF
+	chmod +x fake-sysctl fake-helper fake-jexec fake-ipfw
+	DAEMON_ARGS="-h $d/fake-ipfw -Q $d/fake-sysctl -J /etc/ipfw.rules"
+	start_daemon
+
+	# An already enabled firewall must stay on when the job expires.
+	atf_check -o match:'queued' "$JGC" -q -s -c "$SOCK" ipfw enable
+	id=$(safe_settled)
+	atf_check -s exit:1 -o match:'not confirmed within 2 s' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check -o inline:'1\n' cat firewall.live
+
+	# Boot settings may disagree with the live state before a switch.
+	cat >> rc.conf <<'EOF'
+firewall_enable="YES"
+firewall_type="/etc/previous.rules"
+EOF
+	sort rc.conf > rc.before
+	printf '0\n' > firewall.live
+	atf_check -o match:'queued' "$JGC" -q -s -p -c "$SOCK" ipfw enable
+	id=$(safe_settled)
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check -o inline:'0\n' cat firewall.live
+	atf_check -o file:rc.before sort rc.conf
+
+	# The boot settings still come back if ipfw refuses the live undo.
+	touch refuse-firewall-undo
+	atf_check -o match:'queued' "$JGC" -q -s -p -c "$SOCK" ipfw enable
+	id=$(safe_settled)
+	atf_check -s exit:1 -o match:'could not be undone: .*firewall switch rollback refused' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check -o inline:'1\n' cat firewall.live
+	atf_check -o file:rc.before sort rc.conf
+	rm refuse-firewall-undo
+	printf '0\n' > firewall.live
+
+	# A failed status read stops the job before either kind of write.
+	touch refuse-firewall-read
+	atf_check -s exit:1 -o match:'firewall state could not be read' \
+	    "$JGC" -s -p -c "$SOCK" ipfw enable
+	atf_check -o inline:'0\n' cat firewall.live
+	atf_check -o file:rc.before sort rc.conf
+	rm refuse-firewall-read
+
+	# Reject the second boot write in a jail after the kernel and
+	# the first boot write succeed. Only the jail is ever changed.
+	printf 'firewall_enable="NO"\n' > edge/etc/rc.conf
+	cp edge/etc/rc.conf jail.rc.before
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+case "$*" in
+'-j 4 firewall_type=/etc/ipfw.rules')
+	echo "firewall type write refused" >&2
+	exit 1
+	;;
+esac
+exec ./fake-sysrc.original "$@"
+EOF
+	chmod +x fake-sysrc
+	atf_check -s exit:1 -o match:'firewall type write refused: undone' \
+	    "$JGC" -s -p -j edge -c "$SOCK" ipfw enable
+	atf_check cmp jail.rc.before edge/etc/rc.conf
+	atf_check -o inline:'0\n' cat firewall.jail
+	atf_check -o inline:'0\n' cat firewall.live
+	atf_check -o file:rc.before sort rc.conf
+
+	# Confirmation keeps the new switch position and its boot setting.
+	printf '1\n' > firewall.live
+	atf_check -o match:'confirmed: it stays' "$JGC" -s -p -c "$SOCK" \
+	    ipfw disable
+	atf_check -o inline:'0\n' cat firewall.live
+	atf_check -o match:'^firewall_enable="NO"$' \
+	    -o match:'^firewall_type="/etc/previous\.rules"$' cat rc.conf
+}
+safe_ipfw_switch_cleanup()
 {
 	stop_daemon
 }
@@ -23169,6 +28909,178 @@ EOT
 	atf_check -o not-match:'TrustedUserCAKeys' cat $R/etc/ssh/sshd_config
 }
 sshd_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case sshd_rollback cleanup
+sshd_rollback_head()
+{
+	atf_set descr "SSH settings and companion files recover from failed or canceled edits"
+}
+sshd_rollback_body()
+{
+	local banner cas conf id root
+
+	root=$(pwd)/tools/sshroot
+	mkdir -p "$root/etc/ssh"
+	conf=$root/etc/ssh/sshd_config
+	banner=$root/etc/ssh/banner
+	cas=$root/etc/ssh/trusted_user_ca_keys
+	printf 'Port 22\nPasswordAuthentication no\n' > "$conf"
+	chmod 0600 "$conf"
+	cp "$conf" conf.was
+	cat > tools/sshd <<'EOF'
+#!/bin/sh
+if [ "$1" = -t ] && [ -f reject-sshd-config ]; then
+	echo 'sshd validation refused' >&2
+	exit 1
+fi
+exit 0
+EOF
+	chmod +x tools/sshd
+	DAEMON_ARGS="-2 $(pwd)/tools"
+	start_daemon
+	mv fake-service fake-service.original
+	cat > fake-service <<'EOF'
+#!/bin/sh
+if [ "$1:$2" = sshd:onereload ]; then
+	cp tools/sshroot/etc/ssh/sshd_config live.conf
+	echo reload >> sshd.log
+	if [ -f reject-sshd-reload ] && grep -q '^Port 2222$' live.conf; then
+		echo 'sshd reload refused after reading the new file' >&2
+		exit 1
+	fi
+fi
+exec ./fake-service.original "$@"
+EOF
+	chmod +x fake-service
+	touch reject-sshd-reload
+	atf_check -s exit:1 -o match:'sshd reload refused' "$JGC" -s -c "$SOCK" \
+	    sshd set Port 2222
+	atf_check cmp conf.was "$conf"
+	atf_check cmp conf.was live.conf
+	atf_check -o inline:'600\n' stat -f %Lp "$conf"
+	atf_check -s exit:1 -o match:'sshd reload refused' "$JGC" -c "$SOCK" \
+	    sshd set Port 2222
+	atf_check cmp conf.was "$conf"
+	atf_check cmp conf.was live.conf
+	rm reject-sshd-reload
+
+	# A stale backup must never be taken for a newly created banner.
+	printf 'old backup\n' > "$banner.arcana-before"
+	printf 'test banner\n' > message
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" sshd banner message
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the banner edit did not reach confirmation"
+	atf_check cmp message "$banner"
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'30 s: undone' "$JGC" -c "$SOCK" \
+	    job "$(safe_settled)"
+	atf_check cmp conf.was "$conf"
+	atf_check cmp conf.was live.conf
+	atf_check test ! -e "$banner"
+	atf_check -o inline:'old backup\n' cat "$banner.arcana-before"
+
+	# Refused validation restores a newly written companion file.
+	ssh-keygen -q -t ed25519 -N '' -C rollback-fixture -f ca
+	atf_check -s exit:1 -o ignore -e match:'host certificate signing requires regular mode' \
+	    "$JGC" -s -c "$SOCK" sshd sign ca host.example.net
+	touch reject-sshd-config
+	: > sshd.log
+	atf_check -s exit:1 -o match:'sshd validation refused' \
+	    "$JGC" -c "$SOCK" sshd user-cas ca.pub
+	atf_check cmp conf.was "$conf"
+	atf_check test ! -e "$cas"
+	atf_check -o empty cat sshd.log
+	rm reject-sshd-config
+
+	# An edit of one file must not prevent restoration of the other.
+	printf 'existing banner\n' > "$banner"
+	chmod 0600 "$banner"
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" sshd banner message
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the banner replacement did not reach confirmation"
+	printf '# later configuration edit\n' >> "$conf"
+	cp "$conf" conf.edited
+	: > sshd.log
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: .*sshd_config changed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check cmp conf.edited "$conf"
+	atf_check -o inline:'existing banner\n' cat "$banner"
+	atf_check -o inline:'600\n' stat -f %Lp "$banner"
+	atf_check -o empty cat sshd.log
+}
+sshd_rollback_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case sshd_rollback_jail cleanup
+sshd_rollback_jail_head()
+{
+	atf_set descr "SSH rollback reloads the original jail and preserves a replacement jail"
+}
+sshd_rollback_jail_body()
+{
+	local conf id root
+
+	root=$(pwd)/jroot
+	mkdir -p tools "$root/etc/ssh" replacement/etc/ssh
+	printf '#!/bin/sh\nexit 0\n' > tools/sshd
+	chmod +x tools/sshd
+	DAEMON_ARGS="-2 $(pwd)/tools"
+	start_daemon
+	cat > fake-jexec <<'EOF'
+#!/bin/sh
+case "$1:$3:$4" in
+4:sshd:onereload)
+	cp jroot/etc/ssh/sshd_config live.conf
+	echo reload >> sshd.log
+	exit 0 ;;
+5:sshd:onereload)
+	echo 'reloaded replacement' >> sshd.log
+	exit 0 ;;
+esac
+shift
+exec "$@"
+EOF
+	chmod +x fake-jexec
+	printf 'edge 4 new %s\n' "$root" > jails
+	conf=$root/etc/ssh/sshd_config
+	printf 'Port 22\n' > "$conf"
+	cp "$conf" conf.was
+	printf '# replacement jail\n' > replacement/etc/ssh/sshd_config
+	atf_check -o save:q.out "$JGC" -j edge -q -s -W 30 -c "$SOCK" \
+	    sshd set Port 2222
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the jail configuration did not reach confirmation"
+	atf_check -o inline:'Port 2222\n' cat "$conf"
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'30 s: undone' "$JGC" -c "$SOCK" \
+	    job "$(safe_settled)"
+	atf_check cmp conf.was "$conf"
+	atf_check cmp conf.was live.conf
+
+	atf_check -o save:q.out "$JGC" -j edge -q -s -W 30 -c "$SOCK" \
+	    sshd set Port 2222
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the jail configuration did not reach confirmation"
+	printf 'edge 5 new %s/replacement\n' "$(pwd)" > jails
+	: > sshd.log
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: jail edge changed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o inline:'# replacement jail\n' \
+	    cat replacement/etc/ssh/sshd_config
+	atf_check -o empty cat sshd.log
+}
+sshd_rollback_jail_cleanup()
 {
 	stop_daemon
 }
@@ -23962,8 +29874,12 @@ datastores_body()
 	    > root/etc/rc.conf
 	cp root/etc/rc.conf rc.conf.before
 	DAEMON_ARGS="--root $(pwd)/root"
+	export FAKEROUTEDUMP=1
 	start_daemon
+	atf_check -s exit:1 -e match:'reading it failed: Cannot allocate memory' \
+	    "$JGC" -c "$SOCK" get -d operational routing
 	atf_check -o match:'"destination-prefix":"198.51.100.0/24"' \
+	    -o match:'"name":"ipv4-master"' -o match:'"name":"ipv6-master"' \
 	    -o not-match:'"route-preference"' \
 	    "$JGC" -c "$SOCK" get -d running routing
 	# RFC 6243's modes: a default in use reported, or one left out.
@@ -25543,8 +31459,20 @@ atf_init_test_cases()
 	atf_add_test_case sdwan_flowexp
 	atf_add_test_case vpn_bird
 	atf_add_test_case sdwan_bird
+	atf_add_test_case sdwan_bird_faults
 	atf_add_test_case sdwan_bmp
 	atf_add_test_case vpn_wireguard
+	atf_add_test_case safe_alias_partial
+	atf_add_test_case safe_alias_timeout
+	atf_add_test_case safe_alias_keep
+	atf_add_test_case safe_if_set_partial
+	atf_add_test_case safe_clone_failed_save
+	atf_add_test_case safe_clone_cancel
+	atf_add_test_case safe_clone_destroy_refused
+	atf_add_test_case safe_epair_give_failed
+	atf_add_test_case safe_epair_give_cancel
+	atf_add_test_case safe_vnet_move
+	atf_add_test_case safe_if_state_read_failure
 	atf_add_test_case safe_mode_confirm
 	atf_add_test_case sdwan_ids_pcap
 	atf_add_test_case safe_mode_queue
@@ -25611,6 +31539,7 @@ atf_init_test_cases()
 	atf_add_test_case history_slots
 	atf_add_test_case archive_week
 	atf_add_test_case archive_files
+	atf_add_test_case archive_large
 	atf_add_test_case archive_agent
 	atf_add_test_case edit_error_path
 	atf_add_test_case probe_echo_ids
@@ -25626,7 +31555,14 @@ atf_init_test_cases()
 	atf_add_test_case firewall_long
 	atf_add_test_case config_bundle
 	atf_add_test_case ntp
+	atf_add_test_case ntp_failed_save
+	atf_add_test_case ntp_restart_refused
+	atf_add_test_case ntp_safe
 	atf_add_test_case rtadvd
+	atf_add_test_case rtadvd_rc_interfaces
+	atf_add_test_case rtadvd_safe
+	atf_add_test_case rtadvd_failed_save
+	atf_add_test_case rtadvd_stop_refused
 	atf_add_test_case rtadvd_jail
 	atf_add_test_case sadb_news
 	atf_add_test_case ikeless_lists
@@ -25635,10 +31571,15 @@ atf_init_test_cases()
 	atf_add_test_case network_more
 	atf_add_test_case sdwan_forms
 	atf_add_test_case netstore
+	atf_add_test_case nfs_server_rollback
 	atf_add_test_case netstore_jail
 	atf_add_test_case smtpd
 	atf_add_test_case smtpd_watch_unread
+	atf_add_test_case smtpd_watch_jail_gone
 	atf_add_test_case speeder
+	atf_add_test_case speeder_safe_enable
+	atf_add_test_case speeder_safe_disable_jail
+	atf_add_test_case speeder_safe_profile
 	atf_add_test_case relay_rc
 	atf_add_test_case sslproxy
 	atf_add_test_case sslproxy_bound
@@ -25648,25 +31589,46 @@ atf_init_test_cases()
 	atf_add_test_case sysfiles
 	atf_add_test_case sysfile_jail
 	atf_add_test_case cron_entries
+	atf_add_test_case cron_dst
 	atf_add_test_case cron_crontab
+	atf_add_test_case cron_rollback_guard
 	atf_add_test_case cron_jail
+	atf_add_test_case cron_run
+	atf_add_test_case troubleshoot_ping
 	atf_add_test_case sdwan_jail
 	atf_add_test_case jail_conf
 	atf_add_test_case jail_allow
+	atf_add_test_case jail_allow_partial
+	atf_add_test_case jail_allow_undo_file_failure
+	atf_add_test_case jail_allow_restarted
 	atf_add_test_case carp
+	atf_add_test_case safe_carp
+	atf_add_test_case safe_ipfw_table
+	atf_add_test_case safe_ipfw_switch
 	atf_add_test_case neighbours
 	atf_add_test_case multicast
 	atf_add_test_case clamav
 	atf_add_test_case certs
 	atf_add_test_case sshd
+	atf_add_test_case sshd_rollback
+	atf_add_test_case sshd_rollback_jail
 	atf_add_test_case crashes
 	atf_add_test_case crash_cores
 	atf_add_test_case crash_jail_cores
 	atf_add_test_case crash_delete
+	atf_add_test_case crash_dumps
 	atf_add_test_case capture
 	atf_add_test_case vnet
 	atf_add_test_case traceroute
 	atf_add_test_case kernel
+	atf_add_test_case kmod_keep_refused
+	atf_add_test_case kmod_forget_refused
+	atf_add_test_case safe_kmod_forget_timeout
+	atf_add_test_case safe_kmod_forget_read_failure
+	atf_add_test_case safe_kmod_keep_timeout
+	atf_add_test_case safe_kmod_changed_list
+	atf_add_test_case safe_kmod_live_save_refused
+	atf_add_test_case safe_kmod_loaded_boot_timeout
 	atf_add_test_case l2
 	atf_add_test_case fw_trace
 	atf_add_test_case firewall
@@ -25678,12 +31640,32 @@ atf_init_test_cases()
 	atf_add_test_case safe_sysctl
 	atf_add_test_case out_of_memory
 	atf_add_test_case safe_route_delete
+	atf_add_test_case safe_route_persist
+	atf_add_test_case safe_route_ecmp
 	atf_add_test_case safe_bird
 	atf_add_test_case safe_wireguard
 	atf_add_test_case safe_ipsec
+	atf_add_test_case safe_ipsec_remove_refused
+	atf_add_test_case safe_ipsec_switch_refused
+	atf_add_test_case safe_ipsec_undo_file_conflict
+	atf_add_test_case ipsec_termination_status
+	atf_add_test_case ipsec_remove_backup_failure
+	atf_add_test_case ipsec_remove_retained_backup
 	atf_add_test_case safe_sysfile
+	atf_add_test_case safe_sysfile_partial_rc
+	atf_add_test_case safe_sysfile_partial_periodic
+	atf_add_test_case safe_sysfile_read_failure
+	atf_add_test_case sysfile_reload_new_failure
+	atf_add_test_case sysfile_unavailable_backup
+	atf_add_test_case safe_sysfile_conflict
 	atf_add_test_case safe_if_destroy
 	atf_add_test_case safe_l2
+	atf_add_test_case bridge_recovery_up
+	atf_add_test_case bridge_recovery_save
+	atf_add_test_case bridge_recovery_timeout
+	atf_add_test_case bridge_noop_vlanfilter
+	atf_add_test_case bridge_noop_flag
+	atf_add_test_case geneve_recovery_partial
 	atf_add_test_case agent_update
 	atf_add_test_case agent_update_gzip
 	atf_add_test_case agent_update_old
@@ -25693,6 +31675,8 @@ atf_init_test_cases()
 	atf_add_test_case services_stale_pidfile
 	atf_add_test_case services_watch
 	atf_add_test_case services_jail
+	atf_add_test_case services_jail_rollback
+	atf_add_test_case services_jail_watch
 	atf_add_test_case storage_dev
 	atf_add_test_case agent_build
 	atf_add_test_case stop
@@ -25743,10 +31727,13 @@ atf_init_test_cases()
 	atf_add_test_case failures
 	atf_add_test_case address_dry_run
 	atf_add_test_case address_persist
+	atf_add_test_case address_safe
 	atf_add_test_case address_refused
 	atf_add_test_case many_jails
 	atf_add_test_case services
 	atf_add_test_case service_actions
+	atf_add_test_case service_host_rollback
+	atf_add_test_case service_host_ledger_rollback
 	atf_add_test_case exec_drain
 	atf_add_test_case service_config
 	atf_add_test_case network
@@ -25769,4 +31756,6 @@ atf_init_test_cases()
 	atf_add_test_case terminal_mapped_local
 	atf_add_test_case terminal_mapped_file
 	atf_add_test_case dry_run
+	atf_add_test_case native_jailconf_dry_run
+	atf_add_test_case native_smtpd_dry_run
 }

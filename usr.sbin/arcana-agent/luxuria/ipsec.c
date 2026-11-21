@@ -25,6 +25,7 @@
 #include <sys/linker.h>
 #include <sys/module.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -32,6 +33,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -910,64 +912,144 @@ reload(struct work *w, const char **errp)
 	return (-1);
 }
 
-/* A file put back as it was: from its copy, or gone if it was not. */
-static void
-put_back(struct work *w, const char *path, const char *keep, bool had)
-{
+struct ipsec_file {
+	const char	*path;
 	const char	*base;
+	const char	*backup;
+	const char	*after;
+	bool		 had;
+	bool		 changed;
+	bool		 removed;
+};
 
-	base = strrchr(path, '/') + 1;
-	if (had)
-		(void)scope_rename(w, path, keep, base);
-	else
-		(void)scope_rename(w, path, base, NULL);
+static void
+edit_prepare(struct work *w, const char *conn, struct ipsec_file *files)
+{
+	size_t	i;
+
+	memset(files, 0, IPSEC_NFILES * sizeof(*files));
+	ipsec_conn_files(w, conn, &files[IPSEC_CONF].path,
+	    &files[IPSEC_MODEL].path, &files[IPSEC_PEER].path);
+	for (i = 0; i < IPSEC_NFILES; i++) {
+		files[i].base = strrchr(files[i].path, '/') + 1;
+		files[i].backup = wfmt(w, ".%s.was", files[i].base);
+	}
 }
 
-/*
- * The model written, and the .conf made from it; the daemon reads
- * conf.d again, and both files go back as they were if it refuses.
- */
+/* Write a replacement or move a removed file aside for rollback. */
 static int
-model_write(struct work *w, const char *conn, const ucl_object_t *m,
+edit_file(struct work *w, struct ipsec_file *f, const char *text,
     const char **errp)
 {
-	const char	*conf, *json, *text, *e;
-	unsigned char	*emitted;
-	bool		 had_conf, had_json;
-	int		 step;
+	struct stat	 sb, kept;
+	const char	*base;
+	int		 dfd, error, rc;
 
-	conf = sw_path(w, wfmt(w, "conf.d/arcana-%s.conf", conn));
-	json = sw_path(w, wfmt(w, "conf.d/arcana-%s.json", conn));
-	had_conf = scope_slurp(w, conf, NULL) != NULL;
-	had_json = scope_slurp(w, json, NULL) != NULL;
-	step = step_begin(w, STEP_FILE, "write", "%s", conf);
-	emitted = ucl_object_emit(m, UCL_EMIT_JSON_COMPACT);
-	text = emitted != NULL ? wtext(w, wadopt(w, emitted)) : "{}";
-	if (scope_replace(w, json, text, strlen(text), 0644, wfmt(w,
-	    ".arcana-%s.json.was", conn)) != 0) {
-		step_end(w, step, false, "%s", strerror(errno));
-		*errp = wfmt(w, "%s: %s", json, strerror(errno));
+	if (w->oom) {
+		*errp = "out of memory";
 		return (-1);
 	}
-	text = conn_text(w, conn, m);
-	if (scope_replace(w, conf, text, strlen(text), 0644, wfmt(w,
-	    ".arcana-%s.conf.was", conn)) != 0) {
-		e = strerror(errno);
-		put_back(w, json, wfmt(w, ".arcana-%s.json.was", conn),
-		    had_json);
-		step_end(w, step, false, "%s", e);
-		*errp = wfmt(w, "%s: %s", conf, e);
+	if ((dfd = scope_open_dir(w, f->path, &base)) == -1) {
+		if (text == NULL && errno == ENOENT)
+			return (0);
+		goto fail;
+	}
+	rc = fstatat(dfd, base, &sb, AT_SYMLINK_NOFOLLOW);
+	error = errno;
+	f->had = rc == 0;
+	if (f->had && !S_ISREG(sb.st_mode) && !S_ISLNK(sb.st_mode)) {
+		error = EINVAL;
+		rc = -1;
+	} else if (text == NULL && f->had) {
+		/* Renaming two names for one inode leaves both in place. */
+		if (fstatat(dfd, f->backup, &kept, AT_SYMLINK_NOFOLLOW) == 0 &&
+		    sb.st_dev == kept.st_dev && sb.st_ino == kept.st_ino)
+			rc = unlinkat(dfd, base, 0);
+		else
+			rc = renameat(dfd, base, dfd, f->backup);
+		error = errno;
+	} else if (!f->had && error == ENOENT)
+		rc = 0;
+	close(dfd);
+	errno = error;
+	if (rc != 0)
+		goto fail;
+	if (text != NULL && scope_replace(w, f->path, text, strlen(text), 0644,
+	    f->had ? f->backup : NULL) != 0)
+		goto fail;
+	f->changed = text != NULL || f->had;
+	f->removed = text == NULL && f->had;
+	f->after = text;
+	return (0);
+
+fail:
+	*errp = wfmt(w, "%s: %s", f->path, strerror(errno));
+	return (-1);
+}
+
+/* A retry of the reload sees the restored configuration and key together. */
+static int
+edit_finish(struct work *w, const struct ipsec_file *files, int result,
+    struct ipsec_change *change, const char **errp)
+{
+	const struct ipsec_file	*f;
+	const char		*rollback;
+	size_t			 i;
+	int			 rc;
+
+	if (change != NULL) {
+		for (i = 0; i < IPSEC_NFILES; i++) {
+			change->changed[i] = files[i].changed;
+			change->after[i] = files[i].after;
+		}
+		change->reload_attempted = result == 0;
+	}
+	if (result == 0 && reload(w, errp) == 0) {
+		for (i = 0; i < IPSEC_NFILES; i++)
+			if (files[i].removed)
+				(void)scope_rename(w, files[i].path,
+				    files[i].backup, NULL);
+		return (0);
+	}
+	rollback = NULL;
+	for (i = 0; i < IPSEC_NFILES; i++) {
+		f = &files[i];
+		if (!f->changed)
+			continue;
+		rc = f->had ? scope_rename(w, f->path, f->backup, f->base) :
+		    scope_rename(w, f->path, f->base, NULL);
+		if (rc != 0 && rollback == NULL && (f->had || errno != ENOENT))
+			rollback = wfmt(w, "%s: %s", f->path, strerror(errno));
+	}
+	if (result == 0 && rollback == NULL)
+		(void)reload(w, &rollback);
+	if (rollback != NULL)
+		*errp = wfmt(w, "%s. IPsec rollback failed: %s", *errp, rollback);
+	return (-1);
+}
+
+static int
+model_write(struct work *w, const char *conn, const ucl_object_t *m,
+    struct ipsec_file *files, const char **errp)
+{
+	unsigned char	*emitted;
+	int		 step;
+
+	step = step_begin(w, STEP_FILE, "write", "%s", files[IPSEC_CONF].path);
+	emitted = ucl_object_emit(m, UCL_EMIT_JSON_COMPACT);
+	if (emitted == NULL) {
+		*errp = "could not render the IPsec connection model";
+		step_end(w, step, false, "%s", *errp);
+		return (-1);
+	}
+	if (edit_file(w, &files[IPSEC_MODEL], wtext(w, wadopt(w, emitted)),
+	    errp) != 0 || edit_file(w, &files[IPSEC_CONF], conn_text(w, conn, m),
+	    errp) != 0) {
+		step_end(w, step, false, "%s", *errp);
 		return (-1);
 	}
 	step_end(w, step, true, NULL);
-	if (reload(w, errp) == 0)
-		return (0);
-	/* Refused: the files as they were, and read again. */
-	put_back(w, conf, wfmt(w, ".arcana-%s.conf.was", conn), had_conf);
-	put_back(w, json, wfmt(w, ".arcana-%s.json.was", conn), had_json);
-	e = NULL;
-	(void)reload(w, &e);
-	return (-1);
+	return (0);
 }
 
 /* A certificate named is one in swanctl's x509 or x509ca. */
@@ -980,11 +1062,11 @@ cert_there(struct work *w, const char *dir, const char *file)
 }
 
 static int
-do_conn(struct work *w, const struct arc_job_spec *sp, const char **errp)
+do_conn(struct work *w, const struct arc_job_spec *sp,
+    struct ipsec_change *change, const char **errp)
 {
+	struct ipsec_file files[IPSEC_NFILES];
 	ucl_object_t	*m;
-	const char	*pub, *text;
-	bool		 had_pub;
 	int		 rc;
 
 	if (!cert_there(w, "x509", sp->local_cert) || !cert_there(w, "x509",
@@ -1013,31 +1095,21 @@ do_conn(struct work *w, const struct arc_job_spec *sp, const char **errp)
 	/* With a mode, a child of the connection's name, as before. */
 	if (sp->ipsec_mode != NULL)
 		model_child(m, sp->conn, sp);
-	pub = sw_path(w, wfmt(w, "pubkey/arcana-%s.pub", sp->conn));
-	had_pub = scope_slurp(w, pub, NULL) != NULL;
-	if (sp->pubkey != NULL) {
-		text = pem_of(w, sp->pubkey);
-		if (scope_replace(w, pub, text, strlen(text), 0644, wfmt(w,
-		    ".arcana-%s.pub.was", sp->conn)) != 0) {
-			*errp = wfmt(w, "%s: %s", pub, strerror(errno));
-			ucl_object_unref(m);
-			return (-1);
-		}
-	} else if (had_pub)
-		(void)scope_rename(w, pub, strrchr(pub, '/') + 1, NULL);
-	rc = model_write(w, sp->conn, m, errp);
-	if (rc != 0 && sp->pubkey != NULL)
-		put_back(w, pub, wfmt(w, ".arcana-%s.pub.was", sp->conn),
-		    had_pub);
+	edit_prepare(w, sp->conn, files);
+	rc = edit_file(w, &files[IPSEC_PEER], sp->pubkey != NULL ?
+	    pem_of(w, sp->pubkey) : NULL, errp);
+	if (rc == 0)
+		rc = model_write(w, sp->conn, m, files, errp);
 	ucl_object_unref(m);
-	return (rc);
+	return (edit_finish(w, files, rc, change, errp));
 }
 
 /* A child of a connection arcana wrote: added or changed, or gone. */
 static int
 do_child(struct work *w, const struct arc_job_spec *sp, bool remove,
-    const char **errp)
+    struct ipsec_change *change, const char **errp)
 {
+	struct ipsec_file files[IPSEC_NFILES];
 	ucl_object_t	*m;
 	int		 rc;
 
@@ -1058,39 +1130,34 @@ do_child(struct work *w, const struct arc_job_spec *sp, bool remove,
 		    ucl_object_lookup(m, "children"), sp->child);
 	} else
 		model_child(m, sp->child, sp);
-	rc = model_write(w, sp->conn, m, errp);
+	edit_prepare(w, sp->conn, files);
+	rc = model_write(w, sp->conn, m, files, errp);
 	ucl_object_unref(m);
-	return (rc);
+	return (edit_finish(w, files, rc, change, errp));
 }
 
 static int
-do_unconn(struct work *w, const char *conn, const char **errp)
+do_unconn(struct work *w, const char *conn, bool safe,
+    struct ipsec_change *change, const char **errp)
 {
-	struct execres	 res;
-	const char	*conf, *pub;
-	int		 step;
-	bool		 ok;
+	struct ipsec_file files[IPSEC_NFILES];
+	size_t		  i;
+	int		  step, rc;
 
-	/* Its SAs end first: unloaded, a connection leaves them up. */
-	(void)swanctl(w, &res, "--terminate", "--ike", conn, "--force",
-	    NULL);
-	conf = sw_path(w, wfmt(w, "conf.d/arcana-%s.conf", conn));
-	pub = sw_path(w, wfmt(w, "pubkey/arcana-%s.pub", conn));
-	step = step_begin(w, STEP_FILE, "remove", "%s, %s", conf,
-	    pub);
-	ok = (scope_rename(w, conf, strrchr(conf, '/') + 1, NULL) == 0 ||
-	    errno == ENOENT);
-	conf = sw_path(w, wfmt(w, "conf.d/arcana-%s.json", conn));
-	ok = (scope_rename(w, conf, strrchr(conf, '/') + 1, NULL) == 0 ||
-	    errno == ENOENT) && ok;
-	ok = (scope_rename(w, pub, strrchr(pub, '/') + 1, NULL) == 0 ||
-	    errno == ENOENT) && ok;
-	step_end(w, step, ok, ok ? NULL : "%s", strerror(errno));
-	if (!ok) {
-		*errp = wfmt(w, "%s: %s", conf, strerror(errno));
+	edit_prepare(w, conn, files);
+	step = step_begin(w, STEP_FILE, "remove", "%s, %s, %s",
+	    files[IPSEC_CONF].path, files[IPSEC_MODEL].path,
+	    files[IPSEC_PEER].path);
+	rc = 0;
+	for (i = 0; i < IPSEC_NFILES && rc == 0; i++)
+		rc = edit_file(w, &files[i], NULL, errp);
+	step_end(w, step, rc == 0, rc == 0 ? NULL : "%s",
+	    rc == 0 ? NULL : *errp);
+	rc = edit_finish(w, files, rc, change, errp);
+	if (rc == 0 && !safe &&
+	    (*errp = ipsec_finish_removal(w, conn)) != NULL)
 		return (-1);
-	}
-	return (reload(w, errp));
+	return (rc);
 }
 
 /*
@@ -1123,7 +1190,8 @@ start_daemon(struct work *w, const char **errp)
 }
 
 int
-do_ipsec_job(struct work *w, const struct arc_job_spec *sp, const char **errp)
+do_ipsec_job(struct work *w, const struct arc_job_spec *sp,
+    struct ipsec_change *change, const char **errp)
 {
 	struct execres	res;
 
@@ -1147,11 +1215,12 @@ do_ipsec_job(struct work *w, const struct arc_job_spec *sp, const char **errp)
 	if (strcmp(sp->verb, "start") == 0)
 		return (start_daemon(w, errp));
 	if (strcmp(sp->verb, "conn") == 0)
-		return (do_conn(w, sp, errp));
+		return (do_conn(w, sp, change, errp));
 	if (strcmp(sp->verb, "unconn") == 0)
-		return (do_unconn(w, sp->conn, errp));
+		return (do_unconn(w, sp->conn, sp->safe, change, errp));
 	if (strcmp(sp->verb, "child") == 0 || strcmp(sp->verb, "unchild") == 0)
-		return (do_child(w, sp, strcmp(sp->verb, "unchild") == 0, errp));
+		return (do_child(w, sp, strcmp(sp->verb, "unchild") == 0,
+		    change, errp));
 	if (strcmp(sp->verb, "up") == 0) {
 		if (swanctl(w, &res, "--initiate", "--child", sp->conn,
 		    "--timeout", "20") != 0) {
@@ -1186,20 +1255,59 @@ ipsec_conn_files(struct work *w, const char *conn, const char **confp,
 	*pubp = sw_path(w, wfmt(w, "pubkey/arcana-%s.pub", conn));
 }
 
+/* Terminate any SAs still using the connection's name. */
+static const char *
+ipsec_end(struct work *w, const char *conn)
+{
+	static const char absent[] =
+	    "terminate failed: no matching SAs to terminate found\n";
+	struct execres	 res;
+	const char	*last;
+	size_t		 len;
+
+	if (swanctl(w, &res, "--terminate", "--ike", conn, "--force", NULL) ==
+	    0)
+		return (NULL);
+	/* swanctl exits with status 1 even when no SA matched. */
+	len = sizeof(absent) - 1;
+	if (res.status == 1 && res.err != NULL && res.errlen >= len) {
+		last = res.err + res.errlen - len;
+		if ((last == res.err || last[-1] == '\n') &&
+		    strcmp(last, absent) == 0)
+			return (NULL);
+	}
+	return (not_running(&res) ? "strongSwan is not running" :
+	    wtext(w, exec_error(w, &res, "swanctl --terminate")));
+}
+
+const char *
+ipsec_finish_removal(struct work *w, const char *conn)
+{
+	const char	*e;
+
+	e = ipsec_end(w, conn);
+	if (e == NULL)
+		return (NULL);
+	return (wfmt(w, "saved connection removed. IKE termination failed (%s)",
+	    e));
+}
+
 /*
- * The files are back as they were: the daemon reads conf.d again, after
- * the SAs of a connection that was not there before are ended (loaded,
- * it may have started them; unloaded, it would leave them up).
+ * The files are back as they were. Terminate any SAs started by a new
+ * connection, then reload conf.d even if termination failed.
  */
 int
 ipsec_undo(struct work *w, const char *conn, bool was_new, const char **errp)
 {
-	struct execres	res;
+	const char	*e;
+	int		 rc;
 
-	if (was_new)
-		(void)swanctl(w, &res, "--terminate", "--ike", conn, "--force",
-		    NULL);
-	return (reload(w, errp));
+	e = was_new ? ipsec_end(w, conn) : NULL;
+	rc = reload(w, errp);
+	if (e == NULL)
+		return (rc);
+	*errp = rc == 0 ? e : wfmt(w, "%s. Reload failed (%s)", e, *errp);
+	return (-1);
 }
 
 /* up undone is down, and down up. */

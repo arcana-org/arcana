@@ -64,18 +64,6 @@ cluster_origin(const char *o __unused)
 }
 
 bool
-cluster_lock(const char *name __unused)
-{
-
-	return (true);
-}
-
-void
-cluster_unlock(const char *name __unused)
-{
-}
-
-bool
 cluster_lock_as(const char *name __unused, const char *holder __unused,
     uint64_t ttl __unused, uint64_t wait __unused, uint64_t *tokenp)
 {
@@ -111,6 +99,13 @@ cluster_behind(void)
 	return (false);
 }
 
+bool
+cluster_installing(void)
+{
+
+	return (false);
+}
+
 uint64_t
 cluster_gen(void)
 {
@@ -119,10 +114,11 @@ cluster_gen(void)
 }
 
 int
-cluster_save(const char *name, const void *body, size_t len, bool gone)
+cluster_save(const char *name, const void *body, size_t len, bool gone,
+    const struct cluster_fence *fence __unused)
 {
 
-	return (gone ? store_remove(name) : store_write(name, body, len));
+	return (gone ? store_unlink(name) : store_write(name, body, len));
 }
 
 void
@@ -133,7 +129,7 @@ cluster_status(ucl_object_t *o)
 }
 
 void
-cluster_changes(void (*fn)(const char *) __unused)
+cluster_changes(bool (*fn)(const char *) __unused, bool snapshot_ready __unused)
 {
 }
 
@@ -145,4 +141,9 @@ api_cluster(struct http_request *req)
 		return (WEB_OK);
 	return (restconf_error_tag(req, 501, "operation-not-supported",
 	    "this arcana-console was " NO_CLUSTER));
+}
+
+void
+api_cluster_free(struct http_request *req __unused)
+{
 }

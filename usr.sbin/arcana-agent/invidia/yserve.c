@@ -120,7 +120,7 @@ ietf_interfaces_interfaces_get(cbl_req *req, struct ietf_interfaces *data,
 	return (error);
 }
 
-static int	routing_of(cbl_yarena *, int, struct ietf_routing *);
+static int	routing_of(cbl_yarena *, int, bool, struct ietf_routing *);
 
 /* The mount point vrf-root of a network instance (RFC 8529, 8528). */
 static const struct cbl_ynode *
@@ -150,7 +150,7 @@ vrf_root(void)
  * library that says it (RFC 8528 section 3), the host's own.
  */
 static int
-vrf_mounts(cbl_yarena *a,
+vrf_mounts(cbl_yarena *a, bool operational,
     const struct ietf_network_instance_network_instances *ni)
 {
 	struct ietf_network_instance_network_instances_network_instance *v;
@@ -174,7 +174,8 @@ vrf_mounts(cbl_yarena *a,
 		if ((rt = cbl_ymount_data(n, r, ynode_named("ietf-routing",
 		    "routing")->module, a)) == NULL)
 			return (ENOMEM);
-		if ((error = routing_of(a, (int)v[i].arcni_fib, rt)) != 0)
+		if ((error = routing_of(a, (int)v[i].arcni_fib, operational,
+		    rt)) != 0)
 			return (error);
 		if ((yl = cbl_ymount_data(n, r, ynode_named("ietf-yang-library",
 		    "yang-library")->module, a)) == NULL)
@@ -194,9 +195,9 @@ ietf_network_instance_network_instances_get(cbl_req *req,
 	const struct ietf_network_instance_network_instances *ni;
 	int	error;
 
-	(void)req;
 	if ((error = yni_instances(a, &ni)) != 0 ||
-	    (error = vrf_mounts(a, ni)) != 0)
+	    (error = vrf_mounts(a, cbl_req_ydatastore(req) == CBL_YDS_OPERATIONAL,
+	    ni)) != 0)
 		return (error);
 	/* None but the host's FIB 0: no instance, no container. */
 	if (ni->network_instance.n > 0)
@@ -292,10 +293,9 @@ statics(cbl_yarena *a, int fib,
 	return (error);
 }
 
-/* FIB fib's routing: its RIBs from the kernel, its static routes as
- * rc.d/routing installs them, the one protocol instance rc(8) is. */
+/* FIB fib's routing: its RIBs and rc.d/routing's configured static routes. */
 static int
-routing_of(cbl_yarena *a, int fib, struct ietf_routing *data)
+routing_of(cbl_yarena *a, int fib, bool operational, struct ietf_routing *data)
 {
 	const struct ietf_routing_routing_control_plane_protocols_control_plane_protocol_static_routes *sr;
 	struct ietf_routing_routing				*rt;
@@ -303,7 +303,7 @@ routing_of(cbl_yarena *a, int fib, struct ietf_routing *data)
 	struct ietf_routing_routing_control_plane_protocols_control_plane_protocol *p;
 	int	error;
 
-	if ((error = yrt_routing(data, fib, a)) != 0 ||
+	if ((error = yrt_routing(data, fib, operational, a)) != 0 ||
 	    (error = statics(a, fib, &sr)) != 0)
 		return (error);
 	if (sr == NULL || data->routing == NULL)
@@ -333,8 +333,8 @@ ietf_routing_routing_get(cbl_req *req, struct ietf_routing *data,
     cbl_yarena *a)
 {
 
-	(void)req;
-	return (routing_of(a, 0, data));
+	return (routing_of(a, 0, cbl_req_ydatastore(req) == CBL_YDS_OPERATIONAL,
+	    data));
 }
 
 /* Deprecated, and NMDA's routing says it all: not there. */

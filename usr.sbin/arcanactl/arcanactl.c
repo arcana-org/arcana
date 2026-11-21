@@ -227,6 +227,8 @@ usage(void)
 	    "    route [keep] delete destination [gateway] [metric n] [name word]\n"
 	    "    route get address\n"
 	    "    traceroute address\n"
+	    "    ping [-c count] [-s size] [-S source] [-F fib] address\n"
+	    "    resolvers\n"
 	    "    reboot\n"
 	    "    sdwan [stamp | intervals | probes | rules | steer | bird |\n"
 	    "        dhcp | dns | proxy | ids json]\n"
@@ -269,7 +271,8 @@ usage(void)
 	    "        untrust file | rehash\n"
 	    "    poudriere [list] | show-options key=value ... |\n"
 	    "        make-conf name|- file|- | verb [key=value ...]\n"
-	    "    crashes [backtrace core [program] | delete core]\n"
+	    "    crashes [backtrace core [program] | delete core | dumps |\n"
+	    "        dump-delete number]\n"
 	    "    clamav mirrors mirror ... | start\n"
 	    "    netstore [nfs | iscsi | hast]\n"
 	    "    system [file | host]\n"
@@ -289,7 +292,8 @@ usage(void)
 	    "    cron add [crontab=user] [comment=text] line |\n"
 	    "        delete [crontab=user] line |\n"
 	    "        replace [crontab=user] [comment=text] old-line new-line |\n"
-	    "        setvar [crontab=user] NAME=value | unsetvar [crontab=user] NAME\n"
+	    "        setvar [crontab=user] NAME=value | unsetvar [crontab=user] NAME |\n"
+	    "        run file line\n"
 	    "    sysfile file path | periodic name=YES|NO ... |\n"
 	    "        rc kern_securelevel_enable=YES|NO kern_securelevel=N |\n"
 	    "        dma smarthost=host [port=N] [tls=none|starttls|opportunistic|tls] [user=name]\n"	    "    geom class subcommand [word ...] [-P passfile]\n"
@@ -329,7 +333,7 @@ usage(void)
 	    "    ps [pid]\n"
 	    "    signal pid [name | number]\n"
 	    "    renice pid nice\n"
-	    "    log [-o lines] [-f position] [name [text]]\n"
+	    "    log [-o lines] [-f position] [-t tag] [-s severity] [name [text]]\n"
 	    "    history [after]\n"
 	    "    history set seconds samples [cpu%% mem%% swap%% [storage%%]] "
 	    "[rules list] [hold seconds] [sampling on | off]\n"
@@ -4715,6 +4719,95 @@ cmd_sdwan(cbl_conn *conn, int argc, char **argv)
 
 
 /* traceroute address: arcana-troubleshoot's traceroute. */
+/* A syslog severity by its name, or its number: 0 emerg to 7 debug, -1
+ * none of them. */
+static int
+severity_of(const char *s)
+{
+	static const char *const names[][3] = {
+		{ "emerg", "emergency", "panic" }, { "alert", NULL, NULL },
+		{ "crit", "critical", NULL }, { "err", "error", NULL },
+		{ "warning", "warn", NULL }, { "notice", NULL, NULL },
+		{ "info", NULL, NULL }, { "debug", NULL, NULL },
+	};
+	size_t	i, k;
+
+	if (s[0] >= '0' && s[0] <= '7' && s[1] == '\0')
+		return (s[0] - '0');
+	for (i = 0; i < nitems(names); i++)
+		for (k = 0; k < 3 && names[i][k] != NULL; k++)
+			if (strcasecmp(s, names[i][k]) == 0)
+				return ((int)i);
+	return (-1);
+}
+
+/*
+ * ping [-c count] [-s size] [-S source] [-F fib] address: arcana-
+ * troubleshoot's ping, from the host or with -j a jail.
+ */
+static int
+cmd_ping(cbl_conn *conn, int argc, char **argv)
+{
+	ucl_object_t	*data;
+	const char	*source, *e;
+	char		 ebuf[256];
+	long		 pfib;
+	int		 ch, pcount, psize, error;
+
+	pcount = psize = -1;
+	pfib = -1;
+	source = NULL;
+	optreset = optind = 1;
+	while ((ch = getopt(argc, argv, "c:F:s:S:")) != -1) {
+		switch (ch) {
+		case 'c':
+			pcount = (int)strtonum(optarg, 1, 10, &e);
+			if (e != NULL)
+				xo_errx(1, "ping: count %s: %s", optarg, txe(e));
+			break;
+		case 'F':
+			pfib = (long)strtonum(optarg, 0, 65535, &e);
+			if (e != NULL)
+				xo_errx(1, "ping: fib %s: %s", optarg, txe(e));
+			break;
+		case 's':
+			psize = (int)strtonum(optarg, 0, 8972, &e);
+			if (e != NULL)
+				xo_errx(1, "ping: size %s: %s", optarg, txe(e));
+			break;
+		case 'S':
+			source = optarg;
+			break;
+		default:
+			usage();
+		}
+	}
+	argc -= optind;
+	argv += optind;
+	if (argc != 1)
+		usage();
+	ytold_begin(conn);
+	error = yr_ping(conn, netjail, argv[0], pcount, psize, source, pfib,
+	    &data, ebuf, sizeof(ebuf));
+	return (ydata_out("ping", error, data, ebuf));
+}
+
+/* resolvers: the DNS resolvers configured, the host's or a jail's. */
+static int
+cmd_resolvers(cbl_conn *conn, int argc, char **argv)
+{
+	ucl_object_t	*data;
+	char		 ebuf[256];
+	int		 error;
+
+	(void)argv;
+	if (argc != 1)
+		usage();
+	ytold_begin(conn);
+	error = yr_resolvers(conn, netjail, &data, ebuf, sizeof(ebuf));
+	return (ydata_out("resolvers", error, data, ebuf));
+}
+
 static int
 cmd_traceroute(cbl_conn *conn, int argc, char **argv)
 {
@@ -5801,7 +5894,16 @@ cmd_crashes(cbl_conn *conn, int argc, char **argv)
 	int			 error;
 	size_t			 n;
 
-	if (argc == 3 && strcmp(argv[1], "delete") == 0) {
+	/* The kernel's dumps, the host's: read, or one taken away. */
+	if (argc == 2 && strcmp(argv[1], "dumps") == 0) {
+		if (netjail != NULL)
+			xo_errx(2, "the kernel's dumps are the host's: no -j");
+		ytold_begin(conn);
+		error = yr_dumps(conn, &data, ebuf, sizeof(ebuf));
+		return (ydata_out("dumps", error, data, ebuf));
+	}
+	if (argc == 3 && (strcmp(argv[1], "delete") == 0 || strcmp(argv[1],
+	    "dump-delete") == 0)) {
 		memset(&sp, 0, sizeof(sp));
 		sp.has_kind = true;
 		sp.kind = ARC_JOB_KIND_CRASH;
@@ -6117,6 +6219,17 @@ cmd_cron(cbl_conn *conn, int argc, char **argv)
 	sp.has_kind = true;
 	sp.kind = ARC_JOB_KIND_CRON;
 	sp.verb = argv[1];
+	/* run file line [expected-entry]: run the selected entry now. */
+	if (strcmp(argv[1], "run") == 0) {
+		if (argc != 4 && argc != 5)
+			usage();
+		sp.names.v = (const char **)(uintptr_t)&argv[2];
+		sp.names.n = 2;
+		if (argc == 5)
+			sp.text = argv[4];
+		sp.jail = netjail;
+		return (submit(conn, &sp));
+	}
 	if (strcmp(argv[1], "add") != 0 && strcmp(argv[1], "delete") != 0 &&
 	    strcmp(argv[1], "replace") != 0 && strcmp(argv[1], "setvar") !=
 	    0 && strcmp(argv[1], "unsetvar") != 0)
@@ -6875,7 +6988,8 @@ cmd_gula(cbl_conn *conn, int argc, char **argv)
 	uint64_t		 position;
 	uint32_t		 lines;
 	bool			 from;
-	const char		*names[2], *e;
+	const char		*names[2], *e, *ltag;
+	int			 lsev;
 	ucl_object_t		*data;
 	char			 err[256];
 	uint32_t		 pid;
@@ -7013,9 +7127,19 @@ cmd_gula(cbl_conn *conn, int argc, char **argv)
 	position = 0;
 	lines = 0;
 	from = false;
+	ltag = NULL;
+	lsev = -1;
 	optreset = optind = 1;
-	while ((ch = getopt(argc, argv, "f:o:")) != -1) {
+	while ((ch = getopt(argc, argv, "f:o:s:t:")) != -1) {
 		switch (ch) {
+		case 's':
+			if ((lsev = severity_of(optarg)) < 0)
+				xo_errx(1, "log: severity %s: emerg, alert, crit, "
+				    "err, warning, notice, info or debug", optarg);
+			break;
+		case 't':
+			ltag = optarg;
+			break;
 		case 'f':
 			from = true;
 			position = (uint64_t)strtonum(optarg, 0, INT64_MAX, &e);
@@ -7038,8 +7162,8 @@ cmd_gula(cbl_conn *conn, int argc, char **argv)
 		usage();
 	ytold_begin(conn);
 	error = ygula_log(conn, argc > 0 ? argv[0] : NULL, argc > 1 ?
-	    argv[1] : NULL, from, position, lines, netjail, &data, err,
-	    sizeof(err));
+	    argv[1] : NULL, from, position, lines, netjail, ltag, lsev, &data,
+	    err, sizeof(err));
 	return (ydata_out("log", error, data, err));
 }
 
@@ -8762,16 +8886,27 @@ main(int argc, char *argv[])
 		    "job-cancel", "pkg-upgrade", "pkg-install",
 		    "pkg-audit-fetch", "pkg-bootstrap", "instance-restart",
 		    "sslproxy", "zfs",
-		    "zpool" };
+		    "zpool", "signal", "renice", "crashes", "cron", "smtpd",
+		    "nfs", "jailconf", "allow", "wg", "ipfw", "carp", "ng" };
 
 		for (i = 0; i < (int)nitems(dryable); i++)
 			if (strcmp(argv[0], dryable[i]) == 0)
 				break;
-		/* What reads (sysctl name, kmod alone) is no job. */
+		/* What reads (sysctl name, kmod alone, cron and smtpd alone,
+		 * the cores' list, the jails' files, the kept rules) is no
+		 * job. */
 		if (i == (int)nitems(dryable) || (strcmp(argv[0],
 		    "sysctl") == 0 && (argc != 2 || strchr(argv[1],
 		    '=') == NULL)) || (strcmp(argv[0], "kmod") == 0 &&
-		    argc != 3))
+		    argc != 3) || ((strcmp(argv[0], "cron") == 0 ||
+		    strcmp(argv[0], "smtpd") == 0) && argc < 2) ||
+		    (strcmp(argv[0], "crashes") == 0 && (argc < 2 ||
+		    (strcmp(argv[1], "delete") != 0 && strcmp(argv[1],
+		    "dump-delete") != 0))) || (strcmp(argv[0],
+		    "jailconf") == 0 && (argc < 2 || strcmp(argv[1],
+		    "files") == 0)) || (strcmp(argv[0], "ipfw") == 0 &&
+		    (argc < 2 || strcmp(argv[1], "rules") == 0 ||
+		    strcmp(argv[1], "trace") == 0)))
 			xo_errx(2, "-n: %s is no job that can be run dry",
 			    argv[0]);
 	}
@@ -9007,6 +9142,10 @@ main(int argc, char *argv[])
 		rc = cmd_agent_update(conn, argc, argv);
 	else if (strcmp(argv[0], "agent-build") == 0)
 		rc = cmd_agent_build(conn, argc, argv);
+	else if (strcmp(argv[0], "ping") == 0)
+		rc = cmd_ping(conn, argc, argv);
+	else if (strcmp(argv[0], "resolvers") == 0)
+		rc = cmd_resolvers(conn, argc, argv);
 	else if (strcmp(argv[0], "traceroute") == 0)
 		rc = cmd_traceroute(conn, argc, argv);
 	else if (strcmp(argv[0], "sdwan") == 0)

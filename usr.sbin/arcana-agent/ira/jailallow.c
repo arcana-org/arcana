@@ -207,20 +207,20 @@ words_parse(struct work *w, const struct arc_job_spec *sp,
 /*
  * The file: the jail's block found through jail.conf and its includes,
  * each statement replaced or taken out, the whole read back, written.
- * -1 and why not; 0 and the diff.
+ * 1 if written, 0 for a dry run, or -1 with the error.
  */
 static int
 file_change(struct work *w, const struct arc_job_spec *sp,
-    const struct allow_word *aws, const char **diffp, const char **errp)
+    const struct allow_word *aws, const char **errp)
 {
 	struct cconf		 conf;
 	struct jc_conf		 jc;
 	struct jc_block		*b;
 	struct jc_file		*f;
 	const struct cjail	*cj;
-	const char		*path, *orig;
+	const char		*path;
 	char			*buf, *out, ebuf[512];
-	size_t			 len, outlen, origlen, i;
+	size_t			 len, outlen, i;
 	int			 step, n;
 
 	conf_read(w, &conf);
@@ -244,8 +244,6 @@ file_change(struct work *w, const struct arc_job_spec *sp,
 	step_end(w, step, true, "block '%s' at %s line %d", sp->jail, f->path,
 	    b->line);
 	path = wstrdup(w, f->path);
-	orig = wtext(w, wstrndup(w, f->buf, f->len));
-	origlen = f->len;
 	buf = wstrndup(w, f->buf, f->len);
 	len = f->len;
 	jc_free(&jc);
@@ -291,19 +289,20 @@ file_change(struct work *w, const struct arc_job_spec *sp,
 	}
 	jc_free(&jc);
 	step_end(w, step, true, NULL);
-	*diffp = wtext(w, wadopt(w, jc_diff(path, orig, origlen, buf, len)));
 	step = step_begin(w, STEP_LIB, "jc_write(3)", "%s, %zu bytes",
 	    path, len);
+	if (work_dry(w, step))
+		return (0);
 	if (jc_write(path, buf, len, ebuf, sizeof(ebuf)) == -1) {
 		*errp = wtext(w, wstrdup(w, ebuf));
 		step_end(w, step, false, "%s", ebuf);
 		return (-1);
 	}
 	step_end(w, step, true, NULL);
-	return (0);
+	return (1);
 }
 
-/* The running jail's parameters set at once: jail -m. */
+/* Set the parameters together. Return 1 if applied, 0 if skipped. */
 static int
 live_change(struct work *w, int jid, const struct allow_word *aws, size_t n,
     const char **errp)
@@ -333,8 +332,21 @@ live_change(struct work *w, int jid, const struct allow_word *aws, size_t n,
 		jailparam_free(jp, 1);
 		return (0);
 	}
-	step = step_begin(w, STEP_LIB, "jailparam_set(3)", "jid %d: "
-	    "JAIL_UPDATE, %zu parameter%s", jid, k - 1, k == 2 ? "" : "s");
+	{
+		const char	*set = "";
+
+		/* What is set, as jail -m would be told it. */
+		for (i = 0; i < n; i++)
+			if (aws[i].value >= 0)
+				set = wfmt(w, "%s %s=%d", set, aws[i].name,
+				    aws[i].value);
+		step = step_begin(w, STEP_LIB, "jailparam_set(3)", "jid %d: "
+		    "JAIL_UPDATE,%s", jid, set);
+	}
+	if (work_dry(w, step)) {
+		jailparam_free(jp, k);
+		return (0);
+	}
 	if (jailparam_set(jp, (unsigned int)k, JAIL_UPDATE) == -1) {
 		*errp = wfmt(w, "%s", jail_errmsg);
 		step_end(w, step, false, "%s", *errp);
@@ -343,29 +355,41 @@ live_change(struct work *w, int jid, const struct allow_word *aws, size_t n,
 	}
 	step_end(w, step, true, NULL);
 	jailparam_free(jp, k);
-	return (0);
+	return (1);
 }
 
 int
-do_jail_allow(struct work *w, const struct arc_job_spec *sp, const char **errp)
+do_jail_allow(struct work *w, const struct arc_job_spec *sp,
+    struct jail_allow_change *change, const char **errp)
 {
 	struct allow_word	 aws[ALLOW_MAX];
-	const char		*diff;
-	int			 jid, step;
+	int			 jid, rc, step;
 
 	if (words_parse(w, sp, aws, errp) != 0)
 		return (-1);
 	jid = jail_lookup(w, sp->jail);
+	if (change != NULL && sp->live && jid != change->jid) {
+		*errp = "the jail ID changed before the update";
+		return (-1);
+	}
 	if (sp->live && jid < 0 && !sp->persist) {
 		*errp = wfmt(w, "jail '%s' is not running", sp->jail);
 		return (-1);
 	}
-	diff = NULL;
-	if (sp->persist && file_change(w, sp, aws, &diff, errp) != 0)
-		return (-1);
-	if (sp->live && jid >= 0 && live_change(w, jid, aws, sp->names.n,
-	    errp) != 0)
-		return (-1);
+	if (sp->persist) {
+		rc = file_change(w, sp, aws, errp);
+		if (rc < 0)
+			return (-1);
+		if (change != NULL)
+			change->file = rc > 0;
+	}
+	if (sp->live && jid >= 0) {
+		rc = live_change(w, jid, aws, sp->names.n, errp);
+		if (rc < 0)
+			return (-1);
+		if (change != NULL)
+			change->live = rc > 0;
+	}
 	if (sp->live && jid < 0) {
 		step = step_begin(w, STEP_DAEMON, "arcana-agent", "%s is "
 		    "not running: its file alone, for the next start", sp->jail);
@@ -380,8 +404,8 @@ do_jail_allow(struct work *w, const struct arc_job_spec *sp, const char **errp)
  */
 int
 jail_allow_undo_prepare(struct work *w, const struct arc_job_spec *sp,
-    const char **pathp, struct arc_variable **varsp, size_t *nvarsp,
-    const char **errp)
+    struct jail_allow_change *change, const char **pathp,
+    struct arc_variable **varsp, size_t *nvarsp, const char **errp)
 {
 	struct cconf		 conf;
 	struct jc_conf		 jc;
@@ -395,6 +419,7 @@ jail_allow_undo_prepare(struct work *w, const struct arc_job_spec *sp,
 	*pathp = NULL;
 	*varsp = NULL;
 	*nvarsp = 0;
+	change->jid = -1;
 	if (sp->persist) {
 		conf_read(w, &conf);
 		if ((cj = conf_jail(&conf, sp->jail)) == NULL) {
@@ -415,6 +440,7 @@ jail_allow_undo_prepare(struct work *w, const struct arc_job_spec *sp,
 	}
 	if (!sp->live || (jid = jail_lookup(w, sp->jail)) < 0)
 		return (0);
+	change->jid = jid;
 	if (jail_allow_names(w, &names, &n) != 0 || (nl = jail_allow_live(w,
 	    jid, names, n, &live)) < 0) {
 		*errp = wfmt(w, "%s: its parameters now could not be read: %s",
@@ -424,7 +450,8 @@ jail_allow_undo_prepare(struct work *w, const struct arc_job_spec *sp,
 	vars = wcalloc(w, sp->names.n + 1, sizeof(*vars));
 	m = 0;
 	for (i = 0; i < sp->names.n; i++) {
-		if ((eq = strchr(sp->names.v[i], '=')) == NULL)
+		if ((eq = strchr(sp->names.v[i], '=')) == NULL ||
+		    strcmp(eq + 1, "unset") == 0)
 			continue;
 		for (k = 0; k < (size_t)nl; k++)
 			if (strncmp(live[k], sp->names.v[i], (size_t)(eq -
@@ -436,6 +463,12 @@ jail_allow_undo_prepare(struct work *w, const struct arc_job_spec *sp,
 				m++;
 				break;
 			}
+		if (k == (size_t)nl) {
+			*errp = wfmt(w, "%s: could not read the current value of "
+			    "%.*s", sp->jail, (int)(eq - sp->names.v[i]),
+			    sp->names.v[i]);
+			return (-1);
+		}
 	}
 	*varsp = vars;
 	*nvarsp = m;
@@ -444,19 +477,24 @@ jail_allow_undo_prepare(struct work *w, const struct arc_job_spec *sp,
 
 /* The live values back as they were, on the jail still running. */
 int
-jail_allow_undo(struct work *w, const struct arc_job_spec *sp,
+jail_allow_undo(struct work *w, const struct arc_job_spec *sp, int jid,
     const struct arc_variable *vars, size_t nvars, const char **errp)
 {
 	struct allow_word	 aws[ALLOW_MAX];
 	size_t			 i;
-	int			 jid;
+	int			 current;
 
-	if (nvars == 0 || (jid = jail_lookup(w, sp->jail)) < 0)
+	if (nvars == 0 || (current = jail_lookup(w, sp->jail)) < 0)
 		return (0);
+	if (current != jid) {
+		*errp = wfmt(w, "the jail ID changed from %d to %d", jid,
+		    current);
+		return (-1);
+	}
 	for (i = 0; i < nvars && i < ALLOW_MAX; i++) {
 		aws[i].name = vars[i].key;
 		aws[i].value = vars[i].value != NULL && strcmp(vars[i].value,
 		    "1") == 0;
 	}
-	return (live_change(w, jid, aws, i, errp));
+	return (live_change(w, jid, aws, i, errp) < 0 ? -1 : 0);
 }

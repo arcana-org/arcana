@@ -1879,7 +1879,9 @@ host_row(const ucl_object_t *h)
 	    "osreldate", "osreldate", "kernel-version", "kernel_version",
 	    "ip6-redirect", "ip6_redirect",
 	    "agent.version", "version", "agent.build", "build",
-	    "agent.safe-wait", "safe_wait", "agent.feature", "features", NULL };
+	    "agent.safe-wait", "safe_wait", "agent.feature", "features",
+	    "agent.tls-not-after", "tls_not_after", "agent.tls-days-left",
+	    "tls_days_left", NULL };
 	const ucl_object_t	*p;
 	ucl_object_t		*r, *pl;
 	ucl_object_iter_t	 it = NULL;

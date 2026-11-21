@@ -45,6 +45,7 @@
 #include "ystream.h"
 
 #define	XF_FILE		"transfers.json"
+#define	XF_LOCK		"transfers.lock"
 #define	XF_KEEP		32	/* the last of them listed */
 #define	XF_RUNNING_MAX	4
 
@@ -83,7 +84,7 @@ struct relay {
 	time_t			 started;
 };
 
-static pthread_mutex_t	xf_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t	xf_slots_lock = PTHREAD_MUTEX_INITIALIZER;
 static int		xf_running;
 
 /* A key set: what it was is let go, inserting would keep both. */
@@ -95,73 +96,115 @@ put(ucl_object_t *o, const char *key, ucl_object_t *v)
 	ucl_object_insert_key(o, v, key, 0, true);
 }
 
-/*
- * One transfer's line in the file, made or changed; with cancel,
- * whether a stop was asked is said into *cancel.  The file is read and
- * written under xf_lock, by this worker; another's writes land between.
- */
+/* The latest document. An unreadable file must not be replaced. */
+static ucl_object_t *
+xf_load(void)
+{
+	struct stat		 sb;
+	char			 path[MAXPATHLEN];
+	ucl_object_t		*top;
+	const ucl_object_t	*list;
+
+	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, XF_FILE);
+	if (stat(path, &sb) == 0)
+		top = S_ISREG(sb.st_mode) ? store_load(XF_FILE) : NULL;
+	else if (errno == ENOENT && lstat(path, &sb) == -1 && errno == ENOENT)
+		top = ucl_object_typed_new(UCL_OBJECT);
+	else
+		top = NULL;
+	if (top == NULL)
+		return (NULL);
+	list = ucl_object_lookup(top, "transfers");
+	if (ucl_object_type(top) != UCL_OBJECT ||
+	    (list != NULL && ucl_object_type(list) != UCL_ARRAY)) {
+		ucl_object_unref(top);
+		return (NULL);
+	}
+	if (list == NULL)
+		put(top, "transfers", ucl_object_typed_new(UCL_ARRAY));
+	return (top);
+}
+
+static ucl_object_t *
+xf_entry(ucl_object_t *top, uint32_t id)
+{
+	ucl_object_iter_t	 it = NULL;
+	ucl_object_t		*e;
+
+	while ((e = (ucl_object_t *)(uintptr_t)ucl_object_iterate(
+	    ucl_object_lookup(top, "transfers"), &it, true)) != NULL)
+		if (ucl_object_toint(ucl_object_lookup(e, "id")) == id)
+			return (e);
+	return (NULL);
+}
+
+static bool
+xf_is_running(const ucl_object_t *e)
+{
+	const char	*s;
+
+	return ((s = ucl_str(e, "state")) != NULL && strcmp(s, "running") == 0);
+}
+
 static void
+xf_status(ucl_object_t *e, const struct relay *r, int state, const char *error,
+    time_t ended)
+{
+
+	put(e, "state", ucl_object_fromstring(xf_states[state]));
+	put(e, "bytes", ucl_object_fromint((int64_t)r->bytes));
+	if (error != NULL)
+		put(e, "error", ucl_object_fromstring(error));
+	if (ended != 0)
+		put(e, "ended", ucl_object_fromint(ended));
+}
+
+/* Save progress or an ending without replacing a stop from a peer. */
+static int
 xf_record(const struct relay *r, int state, const char *error, time_t ended,
     bool *cancel)
 {
-	ucl_object_t		*top, *arr, *keep, *o;
-	const ucl_object_t	*e;
-	ucl_object_iter_t	 it;
-	size_t			 n;
-	bool			 found;
+	struct store_lock	 lock;
+	ucl_object_t		*top, *e;
+	int			 rc = -1;
 
-	pthread_mutex_lock(&xf_lock);
-	if ((top = store_load(XF_FILE)) == NULL)
-		top = ucl_object_typed_new(UCL_OBJECT);
-	keep = ucl_object_typed_new(UCL_ARRAY);
-	found = false;
-	n = 0;
-	it = NULL;
-	arr = (ucl_object_t *)(uintptr_t)ucl_object_lookup(top, "transfers");
-	while ((e = ucl_object_iterate(arr, &it, true)) != NULL) {
-		o = ucl_object_copy(e);
-		if (ucl_object_toint(ucl_object_lookup(o, "id")) == r->id) {
-			found = true;
-			if (cancel != NULL)
-				*cancel = ucl_object_toboolean(
-				    ucl_object_lookup(o, "cancel"));
-			put(o, "state", ucl_object_fromstring(xf_states[state]));
-			put(o, "bytes", ucl_object_fromint((int64_t)r->bytes));
-			if (error != NULL)
-				put(o, "error", ucl_object_fromstring(error));
-			if (ended != 0)
-				put(o, "ended", ucl_object_fromint(ended));
+	if (!store_lock_take(&lock, XF_LOCK))
+		return (-1);
+	top = xf_load();
+	if ((e = xf_entry(top, r->id)) != NULL && xf_is_running(e)) {
+		if (cancel != NULL)
+			*cancel = ucl_flag(e, "cancel");
+		rc = 0;
+		if (state != XF_RUNNING || ((cancel == NULL || !*cancel) &&
+		    (uint64_t)ucl_object_toint(ucl_object_lookup(e, "bytes")) !=
+		    r->bytes)) {
+			xf_status(e, r, state, error, ended);
+			rc = store_lock_save(&lock, XF_FILE, top);
+			if (rc == 0)
+				cyang_changed("transfers");
 		}
-		ucl_array_append(keep, o);
-		n++;
 	}
-	if (!found) {
-		o = ucl_object_typed_new(UCL_OBJECT);
-		put(o, "id", ucl_object_fromint(r->id));
-		put(o, "from", ucl_object_fromstring(r->from_sid));
-		put(o, "snapshot", ucl_object_fromstring(r->snapshot));
-		if (r->since[0] != '\0')
-			put(o, "since", ucl_object_fromstring(r->since));
-		put(o, "recursive", ucl_object_frombool(r->recursive));
-		put(o, "to", ucl_object_fromstring(r->to_sid));
-		put(o, "dataset", ucl_object_fromstring(r->dataset));
-		put(o, "state", ucl_object_fromstring(xf_states[state]));
-		put(o, "bytes", ucl_object_fromint((int64_t)r->bytes));
-		put(o, "started", ucl_object_fromint(r->started));
-		put(o, "worker", ucl_object_fromint((int64_t)getpid()));
-		ucl_array_append(keep, o);
-		n++;
-	}
-	/* The oldest of those that ended go first. */
-	while (n > XF_KEEP) {
-		ucl_object_unref(ucl_array_pop_first(keep));
-		n--;
-	}
-	put(top, "transfers", keep);
-	(void)store_save(XF_FILE, top);
 	ucl_object_unref(top);
-	pthread_mutex_unlock(&xf_lock);
-	cyang_changed("transfers");
+	store_lock_give(&lock);
+	return (rc);
+}
+
+static void
+xf_free(struct relay *r)
+{
+	struct xfchunk	*q;
+
+	while ((q = STAILQ_FIRST(&r->chunks)) != NULL) {
+		STAILQ_REMOVE_HEAD(&r->chunks, next);
+		free(q->p);
+		free(q);
+	}
+	pthread_cond_destroy(&r->wake);
+	pthread_mutex_destroy(&r->lock);
+	free(r);
+	pthread_mutex_lock(&xf_slots_lock);
+	xf_running--;
+	pthread_mutex_unlock(&xf_slots_lock);
 }
 
 /* The callbacks, on the loop that runs the shared connections. */
@@ -457,21 +500,14 @@ out:
 		hosts_shared_done(fconn, true);
 	if (tconn != NULL)
 		hosts_shared_done(tconn, true);
-	xf_record(r, state, why[0] != '\0' ? why : NULL, time(NULL), NULL);
+	if (xf_record(r, state, why[0] != '\0' ? why : NULL, time(NULL),
+	    NULL) != 0)
+		thread_log(LOG_WARNING, "transfer %u: could not save its ending",
+		    r->id);
 	thread_log(LOG_NOTICE, "transfer %u %s: %s to %s%s%s", r->id,
 	    xf_states[state], r->snapshot, r->dataset, why[0] != '\0' ? ": " :
 	    "", why);
-	while ((q = STAILQ_FIRST(&r->chunks)) != NULL) {
-		STAILQ_REMOVE_HEAD(&r->chunks, next);
-		free(q->p);
-		free(q);
-	}
-	pthread_mutex_destroy(&r->lock);
-	pthread_cond_destroy(&r->wake);
-	free(r);
-	pthread_mutex_lock(&xf_lock);
-	xf_running--;
-	pthread_mutex_unlock(&xf_lock);
+	xf_free(r);
 	return (NULL);
 }
 
@@ -479,29 +515,29 @@ out:
 void
 transfers_init(void)
 {
+	struct store_lock	 lock;
 	ucl_object_t		*top;
 	ucl_object_iter_t	 it;
 	ucl_object_t		*o;
 	bool			 changed;
 
-	if ((top = store_load(XF_FILE)) == NULL)
+	if (cluster_on() || !store_lock_take(&lock, XF_LOCK))
 		return;
+	top = xf_load();
 	changed = false;
 	it = NULL;
 	while ((o = (ucl_object_t *)(uintptr_t)ucl_object_iterate(
 	    ucl_object_lookup(top, "transfers"), &it, true)) != NULL) {
-		const char	*st = ucl_object_tostring(ucl_object_lookup(o,
-		    "state"));
-
-		if (st != NULL && strcmp(st, "running") == 0) {
+		if (xf_is_running(o)) {
 			put(o, "state", ucl_object_fromstring("interrupted"));
 			put(o, "ended", ucl_object_fromint(time(NULL)));
 			changed = true;
 		}
 	}
-	if (changed)
-		(void)store_save(XF_FILE, top);
+	if (changed && store_lock_save(&lock, XF_FILE, top) != 0)
+		log_msg(LOG_WARNING, "could not mark interrupted transfers");
 	ucl_object_unref(top);
+	store_lock_give(&lock);
 }
 
 static bool
@@ -520,8 +556,6 @@ name_ok(const char *s, bool snap)
 			return (false);
 	return (true);
 }
-
-static int	host_ok(struct http_request *, const char *, char *, size_t);
 
 /* Whether the request may read both hosts of transfer t. */
 static bool
@@ -542,9 +576,7 @@ seen_load(struct http_request *req)
 	const ucl_object_t	*t;
 	ucl_object_iter_t	 it;
 
-	pthread_mutex_lock(&xf_lock);
-	top = store_load(XF_FILE);
-	pthread_mutex_unlock(&xf_lock);
+	top = xf_load();
 	arr = ucl_object_typed_new(UCL_ARRAY);
 	it = NULL;
 	while (top != NULL && (t = ucl_object_iterate(ucl_object_lookup(top,
@@ -558,99 +590,123 @@ seen_load(struct http_request *req)
 	return (top);
 }
 
-/*
- * The stop of transfer n asked, by one who may change both its hosts:
- * 0, or the HTTP status and why (one who may not read them told of no
- * such transfer).
- */
-int
-transfers_yang_stop(struct http_request *req, uint32_t n, char *why,
-    size_t len)
+static int
+xf_host_ok(const struct principal *p, const char *sid, char *why, size_t len)
 {
-	ucl_object_t		*top, *o, *e;
-	ucl_object_iter_t	 it;
-	int			 rc;
 
-	pthread_mutex_lock(&xf_lock);
-	top = store_load(XF_FILE);
-	o = NULL;
-	it = NULL;
-	while (top != NULL && (e = (ucl_object_t *)(uintptr_t)
-	    ucl_object_iterate(ucl_object_lookup(top, "transfers"), &it,
-	    true)) != NULL)
-		if ((uint32_t)ucl_object_toint(ucl_object_lookup(e, "id")) == n)
-			o = e;
-	if (o == NULL || strcmp(ucl_object_tostring_forced(
-	    ucl_object_lookup(o, "state")), "running") != 0 || !seen(req, o)) {
-		pthread_mutex_unlock(&xf_lock);
-		if (top != NULL)
-			ucl_object_unref(top);
-		snprintf(why, len, "no such transfer running");
+	if (!principal_may_now(p, sid, ROLE_VIEWER)) {
+		snprintf(why, len, "no such server");
 		return (404);
 	}
-	if ((rc = host_ok(req, ucl_str(o, "from"), why, len)) != 0 ||
-	    (rc = host_ok(req, ucl_str(o, "to"), why, len)) != 0) {
-		pthread_mutex_unlock(&xf_lock);
-		ucl_object_unref(top);
-		return (rc);
+	if (!principal_may_now(p, sid, ROLE_OPERATOR)) {
+		snprintf(why, len, "a viewer of this host may not change it");
+		return (403);
 	}
-	/* A mark the transfer's thread looks for. */
-	put(o, "cancel", ucl_object_frombool(true));
-	(void)store_save(XF_FILE, top);
-	pthread_mutex_unlock(&xf_lock);
-	ucl_object_unref(top);
+	return (0);
+}
+
+/* Keep the oldest running transfers as well as the newest history. */
+static bool
+xf_trim(ucl_object_t *top)
+{
+	const ucl_object_t	*list, *e;
+	ucl_object_t		*keep;
+	ucl_object_iter_t	 it = NULL;
+	size_t			 count, extra;
+
+	list = ucl_object_lookup(top, "transfers");
+	count = ucl_array_size(list);
+	if (count <= XF_KEEP)
+		return (true);
+	extra = count - XF_KEEP;
+	keep = ucl_object_typed_new(UCL_ARRAY);
+	while ((e = ucl_object_iterate(list, &it, true)) != NULL) {
+		if (extra != 0 && !xf_is_running(e))
+			extra--;
+		else
+			ucl_array_append(keep, ucl_object_copy(e));
+	}
+	if (extra != 0) {
+		ucl_object_unref(keep);
+		return (false);
+	}
+	put(top, "transfers", keep);
+	return (true);
+}
+
+static int
+xf_commit(const struct store_lock *lock, const ucl_object_t *top,
+    uint64_t generation, char *why, size_t len)
+{
+
+	if (generation != acl_generation()) {
+		snprintf(why, len, "access changed while checking the transfer");
+		return (409);
+	}
+	if (store_lock_save(lock, XF_FILE, top) != 0) {
+		snprintf(why, len, "%s could not be written", XF_FILE);
+		return (500);
+	}
 	cyang_changed("transfers");
 	return (0);
 }
 
-/* May the request's user change host sid: 0, or the HTTP status and
- * why, as host_allowed() says it. */
 static int
-host_ok(struct http_request *req, const char *sid, char *why, size_t len)
+xf_stop(const struct store_lock *lock, ucl_object_t *top,
+    const struct principal *p, uint32_t id, uint64_t generation, char *why,
+    size_t len)
 {
-	enum role	r;
+	ucl_object_t	*e;
+	const char	*from, *to;
+	int		 status;
 
-	if (host_role_ok(req, sid, true, false))
-		return (0);
-	r = req_host_role(req, sid);
-	if (r == ROLE_NONE) {
-		snprintf(why, len, "no such server");
+	e = xf_entry(top, id);
+	if (!xf_is_running(e) || (from = ucl_str(e, "from")) == NULL ||
+	    (to = ucl_str(e, "to")) == NULL ||
+	    !principal_may_now(p, from, ROLE_VIEWER) ||
+	    !principal_may_now(p, to, ROLE_VIEWER)) {
+		snprintf(why, len, "no such transfer running");
 		return (404);
 	}
-	snprintf(why, len, "a %s of this host may not change it",
-	    role_name(r));
-	return (403);
+	if ((status = xf_host_ok(p, from, why, len)) != 0 ||
+	    (status = xf_host_ok(p, to, why, len)) != 0)
+		return (status);
+	if (ucl_flag(e, "cancel"))
+		return (0);
+	put(e, "cancel", ucl_object_frombool(true));
+	return (xf_commit(lock, top, generation, why, len));
 }
 
-/*
- * A transfer begun, as in (from, snapshot, since, recursive, to,
- * dataset) says, both hosts the request's user's to change; its id into
- * *idp.  0, or the HTTP status and why.
- */
-int
-transfers_yang_start(struct http_request *req, const ucl_object_t *in,
-    uint32_t *idp, char *why, size_t len)
+/* Make a saved entry before a stream can be opened on either host. */
+static int
+xf_start(const struct store_lock *lock, ucl_object_t *top,
+    const struct principal *p, const ucl_object_t *in, uint64_t generation,
+    ucl_object_t **out, char *why, size_t len)
 {
-	const struct server	*fs, *ts;
+	struct hostref		 fs, ts;
+	struct principal	 actor;
 	struct relay		*r;
+	ucl_object_t		*list, *e;
 	const char		*from, *to, *snap, *since, *ds;
 	pthread_t		 tid;
-	int			 rc;
+	uint32_t		 id;
+	int			 status;
 
 	from = ucl_str(in, "from");
 	to = ucl_str(in, "to");
 	snap = ucl_str(in, "snapshot");
 	since = ucl_str(in, "since");
 	ds = ucl_str(in, "dataset");
-	if (from == NULL || to == NULL || server_find(from) == NULL ||
-	    server_find(to) == NULL) {
+	if (from == NULL || to == NULL || !host_ref(from, fs.uri,
+	    sizeof(fs.uri), fs.peer, sizeof(fs.peer), fs.name,
+	    sizeof(fs.name)) || !host_ref(to, ts.uri, sizeof(ts.uri), ts.peer,
+	    sizeof(ts.peer), ts.name, sizeof(ts.name))) {
 		snprintf(why, len, "no such server");
 		return (404);
 	}
-	/* Both hosts the user's to change (users.c). */
-	if ((rc = host_ok(req, from, why, len)) != 0 || (rc = host_ok(req, to,
-	    why, len)) != 0)
-		return (rc);
+	if ((status = xf_host_ok(p, from, why, len)) != 0 ||
+	    (status = xf_host_ok(p, to, why, len)) != 0)
+		return (status);
 	if (strcmp(from, to) == 0) {
 		snprintf(why, len, "two hosts: on one, replicate the snapshot");
 		return (400);
@@ -662,58 +718,121 @@ transfers_yang_start(struct http_request *req, const ucl_object_t *in,
 		    "under a pool to receive it");
 		return (400);
 	}
-	pthread_mutex_lock(&xf_lock);
+	if ((r = calloc(1, sizeof(*r))) == NULL) {
+		snprintf(why, len, "out of memory");
+		return (500);
+	}
+	pthread_mutex_lock(&xf_slots_lock);
 	if (xf_running >= XF_RUNNING_MAX) {
-		pthread_mutex_unlock(&xf_lock);
+		pthread_mutex_unlock(&xf_slots_lock);
+		free(r);
 		snprintf(why, len, "%d transfers at most, at once",
 		    XF_RUNNING_MAX);
 		return (409);
 	}
 	xf_running++;
-	pthread_mutex_unlock(&xf_lock);
-	if ((r = calloc(1, sizeof(*r))) == NULL) {
-		pthread_mutex_lock(&xf_lock);
-		xf_running--;
-		pthread_mutex_unlock(&xf_lock);
-		snprintf(why, len, "out of memory");
-		return (500);
-	}
+	pthread_mutex_unlock(&xf_slots_lock);
 	pthread_mutex_init(&r->lock, NULL);
 	pthread_cond_init(&r->wake, NULL);
 	STAILQ_INIT(&r->chunks);
 	r->from.r = r->to.r = r;
-	arc4random_buf(&r->id, sizeof(r->id));
-	r->id &= 0x7fffffff;
-	snprintf(r->from_sid, sizeof(r->from_sid), "%s", from);
-	snprintf(r->to_sid, sizeof(r->to_sid), "%s", to);
-	/* Where each is reached, now: the thread does not look again. */
-	fs = server_find(from);
-	ts = server_find(to);
-	snprintf(r->from_uri, sizeof(r->from_uri), "%s", fs->uri);
-	snprintf(r->to_uri, sizeof(r->to_uri), "%s", ts->uri);
-	snprintf(r->from_peer, sizeof(r->from_peer), "%s", fs->peer_name !=
-	    NULL ? fs->peer_name : "");
-	snprintf(r->to_peer, sizeof(r->to_peer), "%s", ts->peer_name != NULL ?
-	    ts->peer_name : "");
-	snprintf(r->snapshot, sizeof(r->snapshot), "%s", snap);
-	snprintf(r->since, sizeof(r->since), "%s", since != NULL ? since : "");
-	snprintf(r->dataset, sizeof(r->dataset), "%s", ds);
+	do {
+		id = arc4random() & 0x7fffffff;
+	} while (id == 0 || xf_entry(top, id) != NULL);
+	r->id = id;
+	strlcpy(r->from_sid, from, sizeof(r->from_sid));
+	strlcpy(r->to_sid, to, sizeof(r->to_sid));
+	strlcpy(r->from_uri, fs.uri, sizeof(r->from_uri));
+	strlcpy(r->to_uri, ts.uri, sizeof(r->to_uri));
+	strlcpy(r->from_peer, fs.peer, sizeof(r->from_peer));
+	strlcpy(r->to_peer, ts.peer, sizeof(r->to_peer));
+	strlcpy(r->snapshot, snap, sizeof(r->snapshot));
+	if (since != NULL)
+		strlcpy(r->since, since, sizeof(r->since));
+	strlcpy(r->dataset, ds, sizeof(r->dataset));
 	r->recursive = ucl_flag(in, "recursive");
 	r->started = time(NULL);
-	xf_record(r, XF_RUNNING, NULL, 0, NULL);
-	*idp = r->id;
-	hosts_need(ROLE_OPERATOR);
-	if (hosts_thread(&tid, xf_run, r) != 0) {
-		xf_record(r, XF_FAILED, "no thread for it", time(NULL), NULL);
-		pthread_mutex_lock(&xf_lock);
-		xf_running--;
-		pthread_mutex_unlock(&xf_lock);
-		free(r);
+
+	e = ucl_object_typed_new(UCL_OBJECT);
+	put(e, "id", ucl_object_fromint(r->id));
+	put(e, "from", ucl_object_fromstring(r->from_sid));
+	put(e, "snapshot", ucl_object_fromstring(r->snapshot));
+	if (r->since[0] != '\0')
+		put(e, "since", ucl_object_fromstring(r->since));
+	put(e, "recursive", ucl_object_frombool(r->recursive));
+	put(e, "to", ucl_object_fromstring(r->to_sid));
+	put(e, "dataset", ucl_object_fromstring(r->dataset));
+	put(e, "started", ucl_object_fromint(r->started));
+	put(e, "worker", ucl_object_fromint((int64_t)getpid()));
+	xf_status(e, r, XF_RUNNING, NULL, 0);
+	list = (ucl_object_t *)(uintptr_t)ucl_object_lookup(top, "transfers");
+	ucl_array_append(list, e);
+	if (!xf_trim(top)) {
+		snprintf(why, len, "the transfer history is full of running "
+		    "transfers");
+		xf_free(r);
+		return (409);
+	}
+	if ((status = xf_commit(lock, top, generation, why, len)) != 0) {
+		xf_free(r);
+		return (status);
+	}
+	actor = *p;
+	actor.need = ROLE_OPERATOR;
+	if (hosts_thread_as(&tid, xf_run, r, &actor) != 0) {
+		xf_status(xf_entry(top, id), r, XF_FAILED, "no thread for it",
+		    time(NULL));
+		if (store_lock_save(lock, XF_FILE, top) == 0)
+			cyang_changed("transfers");
+		else
+			log_msg(LOG_WARNING, "transfer %u: could not save its "
+			    "failed start", id);
+		xf_free(r);
 		snprintf(why, len, "no thread for it");
 		return (500);
 	}
 	(void)pthread_detach(tid);
+	*out = ucl_object_typed_new(UCL_OBJECT);
+	put(*out, "id", ucl_object_fromint(id));
 	return (0);
+}
+
+/* Starts and stops from RESTCONF, in an ordered task. */
+int
+transfers_save(const ucl_object_t *changes, ucl_object_t **out, char *why,
+    size_t len)
+{
+	struct store_lock	 lock;
+	struct principal	 p;
+	ucl_object_t		*top;
+	const ucl_object_t	*in;
+	uint64_t		 generation;
+	int			 status;
+
+	if (!store_lock_take(&lock, XF_LOCK)) {
+		snprintf(why, len, "could not lock the transfers");
+		return (503);
+	}
+	hosts_acting(&p);
+	generation = acl_generation();
+	top = NULL;
+	if (principal_console_writer(&p, &lock) < CROLE_OPERATOR) {
+		snprintf(why, len, "the caller can no longer change transfers");
+		status = 403;
+	} else if ((top = xf_load()) == NULL) {
+		snprintf(why, len, "cannot read %s", XF_FILE);
+		status = 500;
+	} else if ((in = ucl_object_lookup(changes, "start")) != NULL) {
+		generation = (uint64_t)ucl_object_toint(ucl_object_lookup(
+		    changes, "acl"));
+		status = xf_start(&lock, top, &p, in, generation, out, why, len);
+	} else {
+		status = xf_stop(&lock, top, &p, (uint32_t)ucl_object_toint(
+		    ucl_object_lookup(changes, "stop")), generation, why, len);
+	}
+	ucl_object_unref(top);
+	store_lock_give(&lock);
+	return (status);
 }
 
 /* ---- arcana-console's transfers (cyang.c) ---------------------------- */

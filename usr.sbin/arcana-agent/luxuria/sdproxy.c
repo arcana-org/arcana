@@ -1338,6 +1338,7 @@ proxies_watch(struct work *w, const ucl_object_t *top,
     const struct instance *ni, int n, const char *edge)
 {
 	const ucl_object_t	*in, *sq[INSTANCES_MAX], *ic[INSTANCES_MAX];
+	const ucl_object_t	*sl[INSTANCES_MAX];
 	const char		*sn[INSTANCES_MAX], *sp[INSTANCES_MAX];
 	const char		*in_[INSTANCES_MAX], *ip[INSTANCES_MAX];
 	const char		*jroot, *dir;
@@ -1364,6 +1365,7 @@ proxies_watch(struct work *w, const ucl_object_t *top,
 		sn[ns] = ni[k].name;
 		sp[ns] = wstrdup(w, sdwan_squid_log(buf, sizeof(buf), dir,
 		    ni[k].fib));
+		sl[ns] = ucl_object_lookup(in, "lists");
 		sq[ns++] = ucl_object_lookup(in, "spec");
 		if (!ni[k].icap)
 			continue;
@@ -1372,8 +1374,8 @@ proxies_watch(struct work *w, const ucl_object_t *top,
 		    ni[k].fib));
 		ic[ni_++] = ucl_object_lookup(in, "spec");
 	}
-	sdblock_watch_jail(SDB_SQUID, edge, jroot, ns, sn, sp, sq);
-	sdblock_watch_jail(SDB_ICAP, edge, jroot, ni_, in_, ip, ic);
+	sdblock_watch_jail(SDB_SQUID, edge, jroot, ns, sn, sp, sq, sl);
+	sdblock_watch_jail(SDB_ICAP, edge, jroot, ni_, in_, ip, ic, NULL);
 }
 
 /* At the start: the instances kept, the host's, each jail edge's and

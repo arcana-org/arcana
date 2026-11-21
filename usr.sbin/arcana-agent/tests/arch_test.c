@@ -18,6 +18,8 @@
  *		s, 256 probe targets every 10 s, each figure a random
  *		walk; then each class's bytes and the whole's, the budget,
  *		and "fits" or "over"
+ *	arch [-c line] large dir start
+ *		1024 probe series in 1024 ten-second buckets from start
  *	arch dump dir class [name [from to points]]
  *		the read: "step s", then each series "series name n" and
  *		its points, "t v...", the integers kept
@@ -147,6 +149,24 @@ week(void)
 	return (st.bytes <= st.budget ? 0 : 1);
 }
 
+static void
+large(time_t start)
+{
+	static char	names[1024][16];
+	double		v[ARC_COLS_MAX];
+	int		i, j, k;
+
+	for (i = 0; i < (int)nitems(names); i++)
+		snprintf(names[i], sizeof(names[i]), "target-%d", i);
+	for (i = 0; i < 1024; i++) {
+		for (k = 0; k < 11; k++)
+			v[k] = i % 2 == 0 ? 0 : 1e10;
+		for (j = 0; j < (int)nitems(names); j++)
+			archive_add(ARC_PROBE, names[j], start + 10 * i, v, 11);
+	}
+	archive_sync(true);
+}
+
 static int
 dump(int argc, char **argv)
 {
@@ -200,13 +220,15 @@ main(int argc, char **argv)
 	argc -= optind;
 	argv += optind;
 	if (argc < 2)
-		errx(1, "usage: arch [-c line] feed|week|dump|state dir ...");
+		errx(1, "usage: arch [-c line] feed|week|large|dump|state dir ...");
 	opts.archive_dir = argv[1];
 	archive_start();
 	if (strcmp(argv[0], "feed") == 0)
 		feed();
 	else if (strcmp(argv[0], "week") == 0)
 		return (week());
+	else if (strcmp(argv[0], "large") == 0 && argc == 3)
+		large((time_t)strtoll(argv[2], NULL, 10));
 	else if (strcmp(argv[0], "dump") == 0 && argc >= 3)
 		return (dump(argc - 2, argv + 2));
 	else if (strcmp(argv[0], "state") == 0) {

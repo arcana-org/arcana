@@ -147,10 +147,9 @@ module arcana-speeder {
       type boolean;
       description
         "A key is set; never what.  speederv2 takes it on its
-         command line alone: while the relay runs any local user who
-         may see other users' processes reads it (ps(1)), and in the
-         rc.conf file that holds the flags unless that file is kept
-         from them.";
+         command line. While the relay runs, users who may see its
+         arguments can read the key (ps(1)). Arcana stores managed
+         flags in a mode-0600 service configuration file.";
     }
     leaf extra {
       type string;

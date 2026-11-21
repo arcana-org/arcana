@@ -1330,6 +1330,7 @@ dispatch(const char *act, const char *arg, const char *value)
 	    ecmp_action(act, arg, value) ||
 	    leaks_action(act, arg, value) ||
 	    nhop_action(act, arg, value) || mtr_action(act, arg, value) ||
+	    pingdns_action(act, arg, value) ||
 	    firewall_action(act, arg, value) || l2_action(act, arg, value) ||
 	    tbl_action(act, arg, value))
 		return;
@@ -2231,6 +2232,8 @@ dispatch(const char *act, const char *arg, const char *value)
 			sse_follow(NULL, 0, -1);
 	} else if (strcmp(act, "schema") == 0) {
 		app.trace_schema = !app.trace_schema;
+	} else if (strcmp(act, "settings-schema") == 0) {
+		app.settings_schema = !app.settings_schema;
 	} else if (strcmp(act, "op-retry") == 0) {
 		op_retry(atoi(arg));
 	} else if (strcmp(act, "op-cancel") == 0) {
@@ -2352,6 +2355,7 @@ dispatch(const char *act, const char *arg, const char *value)
 			app.rail_open = false;
 			app.who_open = false;
 			app.settab = SET_LOOK;
+			app.settings_schema = false;
 			load_settings();
 			load_tokens();
 			/* Not to a session an API token opened: refused. */

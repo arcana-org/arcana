@@ -106,23 +106,14 @@ static char *
 file_read(struct work *w, size_t *lenp)
 {
 	char	*text;
-	FILE	*fp;
-	size_t	 n;
 
 	*lenp = 0;
-	if (w->jail != NULL)
-		return (scope_slurp(w, opts.ipfw_rules, lenp));
-	if ((fp = fopen(opts.ipfw_rules, "re")) == NULL)
-		return (NULL);
-	text = wcalloc(w, IPFW_FILE_MAX + 2, 1);
-	n = fread(text, 1, IPFW_FILE_MAX + 1, fp);
-	fclose(fp);
-	if (n > IPFW_FILE_MAX) {
+	text = scope_slurp(w, opts.ipfw_rules, lenp);
+	if (text != NULL && *lenp > IPFW_FILE_MAX) {
+		*lenp = 0;
 		errno = EFBIG;
 		return (NULL);
 	}
-	text[n] = '\0';
-	*lenp = n;
 	return (text);
 }
 
@@ -131,8 +122,9 @@ file_read(struct work *w, size_t *lenp)
  * the rc.conf variable that says so: each a kept rule needs is set.
  * One set already, or no longer needed, is left as it is.
  */
-static void
-file_modules(struct work *w, const char *text, size_t len)
+static int
+file_modules(struct work *w, const char *text, size_t len,
+    struct ipfw_job_change *change, const char **errp)
 {
 	static const struct {
 		const char	*word, *var;
@@ -148,7 +140,7 @@ file_modules(struct work *w, const char *text, size_t len)
 		{ "sched", "dummynet_enable" },
 	};
 	bool		 set[nitems(need)];
-	const char	*v, *e;
+	const char	*v, *saved, *e;
 	char		*copy, *line, *p, *t;
 	size_t		 k;
 
@@ -162,57 +154,65 @@ file_modules(struct work *w, const char *text, size_t len)
 				if (strcmp(t, need[k].word) == 0)
 					set[k] = true;
 	}
+	if (change != NULL)
+		change->modules = wcalloc(w, nitems(need),
+		    sizeof(*change->modules));
 	for (k = 0; k < nitems(need); k++) {
-		if (!set[k] || ((v = rc_get(w, need[k].var)) != NULL &&
-		    strcasecmp(v, "YES") == 0))
+		if (!set[k])
+			continue;
+		saved = NULL;
+		if (change == NULL)
+			v = rc_get(w, need[k].var);
+		else if (rc_read_override(w, need[k].var, &v, &saved, errp) != 0)
+			return (-1);
+		if (v != NULL && strcasecmp(v, "YES") == 0)
 			continue;
 		e = NULL;
-		(void)rc_set(w, need[k].var, "=", "YES", &e);
+		if (rc_set(w, need[k].var, "=", "YES", &e) != 0) {
+			if (change != NULL) {
+				*errp = e;
+				return (-1);
+			}
+		} else if (change != NULL) {
+			change->modules[change->nmodules++] =
+			    (struct arc_variable){ .key = need[k].var,
+			    .value = saved };
+		}
 	}
+	return (0);
+}
+
+static int
+file_write_tracked(struct work *w, const char *text, size_t len,
+    struct ipfw_job_change *change, const char **errp)
+{
+	const char	*path, *slash, *backup;
+
+	path = opts.ipfw_rules;
+	/* A dry run's: the kept file said, not written. */
+	if (w->dry && work_dry(w, step_begin(w, STEP_FILE, "write", "%s%s%s, "
+	    "%zu bytes, the one before kept beside", opts.ipfw_rules,
+	    w->jail != NULL ? " in " : "", w->jail != NULL ? w->jail : "",
+	    len)))
+		return (0);
+	slash = strrchr(path, '/');
+	if (w->jail == NULL && slash != NULL && slash != path)
+		(void)mkdir_mode(wstrndup(w, path, (size_t)(slash - path)), 0755);
+	backup = wfmt(w, "%s.arcana-old", slash != NULL ? slash + 1 : path);
+	if (scope_replace(w, path, text, len, 0600, backup) != 0) {
+		*errp = wfmt(w, "%s: %s", path, strerror(errno));
+		return (-1);
+	}
+	if (change != NULL)
+		change->kept = text;
+	return (file_modules(w, text, len, change, errp));
 }
 
 static int
 file_write(struct work *w, const char *text, size_t len, const char **errp)
 {
-	char	*tmp, *bak, *dir, *slash;
-	int	 fd;
 
-	if (w->jail != NULL) {
-		if (scope_replace(w, opts.ipfw_rules, text, len, 0600,
-		    ".arcana-old") != 0) {
-			*errp = wfmt(w, "%s: %s", opts.ipfw_rules, strerror(
-			    errno));
-			return (-1);
-		}
-		file_modules(w, text, len);
-		return (0);
-	}
-	dir = wstrdup(w, opts.ipfw_rules);
-	if ((slash = strrchr(dir, '/')) != NULL && slash != dir) {
-		*slash = '\0';
-		(void)mkdir_mode(dir, 0755);
-	}
-	tmp = wfmt(w, "%s.arcana-new", opts.ipfw_rules);
-	bak = wfmt(w, "%s.arcana-old", opts.ipfw_rules);
-	if ((fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC |
-	    O_NOFOLLOW, 0600)) == -1 || write(fd, text, len) != (ssize_t)len ||
-	    fsync(fd) == -1) {
-		*errp = wfmt(w, "%s: %s", tmp, strerror(errno));
-		if (fd != -1)
-			close(fd);
-		(void)unlink(tmp);
-		return (-1);
-	}
-	close(fd);
-	(void)unlink(bak);
-	if ((link(opts.ipfw_rules, bak) == -1 && errno != ENOENT) || rename(
-	    tmp, opts.ipfw_rules) == -1) {
-		*errp = wfmt(w, "%s: %s", opts.ipfw_rules, strerror(errno));
-		(void)unlink(tmp);
-		return (-1);
-	}
-	file_modules(w, text, len);
-	return (0);
+	return (file_write_tracked(w, text, len, NULL, errp));
 }
 
 /* A word of a rule: what ipfw's own words are made of, and no more. */
@@ -330,6 +330,7 @@ kept_rule(const char *line, long *nump, const char **restp)
 static bool	alias_name_ok(const char *);
 static bool	src_rule(const char *, long *, const char **);
 static bool	prefix_ok(const char *);
+static bool	prefix_equal(const char *, const char *);
 static size_t	split(struct work *, const char *, const char **, size_t);
 static int	ipfw_norm(struct work *, int, const long *, const char *const *,
 		    const char **, const char **);
@@ -1865,8 +1866,17 @@ ipfw_check(const struct arc_job_spec *sp)
 				    "digits and . _ : / , - and the like");
 		if (strcmp(sp->names.v[0], "all") == 0)
 			return ("one at a time: not all of them at once");
-		if (sp->safe)
-			return ("it is not taken back by itself");
+		/* A table's entry added or deleted, or a table made, is
+		 * taken back by the host (ipfw_table_undo()); one entry a
+		 * job, so that the undo is exactly the change. */
+		if (sp->safe && !(strcmp(verb, "table") == 0 &&
+		    ((strcmp(sp->names.v[1], "add") == 0 && (sp->names.n == 3 ||
+		    sp->names.n == 4)) || (strcmp(sp->names.v[1], "delete") ==
+		    0 && sp->names.n == 3) || strcmp(sp->names.v[1], "create") ==
+		    0)))
+			return ("it is not taken back by itself: in safe mode a "
+			    "table's entry is added or deleted one a job, or a "
+			    "table made");
 	} else
 		return ("an ipfw job is add, delete, renumber, alias, apply, "
 		    "enable, disable, zero, or table, nat, nat64lsn, nat64stl, "
@@ -1938,8 +1948,10 @@ live_rules(struct work *w, long num, struct liverule **outp)
 	argv[2] = (char *)(uintptr_t)"list";
 	argv[3] = num > 0 ? wfmt(w, "%ld", num) : NULL;
 	argv[4] = NULL;
-	if (run_exec_max(w, scope_argv(w, argv), &res, 16 * 1024 * 1024) !=
-	    0) {
+	n = run_read_max(w, scope_argv(w, argv), &res, 16 * 1024 * 1024);
+	if (res.truncated)
+		return (-1);
+	if (n != 0) {
 		/* A number with no rule is not a failure. */
 		if (num > 0 && ((res.err != NULL && strstr(res.err,
 		    "does not exist") != NULL) || (res.out != NULL &&
@@ -2029,7 +2041,11 @@ ipfw_norm(struct work *w, int n, const long *nums, const char *const *texts,
 	argv[2] = (char *)(uintptr_t)"/dev/stdin";
 	argv[3] = NULL;
 	exec_set_stdin(in, off);
-	rc = run_exec_max(w, scope_argv(w, argv), &res, 2 * SCRIPT_MAX);
+	rc = run_read_max(w, scope_argv(w, argv), &res, 2 * SCRIPT_MAX);
+	if (res.truncated) {
+		*errp = "ipfw -n output was truncated";
+		return (-1);
+	}
 	t = wstrndup(w, res.out != NULL ? res.out : "", res.outlen);
 	k = 0;
 	for (p = t; (line = strsep(&p, "\n")) != NULL && k < n;) {
@@ -2073,13 +2089,13 @@ ipfw_script(struct work *w, const char *script, const char **errp)
 
 /*
  * Which of a number's rules lv is the one of these words: the same
- * text, or the same once ipfw -n has written them; with no words, or
- * none the same, the number's only rule.  -1 and why when it cannot be
- * told which.
+ * text, or the same once ipfw -n has written them. A rollback needs
+ * that match. A requested edit can use the only rule of a number when
+ * it has no usable words. Return -1 with the reason if no rule matches.
  */
 static int
 live_pick(struct work *w, long num, const struct liverule *lv, int nl,
-    const char *words, const char **errp)
+    const char *words, bool exact, const char **errp)
 {
 	const char	*nw, *e;
 	int		 i;
@@ -2104,6 +2120,10 @@ live_pick(struct work *w, long num, const struct liverule *lv, int nl,
 				*errp = wfmt(w, "rule %ld now is \"%s\", not "
 				    "these words: nothing was changed", num,
 				    lv[0].text);
+			return (-1);
+		}
+		if (exact) {
+			*errp = e;
 			return (-1);
 		}
 	}
@@ -2390,39 +2410,27 @@ kept_drop_one(struct work *w, long num, const char *words, bool dry,
  * their own words' lines); their place in the file moves with the
  * number, so the file stays in the order of the numbers.
  */
-static int
-kept_renumber(struct work *w, long from, long to, const char **errp)
+static char *
+kept_renumber(struct work *w, char *text, long from, long to,
+    const char **errp)
 {
 	struct ms	 m;
-	char		*old, *out, **lines, *moved;
+	char		*out, **lines, *moved;
 	const char	*rest;
-	size_t		 oldlen, len, mlen;
+	size_t		 mlen;
 	long		 n;
 	int		 nl, i;
 	bool		 put;
-	int		 rc;
-
-	pthread_mutex_lock(&file_lock);
-	if ((old = file_read(w, &oldlen)) == NULL) {
-		rc = errno == ENOENT ? 0 : -1;
-		if (rc != 0)
-			*errp = wfmt(w, "%s: %s", opts.ipfw_rules,
-			    strerror(errno));
-		pthread_mutex_unlock(&file_lock);
-		return (rc);
-	}
-	nl = kept_lines(w, old, &lines);
+	nl = kept_lines(w, text, &lines);
 	for (i = 0; i < nl; i++)
 		if (kept_rule(lines[i], &n, &rest) && n == to) {
 			*errp = wfmt(w, "kept rule %ld is there already: it is "
 			    "moved first", to);
-			pthread_mutex_unlock(&file_lock);
-			return (-1);
+			return (NULL);
 		}
 	if (!ms_open(&m)) {
 		*errp = "out of memory";
-		pthread_mutex_unlock(&file_lock);
-		return (-1);
+		return (NULL);
 	}
 	for (i = 0; i < nl; i++) {
 		if (src_rule(lines[i], &n, &rest) && n == from)
@@ -2432,8 +2440,7 @@ kept_renumber(struct work *w, long from, long to, const char **errp)
 	}
 	if ((moved = ms_close(w, &m, &mlen)) == NULL || !ms_open(&m)) {
 		*errp = "out of memory";
-		pthread_mutex_unlock(&file_lock);
-		return (-1);
+		return (NULL);
 	}
 	put = mlen == 0;
 	for (i = 0; i < nl; i++) {
@@ -2449,14 +2456,9 @@ kept_renumber(struct work *w, long from, long to, const char **errp)
 	}
 	if (!put)
 		fputs(moved, m.fp);
-	if ((out = ms_close(w, &m, &len)) == NULL) {
+	if ((out = ms_close(w, &m, NULL)) == NULL)
 		*errp = "out of memory";
-		pthread_mutex_unlock(&file_lock);
-		return (-1);
-	}
-	rc = file_write(w, out, len, errp);
-	pthread_mutex_unlock(&file_lock);
-	return (rc);
+	return (out);
 }
 
 /*
@@ -2465,15 +2467,11 @@ kept_renumber(struct work *w, long from, long to, const char **errp)
  */
 static int
 kept_change_src(struct work *w, long num, const char *rule, const char *src,
-    const char **errp);
-
-/* The same, the rule's own words with aliases kept before it. */
-static int
-kept_change_src(struct work *w, long num, const char *rule, const char *src,
+    long remove, const char *was, struct ipfw_job_change *change,
     const char **errp)
 {
 	struct ms	 m;
-	char		*old, *out, *p, *line;
+	char		*old, *out, *p, *line, **lines;
 	const char	*rest;
 	size_t		 oldlen, len;
 	long		 n;
@@ -2489,6 +2487,24 @@ kept_change_src(struct work *w, long num, const char *rule, const char *src,
 	}
 	if (old == NULL)
 		old = wstrdup(w, "");
+	if (remove != 0) {
+		int	nl, i, at, source;
+
+		nl = kept_lines(w, old, &lines);
+		if (kept_pick(w, lines, nl, remove, was, &at, &source, errp) !=
+		    0) {
+			pthread_mutex_unlock(&file_lock);
+			return (-1);
+		}
+		out = wcalloc(w, oldlen + 2, 1);
+		len = 0;
+		for (i = 0; i < nl; i++)
+			if (i != at && i != source)
+				len += (size_t)snprintf(out + len, oldlen + 2 -
+				    len, "%s\n", lines[i]);
+		old = out;
+		oldlen = len;
+	}
 	/*
 	 * The first rule kept, with no rule kept yet: the kernel's rules
 	 * are kept first, so that applying the kept rules keeps what the
@@ -2508,7 +2524,14 @@ kept_change_src(struct work *w, long num, const char *rule, const char *src,
 			if (p != NULL)
 				p[-1] = '\n';
 		}
-		if (!any && (nl = live_rules(w, 0, &lv)) > 0) {
+		nl = any ? 0 : live_rules(w, 0, &lv);
+		if (nl < 0) {
+			*errp = "ipfw could not provide the live rules for the "
+			    "initial kept ruleset";
+			pthread_mutex_unlock(&file_lock);
+			return (-1);
+		}
+		if (nl > 0) {
 			const char	*nr, *e;
 			char		*seed;
 			size_t		 soff;
@@ -2584,7 +2607,7 @@ kept_change_src(struct work *w, long num, const char *rule, const char *src,
 		pthread_mutex_unlock(&file_lock);
 		return (-1);
 	}
-	rc = file_write(w, out, len, errp);
+	rc = file_write_tracked(w, out, len, change, errp);
 	pthread_mutex_unlock(&file_lock);
 	return (rc);
 }
@@ -3081,10 +3104,10 @@ apply(struct work *w, const struct arc_job_spec *sp, bool hold,
 	struct ms	 m;
 	struct kept_obj	 kept[16];
 	char		*text, *p, *line, *load, *tmp, *argv[4];
-	const char	*rest;
+	const char	*rest, *cleanup;
 	size_t		 len, n, nk, i;
 	long		 num;
-	int		 fd, step;
+	int		 fd, rc, step;
 
 	pthread_mutex_lock(&file_lock);
 	text = file_read(w, &len);
@@ -3129,7 +3152,8 @@ apply(struct work *w, const struct arc_job_spec *sp, bool hold,
 		return (-1);
 	if (ipfw(w, errp, true, "set", "disable", "1", NULL) != 0)
 		return (-1);
-	(void)ipfw(w, NULL, true, "-f", "set", "1", "flush", NULL);
+	if (ipfw(w, errp, true, "-f", "set", "1", "flush", NULL) != 0)
+		return (-1);
 	nk = set1_clean(w, kept, nitems(kept));
 	for (i = 0; i < nk; i++)
 		if (load_makes(w, load, kept[i].what)) {
@@ -3164,24 +3188,23 @@ apply(struct work *w, const struct arc_job_spec *sp, bool hold,
 	argv[1] = (char *)(uintptr_t)"-q";
 	argv[2] = tmp;
 	argv[3] = NULL;
-	if (run_exec(w, scope_argv(w, argv), &res) != 0) {
+	rc = run_exec(w, scope_argv(w, argv), &res);
+	if (rc != 0)
 		*errp = wtext(w, exec_error(w, &res, "ipfw"));
-		/* Not half a ruleset left behind in set 1, nor its objects. */
-		(void)ipfw(w, NULL, true, "-f", "set", "1", "flush", NULL);
-		(void)set1_clean(w, NULL, 0);
-		(void)unlink(tmp);
+	(void)scope_unlink(w, tmp);
+	/* The feeds' tables would move away with set 0 during the swap. */
+	if (rc != 0 || feeds_fill_set1(w, errp) != 0) {
+		if (ipfw(w, &cleanup, true, "-f", "set", "1", "flush", NULL) == 0)
+			(void)set1_clean(w, NULL, 0);
+		else
+			*errp = wfmt(w, "%s. Could not clear staged rules (%s)",
+			    *errp, cleanup);
 		return (-1);
 	}
-	(void)unlink(tmp);
-	/* The feeds' tables, which the swap takes away with set 0. */
-	(void)feeds_fill_set1(w);
 	if (ipfw(w, errp, true, "set", "swap", "0", "1", NULL) != 0)
 		return (-1);
-	/* The old rules gone, the objects they used went to set 1. */
-	if (!hold) {
-		(void)ipfw(w, NULL, true, "-f", "delete", "set", "1", NULL);
-		(void)set1_clean(w, NULL, 0);
-	}
+	if (!hold && (*errp = ipfw_settle(w, true)) != NULL)
+		return (-1);
 	return (0);
 }
 
@@ -3195,10 +3218,14 @@ ipfw_settle(struct work *w, bool keep)
 {
 	const char	*e;
 
-	e = NULL;
 	if (!keep && ipfw(w, &e, true, "set", "swap", "0", "1", NULL) != 0)
-		return (e);
-	(void)ipfw(w, NULL, true, "-f", "delete", "set", "1", NULL);
+		return (wfmt(w, "Could not restore the previous firewall rules "
+		    "(%s)", e));
+	if (ipfw(w, &e, true, "-f", "delete", "set", "1", NULL) != 0)
+		return (wfmt(w, "The %s firewall rules are active in set 0. "
+		    "Could not delete the %s rules from set 1 (%s)",
+		    keep ? "new" : "previous", keep ? "previous" : "unconfirmed",
+		    e));
 	(void)set1_clean(w, NULL, 0);
 	return (NULL);
 }
@@ -3213,6 +3240,11 @@ kept_line(struct work *w, const char *line, const char **errp)
 
 	pthread_mutex_lock(&file_lock);
 	old = file_read(w, &len);
+	if (old == NULL && errno != ENOENT) {
+		*errp = wfmt(w, "%s: %s", opts.ipfw_rules, strerror(errno));
+		pthread_mutex_unlock(&file_lock);
+		return (-1);
+	}
 	if (old == NULL)
 		old = wstrdup(w, "");
 	/*
@@ -3298,7 +3330,7 @@ kept_forget(struct work *w, const char *const words[], size_t n,
 		entry = wfmt(w, "%sadd ", obj);
 	else if (strcmp(words[0], "table") == 0 && strcmp(words[2],
 	    "delete") == 0 && n > 3)
-		entry = wfmt(w, "%sadd %s", obj, words[3]);
+		entry = wfmt(w, "%sadd ", obj);
 	else if (strcmp(words[2], "destroy") != 0 && strcmp(words[2],
 	    "delete") != 0)
 		return (0);
@@ -3306,8 +3338,14 @@ kept_forget(struct work *w, const char *const words[], size_t n,
 		elen = strlen(entry);
 	pthread_mutex_lock(&file_lock);
 	if ((old = file_read(w, &len)) == NULL) {
+		rc = 0;
+		if (errno != ENOENT) {
+			*errp = wfmt(w, "%s: %s", opts.ipfw_rules,
+			    strerror(errno));
+			rc = -1;
+		}
 		pthread_mutex_unlock(&file_lock);
-		return (0);
+		return (rc);
 	}
 	out = wcalloc(w, len + 1, 1);
 	p = wstrdup(w, old);
@@ -3317,10 +3355,18 @@ kept_forget(struct work *w, const char *const words[], size_t n,
 
 		if (entry == NULL)
 			drop = strncmp(t, obj, olen) == 0;
-		else
-			/* The entry, and only it: a word ends there. */
-			drop = strncmp(t, entry, elen) == 0 && (t[elen] ==
-			    '\0' || t[elen] == ' ' || entry[elen - 1] == ' ');
+		else {
+			drop = strncmp(t, entry, elen) == 0;
+			if (drop && strcmp(words[2], "delete") == 0) {
+				const char	*key;
+
+				t += elen;
+				t += strspn(t, " \t");
+				key = wstrndup(w, t, strcspn(t, " \t"));
+				drop = strcmp(key, words[3]) == 0 ||
+				    prefix_equal(key, words[3]);
+			}
+		}
 		if (drop) {
 			any = true;
 			continue;
@@ -3345,9 +3391,9 @@ static int
 delete_one(struct work *w, const struct arc_job_spec *sp, const char **errp)
 {
 	struct liverule	*lv;
-	const char	*words;
+	const char	*words, *error;
 	long		 num;
-	int		 nl, i;
+	int		 nl, i, rc;
 
 	num = strtol(sp->names.v[0], NULL, 10);
 	words = sp->names.n > 1 ? join(w, (const char *const *)(uintptr_t)
@@ -3366,15 +3412,26 @@ delete_one(struct work *w, const struct arc_job_spec *sp, const char **errp)
 			*errp = wfmt(w, "there is no rule %ld now", num);
 			return (-1);
 		}
-		if (nl > 0 && (i = live_pick(w, num, lv, nl, words, errp)) < 0)
+		if (nl > 0 && (i = live_pick(w, num, lv, nl, words, false,
+		    errp)) < 0)
 			return (-1);
 	}
 	if (sp->live && nl > 0 && live_redo(w, num, lv, nl, i, 0, NULL, errp) !=
 	    0)
 		return (-1);
-	if (sp->persist && kept_drop_one(w, num, words, false, errp) != 0)
-		return (-1);
-	return (0);
+	if (!sp->persist || kept_drop_one(w, num, words, false, errp) == 0)
+		return (0);
+	if (nl > 0) {
+		/* Restore the order of rules sharing this number. */
+		if (nl == 1)
+			rc = live_redo(w, num, NULL, 0, -1, num, lv[0].text,
+			    &error);
+		else
+			rc = live_redo(w, num, lv, nl, -1, 0, NULL, &error);
+		*errp = rc == 0 ? wfmt(w, "%s (live deletion undone)", *errp) :
+		    wfmt(w, "%s. Live rollback failed with %s", *errp, error);
+	}
+	return (-1);
 }
 
 /*
@@ -3386,14 +3443,24 @@ delete_one(struct work *w, const struct arc_job_spec *sp, const char **errp)
 static int
 renumber(struct work *w, const struct arc_job_spec *sp, const char **errp)
 {
+	struct move {
+		long		 from, to;
+		struct liverule	*rules;
+		int		 count;
+	}		*moves, *move;
 	struct liverule	*lv;
 	uint8_t		*live_at, *kept_at;
 	char		*text, **lines;
-	const char	*rest;
-	size_t		 i, len;
+	const char	*rest, *error;
+	size_t		 i, len, count;
 	long		 from, to, n;
 	int		 nl, k;
+	bool		 restored, kept_changed;
 
+	text = NULL;
+	kept_changed = false;
+	count = sp->names.n / 2;
+	moves = wcalloc(w, count, sizeof(*moves));
 	live_at = wcalloc(w, 65536, 1);
 	kept_at = wcalloc(w, 65536, 1);
 	if (sp->live) {
@@ -3407,15 +3474,21 @@ renumber(struct work *w, const struct arc_job_spec *sp, const char **errp)
 	if (sp->persist) {
 		pthread_mutex_lock(&file_lock);
 		text = file_read(w, &len);
+		if (text == NULL && errno != ENOENT) {
+			*errp = wfmt(w, "%s: %s", opts.ipfw_rules, strerror(errno));
+			pthread_mutex_unlock(&file_lock);
+			return (-1);
+		}
 		pthread_mutex_unlock(&file_lock);
-		nl = kept_lines(w, text, &lines);
+		nl = kept_lines(w, text != NULL ? wstrdup(w, text) : NULL,
+		    &lines);
 		for (k = 0; k < nl; k++)
 			if (kept_rule(lines[k], &n, &rest) && n > 0 && n < 65536)
 				kept_at[n] = 1;
 	}
-	for (i = 0; i + 1 < sp->names.n; i += 2) {
-		from = strtol(sp->names.v[i], NULL, 10);
-		to = strtol(sp->names.v[i + 1], NULL, 10);
+	for (i = 0; i < count; i++) {
+		from = moves[i].from = strtol(sp->names.v[2 * i], NULL, 10);
+		to = moves[i].to = strtol(sp->names.v[2 * i + 1], NULL, 10);
 		if (!live_at[from] && !kept_at[from]) {
 			*errp = wfmt(w, "there is no rule %ld to move: nothing "
 			    "was changed", from);
@@ -3428,46 +3501,86 @@ renumber(struct work *w, const struct arc_job_spec *sp, const char **errp)
 		}
 		live_at[to] = live_at[from];
 		kept_at[to] = kept_at[from];
+		if (kept_at[from]) {
+			if ((text = kept_renumber(w, text, from, to, errp)) ==
+			    NULL)
+				return (-1);
+			kept_changed = true;
+		}
 		live_at[from] = kept_at[from] = 0;
 	}
-	for (i = 0; i + 1 < sp->names.n; i += 2) {
-		from = strtol(sp->names.v[i], NULL, 10);
-		to = strtol(sp->names.v[i + 1], NULL, 10);
-		if (sp->live) {
-			if ((nl = live_rules(w, from, &lv)) < 0) {
-				*errp = "ipfw could not be asked for the rules";
-				return (-1);
-			}
-			if (nl > 0 && live_move(w, from, to, lv, nl, errp) != 0) {
-				if (i > 0)
-					*errp = wfmt(w, "%s (the moves before it "
-					    "were done)", *errp);
-				return (-1);
-			}
+	for (i = 0; sp->live && i < count; i++) {
+		move = &moves[i];
+		nl = live_rules(w, move->from, &move->rules);
+		if (nl < 0) {
+			*errp = "ipfw could not be asked for the rules";
+			goto rollback;
 		}
-		if (sp->persist && kept_renumber(w, from, to, errp) != 0)
-			return (-1);
+		if (nl > 0 && live_move(w, move->from, move->to, move->rules,
+		    nl, errp) != 0)
+			goto rollback;
+		move->count = nl;
+	}
+	if (kept_changed) {
+		pthread_mutex_lock(&file_lock);
+		k = file_write(w, text, strlen(text), errp);
+		pthread_mutex_unlock(&file_lock);
+		if (k != 0)
+			goto rollback;
 	}
 	return (0);
+rollback:
+	restored = true;
+	while (i > 0) {
+		move = &moves[--i];
+		if (move->count == 0)
+			continue;
+		if (live_move(w, move->to, move->from, move->rules, move->count,
+		    &error) != 0) {
+			*errp = wfmt(w, "%s. Rollback failed with %s", *errp,
+			    error);
+			restored = false;
+			break;
+		}
+	}
+	if (restored && sp->live)
+		*errp = wfmt(w, "%s (earlier live moves undone)", *errp);
+	return (-1);
 }
 
-/*
- * A rule changed as one: of the old number, the rule of the words it
- * had (text; with none, the number's only rule) goes and the new one
- * comes, the others of that number staying; ipfw -n reads them all
- * before anything is touched, and the number is put back as it was
- * listed if the kernel does not take it after all.  Kept, that one
- * line goes and the new one comes.
- */
+/* Restore the rules of one number, in their original order. */
+static int
+restore_number(struct work *w, long num, const struct liverule *lv, int nl,
+    bool clear, const char **errp)
+{
+	char	*script;
+	size_t	 len, off;
+	int	 i;
+
+	len = 64;
+	for (i = 0; i < nl; i++)
+		len += strlen(lv[i].text) + 24;
+	if (len > SCRIPT_MAX) {
+		*errp = wfmt(w, "too many rules to restore at number %ld", num);
+		return (-1);
+	}
+	script = wcalloc(w, len, 1);
+	off = clear ? (size_t)snprintf(script, len, "set 0 delete %ld\n",
+	    num) : 0;
+	(void)add_lines(script + off, len - off, num, lv, nl, -1);
+	return (ipfw_script(w, script, errp));
+}
+
+/* Replace one live rule and publish the complete kept rules in one write. */
 static int
 replace(struct work *w, const struct arc_job_spec *sp, const char **errp)
 {
-	struct liverule		*lv;
-	const char		**words;
+	struct liverule		*lv, *dest;
+	const char		**words, *dest_error, *old_error;
 	char			*rule, *src;
 	size_t			 i, nw;
-	long			 old;
-	int			 nl, k;
+	long			 old, to;
+	int			 nl, ndest, k;
 
 	words = (const char **)(uintptr_t)(sp->names.v + 1);
 	nw = sp->names.n - 1;
@@ -3488,6 +3601,9 @@ replace(struct work *w, const struct arc_job_spec *sp, const char **errp)
 			words[i] = ex[i - 1];
 	}
 	old = strtol(sp->names.v[0], NULL, 10);
+	to = strtol(sp->names.v[1], NULL, 10);
+	lv = dest = NULL;
+	nl = ndest = 0;
 	rule = join(w, words + 1, nw - 1);
 	/* Which rule of the old number, on each side, before anything is
 	 * touched: the one of the words it had (text), or its only one. */
@@ -3499,43 +3615,91 @@ replace(struct work *w, const struct arc_job_spec *sp, const char **errp)
 			return (-1);
 		}
 		k = -1;
-		if (nl > 0 && (k = live_pick(w, old, lv, nl, sp->text, errp)) <
-		    0)
+		if (nl > 0 && (k = live_pick(w, old, lv, nl, sp->text, false,
+		    errp)) < 0)
 			return (-1);
-		if (live_redo(w, old, lv, nl, k, strtol(sp->names.v[1], NULL,
-		    10), rule, errp) != 0)
+		if (sp->persist && to != old &&
+		    (ndest = live_rules(w, to, &dest)) < 0) {
+			*errp = "ipfw could not be asked for the destination rules";
+			return (-1);
+		}
+		if (live_redo(w, old, lv, nl, k, to, rule, errp) != 0)
 			return (-1);
 	}
-	if (sp->persist && (kept_drop_one(w, old, sp->text, false, errp) !=
-	    0 || kept_change_src(w, strtol(sp->names.v[1], NULL, 10), rule,
-	    src, errp) != 0))
-		return (-1);
-	return (0);
+	if (!sp->persist || kept_change_src(w, to, rule, src, old, sp->text,
+	    NULL, errp) == 0)
+		return (0);
+	if (sp->live) {
+		dest_error = old_error = NULL;
+		if (to != old)
+			(void)restore_number(w, to, dest, ndest, true, &dest_error);
+		if (to == old || nl > 0)
+			(void)restore_number(w, old, lv, nl, to == old || nl > 1,
+			    &old_error);
+		if (dest_error != NULL)
+			*errp = wfmt(w, "%s. Rollback of rule %ld failed with %s",
+			    *errp, to, dest_error);
+		if (old_error != NULL)
+			*errp = wfmt(w, "%s. Rollback of rule %ld failed with %s",
+			    *errp, old, old_error);
+		if (dest_error == NULL && old_error == NULL)
+			*errp = wfmt(w, "%s (live replacement undone)", *errp);
+	}
+	return (-1);
 }
 
-/* A prefix of an address list: an address, its length after a slash. */
-static bool
-prefix_ok(const char *s)
+/* Parse a numeric address and optional prefix length. */
+static int
+prefix_parse(const char *s, unsigned char a[16], int *bits)
 {
-	char		 buf[64], *slash, *e;
-	unsigned char	 a[16];
-	long		 l;
-	int		 af;
+	char		buf[64], *slash;
+	const char	*error;
+	int		af, max;
 
 	if (strlcpy(buf, s, sizeof(buf)) >= sizeof(buf))
-		return (false);
+		return (AF_UNSPEC);
 	if ((slash = strchr(buf, '/')) != NULL)
 		*slash++ = '\0';
 	if (inet_pton(AF_INET, buf, a) == 1)
-		af = 32;
+		af = AF_INET;
 	else if (inet_pton(AF_INET6, buf, a) == 1)
-		af = 128;
+		af = AF_INET6;
 	else
+		return (AF_UNSPEC);
+	max = af == AF_INET ? 32 : 128;
+	*bits = max;
+	if (slash != NULL) {
+		*bits = (int)strtonum(slash, 0, max, &error);
+		if (error != NULL)
+			return (AF_UNSPEC);
+	}
+	return (af);
+}
+
+static bool
+prefix_ok(const char *s)
+{
+	unsigned char	a[16];
+	int		bits;
+
+	return (prefix_parse(s, a, &bits) != AF_UNSPEC);
+}
+
+/* Compare network keys as ipfw lists them, ignoring host bits. */
+static bool
+prefix_equal(const char *left, const char *right)
+{
+	unsigned char	a[16], b[16];
+	int		af, lbits, rbits, bytes, rest;
+
+	af = prefix_parse(left, a, &lbits);
+	if (af == AF_UNSPEC || prefix_parse(right, b, &rbits) != af ||
+	    lbits != rbits)
 		return (false);
-	if (slash == NULL)
-		return (true);
-	l = strtol(slash, &e, 10);
-	return (*e == '\0' && l >= 0 && l <= af);
+	bytes = lbits / 8;
+	rest = lbits % 8;
+	return (memcmp(a, b, (size_t)bytes) == 0 && (rest == 0 ||
+	    ((a[bytes] ^ b[bytes]) >> (8 - rest)) == 0));
 }
 
 /*
@@ -3568,6 +3732,11 @@ alias_job(struct work *w, const struct arc_job_spec *sp, const char **errp)
 	addr = strcmp(kind, "addr") == 0;
 	pthread_mutex_lock(&file_lock);
 	text = file_read(w, &len);
+	if (text == NULL && errno != ENOENT) {
+		*errp = wfmt(w, "%s: %s", opts.ipfw_rules, strerror(errno));
+		pthread_mutex_unlock(&file_lock);
+		return (-1);
+	}
 	if (text == NULL)
 		text = wstrdup(w, "");
 	/* A rule that names it: deleted, it would name none. */
@@ -3704,23 +3873,28 @@ alias_job(struct work *w, const struct arc_job_spec *sp, const char **errp)
 		if ((nl = live_rules(w, redo[i].num, &lv)) <= 0)
 			continue;
 		if ((pick = live_pick(w, redo[i].num, lv, nl, redo[i].was,
-		    errp)) < 0 || live_redo(w, redo[i].num, lv, nl, pick,
+		    false, errp)) < 0 || live_redo(w, redo[i].num, lv, nl, pick,
 		    redo[i].num, redo[i].rule, errp) != 0)
 			return (-1);
 	}
 	return (0);
 }
 
-/* Do the job.  *heldp says an apply left the old rules to be settled. */
+/*
+ * Do the job.  *heldp says an apply left the old rules to be settled.
+ * undo_value is the old value of an entry deleted in safe mode.
+ * change tracks completed safe rule additions and firewall switches.
+ */
 int
-do_ipfw_job(struct work *w, const struct arc_job_spec *sp, bool *heldp,
+do_ipfw_job(struct work *w, const struct arc_job_spec *sp,
+    const char *undo_value, struct ipfw_job_change *change, bool *heldp,
     const char **errp)
 {
-	const char	*verb, *argvv[IPFW_WORDS + 4];
+	const char	*verb, *undo_error, *argvv[IPFW_WORDS + 4];
 	struct execres	 res;
 	char		*rule, *argv[IPFW_WORDS + 6];
 	size_t		 i, len;
-	int		 n;
+	int		 n, rc;
 	bool		 on;
 
 	*heldp = false;
@@ -3733,6 +3907,7 @@ do_ipfw_job(struct work *w, const struct arc_job_spec *sp, bool *heldp,
 	if (strcmp(verb, "add") == 0) {
 		const char	**words = (const char **)(uintptr_t)sp->names.v;
 		char		 *src = NULL;
+		long		  num;
 
 		/* $aliases put in, the rule's own words kept beside. */
 		if (uses_alias(words + 1, sp->names.n - 1)) {
@@ -3750,6 +3925,8 @@ do_ipfw_job(struct work *w, const struct arc_job_spec *sp, bool *heldp,
 			for (i = 1; i < sp->names.n; i++)
 				words[i] = e[i - 1];
 		}
+		num = strtol(sp->names.v[0], NULL, 10);
+		rule = join(w, words + 1, sp->names.n - 1);
 		if (sp->live) {
 			n = 0;
 			argv[n++] = (char *)(uintptr_t)opts.ipfw_bin;
@@ -3765,25 +3942,20 @@ do_ipfw_job(struct work *w, const struct arc_job_spec *sp, bool *heldp,
 					    "ipfw"));
 				return (-1);
 			}
-		}
-		if (sp->persist) {
-			rule = join(w, words + 1, sp->names.n - 1);
-			if (kept_change_src(w, strtol(sp->names.v[0], NULL, 10),
-			    rule, src, errp) != 0) {
-				struct arc_job_spec	 now;
-				const char		*e;
-
-				/* Not kept: nor left in the kernel, the job
-				 * failing whole. */
-				now = *sp;
-				now.persist = false;
-				if (sp->live && (e = ipfw_unadd(w, &now)) != NULL)
-					*errp = wfmt(w, "%s; the rule added now "
-					    "stays: %s", *errp, e);
-				return (-1);
+			if (change != NULL) {
+				change->rule = rule;
+				change->live = true;
 			}
 		}
-		return (0);
+		if (!sp->persist || kept_change_src(w, num, rule, src, 0, NULL,
+		    change, errp) == 0)
+			return (0);
+		/* Safe jobs undo all completed steps at their outer boundary. */
+		if (change == NULL && sp->live &&
+		    (undo_error = ipfw_unadd(w, num, rule)) != NULL)
+			*errp = wfmt(w, "%s. Live rollback failed (%s)", *errp,
+			    undo_error);
+		return (-1);
 	}
 	if (strcmp(verb, "replace") == 0)
 		return (replace(w, sp, errp));
@@ -3800,7 +3972,9 @@ do_ipfw_job(struct work *w, const struct arc_job_spec *sp, bool *heldp,
 	if (object_verb(verb)) {
 		n = 0;
 		argv[n++] = (char *)(uintptr_t)opts.ipfw_bin;
-		argv[n++] = (char *)(uintptr_t)"-q";
+		/* Quiet table adds update existing entries in ipfw(8). */
+		if (!sp->safe)
+			argv[n++] = (char *)(uintptr_t)"-q";
 		argv[n++] = (char *)(uintptr_t)verb;
 		len = strlen(verb) + 2;
 		for (i = 0; i < sp->names.n; i++) {
@@ -3827,27 +4001,33 @@ do_ipfw_job(struct work *w, const struct arc_job_spec *sp, bool *heldp,
 			    said, strcspn(said, "\n"))));
 			return (-1);
 		}
+		if (!sp->persist)
+			return (0);
 		/* Undone: so are the kept lines it had made. */
-		if (sp->persist && sp->names.n >= 2 &&
-		    (strcmp(sp->names.v[1], "destroy") == 0 ||
+		if (strcmp(sp->names.v[1], "destroy") == 0 ||
 		    strcmp(sp->names.v[1], "delete") == 0 ||
-		    strcmp(sp->names.v[1], "flush") == 0)) {
+		    strcmp(sp->names.v[1], "flush") == 0) {
 			argvv[0] = verb;
 			for (i = 0; i < sp->names.n && i < IPFW_WORDS + 2; i++)
 				argvv[i + 1] = sp->names.v[i];
-			return (kept_forget(w, argvv, i + 1, errp));
-		}
-		/* Kept: the same words, a line of the kept file. */
-		if (sp->persist) {
+			rc = kept_forget(w, argvv, i + 1, errp);
+		} else {
+			/* Kept: the same words, a line of the kept file. */
 			rule = wcalloc(w, len, 1);
 			strlcpy(rule, verb, len);
 			for (i = 0; i < sp->names.n; i++) {
 				strlcat(rule, " ", len);
 				strlcat(rule, sp->names.v[i], len);
 			}
-			return (kept_line(w, rule, errp));
+			rc = kept_line(w, rule, errp);
 		}
-		return (0);
+		if (rc != 0 && sp->safe && !w->dry) {
+			undo_error = ipfw_table_undo(w, sp, undo_value);
+			*errp = undo_error == NULL ? wfmt(w, "%s (live change "
+			    "undone)", *errp) : wfmt(w, "%s. Live rollback "
+			    "failed with %s", *errp, undo_error);
+		}
+		return (rc);
 	}
 	if (strcmp(verb, "zero") == 0)
 		return (sp->names.n == 1 ? ipfw(w, errp, true, "zero",
@@ -3857,50 +4037,118 @@ do_ipfw_job(struct work *w, const struct arc_job_spec *sp, bool *heldp,
 	if (ipfw(w, errp, true, on ? "enable" : "disable", "firewall", NULL) !=
 	    0)
 		return (-1);
+	if (change != NULL)
+		change->live = on != change->was_on;
 	if (sp->persist) {
 		if (rc_set(w, "firewall_enable", "=", on ? "YES" : "NO",
 		    errp) != 0)
 			return (-1);
+		if (change != NULL)
+			change->nrc++;
 		if (on && rc_set(w, "firewall_type", "=", opts.ipfw_rules,
 		    errp) != 0)
 			return (-1);
+		if (on && change != NULL)
+			change->nrc++;
 	}
 	return (0);
 }
 
-/* Take back a rule that was added now: for safe mode. */
-const char *
-ipfw_unadd(struct work *w, const struct arc_job_spec *sp)
+/*
+ * Before a safe table change, verify the table is there (ipfw would
+ * auto-create it on add).  With a key, read its value to add back.
+ * 1: the table has no such entry (the job fails: nothing to put back);
+ * 0; -1 and *errp: the table could not be read.
+ */
+int
+ipfw_table_entry(struct work *w, const char *table, const char *key,
+    const char **valuep, const char **errp)
 {
-	struct liverule	 *lv;
-	const char	**words, *e, *src, *rule;
-	long		  num;
-	size_t		  i;
-	int		  nl, k;
+	struct execres	 res;
+	char		*argv[6], *text, *line, *k, *v;
+
+	*valuep = NULL;
+	argv[0] = (char *)(uintptr_t)opts.ipfw_bin;
+	argv[1] = (char *)(uintptr_t)"table";
+	argv[2] = (char *)(uintptr_t)table;
+	argv[3] = (char *)(uintptr_t)(key == NULL ? "info" : "list");
+	argv[4] = NULL;
+	if (run_read_max(w, scope_argv(w, argv), &res, IPFW_FILE_MAX) != 0) {
+		*errp = scope_missing(w, &res, "ipfw", NULL);
+		if (*errp == NULL)
+			*errp = wtext(w, exec_error(w, &res, "ipfw table list"));
+		return (-1);
+	}
+	if (key == NULL)
+		return (0);
+	text = wstrndup(w, res.out != NULL ? res.out : "", res.outlen);
+	while ((line = strsep(&text, "\n")) != NULL) {
+		if (text == NULL && res.truncated)
+			break;
+		if (strncmp(line, "---", 3) == 0)
+			continue;
+		k = strsep(&line, " \t");
+		v = line != NULL ? line + strspn(line, " \t") : NULL;
+		if (k == NULL || k[0] == '\0')
+			continue;
+		if (strcmp(k, key) != 0 && (strchr(k, '/') == NULL ||
+		    !prefix_equal(k, key)))
+			continue;
+		if (v == NULL || v[0] == '\0')
+			break;
+		*valuep = wstrdup(w, v);
+		return (0);
+	}
+	if (res.truncated) {
+		*errp = "ipfw table list was truncated before a matching entry";
+		return (-1);
+	}
+	return (1);
+}
+
+/*
+ * A safe table change taken back, in the kernel: an entry added is
+ * deleted, one deleted added again with the value it had (value), a
+ * table made destroyed.  The kept file is put back by the job's undo.
+ * NULL, or why it could not be.
+ */
+const char *
+ipfw_table_undo(struct work *w, const struct arc_job_spec *sp,
+    const char *value)
+{
+	const char	*e, *t, *op;
 
 	e = NULL;
-	num = strtol(sp->names.v[0], NULL, 10);
-	words = (const char **)(uintptr_t)(sp->names.v + 1);
-	src = join(w, words, sp->names.n - 1);
-	rule = src;
-	/* As it was added: its aliases put in. */
-	if (uses_alias(words, sp->names.n - 1)) {
-		struct alias	a[ALIAS_MAX];
-		const char	**x;
-		size_t		 na;
+	t = sp->names.v[0];
+	op = sp->names.v[1];
+	if (strcmp(op, "add") == 0)
+		(void)ipfw(w, &e, false, "table", t, "delete", sp->names.v[2],
+		    NULL);
+	else if (strcmp(op, "delete") == 0 && value != NULL)
+		(void)ipfw(w, &e, false, "table", t, "add", sp->names.v[2],
+		    value, NULL);
+	else if (strcmp(op, "create") == 0)
+		(void)ipfw(w, &e, false, "table", t, "destroy", NULL);
+	else
+		e = "not a table change that is taken back";
+	return (e);
+}
 
-		na = aliases_now(w, a, nitems(a));
-		if ((x = expand(w, a, na, words, sp->names.n - 1, &e)) != NULL)
-			rule = join(w, x, sp->names.n - 1);
-		e = NULL;
-	}
-	(void)i;
-	/* That rule alone: another of its number stays. */
-	if (sp->live && (nl = live_rules(w, num, &lv)) > 0 && (k = live_pick(w,
-	    num, lv, nl, rule, &e)) >= 0)
+/* Remove the live rule by the words actually sent to ipfw. */
+const char *
+ipfw_unadd(struct work *w, long num, const char *rule)
+{
+	struct liverule	*lv;
+	const char	*e;
+	int		 nl, k;
+
+	e = NULL;
+	nl = live_rules(w, num, &lv);
+	if (nl < 0)
+		return (wfmt(w, "ipfw could not read the live rules for %ld",
+		    num));
+	if (nl > 0 && (k = live_pick(w, num, lv, nl, rule, true, &e)) >= 0)
 		(void)live_redo(w, num, lv, nl, k, 0, NULL, &e);
-	if (sp->persist)
-		(void)kept_drop_one(w, num, src, false, &e);
 	return (e);
 }
 

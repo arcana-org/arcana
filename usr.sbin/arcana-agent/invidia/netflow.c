@@ -260,24 +260,39 @@ netflow_rules(FILE *fp, const char *set, const struct fe_service *v, int n)
 /* The edge's ng_netflow nodes, as "ngctl list" prints them ("  Name:
  * arcnf0  Type: netflow ..."), into a script of shutdowns; each one's
  * ksocket (arcnfKx) goes with its only hook. */
-static void
-shutdowns(struct work *w, FILE *fp)
+static int
+shutdowns(struct work *w, FILE *fp, const char **errp)
 {
 	struct execres	 res;
-	char		*argv[3];
-	const char	*p, *e;
+	char		*argv[3], *text, *line, node[64], type[64];
+	const char	*suffix, *error;
 
 	argv[0] = (char *)(uintptr_t)opts.ngctl_bin;
 	argv[1] = (char *)(uintptr_t)"list";
 	argv[2] = NULL;
-	if (run_exec(w, argv, &res) != 0 || res.out == NULL)
-		return;
-	for (p = res.out; (p = strstr(p, "Name: " FE_NODE)) != NULL; p = e) {
-		p += 6;
-		e = p + strcspn(p, " \t\n");
-		if ((size_t)(e - p) < 64 && e[-1] != 'x')
-			fprintf(fp, "shutdown %.*s:\n", (int)(e - p), p);
+	if (run_read(w, argv, &res) != 0) {
+		*errp = wtext(w, exec_error(w, &res, "ngctl list"));
+		return (-1);
 	}
+	if (res.truncated) {
+		*errp = "ngctl list output was truncated";
+		return (-1);
+	}
+	text = wstrndup(w, res.out != NULL ? res.out : "", res.outlen);
+	while ((line = strsep(&text, "\n")) != NULL) {
+		if (sscanf(line, " Name: %63s Type: %63s", node, type) != 2 ||
+		    strcmp(type, "netflow") != 0 ||
+		    strncmp(node, FE_NODE, sizeof(FE_NODE) - 1) != 0)
+			continue;
+		suffix = node + sizeof(FE_NODE) - 1;
+		if (suffix[0] == '\0' || (suffix[0] == '0' && suffix[1] != '\0') ||
+		    suffix[strspn(suffix, "0123456789")] != '\0')
+			continue;
+		(void)strtonum(suffix, 0, FE_SERVICES - 1, &error);
+		if (error == NULL)
+			fprintf(fp, "shutdown %s:\n", node);
+	}
+	return (0);
 }
 
 /*
@@ -299,7 +314,11 @@ netflow_set(struct work *w, const struct fe_service *v, int n,
 		*errp = strerror(errno);
 		return (-1);
 	}
-	shutdowns(w, fp);
+	if (shutdowns(w, fp, errp) != 0) {
+		(void)fclose(fp);
+		free(script);
+		return (-1);
+	}
 	for (i = 0; i < n; i++) {
 		c = FE_COOKIE + 2 * i;
 		snprintf(nm, sizeof(nm), FE_NODE "%d", i);

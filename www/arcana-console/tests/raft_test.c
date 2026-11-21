@@ -268,6 +268,7 @@ after(int i)
 		    doc >= 0 && doc < DOCS_MAX)
 			strlcpy(n->d.docs[doc], e->gone ? "" : body,
 			    sizeof(n->d.docs[0]));
+		craft_mark_applied(&n->c, e);
 	}
 }
 
@@ -607,8 +608,13 @@ ATF_TC_BODY(one, tc)
 	/* The leader's empty write first, then this one. */
 	e = craft_next_apply(&c);
 	ATF_REQUIRE(e != NULL && e->name[0] == '\0');
+	ATF_CHECK(!craft_ready(&c));
+	ATF_CHECK(craft_next_apply(&c) == e);
+	craft_mark_applied(&c, e);
+	ATF_CHECK(craft_ready(&c));
 	e = craft_next_apply(&c);
 	ATF_REQUIRE(e != NULL && strcmp(e->name, "a") == 0);
+	craft_mark_applied(&c, e);
 	ATF_REQUIRE(craft_next_apply(&c) == NULL);
 	craft_free(&c);
 }

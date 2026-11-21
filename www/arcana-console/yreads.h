@@ -37,7 +37,9 @@
  * notify; no *data.
  *
  * The reads whose nodes are their JSON's keys (yflat.c), the JSON of
- * the operations they were: yr_crashes(), the cores, with words
+ * the operations they were: yr_dumps(), the kernel's dumps; yr_ping()
+ * and yr_resolvers(), arcana-troubleshoot's ping and the DNS resolvers
+ * configured, a jail's where one is named; yr_crashes(), the cores, with words
  * "backtrace", a core, its program and its jail ("" for none), one's
  * backtrace too;
  * yr_system(), the system's files by name and host (none: all), of jail
@@ -67,6 +69,13 @@ int	yr_notify(cbl_conn *conn, const char *token, const char *chat,
 	    const char *text, char *err, size_t errlen);
 int	yr_crashes(cbl_conn *conn, const char *const *words, size_t n,
 	    ucl_object_t **data, char *err, size_t errlen);
+int	yr_dumps(cbl_conn *conn, ucl_object_t **data, char *err,
+	    size_t errlen);
+int	yr_ping(cbl_conn *conn, const char *jail, const char *address,
+	    int count, int size, const char *source, long fib,
+	    ucl_object_t **data, char *err, size_t errlen);
+int	yr_resolvers(cbl_conn *conn, const char *jail, ucl_object_t **data,
+	    char *err, size_t errlen);
 int	yr_system(cbl_conn *conn, const char *jail, const char *const *words,
 	    size_t n, ucl_object_t **data, char *err, size_t errlen);
 int	yr_netstore(cbl_conn *conn, const char *jail,

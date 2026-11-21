@@ -826,8 +826,11 @@ whose first part is served.
   `rtadvctl show` has it, undone at its timeout and reloaded back),
   `pwa_test`'s RA form cases. Not checked: a restart of a real rtadvd
   by rc.d/rtadvd (stood in for, it reads the host's rc.conf), a real
-  boot reading Arcana's rtadvd_* variables; the older job path
-  (superbia/rtadvd.c) still narrows an auto list to the one interface.
+  boot reading Arcana's rtadvd_* variables. A persisted rtadvd job keeps
+  automatic selection, refuses an incompatible interface change, and
+  leaves explicitly selected interfaces enabled when it removes the
+  last Arcana-managed record (agent_test:rtadvd_rc_interfaces,
+  rtadvd_jail).
 - 2.6.2 A (done): `vrf-root` mount serving routing per FIB, with
   `parent-reference` (`/if:interfaces`, in `schema-mounts`); check: the
   FIB's table under the mount.

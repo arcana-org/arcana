@@ -88,6 +88,8 @@ write_backup(struct work *w, const char *path, const char *buf, size_t len,
 	bak = wfmt(w, "%s.arcana.bak", path);
 	step = step_begin(w, STEP_FILE, "write",
 	    "previous version to %s", bak);
+	if (work_dry(w, step))
+		return (0);
 	if ((fd = open(bak, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
 	    0600)) == -1)
 		goto fail;

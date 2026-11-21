@@ -9,6 +9,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <time.h>
 
 #include <cblink.h>
 #include <ucl.h>
@@ -49,6 +50,8 @@ int		 restconf_prepare(struct rcreq *r, int method,
 		    const char *ctype, ucl_object_t *body, const char **why);
 int		 restconf_precondition(struct http_request *req,
 		    struct rcreq *r, const char *uri);
+int		 restconf_precondition_at(struct http_request *, struct rcreq *,
+		    const char *, time_t);
 int		 restconf_refuse(struct http_request *req, struct rcreq *r,
 		    const char *uri, int status, const char *why);
 bool		 restconf_confirms(const struct rcreq *r);
@@ -74,6 +77,8 @@ void		 restconf_run(cbl_conn *conn, struct rcreq *r, const char *id,
  * Last-Modified. */
 void		 restconf_headers(struct http_request *req,
 		    const struct rcreq *r, const char *uri, int status);
+void		 restconf_headers_at(struct http_request *, const struct rcreq *,
+		    int, const char *, time_t);
 /* The host's (uri's) events, its agent's JSON: one that says its
  * configuration changed changes its datastores' entity-tags. */
 void		 restconf_events(const char *uri, const char *json);

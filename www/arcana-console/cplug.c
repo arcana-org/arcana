@@ -65,6 +65,7 @@
 #include "console.h"
 
 #define	CPLUG_STATE	"console-plugins.json"
+#define	CPLUG_LOCK	"console-plugins.lock"
 #define	CPLUGS_MAX	64		/* plugins */
 #define	CPLUG_FILES	256		/* files a plugin lists */
 #define	CPLUG_DIRS	32		/* directories looked at a plugin */
@@ -1353,29 +1354,50 @@ cplug_check(void)
 	cp.scanned = true;
 }
 
-/* console-plugins.json, read again when it changed. */
-static void
-state_check(void)
+/* NULL sb means there was no file. Keep an unreadable file distinct. */
+static ucl_object_t *
+state_load(const struct stat *sb)
 {
-	struct stat	sb;
-	char		path[MAXPATHLEN];
+	ucl_object_t		*st;
+	const ucl_object_t	*e;
+
+	if (sb != NULL && !S_ISREG(sb->st_mode))
+		return (NULL);
+	st = sb != NULL ? store_load(CPLUG_STATE) :
+	    ucl_object_typed_new(UCL_OBJECT);
+	if (st == NULL)
+		return (NULL);
+	e = ucl_object_lookup(st, "enabled");
+	if (ucl_object_type(st) != UCL_OBJECT ||
+	    (e != NULL && ucl_object_type(e) != UCL_OBJECT)) {
+		ucl_object_unref(st);
+		return (NULL);
+	}
+	if (e == NULL)
+		ucl_object_insert_key(st, ucl_object_typed_new(UCL_OBJECT),
+		    "enabled", 0, false);
+	return (st);
+}
+
+/* On the loop, before reading an ETag and after a successful write. */
+void
+cplugs_refresh(void)
+{
+	struct stat	 sb;
+	char		 path[MAXPATHLEN];
+	bool		 present;
 
 	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, CPLUG_STATE);
-	if (stat(path, &sb) == -1)
+	present = stat(path, &sb) == 0;
+	if (!present)
 		memset(&sb, 0, sizeof(sb));
 	if (cp.state_read && same_time(&sb.st_mtim, &cp.state_mtim))
 		return;
-	if (cp.state != NULL)
-		ucl_object_unref(cp.state);
-	if ((cp.state = store_load(CPLUG_STATE)) == NULL ||
-	    ucl_object_type(cp.state) != UCL_OBJECT) {
-		if (cp.state != NULL)
-			ucl_object_unref(cp.state);
-		cp.state = ucl_object_typed_new(UCL_OBJECT);
-	}
-	if (ucl_object_lookup(cp.state, "enabled") == NULL)
-		ucl_object_insert_key(cp.state, ucl_object_typed_new(UCL_OBJECT),
-		    "enabled", 0, false);
+	ucl_object_unref(cp.state);
+	if ((cp.state = state_load(present ? &sb : NULL)) == NULL)
+		cp.state = state_load(NULL);
+	if (cp.state_read)
+		cyang_changed("plugins");
 	cp.state_mtim = sb.st_mtim;
 	cp.state_read = true;
 }
@@ -1406,8 +1428,6 @@ put(ucl_object_t *o, const char *key, ucl_object_t *v)
 	ucl_object_insert_key(o, v, key, 0, true);
 }
 
-static int	plug_set(const char *, bool, const char *, char *, size_t);
-
 /* The plugin's id of arcana-console's plugins/plugin=<id>/... */
 static bool
 plug_id_of(struct http_request *req, char *id, size_t len)
@@ -1426,58 +1446,7 @@ plug_id_of(struct http_request *req, char *id, size_t len)
 	return (id_ok(id));
 }
 
-/* Plugin id enabled or not by who: 0, or the HTTP status and why. */
-static int
-plug_set(const char *id, bool on, const char *who, char *why, size_t len)
-{
-	ucl_object_t	*st, *e, *rec;
-	struct stat	 sb;
-	struct cplug	*p;
-	char		 path[MAXPATHLEN];
-
-	p = plug_find(id);
-	if (on && p == NULL) {
-		snprintf(why, len, "no plugin %s in %s", id, cfg.plugins_dir !=
-		    NULL ? cfg.plugins_dir : "(none)");
-		return (404);
-	}
-	if (on && p->error != NULL) {
-		snprintf(why, len, "plugin %s: %s", id, p->error);
-		return (409);
-	}
-	if (on == enabled(id))
-		return (0);
-	st = ucl_object_copy(cp.state);
-	e = (ucl_object_t *)(uintptr_t)ucl_object_lookup(st, "enabled");
-	if (on) {
-		rec = ucl_object_typed_new(UCL_OBJECT);
-		put(rec, "by", ucl_object_fromstring(who));
-		put(rec, "at", ucl_object_fromint(time(NULL)));
-		put(e, id, rec);
-	} else
-		ucl_object_delete_key(e, id);
-	if (store_save(CPLUG_STATE, st) != 0) {
-		ucl_object_unref(st);
-		snprintf(why, len, "%s could not be written", CPLUG_STATE);
-		return (500);
-	}
-	/* In force at once; a cluster's write, when it comes, the same
-	 * read again. */
-	ucl_object_unref(cp.state);
-	cp.state = st;
-	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, CPLUG_STATE);
-	if (stat(path, &sb) == 0)
-		cp.state_mtim = sb.st_mtim;
-	audit_add(on ? "plugin-enabled" : "plugin-disabled", "Administer",
-	    id, CPLUG_STATE, "the console", who, "plugin %s %s", id, on ?
-	    "enabled" : "disabled");
-	log_msg(LOG_NOTICE, "console plugin %s %s by %s", id, on ?
-	    "enabled" : "disabled", who);
-	cyang_changed("plugins");
-	return (0);
-}
-
-/* arcana-console's plugins (cyang.c): the list, typed. */
+/* The typed list for cyang.c, which refreshed the state before the ETag. */
 ucl_object_t *
 cplugs_yang(struct http_request *req)
 {
@@ -1489,7 +1458,6 @@ cplugs_yang(struct http_request *req)
 	int			 k, j;
 
 	cplug_check();
-	state_check();
 	list = ucl_object_typed_new(UCL_ARRAY);
 	for (k = 0; k < cp.n; k++) {
 		o = ucl_object_typed_new(UCL_OBJECT);
@@ -1539,18 +1507,21 @@ cplugs_yang(struct http_request *req)
 }
 
 /*
- * The plugins' change from was to now: each enabled or not, by an owner
- * of the console alone (plug_set()); a plugin is installed and removed
- * in its directory, not here.  0, or the HTTP status and why.
+ * On the loop, check the requested toggles against the installed plugins.
+ * Pass the changed ids, caller and any condition to the worker.
  */
 int
-cplugs_yang_set(struct http_request *req, const ucl_object_t *was,
-    const ucl_object_t *now, char *why, size_t len)
+cplugs_yang_changes(struct http_request *req, const ucl_object_t *was,
+    const ucl_object_t *now, ucl_object_t **changes, char *why, size_t len)
 {
 	const ucl_object_t	*wl, *nl, *e, *o;
+	ucl_object_t		*edits;
 	ucl_object_iter_t	 it;
-	const char		*id, *who;
-	int			 st;
+	struct principal	 owner;
+	struct cplug		*p;
+	const char		*id, *who, *match;
+	int			 status = 0;
+	bool			 on;
 
 	wl = ucl_object_lookup(was, "plugin");
 	nl = ucl_object_lookup(now, "plugin");
@@ -1560,6 +1531,7 @@ cplugs_yang_set(struct http_request *req, const ucl_object_t *was,
 		    "directory");
 		return (400);
 	}
+	edits = ucl_object_typed_new(UCL_OBJECT);
 	it = NULL;
 	while ((e = ucl_object_iterate(nl, &it, true)) != NULL) {
 		id = ucl_str(e, "id");
@@ -1567,30 +1539,123 @@ cplugs_yang_set(struct http_request *req, const ucl_object_t *was,
 			snprintf(why, len, "no plugin %s in %s", id,
 			    cfg.plugins_dir != NULL ? cfg.plugins_dir :
 			    "(none)");
-			return (404);
+			status = 404;
+			break;
 		}
-		if (ucl_object_toboolean(ucl_object_lookup(o, "enabled")) ==
-		    ucl_object_toboolean(ucl_object_lookup(e, "enabled")))
+		on = ucl_flag(e, "enabled");
+		if (ucl_flag(o, "enabled") == on)
 			continue;
 		if (user_console(session_user(req)) != CROLE_OWNER) {
 			snprintf(why, len, "a console plugin is enabled or "
 			    "disabled by an owner of this console alone");
-			return (403);
+			status = 403;
+			break;
 		}
-		if (ucl_object_toboolean(ucl_object_lookup(e, "enabled")) &&
-		    plug_find(id) != NULL && plug_find(id)->error != NULL) {
+		if (on && (p = plug_find(id)) != NULL && p->error != NULL) {
 			snprintf(why, len, "plugin %s: %s", id,
-			    plug_find(id)->error);
-			return (409);
+			    p->error);
+			status = 409;
+			break;
 		}
+		put(edits, id, ucl_object_frombool(on));
 	}
-	who = session_who(req) != NULL ? session_who(req) : "?";
-	it = NULL;
-	while ((e = ucl_object_iterate(nl, &it, true)) != NULL)
-		if ((st = plug_set(ucl_str(e, "id"), ucl_object_toboolean(
-		    ucl_object_lookup(e, "enabled")), who, why, len)) != 0)
-			return (st);
+	if (status != 0 || edits->len == 0) {
+		ucl_object_unref(edits);
+		return (status);
+	}
+	req_principal(req, &owner);
+	who = session_who(req);
+	*changes = ucl_object_typed_new(UCL_OBJECT);
+	put(*changes, "owner", principal_record(&owner));
+	put(*changes, "who", ucl_object_fromstring(who != NULL ? who : "?"));
+	put(*changes, "edits", edits);
+	if (http_request_header(req, "if-match", &match) &&
+	    strcmp(match, "*") != 0)
+		put(*changes, "expected", ucl_object_copy(cp.state));
 	return (0);
+}
+
+/* Merge with writes that preceded the lock and save the batch once. */
+int
+cplugs_save(const ucl_object_t *changes, char *why, size_t len)
+{
+	struct store_lock	 lock;
+	struct principal	 owner;
+	struct stat		 sb;
+	ucl_object_t		*st, *e, *rec, *applied;
+	const ucl_object_t	*edit, *expected;
+	ucl_object_iter_t	 it;
+	const char		*id, *who, *verb;
+	char			 path[MAXPATHLEN];
+	int			 status = 0;
+	bool			 on;
+
+	if (!store_lock_take(&lock, CPLUG_LOCK)) {
+		snprintf(why, len, "could not lock the console plugins");
+		return (503);
+	}
+	if (!principal_of_record(ucl_object_lookup(changes, "owner"), &owner) ||
+	    principal_console_current(&owner, &lock) != CROLE_OWNER) {
+		store_lock_give(&lock);
+		snprintf(why, len, "the caller can no longer change plugins");
+		return (403);
+	}
+	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, CPLUG_STATE);
+	st = NULL;
+	if (stat(path, &sb) == 0)
+		st = state_load(&sb);
+	else if (errno == ENOENT && lstat(path, &sb) == -1 && errno == ENOENT)
+		st = state_load(NULL);
+	if (st == NULL) {
+		store_lock_give(&lock);
+		snprintf(why, len, "cannot read %s", CPLUG_STATE);
+		return (500);
+	}
+	expected = ucl_object_lookup(changes, "expected");
+	if (expected != NULL && ucl_object_compare(expected, st) != 0) {
+		ucl_object_unref(st);
+		store_lock_give(&lock);
+		snprintf(why, len, "plugin enablement changed since the given tag");
+		return (412);
+	}
+	who = ucl_str(changes, "who");
+	e = (ucl_object_t *)(uintptr_t)ucl_object_lookup(st, "enabled");
+	applied = ucl_object_typed_new(UCL_OBJECT);
+	it = NULL;
+	while ((edit = ucl_object_iterate(ucl_object_lookup(changes, "edits"),
+	    &it, true)) != NULL) {
+		id = ucl_object_key(edit);
+		on = ucl_object_toboolean(edit);
+		if (on == (ucl_object_lookup(e, id) != NULL))
+			continue;
+		if (on) {
+			rec = ucl_object_typed_new(UCL_OBJECT);
+			put(rec, "by", ucl_object_fromstring(who));
+			put(rec, "at", ucl_object_fromint(time(NULL)));
+			put(e, id, rec);
+		} else
+			ucl_object_delete_key(e, id);
+		put(applied, id, ucl_object_frombool(on));
+	}
+	if (applied->len != 0 && store_lock_save(&lock, CPLUG_STATE, st) != 0) {
+		snprintf(why, len, "%s could not be written", CPLUG_STATE);
+		status = 500;
+	}
+	ucl_object_unref(st);
+	store_lock_give(&lock);
+	it = NULL;
+	while (status == 0 && (edit = ucl_object_iterate(applied, &it, true)) !=
+	    NULL) {
+		id = ucl_object_key(edit);
+		on = ucl_object_toboolean(edit);
+		verb = on ? "enabled" : "disabled";
+		audit_add(on ? "plugin-enabled" : "plugin-disabled", "Administer",
+		    id, CPLUG_STATE, "the console", who, "plugin %s %s", id,
+		    verb);
+		log_msg(LOG_NOTICE, "console plugin %s %s by %s", id, verb, who);
+	}
+	ucl_object_unref(applied);
+	return (status);
 }
 
 /* A 404 of the plugin files' own: plain, as the web root's. */
@@ -1626,7 +1691,7 @@ api_cplug_file(struct http_request *req)
 	if (!path_ok(rel, false))
 		return (not_found(req));
 	cplug_check();
-	state_check();
+	cplugs_refresh();
 	if ((p = plug_find(id)) == NULL || p->error != NULL || !enabled(id))
 		return (not_found(req));
 	for (i = 0; i < p->nfiles; i++)
@@ -1760,46 +1825,21 @@ pstore_tag(const ucl_object_t *o, char etag[36])
 	return ((ssize_t)len);
 }
 
-/* What name holds, and its tag; or NULL and "". */
-static ucl_object_t *
-pstore_load(const char *name, char etag[36])
+/* A missing store succeeds with no object and an empty tag. */
+static int
+pstore_load(const char *name, char etag[36], ucl_object_t **out)
 {
-	ucl_object_t	*o;
 
 	etag[0] = '\0';
-	if ((o = store_load(name)) == NULL)
-		return (NULL);
-	if (ucl_object_type(o) != UCL_OBJECT || pstore_tag(o, etag) == -1) {
-		ucl_object_unref(o);
-		etag[0] = '\0';
-		return (NULL);
-	}
-	return (o);
-}
-
-static int
-pstore_lock(void)
-{
-	char	path[MAXPATHLEN];
-	int	fd;
-
-	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, PSTORE_LOCK);
-	if ((fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600)) == -1)
+	if (store_read(name, out) != 0)
 		return (-1);
-	(void)flock(fd, LOCK_EX);
-	/* And of the cluster's other nodes, when it is one. */
-	(void)cluster_lock(PSTORE_LOCK);
-	return (fd);
-}
-
-static void
-pstore_unlock(int fd)
-{
-
-	if (fd != -1) {
-		cluster_unlock(PSTORE_LOCK);
-		close(fd);
+	if (*out != NULL && (ucl_object_type(*out) != UCL_OBJECT ||
+	    pstore_tag(*out, etag) == -1)) {
+		ucl_object_unref(*out);
+		*out = NULL;
+		return (-1);
 	}
+	return (0);
 }
 
 /* The body, a JSON object of PSTORE_MAX bytes at most, into *op: 0, else
@@ -1845,6 +1885,145 @@ pstore_body(struct http_request *req, ucl_object_t **op)
 	return (status);
 }
 
+struct pstore_write {
+	struct task		 task;
+	TAILQ_ENTRY(pstore_write) link;
+	struct http_request	*req;
+	ucl_object_t		*body;
+	char			*match;
+	char			 name[MAXPATHLEN], etag[36];
+	bool			 shared, started;
+};
+
+/* On the loop. Only the head uses a task thread to wait for the lock. */
+static TAILQ_HEAD(, pstore_write) pstore_writes =
+    TAILQ_HEAD_INITIALIZER(pstore_writes);
+
+struct pstore_cleanup {
+	struct task			 task;
+	STAILQ_ENTRY(pstore_cleanup)	 link;
+	char				 user[USER_NAME_LEN];
+};
+
+/* Cleanup runs in order, including after its client or the loop goes. */
+static STAILQ_HEAD(, pstore_cleanup) pstore_cleanups =
+    STAILQ_HEAD_INITIALIZER(pstore_cleanups);
+static pthread_mutex_t pstore_cleanup_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pstore_cleanup_cond = PTHREAD_COND_INITIALIZER;
+
+bool
+cplug_store_pending(const char *user)
+{
+	struct pstore_cleanup *job;
+	bool pending;
+
+	pthread_mutex_lock(&pstore_cleanup_lock);
+	STAILQ_FOREACH(job, &pstore_cleanups, link)
+		if (strcmp(job->user, user) == 0)
+			break;
+	pending = job != NULL;
+	pthread_mutex_unlock(&pstore_cleanup_lock);
+	return (pending);
+}
+
+static int
+pstore_save(struct task *task)
+{
+	struct pstore_write	*w = (struct pstore_write *)task;
+	struct store_lock	 lock;
+	ucl_object_t		*cur;
+	char			 now[36];
+	enum crole		 role;
+	bool			 ok;
+	int			 status;
+
+	if (!store_lock_take(&lock, PSTORE_LOCK))
+		return (503);
+	role = principal_console_current(&task->who, &lock);
+	if (role == CROLE_NONE || (w->shared && role < CROLE_OPERATOR)) {
+		store_lock_give(&lock);
+		return (403);
+	}
+	if (pstore_load(w->name, now, &cur) != 0) {
+		store_lock_give(&lock);
+		return (500);
+	}
+	ok = w->match == NULL ? cur == NULL : cur != NULL &&
+	    (strcmp(w->match, "*") == 0 || strcmp(w->match, now) == 0);
+	ucl_object_unref(cur);
+	status = 412;
+	if (ok)
+		status = store_lock_save(&lock, w->name, w->body) == 0 ? 0 : 500;
+	store_lock_give(&lock);
+	return (status);
+}
+
+void
+api_cplug_store_free(struct http_request *req)
+{
+	struct pstore_write	*w = req->hdlr_extra, *next;
+	bool			 first;
+
+	if (w == NULL || (w->started && !task_finished(&w->task)))
+		return;
+	first = TAILQ_FIRST(&pstore_writes) == w;
+	TAILQ_REMOVE(&pstore_writes, w, link);
+	if (first && (next = TAILQ_FIRST(&pstore_writes)) != NULL)
+		http_request_wakeup(next->req);
+	if (w->started)
+		task_destroy(&w->task);
+	ucl_object_unref(w->body);
+	free(w->match);
+	free(w);
+	req->hdlr_extra = NULL;
+}
+
+static int
+pstore_reply(struct http_request *req, const struct pstore_write *w)
+{
+	ucl_object_t *top;
+
+	switch (w->task.result) {
+	case 0:
+		http_response_header(req, "etag", w->etag);
+		top = ucl_object_typed_new(UCL_OBJECT);
+		put(top, "etag", ucl_object_fromstring(w->etag));
+		return (reply_json(req, 200, top));
+	case 403:
+		return (reply_error(req, 403, "role", "the user's access to "
+		    "this plugin store changed"));
+	case 412:
+		return (reply_error(req, 412, "changed", "the store is not what "
+		    "the tag given says: read it again"));
+	case 503:
+		return (reply_error(req, 503, "store", "could not lock the "
+		    "plugin store"));
+	default:
+		return (reply_error(req, 500, "store", "%s could not be "
+		    "saved", w->name));
+	}
+}
+
+static int
+pstore_serve_write(struct http_request *req, struct pstore_write *w)
+{
+	int rc;
+
+	if (w->started && task_finished(&w->task)) {
+		rc = pstore_reply(req, w);
+		api_cplug_store_free(req);
+		return (rc);
+	}
+	http_request_sleep(req);
+	if (!w->started && TAILQ_FIRST(&pstore_writes) == w) {
+		w->started = true;
+		task_create(&w->task, pstore_save);
+		task_bind_request(&w->task, req);
+		task_run(&w->task);
+	}
+	return (WEB_RETRY);
+}
+
 /*
  * GET arcana-console's plugins/plugin=<id>/store or shared-store: the
  * object, its tag the ETag; none, 404.  PUT: the object, in place of
@@ -1857,15 +2036,18 @@ pstore_body(struct http_request *req, ucl_object_t **op)
 int
 api_cplug_store(struct http_request *req)
 {
-	ucl_object_t	*o, *cur, *top;
+	struct pstore_write *w;
+	ucl_object_t	*o;
 	const char	*user, *v;
-	char		 id[ID_MAX + 1], name[MAXPATHLEN], etag[36], now[36];
+	char		 id[ID_MAX + 1], name[MAXPATHLEN], etag[36];
 	struct cplug	*p;
 	ssize_t		 len;
 	size_t		 plen;
-	bool		 shared, ok;
-	int		 fd, status;
+	bool		 shared;
+	int		 status;
 
+	if ((w = req->hdlr_extra) != NULL)
+		return (pstore_serve_write(req, w));
 	plen = strlen(req->path);
 	shared = plen > 13 && strcmp(req->path + plen - 13, "/shared-store") ==
 	    0;
@@ -1877,14 +2059,20 @@ api_cplug_store(struct http_request *req)
 	if (!plug_id_of(req, id, sizeof(id)))
 		return (reply_error(req, 404, "not_found", "no such plugin"));
 	cplug_check();
-	state_check();
+	cplugs_refresh();
 	if ((p = plug_find(id)) == NULL || p->error != NULL || !enabled(id))
 		return (reply_error(req, 404, "not_found", "no plugin %s "
 		    "enabled", id));
 	if (!pstore_name(id, shared ? NULL : user, name, sizeof(name)))
 		return (reply_error(req, 400, "invalid", "a user's name"));
+	if (!shared && cplug_store_pending(user))
+		return (reply_error(req, 503, "store", "the former user's "
+		    "plugin stores are being removed"));
 	if (req->method == HTTP_METHOD_GET) {
-		if ((o = pstore_load(name, etag)) == NULL)
+		if (pstore_load(name, etag, &o) != 0)
+			return (reply_error(req, 500, "store", "%s could not be "
+			    "read", name));
+		if (o == NULL)
 			return (reply_error(req, 404, "not_found", "nothing is "
 			    "stored"));
 		http_response_header(req, "etag", etag);
@@ -1908,51 +2096,44 @@ api_cplug_store(struct http_request *req)
 		    "memory") : reply_error(req, 413, "too_large", "%d bytes at "
 		    "most", PSTORE_MAX));
 	}
-	fd = pstore_lock();
-	cur = pstore_load(name, now);
+	w = xcalloc(1, sizeof(*w));
+	w->req = req;
+	w->body = o;
+	w->shared = shared;
+	strlcpy(w->name, name, sizeof(w->name));
+	strlcpy(w->etag, etag, sizeof(w->etag));
 	if (http_request_header(req, "if-match", &v))
-		ok = cur != NULL && (strcmp(v, "*") == 0 || strcmp(v, now) == 0);
-	else
-		ok = cur == NULL;
-	if (cur != NULL)
-		ucl_object_unref(cur);
-	if (!ok) {
-		pstore_unlock(fd);
-		ucl_object_unref(o);
-		return (reply_error(req, 412, "changed", "the store is not what "
-		    "the tag given says: read it again"));
-	}
-	status = store_save(name, o);
-	pstore_unlock(fd);
-	ucl_object_unref(o);
-	if (status != 0)
-		return (reply_error(req, 500, "store", "%s could not be "
-		    "written", name));
-	http_response_header(req, "etag", etag);
-	top = ucl_object_typed_new(UCL_OBJECT);
-	put(top, "etag", ucl_object_fromstring(etag));
-	return (reply_json(req, 200, top));
+		w->match = xstrdup(v);
+	req->hdlr_extra = w;
+	TAILQ_INSERT_TAIL(&pstore_writes, w, link);
+	return (pstore_serve_write(req, w));
 }
 
-/* A user gone (users.c): their stores, of every plugin, with them. */
-void
-cplug_store_forget(const char *user)
+/* A user's stores removed under the same lock as writes. */
+static void
+pstore_forget_files(const char *user)
 {
+	struct store_lock lock;
 	DIR		*d;
 	struct dirent	*e;
 	char		 u[PSTORE_USER], tail[PSTORE_USER + 16];
 	char		 path[MAXPATHLEN], name[MAXPATHLEN];
 	size_t		 n, t;
-	int		 fd;
 
 	if (!pstore_user(user, u, sizeof(u)))
 		return;
 	snprintf(tail, sizeof(tail), ".user.%s.json", u);
 	t = strlen(tail);
 	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, PSTORE_DIR);
-	if ((d = opendir(path)) == NULL)
+	if (!store_lock_take(&lock, PSTORE_LOCK)) {
+		log_msg(LOG_ERR, "could not lock the plugin stores for cleanup");
 		return;
-	fd = pstore_lock();
+	}
+	/* A write already under way can have created the directory. */
+	if ((d = opendir(path)) == NULL) {
+		store_lock_give(&lock);
+		return;
+	}
 	while ((e = readdir(d)) != NULL) {
 		/* <id> has no dot: the first is the tail's. */
 		n = strlen(e->d_name);
@@ -1960,10 +2141,64 @@ cplug_store_forget(const char *user)
 		    tail) != 0 || strchr(e->d_name, '.') != e->d_name + n - t)
 			continue;
 		snprintf(name, sizeof(name), "%s/%s", PSTORE_DIR, e->d_name);
-		if (store_remove(name) != 0)
+		if (store_lock_remove(&lock, name) != 0)
 			log_msg(LOG_ERR, "%s: not removed with user %s", name,
 			    user);
 	}
-	pstore_unlock(fd);
+	store_lock_give(&lock);
 	closedir(d);
+}
+
+static int
+pstore_cleanup_run(struct task *task)
+{
+	struct pstore_cleanup *job = (struct pstore_cleanup *)task, *next;
+
+	pstore_forget_files(job->user);
+	pthread_mutex_lock(&pstore_cleanup_lock);
+	STAILQ_REMOVE_HEAD(&pstore_cleanups, link);
+	if ((next = STAILQ_FIRST(&pstore_cleanups)) != NULL)
+		task_run(&next->task);
+	else
+		pthread_cond_signal(&pstore_cleanup_cond);
+	pthread_mutex_unlock(&pstore_cleanup_lock);
+	return (WEB_OK);
+}
+
+static void
+pstore_cleanup_done(struct task *task)
+{
+
+	task_destroy(task);
+	free(task);
+}
+
+/* A user gone (users.c): their stores, of every plugin, with them. */
+void
+cplug_store_forget(const char *user)
+{
+	struct pstore_cleanup *job;
+
+	job = xcalloc(1, sizeof(*job));
+	if (!name_copy(job->user, sizeof(job->user), user)) {
+		free(job);
+		return;
+	}
+	task_create(&job->task, pstore_cleanup_run);
+	task_bind_reply(&job->task, pstore_cleanup_done);
+	pthread_mutex_lock(&pstore_cleanup_lock);
+	STAILQ_INSERT_TAIL(&pstore_cleanups, job, link);
+	if (STAILQ_FIRST(&pstore_cleanups) == job)
+		task_run(&job->task);
+	pthread_mutex_unlock(&pstore_cleanup_lock);
+}
+
+void
+cplug_store_quiesce(void)
+{
+
+	pthread_mutex_lock(&pstore_cleanup_lock);
+	while (!STAILQ_EMPTY(&pstore_cleanups))
+		pthread_cond_wait(&pstore_cleanup_cond, &pstore_cleanup_lock);
+	pthread_mutex_unlock(&pstore_cleanup_lock);
 }

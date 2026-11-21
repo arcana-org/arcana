@@ -5,7 +5,8 @@
  */
 
 /*
- * crash [backtrace core [program [jail]] | delete core [jail]]:
+ * crash [backtrace core [program [jail]] | delete core [jail] | dumps |
+ *     dump-delete number]:
  * crashes.c alone, for agent_test.sh, what a backtrace is let read and
  * how its debugger is run, and which core the crash job takes away.
  * The environment stands in for the host: COREFILE kern.corefile's
@@ -196,6 +197,25 @@ step_end(struct work *w __unused, int step __unused, bool ok __unused,
 {
 }
 
+/* A dry run when CRASH_DRY is set: each removal said, not done. */
+bool
+work_dry(struct work *w __unused, int idx __unused)
+{
+
+	if (getenv("CRASH_DRY") == NULL)
+		return (false);
+	printf("dry\n");
+	return (true);
+}
+
+/* rc.conf's dumpdir: DUMPDIR. */
+const char *
+rc_get(struct work *w __unused, const char *name)
+{
+
+	return (strcmp(name, "dumpdir") == 0 ? getenv("DUMPDIR") : NULL);
+}
+
 char *
 wstrdup(struct work *w __unused, const char *s)
 {
@@ -239,8 +259,19 @@ main(int argc, char **argv)
 	memset(&w, 0, sizeof(w));
 	memset(&rsp, 0, sizeof(rsp));
 	opts.helper_bin = "/helper";
-	/* delete core [jail]: the crash job, its check first. */
-	if (argc >= 3 && strcmp(argv[1], "delete") == 0) {
+	/* dumps: the kernel's, of DUMPDIR. */
+	if (argc == 2 && strcmp(argv[1], "dumps") == 0) {
+		do_dumps(&w, &rsp);
+		if (rsp.ok)
+			printf("ok %s\n", rsp.json);
+		else
+			printf("error %s\n", rsp.error);
+		return (0);
+	}
+	/* delete core [jail], dump-delete number: the crash job, its
+	 * check first. */
+	if (argc >= 3 && (strcmp(argv[1], "delete") == 0 || strcmp(argv[1],
+	    "dump-delete") == 0)) {
 		struct arc_job_spec	 sp;
 		const char		*e;
 

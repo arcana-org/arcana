@@ -37,8 +37,7 @@
  * entries delivered last is held back until an owner or the feed's
  * author takes it anyway (feed_run()).  The same as arcana-console's
  * threat-feeds (cyang.c), its view made of feed_json()'s and its
- * changes through feed_put() and feed_remove(), every protection
- * held.
+ * changes checked and saved together by feeds_save().
  */
 
 #include <sys/param.h>
@@ -76,6 +75,7 @@
 #define	FEEDS_LOCK	"feeds.lock"
 #define	FEEDS_RUN	"feeds-run.lock"
 #define	SIGNINS_FILE	"signins.json"
+#define	SIGNINS_LOCK	"signins.lock"
 #define	FEEDS_MAX	32
 #define	FEED_MAX_BYTES	(16 * 1024 * 1024)
 #define	FEED_MAX	250000
@@ -101,6 +101,18 @@ struct prot {
 #define	PROT_MAX	512
 
 static pthread_mutex_t	run_lock = PTHREAD_MUTEX_INITIALIZER;
+
+struct signin_address {
+	struct task			 task;
+	STAILQ_ENTRY(signin_address)	 link;
+	char				 user[USER_NAME_LEN];
+	char				 addr[INET6_ADDRSTRLEN + 8];
+	time_t				 at;
+};
+
+static pthread_mutex_t	signins_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t	signins_drained = PTHREAD_COND_INITIALIZER;
+static STAILQ_HEAD(, signin_address) signins = STAILQ_HEAD_INITIALIZER(signins);
 
 static void
 put(ucl_object_t *o, const char *key, ucl_object_t *v)
@@ -188,8 +200,9 @@ prot_resolve(struct prot *v, size_t *np, const char *host, const char *why,
 /*
  * What no feed may cut off: the console's own addresses, each host's
  * (the address its URI names, resolved), each user's last sign-in.
+ * Return -1 if the saved sign-in addresses cannot be read.
  */
-static size_t
+static ssize_t
 protected(struct prot *v)
 {
 	struct ifaddrs		*ifa, *i;
@@ -202,6 +215,8 @@ protected(struct prot *v)
 	size_t			 n;
 	int			 k, nr;
 
+	if ((si = store_load_map(SIGNINS_FILE, NULL)) == NULL)
+		return (-1);
 	n = 0;
 	if (getifaddrs(&ifa) == 0) {
 		for (i = ifa; i != NULL; i = i->ifa_next) {
@@ -236,49 +251,41 @@ protected(struct prot *v)
 		    "reaches", refs[k].name);
 		prot_resolve(v, &n, host, why, refs[k].id);
 	}
-	if ((si = store_load(SIGNINS_FILE)) != NULL) {
-		it = NULL;
-		while ((u = ucl_object_iterate(si, &it, true)) != NULL) {
-			if (str(u, "addr") == NULL)
-				continue;
-			snprintf(why, sizeof(why), "%s's last sign-in",
-			    ucl_object_key(u));
-			prot_resolve(v, &n, str(u, "addr"), why, NULL);
-		}
-		ucl_object_unref(si);
+	it = NULL;
+	while ((u = ucl_object_iterate(si, &it, true)) != NULL) {
+		if (str(u, "addr") == NULL)
+			continue;
+		snprintf(why, sizeof(why), "%s's last sign-in", ucl_object_key(u));
+		prot_resolve(v, &n, str(u, "addr"), why, NULL);
 	}
-	return (n);
+	ucl_object_unref(si);
+	return ((ssize_t)n);
 }
 
-/* A user signed in from the request's address: kept, for protected(). */
-void
-feeds_signin(struct http_request *req, const char *user)
+/* Merge this address into the cluster's latest list. */
+static void
+signin_save(const struct signin_address *signin)
 {
+	struct store_lock	 lock;
 	ucl_object_t		*si, *o;
 	const ucl_object_t	*u, *old;
 	ucl_object_iter_t	 it;
-	char			 addr[INET6_ADDRSTRLEN + 8];
-	struct ipf_prefix	 p;
+	size_t			 cnt;
 
-	if (user == NULL || user[0] == '\0' || web_peer(req, addr,
-	    sizeof(addr)) == NULL || ipf_prefix_parse(addr, &p) != 0)
-		return;
-	if ((si = store_load(SIGNINS_FILE)) == NULL || ucl_object_type(si) !=
-	    UCL_OBJECT) {
-		if (si != NULL)
-			ucl_object_unref(si);
-		si = ucl_object_typed_new(UCL_OBJECT);
-	}
-	if ((u = ucl_object_lookup(si, user)) != NULL && str(u, "addr") !=
-	    NULL && strcmp(str(u, "addr"), addr) == 0) {
-		ucl_object_unref(si);
+	if (!store_lock_take(&lock, SIGNINS_LOCK)) {
+		log_msg(LOG_ERR, "could not lock the sign-in addresses");
 		return;
 	}
+	if ((si = store_load_map(SIGNINS_FILE, NULL)) == NULL) {
+		log_msg(LOG_ERR, "could not read the saved sign-in addresses");
+		goto out;
+	}
+	u = ucl_object_lookup(si, signin->user);
+	if (str(u, "addr") != NULL && strcmp(str(u, "addr"), signin->addr) == 0)
+		goto out;
 	/* The oldest goes when there are too many. */
-	if (ucl_object_lookup(si, user) == NULL && ucl_object_type(si) ==
-	    UCL_OBJECT) {
-		size_t	 cnt = 0;
-
+	if (u == NULL) {
+		cnt = 0;
 		old = NULL;
 		it = NULL;
 		while ((u = ucl_object_iterate(si, &it, true)) != NULL) {
@@ -290,11 +297,76 @@ feeds_signin(struct http_request *req, const char *user)
 			(void)ucl_object_delete_key(si, ucl_object_key(old));
 	}
 	o = ucl_object_typed_new(UCL_OBJECT);
-	put(o, "addr", S(addr));
-	put(o, "at", I(time(NULL)));
-	put(si, user, o);
-	(void)store_save(SIGNINS_FILE, si);
+	put(o, "addr", S(signin->addr));
+	put(o, "at", I(signin->at));
+	put(si, signin->user, o);
+	if (store_lock_save(&lock, SIGNINS_FILE, si) != 0)
+		log_msg(LOG_ERR, "could not save the sign-in addresses");
+out:
 	ucl_object_unref(si);
+	store_lock_give(&lock);
+}
+
+static int
+signin_run(struct task *task)
+{
+	struct signin_address	*signin = (struct signin_address *)task;
+	struct signin_address	*next;
+
+	signin_save(signin);
+	pthread_mutex_lock(&signins_lock);
+	STAILQ_REMOVE_HEAD(&signins, link);
+	if ((next = STAILQ_FIRST(&signins)) != NULL)
+		task_run(&next->task);
+	else
+		pthread_cond_signal(&signins_drained);
+	pthread_mutex_unlock(&signins_lock);
+	return (WEB_OK);
+}
+
+static void
+signin_done(struct task *task)
+{
+
+	task_destroy(task);
+	free(task);
+}
+
+/* Record the address before replying, even if the client leaves. */
+void
+feeds_signin(struct http_request *req, const char *user)
+{
+	struct signin_address	*signin;
+	struct ipf_prefix	 p;
+	char			 addr[INET6_ADDRSTRLEN + 8];
+
+	if (user == NULL || user[0] == '\0' || web_peer(req, addr,
+	    sizeof(addr)) == NULL || ipf_prefix_parse(addr, &p) != 0)
+		return;
+	signin = xcalloc(1, sizeof(*signin));
+	if (!name_copy(signin->user, sizeof(signin->user), user)) {
+		free(signin);
+		return;
+	}
+	strlcpy(signin->addr, addr, sizeof(signin->addr));
+	signin->at = time(NULL);
+	task_create(&signin->task, signin_run);
+	task_bind_reply(&signin->task, signin_done);
+	pthread_mutex_lock(&signins_lock);
+	STAILQ_INSERT_TAIL(&signins, signin, link);
+	if (STAILQ_FIRST(&signins) == signin)
+		task_run(&signin->task);
+	pthread_mutex_unlock(&signins_lock);
+}
+
+void
+feeds_signins_quiesce(void)
+{
+
+	pthread_mutex_lock(&signins_lock);
+	while (!STAILQ_EMPTY(&signins))
+		pthread_cond_wait(&signins_drained, &signins_lock);
+	pthread_mutex_unlock(&signins_lock);
 }
 
 /* ---- Parsing a feed ---------------------------------------------- */
@@ -425,46 +497,6 @@ feed_parse(const char *text, size_t len, const char *format, bool keep_bogons,
 }
 
 /* ---- What is kept --------------------------------------------------- */
-
-static int
-lock_take(void)
-{
-	char	path[MAXPATHLEN];
-	int	fd;
-
-	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, FEEDS_LOCK);
-	if ((fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600)) == -1)
-		return (-1);
-	(void)flock(fd, LOCK_EX);
-	(void)cluster_lock(FEEDS_LOCK);
-	return (fd);
-}
-
-static void
-lock_give(int fd)
-{
-
-	if (fd != -1) {
-		cluster_unlock(FEEDS_LOCK);
-		close(fd);
-	}
-}
-
-static ucl_object_t *
-doc_load(const char *name, const char *key, int type)
-{
-	ucl_object_t	*o;
-
-	if ((o = store_load(name)) == NULL || ucl_object_type(o) !=
-	    UCL_OBJECT) {
-		if (o != NULL)
-			ucl_object_unref(o);
-		o = ucl_object_typed_new(UCL_OBJECT);
-	}
-	if (key != NULL && ucl_object_lookup(o, key) == NULL)
-		put(o, key, ucl_object_typed_new(type));
-	return (o);
-}
 
 static const ucl_object_t *
 feed_by(const ucl_object_t *doc, const char *id)
@@ -793,6 +825,48 @@ alarm_set(ucl_object_t *st, const ucl_object_t *f, bool raise,
 #define	RUN_FETCH	0	/* fetched when modified since the last */
 #define	RUN_PREVIEW	1	/* fetched whole, each host's dry run */
 #define	RUN_KEPT	2	/* the kept entries, to the hosts that lack them */
+#define	RUN_TAKE	3	/* fetch and allow a shorter list */
+
+/* The source and the options that determine how its response is read. */
+static ucl_object_t *
+feed_source(const ucl_object_t *f)
+{
+	ucl_object_t	*source;
+
+	source = ucl_object_typed_new(UCL_OBJECT);
+	put(source, "url", S(str(f, "url")));
+	put(source, "format", S(str(f, "format")));
+	put(source, "bogons", B(ucl_flag(f, "bogons")));
+	return (source);
+}
+
+/* Check the definition and the previous list before publishing a result. */
+static bool
+feed_result_lock(struct store_lock *lock, const ucl_object_t *f,
+    const ucl_object_t *kept)
+{
+	ucl_object_t	*doc, *current;
+	const char	*id, *before, *after;
+	bool		 match;
+
+	if (!cluster_leads() || !store_lock_take(lock, FEEDS_LOCK))
+		return (false);
+	id = str(f, "id");
+	doc = store_load(FEEDS_FILE);
+	match = cluster_leads() && cyang_same(f, feed_by(doc, id));
+	ucl_object_unref(doc);
+	if (match) {
+		current = entries_load(id);
+		before = str(kept, "sha256");
+		after = str(current, "sha256");
+		match = before != NULL && after != NULL ? strcmp(before,
+		    after) == 0 : cyang_same(kept, current);
+		ucl_object_unref(current);
+	}
+	if (!match)
+		store_lock_give(lock);
+	return (match);
+}
 
 /*
  * Whom feed f is delivered for: who last saved it (author), held at
@@ -814,6 +888,42 @@ feed_author(const ucl_object_t *f, struct principal *p)
 	snprintf(p->name, sizeof(p->name), "%s", ADMIN_USER);
 }
 
+/* Keep the delivered table separate from the result of its replacement. */
+static void
+delivery_record(ucl_object_t *h, const ucl_object_t *was, const char *sha,
+    bool loaded)
+{
+	static const char *const kept[] = { "table", "sha256", "at", "count" };
+	const ucl_object_t	*v;
+	ucl_object_t		*retired;
+	const char		*old, *table;
+	size_t			 i;
+
+	v = ucl_object_lookup(was, "retired");
+	retired = v == NULL ? NULL : ucl_object_copy(v);
+	if (loaded) {
+		table = str(h, "table");
+		old = str(was, "table");
+		put(h, "sha256", S(sha));
+		if (retired != NULL)
+			(void)ucl_object_delete_key(retired, table);
+		if (old != NULL && str(was, "sha256") != NULL &&
+		    strcmp(old, table) != 0) {
+			if (retired == NULL)
+				retired = ucl_object_typed_new(UCL_OBJECT);
+			put(retired, old, I(0));
+		}
+	} else if (str(was, "sha256") != NULL) {
+		for (i = 0; i < nitems(kept); i++)
+			if ((v = ucl_object_lookup(was, kept[i])) != NULL)
+				put(h, kept[i], ucl_object_ref(v));
+	}
+	if (obj_len(retired) != 0)
+		put(h, "retired", retired);
+	else
+		ucl_object_unref(retired);
+}
+
 /*
  * One feed fetched, its entries kept when they changed and sent to each
  * of its hosts that has not them and its author may operate still (one
@@ -823,122 +933,125 @@ feed_author(const ucl_object_t *f, struct principal *p)
  * source that serves an empty list, or half of it, as whole) is held
  * back, both counts in the state's "held", the last list kept and on
  * the hosts, fetched whole again next time, until "take" (an owner or
- * the feed's author, feeds_yang_ask()) lets the next one through.  st
- * is the feed's state, changed.
+ * the feed's author, feed_action()) lets the next one through.  st
+ * is the feed's state, changed.  False if the result was superseded.
  */
-static void
+static bool
 feed_run(const ucl_object_t *f, ucl_object_t *st, int how)
 {
 	struct principal	 author;
+	struct store_lock	 lock;
 	struct prot	*pv;
 	ucl_object_t	*entries, *dropped, *kept, *hosts, *h, *o, *ev;
-	const ucl_object_t	*sid, *was, *hw;
+	ucl_object_t	*source;
+	const ucl_object_t	*sid, *was;
 	ucl_object_iter_t	 it;
 	char		*body, *text, err[300], sha[65], name[64], table[64];
 	const char	*id;
-	size_t		 blen, tlen, ndropped, covered, np;
-	time_t		 lm, now;
+	size_t		 blen, tlen, ndropped, covered;
+	ssize_t		 np;
+	time_t		 lm = 0, now, since;
 	int		 rc;
-	bool		 changed, dry, held;
+	bool		 accepted, changed, dry, held, loaded;
 
 	dry = how == RUN_PREVIEW;
 	id = str(f, "id");
 	now = time(NULL);
 	snprintf(table, sizeof(table), "%s", str(f, "table"));
 	if ((pv = calloc(PROT_MAX, sizeof(*pv))) == NULL)
-		return;
+		return (false);
 	np = protected(pv);
 	kept = entries_load(id);
+	source = feed_source(f);
 	body = NULL;
-	if (how == RUN_KEPT)
+	entries = dropped = NULL;
+	changed = held = false;
+	if (np < 0) {
+		snprintf(err, sizeof(err), "cannot read the saved sign-in addresses");
+		rc = -1;
+	} else if (how == RUN_KEPT)
 		rc = 1;
 	else {
-		put(st, "tried_at", I(now));
-		rc = fetch_url(str(f, "url"), dry || kept == NULL ? 0 :
-		    (time_t)num(st, "last_modified"), &body, &blen, &lm, err,
+		since = 0;
+		if (!dry && str(kept, "sha256") != NULL && cyang_same(
+		    ucl_object_lookup(kept, "sha256"), ucl_object_lookup(st,
+		    "sha256")) && cyang_same(source, ucl_object_lookup(st,
+		    "source")))
+			since = (time_t)num(st, "last_modified");
+		rc = fetch_url(str(f, "url"), since, &body, &blen, &lm, err,
 		    sizeof(err));
-	}
-	if (rc < 0) {
-		free(pv);
-		if (kept != NULL)
-			ucl_object_unref(kept);
-		if (dry) {
-			o = ucl_object_typed_new(UCL_OBJECT);
-			put(o, "at", I(now));
-			put(o, "error", S(err));
-			put(st, "preview", o);
-			return;
+		if (rc == 1 && since == 0) {
+			snprintf(err, sizeof(err), "source returned not modified "
+			    "without a saved validator");
+			rc = -1;
 		}
-		put(st, "error", S(err));
-		put(st, "failures", I(num(st, "failures") + 1));
-		thread_log(LOG_WARNING, "feed %s not fetched from %s: %s", id,
-		    str(f, "url"), err);
-		if (num(st, "failures") >= FEED_FAILS)
-			alarm_set(st, f, true, err);
-		return;
 	}
-	if (!dry && how != RUN_KEPT) {
-		(void)ucl_object_delete_key(st, "error");
-		put(st, "failures", I(0));
-		alarm_set(st, f, false, NULL);
-	}
-	changed = false;
-	entries = NULL;
 	if (rc == 0) {
 		dropped = ucl_object_typed_new(UCL_ARRAY);
 		entries = feed_parse(body, blen, str(f, "format"), ucl_flag(f,
-		    "bogons"), pv, np, dropped, &ndropped, &covered, err,
+		    "bogons"), pv, (size_t)np, dropped, &ndropped, &covered, err,
 		    sizeof(err));
-		free(body);
-		if (entries == NULL) {
-			ucl_object_unref(dropped);
-			free(pv);
-			if (kept != NULL)
-				ucl_object_unref(kept);
-			if (dry) {
-				o = ucl_object_typed_new(UCL_OBJECT);
-				put(o, "at", I(now));
-				put(o, "error", S(err));
-				put(st, "preview", o);
-				return;
+		if (entries == NULL)
+			rc = -1;
+		else if ((text = entries_text(entries, &tlen)) == NULL) {
+			snprintf(err, sizeof(err), "cannot encode the fetched entries");
+			rc = -1;
+		} else {
+			sha_hex(text, tlen, sha);
+			free(text);
+		}
+	}
+	free(body);
+	free(pv);
+	accepted = feed_result_lock(&lock, f, kept);
+	if (!accepted)
+		goto out;
+	if (how != RUN_KEPT)
+		put(st, "tried_at", I(now));
+	if (how == RUN_TAKE)
+		put(st, "take", B(true));
+	if (rc == 0 && !dry) {
+		changed = str(kept, "sha256") == NULL || strcmp(str(kept,
+		    "sha256"), sha) != 0;
+		held = changed && kept != NULL && !ucl_flag(st, "take") &&
+		    ipf_list_shrunk(ucl_array_size(ucl_object_lookup(kept,
+		    "entries")), ucl_array_size(entries), IPF_SHRINK_PERCENT);
+		/* Keep the entries before recording or sending the change. */
+		if (changed && !held) {
+			o = ucl_object_typed_new(UCL_OBJECT);
+			put(o, "entries", ucl_object_ref(entries));
+			put(o, "sha256", S(sha));
+			snprintf(name, sizeof(name), "feeds/%s.json", id);
+			if (store_lock_save(&lock, name, o) != 0) {
+				snprintf(err, sizeof(err), "cannot save the "
+				    "fetched entries");
+				rc = -1;
 			}
-			put(st, "error", S(err));
-			put(st, "failures", I(num(st, "failures") + 1));
-			if (num(st, "failures") >= FEED_FAILS)
-				alarm_set(st, f, true, err);
-			return;
+			ucl_object_unref(o);
 		}
-		if ((text = entries_text(entries, &tlen)) == NULL) {
-			ucl_object_unref(entries);
-			ucl_object_unref(dropped);
-			free(pv);
-			if (kept != NULL)
-				ucl_object_unref(kept);
-			return;
-		}
-		sha_hex(text, tlen, sha);
-		free(text);
+	}
+	store_lock_give(&lock);
+	if (rc < 0)
+		goto failed;
+	if (rc == 0) {
 		if (dry) {
 			o = ucl_object_typed_new(UCL_OBJECT);
 			put(o, "at", I(now));
 			put(o, "count", I((int64_t)ucl_array_size(entries)));
 			put(o, "dropped_count", I((int64_t)ndropped));
 			put(o, "covered", I((int64_t)covered));
-			put(o, "dropped", dropped);
+			put(o, "dropped", ucl_object_ref(dropped));
 			put(st, "preview", o);
 		} else {
-			changed = kept == NULL || str(kept, "sha256") == NULL ||
-			    strcmp(str(kept, "sha256"), sha) != 0;
 			put(st, "fetched_at", I(now));
+			put(st, "source", ucl_object_ref(source));
 			if (lm > 0)
 				put(st, "last_modified", I(lm));
-			put(st, "dropped", dropped);
+			else
+				(void)ucl_object_delete_key(st, "last_modified");
+			put(st, "dropped", ucl_object_ref(dropped));
 			put(st, "dropped_count", I((int64_t)ndropped));
 			put(st, "covered", I((int64_t)covered));
-			held = changed && kept != NULL && !ucl_flag(st, "take") &&
-			    ipf_list_shrunk(ucl_array_size(ucl_object_lookup(kept,
-			    "entries")), ucl_array_size(entries),
-			    IPF_SHRINK_PERCENT);
 			if (held) {
 				int64_t	 before;
 
@@ -980,12 +1093,6 @@ feed_run(const ucl_object_t *f, ucl_object_t *st, int how)
 
 				before = kept != NULL ? (int64_t)ucl_array_size(
 				    ucl_object_lookup(kept, "entries")) : 0;
-				o = ucl_object_typed_new(UCL_OBJECT);
-				put(o, "entries", ucl_object_ref(entries));
-				put(o, "sha256", S(sha));
-				snprintf(name, sizeof(name), "feeds/%s.json", id);
-				(void)store_save(name, o);
-				ucl_object_unref(o);
 				put(st, "sha256", S(sha));
 				put(st, "count", I((int64_t)ucl_array_size(
 				    entries)));
@@ -1012,17 +1119,16 @@ feed_run(const ucl_object_t *f, ucl_object_t *st, int how)
 		snprintf(sha, sizeof(sha), "%s", kept != NULL && str(kept,
 		    "sha256") != NULL ? str(kept, "sha256") : "");
 	}
-	free(pv);
-	if (kept != NULL)
-		ucl_object_unref(kept);
-	if (entries == NULL)
-		return;
-	/* Each host: those that have them already are left alone. */
-	if ((text = entries_text(entries, NULL)) == NULL) {
-		ucl_object_unref(entries);
-		return;
+	if (!dry && how != RUN_KEPT) {
+		(void)ucl_object_delete_key(st, "error");
+		put(st, "failures", I(0));
+		alarm_set(st, f, false, NULL);
 	}
-	ucl_object_unref(entries);
+	if (entries == NULL)
+		goto out;
+	/* Each host: those that have them already are left alone. */
+	if ((text = entries_text(entries, NULL)) == NULL)
+		goto out;
 	hosts = dry ? (ucl_object_t *)(uintptr_t)ucl_object_lookup(
 	    ucl_object_lookup(st, "preview"), "hosts") :
 	    (ucl_object_t *)(uintptr_t)ucl_object_lookup(st, "hosts");
@@ -1052,8 +1158,11 @@ feed_run(const ucl_object_t *f, ucl_object_t *st, int how)
 			    "delivered", principal_who(&author, who,
 			    sizeof(who)));
 			put(h, "error", S(err));
-			if (!dry && was != NULL && str(was, "sha256") != NULL)
-				put(h, "sha256", S(str(was, "sha256")));
+			if (!dry) {
+				delivery_record(h, was, sha, false);
+				(void)ucl_object_delete_key(h, "at");
+				(void)ucl_object_delete_key(h, "count");
+			}
 			if (was == NULL || str(was, "error") == NULL || strcmp(
 			    str(was, "error"), err) != 0)
 				thread_log(LOG_NOTICE, "feed %s: not delivered to "
@@ -1070,149 +1179,279 @@ feed_run(const ucl_object_t *f, ucl_object_t *st, int how)
 		    num(was, "tried_at") < FEED_HOST_RETRY && !changed &&
 		    how == RUN_KEPT)
 			continue;
-		/* Its table renamed: the old one given up first. */
-		if (!dry && was != NULL && str(was, "sha256") != NULL && str(was,
-		    "table") != NULL && strcmp(str(was, "table"), table) != 0 &&
-		    !host_drop(s, str(was, "table"), err, sizeof(err)))
-			thread_log(LOG_WARNING, "feed %s: table %s on %s not given "
-			    "up: %s", id, str(was, "table"), s, err);
 		h = ucl_object_typed_new(UCL_OBJECT);
 		put(h, "tried_at", I(now));
 		put(h, "table", S(table));
-		if (host_load(s, table, id, text, dry, h)) {
+		loaded = host_load(s, table, id, text, dry, h);
+		if (loaded)
 			put(h, "at", I(now));
-			if (!dry)
-				put(h, "sha256", S(sha));
-		} else if (!dry && was != NULL && str(was, "sha256") != NULL) {
-			/* What it has still. */
-			put(h, "sha256", S(str(was, "sha256")));
-			if ((hw = ucl_object_lookup(was, "at")) != NULL)
-				put(h, "at", I(ucl_object_toint(hw)));
-			if ((hw = ucl_object_lookup(was, "count")) != NULL &&
-			    ucl_object_lookup(h, "count") == NULL)
-				put(h, "count", I(ucl_object_toint(hw)));
-		}
+		if (!dry)
+			delivery_record(h, was, sha, loaded);
 		put(hosts, s, h);
 	}
 	free(text);
+	goto out;
+
+failed:
+	if (dry) {
+		o = ucl_object_typed_new(UCL_OBJECT);
+		put(o, "at", I(now));
+		put(o, "error", S(err));
+		put(st, "preview", o);
+		goto out;
+	}
+	put(st, "error", S(err));
+	put(st, "failures", I(num(st, "failures") + 1));
+	thread_log(LOG_WARNING, "feed %s: %s", id, err);
+	if (num(st, "failures") >= FEED_FAILS)
+		alarm_set(st, f, true, err);
+out:
+	ucl_object_unref(source);
+	ucl_object_unref(entries);
+	ucl_object_unref(dropped);
+	ucl_object_unref(kept);
+	return (accepted);
+}
+
+static bool
+feed_targets(const ucl_object_t *f, const char *sid)
+{
+	const ucl_object_t	*h;
+	ucl_object_iter_t	 it = NULL;
+
+	if (!ucl_flag(f, "enabled"))
+		return (false);
+	while ((h = ucl_object_iterate(ucl_object_lookup(f, "hosts"), &it,
+	    true)) != NULL)
+		if (strcmp(ucl_object_tostring(h), sid) == 0)
+			return (true);
+	return (false);
 }
 
 /*
- * The tables of hosts a feed is no longer for, or of a feed disabled or
- * gone, given up on those hosts: only what the feed itself made (the
- * agent refuses any other table).
+ * A fetch or delivery may have waited while the operator edited feeds.
+ * With id, this is the last delivered table and stays while that feed
+ * still targets the host, even if its replacement has another name.
  */
-static void
-feed_unload(const ucl_object_t *f, ucl_object_t *st)
+static bool
+feed_can_drop(const char *id, const char *sid, const char *table)
 {
-	ucl_object_t		*hosts, *gone;
-	const ucl_object_t	*h, *sid;
-	ucl_object_iter_t	 it, sit;
+	ucl_object_t		*doc;
+	const ucl_object_t	*feeds, *f;
+	ucl_object_iter_t	 it = NULL;
+	const char		*name, *fid;
+	bool			 unused;
+
+	doc = store_load(FEEDS_FILE);
+	feeds = ucl_object_lookup(doc, "feeds");
+	unused = ucl_object_type(feeds) == UCL_ARRAY;
+	while (unused && (f = ucl_object_iterate(feeds, &it, true)) != NULL) {
+		name = str(f, "table");
+		fid = str(f, "id");
+		if ((table != NULL && name != NULL && strcmp(table, name) == 0) ||
+		    (id != NULL && fid != NULL && strcmp(id, fid) == 0))
+			unused = !feed_targets(f, sid);
+	}
+	ucl_object_unref(doc);
+	return (unused && cluster_leads());
+}
+
+/* Retire replaced tables, keeping the failed drops for another tick. */
+static bool
+feed_retire(const char *id, const char *sid, ucl_object_t *h, time_t now,
+    bool retry)
+{
+	const ucl_object_t	*retired, *entry;
+	ucl_object_t		*pending;
+	ucl_object_iter_t	 it = NULL;
+	const char		*table;
 	char			 err[300];
-	bool			 want;
+	time_t			 tried;
+	bool			 changed;
+
+	retired = ucl_object_lookup(h, "retired");
+	if (obj_len(retired) == 0)
+		return (false);
+	pending = ucl_object_typed_new(UCL_OBJECT);
+	changed = false;
+	while ((entry = ucl_object_iterate(retired, &it, true)) != NULL) {
+		table = ucl_object_key(entry);
+		tried = (time_t)ucl_object_toint(entry);
+		if ((retry || now - tried >= FEED_HOST_RETRY) &&
+		    feed_can_drop(NULL, sid, table)) {
+			changed = true;
+			err[0] = '\0';
+			if (host_drop(sid, table, err, sizeof(err)))
+				continue;
+			tried = now;
+			thread_log(LOG_WARNING, "feed %s: table %s on %s not given "
+			    "up: %s", id, table, sid, err);
+		}
+		put(pending, table, I(tried));
+	}
+	if (changed && obj_len(pending) != 0)
+		put(h, "retired", pending);
+	else {
+		if (changed)
+			(void)ucl_object_delete_key(h, "retired");
+		ucl_object_unref(pending);
+	}
+	return (changed);
+}
+
+/* Give up tables that the saved definitions no longer need on a host. */
+static bool
+feed_unload(const char *id, const ucl_object_t *f, ucl_object_t *st,
+    bool retry)
+{
+	static const char *const delivery[] = { "table", "sha256", "at",
+	    "tried_at", "count", "added", "removed", "set", "left_out", "error",
+	    "drop_tried", "drop_error" };
+	ucl_object_t		*hosts, *gone, *h;
+	const ucl_object_t	*v;
+	ucl_object_iter_t	 it;
+	const char		*sid, *table;
+	char			 err[300];
+	size_t			 i;
+	time_t			 now;
+	bool			 changed;
 
 	if ((hosts = (ucl_object_t *)(uintptr_t)ucl_object_lookup(st,
 	    "hosts")) == NULL)
-		return;
+		return (false);
 	gone = ucl_object_typed_new(UCL_ARRAY);
+	changed = false;
+	now = time(NULL);
 	it = NULL;
-	while ((h = ucl_object_iterate(hosts, &it, true)) != NULL) {
-		want = false;
-		sit = NULL;
-		while (f != NULL && ucl_flag(f, "enabled") && (sid =
-		    ucl_object_iterate(ucl_object_lookup(f, "hosts"), &sit,
-		    true)) != NULL)
-			if (strcmp(ucl_object_tostring(sid), ucl_object_key(h)) ==
-			    0 && str(h, "table") != NULL && strcmp(str(h,
-			    "table"), str(f, "table")) == 0)
-				want = true;
-		if (want)
+	while ((v = ucl_object_iterate(hosts, &it, true)) != NULL) {
+		h = (ucl_object_t *)(uintptr_t)v;
+		sid = ucl_object_key(h);
+		changed |= feed_retire(id, sid, h, now, retry);
+		table = str(h, "table");
+		if (feed_targets(f, sid) ||
+		    (!retry && now - num(h, "drop_tried") < FEED_HOST_RETRY) ||
+		    !feed_can_drop(id, sid, table))
 			continue;
-		/* Never loaded there: nothing to give up. */
-		if (str(h, "sha256") == NULL) {
-			ucl_array_append(gone, S(ucl_object_key(h)));
-			continue;
+		if (str(h, "sha256") != NULL) {
+			changed = true;
+			err[0] = '\0';
+			if (!host_drop(sid, table != NULL ? table : "", err,
+			    sizeof(err))) {
+				put(h, "drop_tried", I(now));
+				put(h, "drop_error", S(err));
+				continue;
+			}
+			for (i = 0; i < nitems(delivery); i++)
+				(void)ucl_object_delete_key(h, delivery[i]);
 		}
-		if (time(NULL) - num(h, "drop_tried") < FEED_HOST_RETRY)
-			continue;
-		err[0] = '\0';
-		if (host_drop(ucl_object_key(h), str(h, "table") != NULL ?
-		    str(h, "table") : "", err, sizeof(err)))
-			ucl_array_append(gone, S(ucl_object_key(h)));
-		else {
-			put((ucl_object_t *)(uintptr_t)h, "drop_tried", I(time(
-			    NULL)));
-			put((ucl_object_t *)(uintptr_t)h, "drop_error", S(err));
-		}
+		if (obj_len(ucl_object_lookup(h, "retired")) == 0)
+			ucl_array_append(gone, S(sid));
 	}
 	it = NULL;
-	while ((h = ucl_object_iterate(gone, &it, true)) != NULL)
-		(void)ucl_object_delete_key(hosts, ucl_object_tostring(h));
+	while ((v = ucl_object_iterate(gone, &it, true)) != NULL)
+		(void)ucl_object_delete_key(hosts, ucl_object_tostring(v));
+	changed |= ucl_array_size(gone) != 0;
 	ucl_object_unref(gone);
+	return (changed);
 }
 
-/* The asks taken: {id: "fetch" | "preview"}, emptied. */
-static ucl_object_t *
-asks_take(void)
+/* The asks are ours once the empty queue is committed. */
+static bool
+asks_take(const struct store_lock *lock, ucl_object_t **out)
 {
-	ucl_object_t	*a;
-	int		 fd;
+	ucl_object_t	*a, *empty;
+	int		 rc;
 
-	/* Looked at without the lock, as a rule there is nothing. */
-	if ((a = store_load(FEEDS_ASKS)) == NULL || obj_len(a) == 0)
-		return (a);
-	ucl_object_unref(a);
-	fd = lock_take();
-	a = store_load(FEEDS_ASKS);
-	if (a != NULL && ucl_object_type(a) == UCL_OBJECT && obj_len(a) > 0) {
-		ucl_object_t	*empty = ucl_object_typed_new(UCL_OBJECT);
-
-		(void)store_save(FEEDS_ASKS, empty);
+	*out = NULL;
+	if ((a = store_load_map(FEEDS_ASKS, NULL)) == NULL)
+		return (false);
+	if (obj_len(a) > 0) {
+		empty = ucl_object_typed_new(UCL_OBJECT);
+		rc = store_lock_save(lock, FEEDS_ASKS, empty);
 		ucl_object_unref(empty);
+		if (rc != 0) {
+			ucl_object_unref(a);
+			return (false);
+		}
 	}
-	lock_give(fd);
-	return (a);
+	*out = a;
+	return (true);
 }
 
-static void
-ask(const char *id, const char *what)
+static int
+ask(const struct store_lock *lock, const char *id, const char *what)
 {
 	ucl_object_t	*a;
-	int		 fd;
+	int		 rc;
 
-	fd = lock_take();
-	a = doc_load(FEEDS_ASKS, NULL, UCL_OBJECT);
+	if ((a = store_load_map(FEEDS_ASKS, NULL)) == NULL)
+		return (-1);
 	put(a, id, S(what));
-	(void)store_save(FEEDS_ASKS, a);
+	rc = store_lock_save(lock, FEEDS_ASKS, a);
 	ucl_object_unref(a);
-	lock_give(fd);
+	return (rc);
+}
+
+/* A recreated definition owns its saved entries again. */
+static void
+feeds_prune(const struct store_lock *lock, ucl_object_t *state,
+    const ucl_object_t *gone)
+{
+	ucl_object_t		*doc;
+	const ucl_object_t	*s;
+	ucl_object_iter_t	 it = NULL;
+	const char		*id;
+	char			 name[64];
+
+	if (ucl_array_size(gone) == 0)
+		return;
+	doc = store_load(FEEDS_FILE);
+	if (ucl_object_type(ucl_object_lookup(doc, "feeds")) == UCL_ARRAY)
+		while ((s = ucl_object_iterate(gone, &it, true)) != NULL) {
+			id = ucl_object_tostring(s);
+			if (feed_by(doc, id) != NULL)
+				continue;
+			snprintf(name, sizeof(name), "feeds/%s.json", id);
+			if (store_lock_remove(lock, name) == 0)
+				(void)ucl_object_delete_key(state, id);
+		}
+	ucl_object_unref(doc);
 }
 
 /* One look: what is asked, what is due, what is to be given up. */
 static void
 feeds_tick(bool due)
 {
-	ucl_object_t		*doc, *state, *asks, *st;
+	struct store_lock	 lock;
+	ucl_object_t		*doc, *state, *asks, *st, *before, *current;
 	const ucl_object_t	*f, *s, *a;
 	ucl_object_iter_t	 it;
 	ucl_object_t		*gone;
-	char			 name[64];
-	int			 fd;
 	time_t			 now;
 	bool			 any;
 
-	asks = asks_take();
-	if (!due && obj_len(asks) == 0) {
-		if (asks != NULL)
-			ucl_object_unref(asks);
-		return;
+	/* Most ticks have no requests and need no cluster write. */
+	if (!due) {
+		asks = store_load(FEEDS_ASKS);
+		any = obj_len(asks) != 0;
+		ucl_object_unref(asks);
+		if (!any)
+			return;
 	}
 	pthread_mutex_lock(&run_lock);
 	host_refs();
-	fd = lock_take();
-	doc = doc_load(FEEDS_FILE, "feeds", UCL_ARRAY);
-	state = doc_load(FEEDS_STATE, NULL, UCL_OBJECT);
-	lock_give(fd);
+	if (!store_lock_take(&lock, FEEDS_LOCK))
+		goto out;
+	doc = store_load_list(FEEDS_FILE, "feeds");
+	state = store_load_map(FEEDS_STATE, NULL);
+	if (doc == NULL || state == NULL || !asks_take(&lock, &asks)) {
+		ucl_object_unref(doc);
+		ucl_object_unref(state);
+		store_lock_give(&lock);
+		goto out;
+	}
+	store_lock_give(&lock);
+	before = ucl_object_copy(state);
 	now = time(NULL);
 	any = false;
 	it = NULL;
@@ -1230,29 +1469,29 @@ feeds_tick(bool due)
 		a = asks != NULL ? ucl_object_lookup(asks, id) : NULL;
 		if (a != NULL && strcmp(ucl_object_tostring(a), "preview") ==
 		    0) {
-			feed_run(f, st, RUN_PREVIEW);
-			any = true;
+			any |= feed_run(f, st, RUN_PREVIEW);
 			continue;
 		}
 		/* A list held back taken anyway: fetched now, let through. */
 		if (a != NULL && strcmp(ucl_object_tostring(a), "take") == 0 &&
 		    ucl_flag(f, "enabled")) {
-			put(st, "take", B(true));
-			feed_run(f, st, RUN_FETCH);
+			if (!feed_run(f, st, RUN_TAKE))
+				continue;
 			any = true;
-			feed_unload(f, st);
+			(void)feed_unload(id, f, st, true);
 			continue;
 		}
 		if (!ucl_flag(f, "enabled") || (a != NULL && strcmp(
 		    ucl_object_tostring(a), "fetch") != 0)) {
-			feed_unload(f, st);
+			(void)feed_unload(id, f, st, a != NULL);
 			any = true;
 			continue;
 		}
 		if (a != NULL || now - num(st, "tried_at") >= interval_of(f) *
 		    3600 || (num(st, "failures") > 0 && now - num(st,
 		    "tried_at") >= FEED_FLOOR_H * 3600)) {
-			feed_run(f, st, RUN_FETCH);
+			if (!feed_run(f, st, RUN_FETCH))
+				continue;
 			any = true;
 		} else if (due) {
 			/* Hosts that lack the entries, or failed. */
@@ -1268,16 +1507,20 @@ feeds_tick(bool due)
 				if (str(st, "sha256") != NULL && (h == NULL ||
 				    str(h, "sha256") == NULL || strcmp(str(h,
 				    "sha256"), str(st, "sha256")) != 0 || str(h,
-				    "error") != NULL) && (h == NULL || now -
+				    "error") != NULL || !cyang_same(
+				    ucl_object_lookup(f, "table"),
+				    ucl_object_lookup(h, "table"))) &&
+				    (h == NULL || now -
 				    num(h, "tried_at") >= FEED_HOST_RETRY))
 					lack = true;
 			}
 			if (lack) {
-				feed_run(f, st, RUN_KEPT);
+				if (!feed_run(f, st, RUN_KEPT))
+					continue;
 				any = true;
 			}
 		}
-		feed_unload(f, st);
+		any |= feed_unload(id, f, st, a != NULL);
 	}
 	/* The state of a feed that is gone, once its tables are. */
 	gone = ucl_object_typed_new(UCL_ARRAY);
@@ -1285,35 +1528,35 @@ feeds_tick(bool due)
 	while ((s = ucl_object_iterate(state, &it, true)) != NULL) {
 		if (feed_by(doc, ucl_object_key(s)) != NULL)
 			continue;
-		feed_unload(NULL, (ucl_object_t *)(uintptr_t)s);
+		(void)feed_unload(ucl_object_key(s), NULL,
+		    (ucl_object_t *)(uintptr_t)s, false);
 		any = true;
 		if (obj_len(ucl_object_lookup(s, "hosts")) == 0)
 			ucl_array_append(gone, S(ucl_object_key(s)));
 	}
-	it = NULL;
-	while ((s = ucl_object_iterate(gone, &it, true)) != NULL) {
-		(void)ucl_object_delete_key(state, ucl_object_tostring(s));
-		snprintf(name, sizeof(name), "feeds/%s.json",
-		    ucl_object_tostring(s));
-		(void)store_remove(name);
+	if (any && cluster_leads() && store_lock_take(&lock, FEEDS_LOCK)) {
+		current = store_load_map(FEEDS_STATE, NULL);
+		if (current != NULL && ucl_object_compare(before, current) == 0 &&
+		    cluster_leads()) {
+			feeds_prune(&lock, state, gone);
+			if (store_lock_save(&lock, FEEDS_STATE, state) == 0)
+				cyang_changed("threat-feeds");
+		}
+		ucl_object_unref(current);
+		store_lock_give(&lock);
 	}
 	ucl_object_unref(gone);
-	if (any) {
-		fd = lock_take();
-		(void)store_save(FEEDS_STATE, state);
-		lock_give(fd);
-		cyang_changed("threat-feeds");
-	}
+	ucl_object_unref(before);
 	ucl_object_unref(doc);
 	ucl_object_unref(state);
-	if (asks != NULL)
-		ucl_object_unref(asks);
+	ucl_object_unref(asks);
+out:
 	pthread_mutex_unlock(&run_lock);
 }
 
 /*
  * The console itself: the feeds are the fleet's, each host they go to
- * chosen by one who may change it (feeds_yang_set()), and what goes is
+ * chosen by one who may change it (feeds_save()), and what goes is
  * a table the agent swaps in, no rule.
  */
 static void *
@@ -1412,8 +1655,6 @@ dropped_for(struct http_request *req, const ucl_object_t *dropped,
 	}
 	return (out);
 }
-
-static bool	is_owner(struct http_request *);
 
 /*
  * Every per-host part of a feed as the request's user may see it: of a
@@ -1518,9 +1759,29 @@ feed_json(struct http_request *req, const ucl_object_t *f,
 	return (o);
 }
 
+/* Does another feed already own this table? */
+static bool
+table_free(const ucl_object_t *doc, const char *id, const char *table,
+    char *err, size_t errlen)
+{
+	const ucl_object_t	*e;
+	ucl_object_iter_t	 it = NULL;
+	const char		*other;
+
+	while ((e = ucl_object_iterate(ucl_object_lookup(doc, "feeds"), &it,
+	    true)) != NULL)
+		if ((other = str(e, "id")) != NULL && strcmp(other, id) != 0 &&
+		    str(e, "table") != NULL && strcmp(str(e, "table"), table) == 0) {
+			snprintf(err, errlen, "feed %s fills table %s already",
+			    other, table);
+			return (false);
+		}
+	return (true);
+}
+
 /* A feed as it is to be kept, from body and what a preset says. */
 static ucl_object_t *
-feed_check(struct http_request *req, const char *id, const ucl_object_t *body,
+feed_check(const struct principal *p, const char *id, const ucl_object_t *body,
     const ucl_object_t *doc, char *err, size_t errlen)
 {
 	const struct ipf_preset	*pr;
@@ -1583,15 +1844,8 @@ feed_check(struct http_request *req, const char *id, const ucl_object_t *body,
 		    "_ . and -, 48 at most, not digits alone");
 		return (NULL);
 	}
-	it = NULL;
-	while ((e = ucl_object_iterate(ucl_object_lookup(doc, "feeds"), &it,
-	    true)) != NULL)
-		if (strcmp(str(e, "id"), id) != 0 && str(e, "table") != NULL &&
-		    strcmp(str(e, "table"), table) == 0) {
-			snprintf(err, errlen, "feed %s fills table %s already",
-			    str(e, "id"), table);
-			return (NULL);
-		}
+	if (!table_free(doc, id, table, err, errlen))
+		return (NULL);
 	h = (v = ucl_object_lookup(body, "interval")) != NULL ?
 	    ucl_object_toint(v) : pr != NULL ? pr->interval : 6;
 	if ((v != NULL && ucl_object_type(v) != UCL_INT) || h < FEED_FLOOR_H ||
@@ -1605,9 +1859,9 @@ feed_check(struct http_request *req, const char *id, const ucl_object_t *body,
 	while ((g = ucl_object_iterate(ucl_object_lookup(body, "hosts"), &it,
 	    true)) != NULL) {
 		const char	*sid = ucl_object_tostring_forced(g);
+		bool		 known;
 
-		if (server_find(sid) == NULL || !host_role_ok(req, sid, true,
-		    false)) {
+		if (!principal_may_known_now(p, sid, ROLE_OPERATOR, &known)) {
 			ucl_object_unref(hosts);
 			snprintf(err, errlen, "host %s is not one you may change",
 			    sid);
@@ -1643,31 +1897,35 @@ feed_check(struct http_request *req, const char *id, const ucl_object_t *body,
  * the first that the user may not, by its name.
  */
 static const char *
-hosts_denied(struct http_request *req, const ucl_object_t *f,
-    const ucl_object_t *st)
+hosts_denied(const struct principal *p, const ucl_object_t *f,
+    const ucl_object_t *st, char *name, size_t len)
 {
-	const struct server	*sv;
 	const ucl_object_t	*h;
 	ucl_object_iter_t	 it;
 	const char		*sid;
+	bool			 known;
 
 	it = NULL;
 	while ((h = ucl_object_iterate(ucl_object_lookup(f, "hosts"), &it,
 	    true)) != NULL) {
 		sid = ucl_object_tostring_forced(h);
-		if ((sv = server_find(sid)) != NULL && !host_role_ok(req, sid,
-		    true, false))
-			return (sv->name);
+		if (!principal_may_known_now(p, sid, ROLE_OPERATOR, &known) &&
+		    known)
+			goto denied;
 	}
 	it = NULL;
 	while ((h = ucl_object_iterate(ucl_object_lookup(st, "hosts"), &it,
 	    true)) != NULL) {
 		sid = ucl_object_key(h);
-		if ((sv = server_find(sid)) != NULL && !host_role_ok(req, sid,
-		    true, false))
-			return (sv->name);
+		if (!principal_may_known_now(p, sid, ROLE_OPERATOR, &known) &&
+		    known)
+			goto denied;
 	}
 	return (NULL);
+denied:
+	if (!host_ref(sid, NULL, 0, NULL, 0, name, len))
+		strlcpy(name, sid, len);
+	return (name);
 }
 
 /*
@@ -1682,13 +1940,6 @@ feed_custom(const ucl_object_t *f)
 
 	return ((pr = ipf_preset_find(str(f, "preset"))) == NULL || str(f, "url") ==
 	    NULL || strcmp(str(f, "url"), pr->url) != 0);
-}
-
-static bool
-is_owner(struct http_request *req)
-{
-
-	return (user_console(session_user(req)) == CROLE_OWNER);
 }
 
 /* Does b say what a does of key? */
@@ -1707,251 +1958,147 @@ same_key(const ucl_object_t *a, const ucl_object_t *b, const char *key)
 
 /* Is the request's principal who last saved f (its "author")? */
 static bool
-is_author(struct http_request *req, const ucl_object_t *f)
+is_author(const struct principal *p, const ucl_object_t *f)
 {
-	struct principal	 p;
 	const ucl_object_t	*a;
 	ucl_object_t		*r;
 	bool			 same;
 
 	if ((a = ucl_object_lookup(f, "author")) == NULL)
 		return (false);
-	req_principal(req, &p);
-	r = principal_record(&p);
+	r = principal_record(p);
 	same = same_key(r, a, "kind") && same_key(r, a, "name") &&
 	    same_key(r, a, "id") && same_key(r, a, "write");
 	ucl_object_unref(r);
 	return (same);
 }
 
-/* The feed's hosts_denied(), as kept. */
-static const char *
-feed_denied(struct http_request *req, const char *id)
+/* Both the feed's configured and previously loaded hosts are affected. */
+static bool
+feed_denied(const struct principal *p, const ucl_object_t *f,
+    const ucl_object_t *state, const char *id, char *err, size_t len)
 {
-	ucl_object_t		*doc, *state;
-	const ucl_object_t	*f;
-	static __thread char	 name[128];
-	const char		*who;
-	int			 fd;
+	char		 name[128];
+	const char	*who;
 
-	fd = lock_take();
-	doc = doc_load(FEEDS_FILE, "feeds", UCL_ARRAY);
-	state = doc_load(FEEDS_STATE, NULL, UCL_OBJECT);
-	lock_give(fd);
-	f = feed_by(doc, id);
-	who = hosts_denied(req, f, ucl_object_lookup(state, id));
-	if (who != NULL)
-		snprintf(name, sizeof(name), "%s", who);
-	ucl_object_unref(doc);
-	ucl_object_unref(state);
-	return (who != NULL ? name : NULL);
+	who = hosts_denied(p, f, ucl_object_lookup(state, id), name,
+	    sizeof(name));
+	if (who == NULL)
+		return (false);
+	snprintf(err, len, "host %s is not one you may change, and the "
+	    "feed's table is on it", who);
+	return (true);
 }
 
-/*
- * Feed id kept as body says, as the request's user may: every host it
- * is on and was sent to the user's to change, its hosts too, a URL of
- * one's own an owner's (an operator enables, disables or chooses the
- * hosts of such a feed), the URL an address of the internet; fetched at
- * once when enabled.  Dry, checked alone.  The feed kept into *keptp
- * when asked.  0, or the HTTP status and why.
- */
-static int
-feed_put(struct http_request *req, const char *id, const ucl_object_t *body,
-    bool dry, ucl_object_t **keptp, char *err, size_t errlen)
+/* Replace a feed in place, append a new one, or delete it if f is NULL. */
+static void
+feed_replace(ucl_object_t *doc, const char *id, ucl_object_t *f)
 {
-	ucl_object_t		*doc, *f, *arr;
-	const ucl_object_t	*e, *was;
-	ucl_object_iter_t	 it;
-	const char		*who;
-	int			 fd;
+	ucl_object_t		*arr;
+	const ucl_object_t	*e;
+	const char		*k;
+	ucl_object_iter_t	 it = NULL;
+
+	arr = ucl_object_typed_new(UCL_ARRAY);
+	while ((e = ucl_object_iterate(ucl_object_lookup(doc, "feeds"), &it,
+	    true)) != NULL) {
+		k = str(e, "id");
+		if (k == NULL || strcmp(k, id) != 0) {
+			ucl_array_append(arr, ucl_object_ref(e));
+		} else if (f != NULL) {
+			ucl_array_append(arr, f);
+			f = NULL;
+		}
+	}
+	if (f != NULL)
+		ucl_array_append(arr, f);
+	put(doc, "feeds", arr);
+}
+
+/* Validate and stage one change without exposing a partly edited document. */
+static int
+feed_edit(const struct principal *p, bool owner, const ucl_object_t *doc,
+    const ucl_object_t *state, ucl_object_t *updated, const ucl_object_t *edit,
+    const ucl_object_t *author, char *err, size_t len)
+{
+	static const char *const keys[] = { "name", "url", "format", "bogons",
+	    "table", "interval" };
+	const char		*id = ucl_object_key(edit);
+	const ucl_object_t	*was;
+	ucl_object_t		*f;
+	char			 revision[17];
+	bool			 same;
 
 	if (!id_ok(id)) {
-		snprintf(err, errlen, "a feed is named by lower-case letters, "
+		snprintf(err, len, "a feed is named by lower-case letters, "
 		    "digits and -, 24 at most");
 		return (400);
 	}
-	/* What changes the feed changes its hosts' tables: each of them,
-	 * those it was sent to too, the user's to change. */
-	if ((who = feed_denied(req, id)) != NULL) {
-		snprintf(err, errlen, "host %s is not one you may change, and "
-		    "the feed's table is on it", who);
-		return (403);
-	}
-	if (body == NULL || ucl_object_type(body) != UCL_OBJECT) {
-		snprintf(err, errlen, "a feed, as {\"name\", \"url\", "
-		    "\"format\", \"interval\", \"enabled\", \"hosts\", "
-		    "\"table\"}, or {\"preset\"}");
-		return (400);
-	}
-	fd = lock_take();
-	doc = doc_load(FEEDS_FILE, "feeds", UCL_ARRAY);
 	was = feed_by(doc, id);
-	if (was == NULL && ucl_array_size(ucl_object_lookup(doc, "feeds")) >=
-	    FEEDS_MAX) {
-		lock_give(fd);
-		ucl_object_unref(doc);
-		snprintf(err, errlen, "%d feeds at most", FEEDS_MAX);
+	if (feed_denied(p, was, state, id, err, len))
+		return (403);
+	if (ucl_object_type(edit) == UCL_NULL) {
+		feed_replace(updated, id, NULL);
+		return (0);
+	}
+	if ((f = feed_check(p, id, edit, doc, err, len)) == NULL)
+		return (400);
+	if (!table_free(updated, id, str(f, "table"), err, len)) {
+		ucl_object_unref(f);
 		return (400);
 	}
-	if ((f = feed_check(req, id, body, doc, err, errlen)) == NULL) {
-		lock_give(fd);
-		ucl_object_unref(doc);
-		return (400);
-	}
-	/* A URL of one's own: a console owner's to set and to change; an
-	 * operator enables such a feed, disables it, chooses its hosts. */
-	if (!is_owner(req) && feed_custom(f)) {
-		static const char *const keys[] = { "name", "url", "format",
-		    "bogons", "table", "interval" };
-		size_t	 k;
-		bool	 same = was != NULL && feed_custom(was);
-
-		for (k = 0; same && k < nitems(keys); k++)
+	if (!owner && feed_custom(f)) {
+		same = was != NULL && feed_custom(was);
+		for (size_t k = 0; same && k < nitems(keys); k++)
 			same = same_key(was, f, keys[k]);
 		if (!same) {
-			lock_give(fd);
-			ucl_object_unref(doc);
 			ucl_object_unref(f);
-			snprintf(err, errlen, "a feed from a URL of one's own is "
+			snprintf(err, len, "a feed from a URL of one's own is "
 			    "made and changed by a console owner alone: an "
 			    "operator uses the presets, and enables, disables or "
 			    "chooses the hosts of such a feed");
 			return (403);
 		}
 	}
-	if (dry) {
-		lock_give(fd);
-		ucl_object_unref(doc);
-		ucl_object_unref(f);
-		return (0);
-	}
-	/* Who saved it: delivered for them, as they may at each delivery
-	 * (feed_run()). */
-	{
-		struct principal	p;
-
-		req_principal(req, &p);
-		put(f, "author", principal_record(&p));
-	}
-	arr = ucl_object_typed_new(UCL_ARRAY);
-	it = NULL;
-	while ((e = ucl_object_iterate(ucl_object_lookup(doc, "feeds"), &it,
-	    true)) != NULL)
-		ucl_array_append(arr, strcmp(str(e, "id"), id) == 0 ?
-		    ucl_object_ref(f) : ucl_object_ref(e));
-	if (was == NULL)
-		ucl_array_append(arr, ucl_object_ref(f));
-	put(doc, "feeds", arr);
-	if (store_save(FEEDS_FILE, doc) != 0) {
-		lock_give(fd);
-		ucl_object_unref(doc);
-		ucl_object_unref(f);
-		snprintf(err, errlen, "the feeds could not be written");
-		return (500);
-	}
-	lock_give(fd);
-	audit_add(was == NULL ? "feed-added" : "feed-changed", "Administer",
-	    id, FEEDS_FILE, "the console", session_user(req), "threat feed %s "
-	    "%s: %s, every %jd h, %s, "
-	    "table %s on %u hosts", id, was == NULL ? "added" : "changed",
-	    str(f, "url"), (intmax_t)num(f, "interval"), ucl_flag(f, "enabled") ?
-	    "enabled" : "disabled", str(f, "table"), ucl_array_size(
-	    ucl_object_lookup(f, "hosts")));
-	ask(id, ucl_flag(f, "enabled") ? "fetch" : "unload");
-	ucl_object_unref(doc);
-	cyang_changed("threat-feeds");
-	if (keptp != NULL)
-		*keptp = f;
-	else
-		ucl_object_unref(f);
+	put(f, "author", ucl_object_copy(author));
+	snprintf(revision, sizeof(revision), "%08x%08x", arc4random(),
+	    arc4random());
+	put(f, "revision", S(revision));
+	feed_replace(updated, id, f);
 	return (0);
 }
 
-/* Feed id taken away, its tables given up, as the request's user may;
- * dry, checked alone.  0, or the HTTP status and why. */
+/* Queue an action against the saved feed while holding its store lock. */
 static int
-feed_remove(struct http_request *req, const char *id, bool dry, char *err,
-    size_t errlen)
+feed_action(const struct store_lock *lock, const struct principal *p,
+    bool owner, const ucl_object_t *doc, const ucl_object_t *state,
+    const char *id, const char *verb, char *err, size_t len)
 {
-	ucl_object_t		*doc, *arr;
-	const ucl_object_t	*e;
-	ucl_object_iter_t	 it;
-	const char		*who;
-	int			 fd;
+	const ucl_object_t	*f;
 
-	if ((who = feed_denied(req, id)) != NULL) {
-		snprintf(err, errlen, "host %s is not one you may change, and "
-		    "the feed's table is on it", who);
+	f = feed_by(doc, id);
+	if (feed_denied(p, f, state, id, err, len))
 		return (403);
-	}
-	if (dry)
-		return (0);
-	fd = lock_take();
-	doc = doc_load(FEEDS_FILE, "feeds", UCL_ARRAY);
-	arr = ucl_object_typed_new(UCL_ARRAY);
-	it = NULL;
-	while ((e = ucl_object_iterate(ucl_object_lookup(doc, "feeds"),
-	    &it, true)) != NULL)
-		if (strcmp(str(e, "id"), id) != 0)
-			ucl_array_append(arr, ucl_object_ref(e));
-	put(doc, "feeds", arr);
-	(void)store_save(FEEDS_FILE, doc);
-	lock_give(fd);
-	ucl_object_unref(doc);
-	audit_add("feed-removed", "Administer", id, FEEDS_FILE,
-	    "the console", session_user(req), "threat feed %s removed; "
-	    "its tables given up", id);
-	ask(id, "unload");
-	cyang_changed("threat-feeds");
-	return (0);
-}
-
-/*
- * Feed id fetched now or previewed (verb), as the request's user may: a
- * feed from a URL of one's own previewed by an owner alone.  0, or the
- * HTTP status and why.
- */
-int
-feeds_yang_ask(struct http_request *req, const char *id, const char *verb,
-    char *err, size_t errlen)
-{
-	ucl_object_t		*doc;
-	const ucl_object_t	*e;
-	const char		*who;
-	int			 fd;
-	bool			 custom, author;
-
-	if (!id_ok(id)) {
-		snprintf(err, errlen, "no such feed");
+	if (f == NULL) {
+		snprintf(err, len, "no such feed");
 		return (404);
 	}
-	if ((who = feed_denied(req, id)) != NULL) {
-		snprintf(err, errlen, "host %s is not one you may change, and "
-		    "the feed's table is on it", who);
-		return (403);
-	}
-	fd = lock_take();
-	doc = doc_load(FEEDS_FILE, "feeds", UCL_ARRAY);
-	lock_give(fd);
-	e = feed_by(doc, id);
-	custom = e != NULL && feed_custom(e);
-	author = e != NULL && is_author(req, e);
-	ucl_object_unref(doc);
-	if (e == NULL) {
-		snprintf(err, errlen, "no such feed");
-		return (404);
-	}
-	if (strcmp(verb, "preview") == 0 && custom && !is_owner(req)) {
-		snprintf(err, errlen, "a feed from a URL of one's own is "
+	if (strcmp(verb, "preview") == 0 && feed_custom(f) &&
+	    !owner) {
+		snprintf(err, len, "a feed from a URL of one's own is "
 		    "previewed by a console owner alone");
 		return (403);
 	}
-	if (strcmp(verb, "take") == 0 && !author && !is_owner(req)) {
-		snprintf(err, errlen, "a list held back is taken anyway by a "
+	if (strcmp(verb, "take") == 0 && !owner &&
+	    !is_author(p, f)) {
+		snprintf(err, len, "a list held back is taken anyway by a "
 		    "console owner or the feed's author (who last saved it)");
 		return (403);
 	}
-	ask(id, verb);
+	if (ask(lock, id, verb) != 0) {
+		snprintf(err, len, "the feed request could not be queued");
+		return (500);
+	}
 	return (0);
 }
 
@@ -1992,6 +2139,8 @@ yhosts(const ucl_object_t *hosts)
 
 	arr = ucl_object_typed_new(UCL_ARRAY);
 	while ((h = ucl_object_iterate(hosts, &it, true)) != NULL) {
+		if (obj_len(h) == 1 && ucl_object_lookup(h, "retired") != NULL)
+			continue;
 		x = ucl_object_typed_new(UCL_OBJECT);
 		put(x, "host", S(ucl_object_key(h)));
 		if (str(h, "name") != NULL)
@@ -2131,12 +2280,9 @@ feeds_yang(struct http_request *req)
 	ucl_object_t		*doc, *state, *out, *arr, *j, *p;
 	const ucl_object_t	*f, *e;
 	ucl_object_iter_t	 it;
-	int			 fd;
 
-	fd = lock_take();
-	doc = doc_load(FEEDS_FILE, "feeds", UCL_ARRAY);
-	state = doc_load(FEEDS_STATE, NULL, UCL_OBJECT);
-	lock_give(fd);
+	doc = store_load_list(FEEDS_FILE, "feeds");
+	state = store_load_map(FEEDS_STATE, NULL);
 	out = ucl_object_typed_new(UCL_OBJECT);
 	put(out, "floor", I(FEED_FLOOR_H));
 	put(out, "max-entries", I(FEED_MAX));
@@ -2188,59 +2334,207 @@ feed_body(const ucl_object_t *y)
 	return (b);
 }
 
-/*
- * The feeds changed from was to now, through feed_put() and
- * feed_remove(), every protection of theirs: every change checked
- * before any is kept.  0, or the HTTP status and why.
- */
-int
-feeds_yang_set(struct http_request *req, const ucl_object_t *was,
-    const ucl_object_t *now, char *why, size_t len)
+/* The request's actor copied before the task can outlive it. */
+static ucl_object_t *
+feed_change(struct http_request *req)
 {
-	const ucl_object_t	*f, *o;
+	struct principal	 p;
+	ucl_object_t		*change;
+	const char		*who;
+
+	req_principal(req, &p);
+	change = ucl_object_typed_new(UCL_OBJECT);
+	put(change, "author", principal_record(&p));
+	if ((who = session_user(req)) != NULL)
+		put(change, "who", S(who));
+	return (change);
+}
+
+ucl_object_t *
+feeds_yang_action(struct http_request *req, const char *id, const char *verb)
+{
+	ucl_object_t	*change;
+
+	change = feed_change(req);
+	put(change, "id", S(id));
+	put(change, "verb", S(verb));
+	return (change);
+}
+
+/* Copy only the entries this request changes. */
+int
+feeds_yang_changes(struct http_request *req, const ucl_object_t *was,
+    const ucl_object_t *now, ucl_object_t **changes, char *why __unused,
+    size_t len __unused)
+{
+	const ucl_object_t	*old, *new, *f, *o;
 	ucl_object_iter_t	 it;
-	ucl_object_t		*b;
+	ucl_object_t		*set, *b, *a;
 	const char		*id;
-	char			 w[300];
-	int			 rc, pass;
+	bool			 same;
 
-	for (pass = 0; pass < 2; pass++) {
-		it = NULL;
-		while ((o = ucl_object_iterate(ucl_object_lookup(was, "feed"),
-		    &it, true)) != NULL) {
-			id = str(o, "id");
-			if (cyang_entry(ucl_object_lookup(now, "feed"), "id",
-			    id) == NULL && (rc = feed_remove(req, id, pass == 0,
-			    w, sizeof(w))) != 0) {
-				snprintf(why, len, "feed %s: %s", id, w);
-				return (rc);
-			}
-		}
-		it = NULL;
-		while ((f = ucl_object_iterate(ucl_object_lookup(now, "feed"),
-		    &it, true)) != NULL) {
-			id = str(f, "id");
-			o = cyang_entry(ucl_object_lookup(was, "feed"), "id", id);
-			b = feed_body(f);
-			/* By what feed_put() is given: a default left out or
-			 * said is the same. */
-			if (o != NULL) {
-				ucl_object_t	*a = feed_body(o);
-				bool		 same = cyang_same(a, b);
-
-				ucl_object_unref(a);
-				if (same) {
-					ucl_object_unref(b);
-					continue;
-				}
-			}
-			rc = feed_put(req, id, b, pass == 0, NULL, w, sizeof(w));
+	old = ucl_object_lookup(was, "feed");
+	new = ucl_object_lookup(now, "feed");
+	set = ucl_object_typed_new(UCL_OBJECT);
+	it = NULL;
+	while ((o = ucl_object_iterate(old, &it, true)) != NULL) {
+		id = str(o, "id");
+		if (cyang_entry(new, "id", id) == NULL)
+			put(set, id, ucl_object_typed_new(UCL_NULL));
+	}
+	it = NULL;
+	while ((f = ucl_object_iterate(new, &it, true)) != NULL) {
+		id = str(f, "id");
+		b = feed_body(f);
+		o = cyang_entry(old, "id", id);
+		a = o != NULL ? feed_body(o) : NULL;
+		same = cyang_same(a, b);
+		ucl_object_unref(a);
+		if (same)
 			ucl_object_unref(b);
-			if (rc != 0) {
-				snprintf(why, len, "feed %s: %s", id, w);
-				return (rc);
-			}
+		else
+			put(set, id, b);
+	}
+	if (obj_len(set) == 0) {
+		ucl_object_unref(set);
+		return (0);
+	}
+	*changes = feed_change(req);
+	put(*changes, "set", set);
+	return (0);
+}
+
+/* Write one merged queue after saving a whole batch. */
+static void
+feeds_queue(const struct store_lock *lock, ucl_object_t *asks,
+    const ucl_object_t *updated, const ucl_object_t *set)
+{
+	const ucl_object_t	*e, *f;
+	ucl_object_iter_t	 it = NULL;
+	const char		*id;
+
+	while ((e = ucl_object_iterate(set, &it, true)) != NULL) {
+		id = ucl_object_key(e);
+		f = feed_by(updated, id);
+		put(asks, id, S(f != NULL && ucl_flag(f, "enabled") ?
+		    "fetch" : "unload"));
+	}
+	if (store_lock_save(lock, FEEDS_ASKS, asks) != 0)
+		log_msg(LOG_ERR, "could not queue the updated threat feeds");
+}
+
+static void
+feeds_audit(const ucl_object_t *doc, const ucl_object_t *updated,
+    const ucl_object_t *set, const char *who)
+{
+	const ucl_object_t	*e, *f;
+	ucl_object_iter_t	 it = NULL;
+	const char		*id;
+	bool			 existed;
+
+	while ((e = ucl_object_iterate(set, &it, true)) != NULL) {
+		id = ucl_object_key(e);
+		if ((f = feed_by(updated, id)) == NULL) {
+			audit_add("feed-removed", "Administer", id, FEEDS_FILE,
+			    "the console", who, "threat feed %s removed; "
+			    "its tables given up", id);
+			continue;
+		}
+		existed = feed_by(doc, id) != NULL;
+		audit_add(existed ? "feed-changed" : "feed-added", "Administer",
+		    id, FEEDS_FILE, "the console", who, "threat feed %s %s: "
+		    "%s, every %jd h, %s, table %s on %u hosts", id,
+		    existed ? "changed" : "added", str(f, "url"),
+		    (intmax_t)num(f, "interval"), ucl_flag(f, "enabled") ?
+		    "enabled" : "disabled", str(f, "table"),
+		    ucl_array_size(ucl_object_lookup(f, "hosts")));
+	}
+}
+
+int
+feeds_save(const ucl_object_t *changes, char *why, size_t len)
+{
+	struct store_lock	 lock;
+	struct principal	 p;
+	const ucl_object_t	*author, *set, *e;
+	ucl_object_t		*doc, *state, *asks = NULL, *updated = NULL;
+	ucl_object_iter_t	 it = NULL;
+	const char		*id, *verb;
+	char			 err[256];
+	uint64_t		 generation;
+	enum crole		 role;
+	int			 rc = 0;
+	bool			 owner;
+
+	author = ucl_object_lookup(changes, "author");
+	set = ucl_object_lookup(changes, "set");
+	id = str(changes, "id");
+	verb = str(changes, "verb");
+	if (verb != NULL && !id_ok(id)) {
+		snprintf(why, len, "no such feed");
+		return (404);
+	}
+	if (!store_lock_take(&lock, FEEDS_LOCK)) {
+		snprintf(why, len, "could not lock the threat feeds");
+		return (503);
+	}
+	generation = acl_generation();
+	role = principal_of_record(author, &p) ?
+	    principal_fleet_current(&p, &lock) : CROLE_NONE;
+	if (role < CROLE_OPERATOR) {
+		store_lock_give(&lock);
+		snprintf(why, len, "the caller can no longer change threat feeds");
+		return (403);
+	}
+	/* The custom URL and preview rules require an owner's session. */
+	owner = p.kind == P_USER && role == CROLE_OWNER;
+	doc = store_load_list(FEEDS_FILE, "feeds");
+	state = store_load_map(FEEDS_STATE, NULL);
+	if (doc == NULL || state == NULL) {
+		snprintf(why, len, "cannot read %s", doc == NULL ? FEEDS_FILE :
+		    FEEDS_STATE);
+		rc = 500;
+		goto out;
+	}
+	if (verb != NULL) {
+		rc = feed_action(&lock, &p, owner, doc, state, id, verb, why,
+		    len);
+		goto out;
+	}
+	if ((asks = store_load_map(FEEDS_ASKS, NULL)) == NULL) {
+		snprintf(why, len, "cannot read %s", FEEDS_ASKS);
+		rc = 500;
+		goto out;
+	}
+	updated = ucl_object_copy(doc);
+	while ((e = ucl_object_iterate(set, &it, true)) != NULL) {
+		rc = feed_edit(&p, owner, doc, state, updated, e, author, err,
+		    sizeof(err));
+		if (rc != 0) {
+			snprintf(why, len, "feed %s: %s", ucl_object_key(e), err);
+			goto out;
 		}
 	}
-	return (0);
+	if (ucl_array_size(ucl_object_lookup(updated, "feeds")) > FEEDS_MAX) {
+		snprintf(why, len, "%d feeds at most", FEEDS_MAX);
+		rc = 400;
+	} else if (generation != acl_generation()) {
+		snprintf(why, len, "access changed while checking the threat feeds");
+		rc = 409;
+	} else if (store_lock_save(&lock, FEEDS_FILE, updated) != 0) {
+		snprintf(why, len, "the feeds could not be written");
+		rc = 500;
+	} else
+		feeds_queue(&lock, asks, updated, set);
+out:
+	store_lock_give(&lock);
+	if (rc == 0 && updated != NULL) {
+		cyang_changed("threat-feeds");
+		feeds_audit(doc, updated, set, str(changes, "who"));
+	}
+	ucl_object_unref(asks);
+	ucl_object_unref(updated);
+	ucl_object_unref(state);
+	ucl_object_unref(doc);
+	return (rc);
 }

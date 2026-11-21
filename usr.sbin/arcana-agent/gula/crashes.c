@@ -53,11 +53,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -817,6 +819,431 @@ do_crashes(struct work *w, const char *const *names, size_t n,
 	rsp->ok = true;
 }
 
+/* --- the kernel's dumps (savecore(8)) --------------------------- */
+
+#define	DUMPS_MAX	64
+#define	DUMP_INFO_MAX	(16 * 1024)
+
+static const char dump_number_error[] =
+    "name one kernel dump by its number, as the dumps read lists it";
+
+/* Parse a dump number, with a suffix only when the caller checks it. */
+static bool
+dump_number(const char *s, uint32_t *np, const char **endp)
+{
+	unsigned long long	 n;
+	char			*end;
+
+	if (s == NULL || s[0] < '0' || s[0] > '9')
+		return (false);
+	n = strtoull(s, &end, 10);
+	/* Keep accepting the eleven-digit zero-padded names already listed. */
+	if (n > UINT32_MAX || end - s > 11 || (endp == NULL && *end != '\0'))
+		return (false);
+	if (np != NULL)
+		*np = (uint32_t)n;
+	if (endp != NULL)
+		*endp = end;
+	return (true);
+}
+
+/* savecore's directory: rc.conf's dumpdir, /var/crash else. */
+static const char *
+dump_dir(struct work *w)
+{
+	const char	*d;
+
+	if ((d = rc_get(w, "dumpdir")) == NULL || d[0] != '/' ||
+	    strcasecmp(d, "no") == 0)
+		d = "/var/crash";
+	return (d);
+}
+
+/*
+ * Is name a file of savecore's for a dump, and which: vmcore.N (and
+ * compressed, .gz, .zst), info.N, textdump.tar.N, key.N,
+ * vmcore_encrypted.N, livecore.N, crashinfo's core.txt.N.  *np its N; *textp a
+ * textdump's.  false: none of those (bounds, minfree, the .last links).
+ */
+static bool
+dump_file(const char *name, uint32_t *np, bool *textp)
+{
+	static const char *const pre[] = { "vmcore.", "info.",
+	    "textdump.tar.", "key.", "vmcore_encrypted.", "core.txt.",
+	    "livecore." };
+	const char	*p, *e;
+	size_t		 i;
+
+	for (i = 0; i < nitems(pre); i++) {
+		if (strncmp(name, pre[i], strlen(pre[i])) != 0)
+			continue;
+		p = name + strlen(pre[i]);
+		if (!dump_number(p, np, &e))
+			return (false);
+		if (*e != '\0' && strcmp(e, ".gz") != 0 && strcmp(e, ".zst") !=
+		    0 && strcmp(e, ".zstd") != 0)
+			return (false);
+		*textp = i == 2;
+		return (true);
+	}
+	return (false);
+}
+
+/* Open the small files of a dump without following links or waiting. */
+static int
+dump_open(int dfd, const char *name, struct stat *sb)
+{
+	int	fd;
+
+	fd = openat(dfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	if (fd != -1 && (fstat(fd, sb) == -1 || !S_ISREG(sb->st_mode) ||
+	    sb->st_nlink != 1)) {
+		close(fd);
+		return (-1);
+	}
+	return (fd);
+}
+
+/* One field of info.N ("  Panic String: page fault"), or NULL. */
+static const char *
+info_field(struct work *w, const char *text, const char *key)
+{
+	const char	*p;
+	size_t		 n;
+
+	n = strlen(key);
+	for (p = text; p != NULL && *p != '\0'; p = strchr(p, '\n') != NULL ?
+	    strchr(p, '\n') + 1 : NULL) {
+		p += strspn(p, " \t");
+		if (strncmp(p, key, n) == 0 && p[n] == ':') {
+			p += n + 1;
+			p += strspn(p, " \t");
+			return (wstrndup(w, p, strcspn(p, "\n")));
+		}
+	}
+	return (NULL);
+}
+
+static void
+dump_info(struct work *w, int dfd, ucl_object_t *dump)
+{
+	static const struct {
+		const char	*label;
+		const char	*key;
+	} fields[] = {
+		{ "Panic String", "panic" },
+		{ "Version String", "version" },
+		{ "Dumptime", "dumped" },
+		{ "Dump Status", "status" },
+	};
+	struct stat		 sb;
+	const ucl_object_t	*f;
+	ucl_object_iter_t	 it = NULL;
+	const char		*name, *v;
+	char			 text[DUMP_INFO_MAX + 1];
+	ssize_t			 got;
+	size_t			 i;
+	int			 fd;
+
+	while ((f = ucl_object_iterate(ucl_object_lookup(dump, "file"), &it,
+	    true)) != NULL) {
+		name = ucl_object_tostring(f);
+		if (strncmp(name, "info.", 5) != 0 ||
+		    (fd = dump_open(dfd, name, &sb)) == -1)
+			continue;
+		got = read(fd, text, DUMP_INFO_MAX);
+		close(fd);
+		if (got <= 0 || memchr(text, '\0', (size_t)got) != NULL)
+			continue;
+		text[got] = '\0';
+		ucl_object_replace_key(dump, ucl_object_fromstring(text),
+		    "info", 0, false);
+		ucl_object_replace_key(dump, ucl_object_fromint(sb.st_mtime),
+		    "time", 0, false);
+		for (i = 0; i < nitems(fields); i++)
+			if ((v = info_field(w, text, fields[i].label)) != NULL)
+				ucl_object_replace_key(dump,
+				    ucl_object_fromstring(v), fields[i].key,
+				    0, false);
+	}
+}
+
+/*
+ * The kernel's dumps savecore(8) saved, as JSON: its directory, the
+ * number the next one gets (bounds), each dump by its number with its
+ * files, their sizes added up, when its info.N was written and what
+ * info.N says (the panic, the kernel's version, when it dumped, the
+ * dump's status), info.N whole.  The host's: a jail has none.
+ */
+void
+do_dumps(struct work *w, struct json_rsp *rsp)
+{
+	struct dirent	*d;
+	struct stat	 sb;
+	ucl_object_t	*top, *arr, *notes, *o, *files;
+	ucl_object_t	*byn[DUMPS_MAX];
+	uint32_t	 nums[DUMPS_MAX], n;
+	const char	*dir;
+	char		*json, buf[32];
+	ssize_t		 got;
+	size_t		 nd, i, k;
+	DIR		*dp;
+	bool		 text, limited;
+	int		 dfd, fd, step;
+
+	rsp->has_ok = true;
+	rsp->ok = false;
+	if (w->jail != NULL) {
+		rsp->error = "the kernel's dumps are the host's";
+		return;
+	}
+	dir = dump_dir(w);
+	top = ucl_object_typed_new(UCL_OBJECT);
+	notes = ucl_object_typed_new(UCL_ARRAY);
+	arr = ucl_object_typed_new(UCL_ARRAY);
+	ucl_object_insert_key(top, ucl_object_fromstring(dir), "directory", 0,
+	    false);
+	nd = 0;
+	limited = false;
+	step = step_begin(w, STEP_FILE, "read", "%s", dir);
+	if ((dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) == -1 ||
+	    (dp = fdopendir(dfd)) == NULL) {
+		step_end(w, step, false, "%s", strerror(errno));
+		ucl_array_append(notes, ucl_object_fromstring(wfmt(w, "%s: %s",
+		    dir, strerror(errno))));
+		if (dfd != -1)
+			close(dfd);
+		dfd = -1;
+		dp = NULL;
+	} else
+		step_end(w, step, true, NULL);
+	while (dp != NULL && (d = readdir(dp)) != NULL) {
+		if (d->d_name[0] == '.')
+			continue;
+		if (strcmp(d->d_name, "bounds") == 0) {
+			if ((fd = dump_open(dfd, "bounds", &sb)) != -1) {
+				if ((got = read(fd, buf, sizeof(buf) - 1)) > 0) {
+					buf[got] = '\0';
+					ucl_object_insert_key(top,
+					    ucl_object_fromint(strtol(buf, NULL,
+					    10)), "bounds", 0, false);
+				}
+				close(fd);
+			}
+			continue;
+		}
+		if (!dump_file(d->d_name, &n, &text) || fstatat(dfd, d->d_name,
+		    &sb, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(sb.st_mode))
+			continue;
+		for (i = 0; i < nd && nums[i] != n; i++)
+			;
+		if (i == nd) {
+			if (nd == DUMPS_MAX) {
+				limited = true;
+				for (i = 0, k = 1; k < nd; k++)
+					if (nums[k] < nums[i])
+						i = k;
+				if (n <= nums[i])
+					continue;
+				ucl_object_unref(byn[i]);
+			} else
+				nd++;
+			nums[i] = n;
+			byn[i] = ucl_object_typed_new(UCL_OBJECT);
+			ucl_object_insert_key(byn[i], ucl_object_fromint(n),
+			    "number", 0, false);
+			ucl_object_insert_key(byn[i], ucl_object_typed_new(
+			    UCL_ARRAY), "file", 0, false);
+			ucl_object_insert_key(byn[i], ucl_object_fromint(0),
+			    "size", 0, false);
+		}
+		o = byn[i];
+		files = (ucl_object_t *)(uintptr_t)ucl_object_lookup(o, "file");
+		ucl_array_append(files, ucl_object_fromstring(d->d_name));
+		ucl_object_replace_key(o, ucl_object_fromint(ucl_object_toint(
+		    ucl_object_lookup(o, "size")) + (int64_t)sb.st_size),
+		    "size", 0, false);
+		if (text)
+			ucl_object_replace_key(o, ucl_object_frombool(true),
+			    "textdump", 0, false);
+	}
+	/* Order by number and read info.N only for the retained entries. */
+	for (i = 1; i < nd; i++) {
+		uint32_t kn;
+		ucl_object_t *ko;
+
+		for (k = i; k > 0 && nums[k - 1] > nums[k]; k--) {
+			kn = nums[k];
+			nums[k] = nums[k - 1];
+			nums[k - 1] = kn;
+			ko = byn[k];
+			byn[k] = byn[k - 1];
+			byn[k - 1] = ko;
+		}
+	}
+	for (i = 0; i < nd; i++) {
+		dump_info(w, dfd, byn[i]);
+		ucl_array_append(arr, byn[i]);
+	}
+	if (dp != NULL)
+		closedir(dp);
+	if (limited)
+		ucl_array_append(notes, ucl_object_fromstring(wfmt(w,
+		    "Showing the %d highest-numbered kernel dumps", DUMPS_MAX)));
+	ucl_object_insert_key(top, arr, "dump", 0, false);
+	ucl_object_insert_key(top, notes, "note", 0, false);
+	json = (char *)ucl_object_emit(top, UCL_EMIT_JSON_COMPACT);
+	ucl_object_unref(top);
+	if (json == NULL) {
+		rsp->error = "out of memory";
+		return;
+	}
+	rsp->json = wstrdup(w, json);
+	free(json);
+	rsp->ok = true;
+}
+
+/* A savecore latest link must name its matching numbered file. */
+static bool
+dump_last(const char *name, const char *target)
+{
+	static const char *const names[] = {
+	    "info.last", "key.last", "vmcore.last", "vmcore.last.gz",
+	    "vmcore.last.zst", "vmcore_encrypted.last",
+	    "vmcore_encrypted.last.gz", "textdump.tar.last",
+	    "textdump.tar.last.gz", "livecore.last", "livecore.last.gz",
+	    "livecore.last.zst"
+	};
+	const char	*digits, *suffix;
+	size_t		 i, len;
+
+	for (i = 0; i < nitems(names); i++)
+		if (strcmp(name, names[i]) == 0)
+			break;
+	if (i == nitems(names))
+		return (false);
+	len = (size_t)(strstr(name, ".last") + 1 - name);
+	digits = target + strcspn(target, "0123456789");
+	suffix = digits + strspn(digits, "0123456789");
+	return ((size_t)(digits - target) == len &&
+	    strncmp(name, target, len) == 0 && strcmp(name + len + 4,
+	    suffix) == 0);
+}
+
+static bool
+dump_matches(int dfd, const char *name, const struct stat *sb, uint32_t want)
+{
+	char	target[MAXPATHLEN];
+	ssize_t	len;
+	uint32_t number;
+	bool	text;
+
+	if (S_ISLNK(sb->st_mode)) {
+		len = readlinkat(dfd, name, target, sizeof(target) - 1);
+		if (len <= 0)
+			return (false);
+		target[len] = '\0';
+		return (dump_file(target, &number, &text) && number == want &&
+		    dump_last(name, target));
+	}
+	return (S_ISREG(sb->st_mode) && sb->st_nlink == 1 &&
+	    dump_file(name, &number, &text) && number == want);
+}
+
+/*
+ * The crash job's dump-delete: kernel dump N's files taken away from
+ * savecore's directory alone, each a regular file of one link whose
+ * name is one of savecore's for N, and the .last links that name one
+ * of them; nothing else, nothing elsewhere.  Refused when N has none.
+ */
+static int
+dump_delete(struct work *w, const char *num, const char **errp)
+{
+	struct dump_entry {
+		const char	*name;
+		dev_t		 dev;
+		ino_t		 ino;
+	}		*entries, *grown;
+	struct dirent	*d;
+	struct stat	 sb;
+	const char	*dir, *name;
+	size_t		 nn, i, cap;
+	uint32_t	 want;
+	DIR		*dp;
+	int		 dfd, fd, step, e, rc;
+
+	if (!dump_number(num, &want, NULL)) {
+		*errp = dump_number_error;
+		return (-1);
+	}
+	dir = dump_dir(w);
+	if ((dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) == -1) {
+		*errp = wfmt(w, "%s: %s", dir, strerror(errno));
+		return (-1);
+	}
+	if ((dp = fdopendir(dfd)) == NULL) {
+		*errp = wfmt(w, "%s: %s", dir, strerror(errno));
+		close(dfd);
+		return (-1);
+	}
+	cap = 16;
+	entries = wcalloc(w, cap, sizeof(*entries));
+	nn = 0;
+	while ((d = readdir(dp)) != NULL) {
+		if (d->d_name[0] == '.' || fstatat(dfd, d->d_name, &sb,
+		    AT_SYMLINK_NOFOLLOW) != 0 || !dump_matches(dfd, d->d_name,
+		    &sb, want))
+			continue;
+		if (nn == cap) {
+			cap *= 2;
+			grown = wcalloc(w, cap, sizeof(*grown));
+			memcpy(grown, entries, nn * sizeof(*grown));
+			entries = grown;
+		}
+		entries[nn].name = wstrdup(w, d->d_name);
+		entries[nn].dev = sb.st_dev;
+		entries[nn++].ino = sb.st_ino;
+	}
+	if (nn == 0) {
+		closedir(dp);
+		*errp = wfmt(w, "%s has no kernel dump %" PRIu32, dir, want);
+		return (-1);
+	}
+	for (i = 0; i < nn; i++) {
+		name = entries[i].name;
+		step = step_begin(w, STEP_FILE, "remove", "%s/%s", dir, name);
+		if (work_dry(w, step))
+			continue;
+		/* savecore may have replaced a .last link in the meantime. */
+		fd = openat(dfd, name, O_SYMLINK | O_CLOEXEC);
+		rc = fd == -1 ? -1 : fstat(fd, &sb);
+		if (rc == 0 && (entries[i].dev != sb.st_dev ||
+		    entries[i].ino != sb.st_ino ||
+		    !dump_matches(dfd, name, &sb, want))) {
+			close(fd);
+			step_end(w, step, true, "file changed");
+			continue;
+		}
+		if (rc != 0 || funlinkat(dfd, name, fd, 0) != 0) {
+			e = errno;
+			if (fd != -1)
+				close(fd);
+			if (e == ENOENT || e == EDEADLK) {
+				step_end(w, step, true, "file changed");
+				continue;
+			}
+			step_end(w, step, false, "%s", strerror(e));
+			*errp = wfmt(w, "%s/%s: %s", dir, name, strerror(e));
+			closedir(dp);
+			return (-1);
+		}
+		close(fd);
+		step_end(w, step, true, NULL);
+	}
+	closedir(dp);
+	return (0);
+}
+
 /*
  * The crash job: verb delete takes away the core args names, the
  * host's, or with jail a running jail's: in kern.corefile's directory
@@ -831,8 +1258,15 @@ crash_check(const struct arc_job_spec *sp)
 
 	if (sp->safe)
 		return ("a core taken away is not put back: not in safe mode");
+	if (sp->verb != NULL && strcmp(sp->verb, "dump-delete") == 0) {
+		if (sp->jail != NULL && sp->jail[0] != '\0')
+			return ("the kernel's dumps are the host's: no jail");
+		if (sp->names.n != 1 || !dump_number(sp->names.v[0], NULL, NULL))
+			return (dump_number_error);
+		return (NULL);
+	}
 	if (sp->verb == NULL || strcmp(sp->verb, "delete") != 0)
-		return ("a crash job's verb is delete");
+		return ("a crash job's verb is delete or dump-delete");
 	if (sp->names.n != 1 || !core_name_ok(sp->names.v[0]))
 		return ("name one core as the crashes read lists it, its file's "
 		    "name: <program>.<pid>.core, <program>.core or core");
@@ -844,6 +1278,12 @@ crash_title(const struct arc_job_spec *sp)
 {
 	char	*t;
 
+	if (sp->verb != NULL && strcmp(sp->verb, "dump-delete") == 0) {
+		if (asprintf(&t, "kernel dump %s taken away", sp->names.n > 0 ?
+		    sp->names.v[0] : "?") == -1)
+			return (NULL);
+		return (t);
+	}
 	if (asprintf(&t, "core %s taken away%s%s", sp->names.n > 0 ?
 	    sp->names.v[0] : "?", sp->jail != NULL && sp->jail[0] != '\0' ?
 	    " in " : "", sp->jail != NULL ? sp->jail : "") == -1)
@@ -861,9 +1301,11 @@ do_crash_job(struct work *w, const struct arc_job_spec *sp,
 	char		 pattern[MAXPATHLEN];
 	const char	*dir, *name, *err;
 	size_t		 i, nj;
-	int		 dfd, e;
+	int		 dfd, e, step;
 
 	name = sp->names.v[0];
+	if (strcmp(sp->verb, "dump-delete") == 0)
+		return (dump_delete(w, name, errp));
 	if ((dir = core_dir(w, pattern, sizeof(pattern))) == NULL) {
 		*errp = "kern.corefile names no directory of its own: a core "
 		    "where its process ran is not taken away by Arcana";
@@ -910,13 +1352,21 @@ do_crash_job(struct work *w, const struct arc_job_spec *sp,
 		    name);
 		return (-1);
 	}
+	step = step_begin(w, STEP_FILE, "remove", "%s/%s", root_path(w, &r,
+	    dir), name);
+	if (work_dry(w, step)) {
+		close(dfd);
+		return (0);
+	}
 	if (unlinkat(dfd, name, 0) != 0) {
 		e = errno;
 		close(dfd);
 		*errp = wfmt(w, "%s/%s: %s", root_path(w, &r, dir), name,
 		    strerror(e));
+		step_end(w, step, false, "%s", strerror(e));
 		return (-1);
 	}
 	close(dfd);
+	step_end(w, step, true, NULL);
 	return (0);
 }

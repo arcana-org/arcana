@@ -2,6 +2,7 @@
 # ("libcblink YANG <operation>"), and the module each is: an operation's
 # task shows the module's tree (RFC 8340) beside it.  One a line:
 # operation, then module@revision, a module of share/yang.
+console-settings	arcana-console@2026-11-05
 list	arcana-jails@2026-10-14
 action	arcana-jails@2026-10-14
 services	arcana-services@2026-10-14
@@ -32,6 +33,8 @@ ipfw-rules	arcana-firewall@2026-10-15
 fw-trace	arcana-firewall@2026-10-15
 path-check	arcana-troubleshoot@2026-10-15
 traceroute	arcana-troubleshoot@2026-10-15
+ping	arcana-troubleshoot@2026-10-15
+resolvers	arcana-troubleshoot@2026-10-15
 capture	arcana-troubleshoot@2026-10-15
 history	arcana-history@2026-10-15
 events	arcana-events@2026-10-15
@@ -106,6 +109,7 @@ notify	arcana-notify@2026-10-17
 # JSON's keys (yflat.c).
 monitors	arcana-probe@2026-10-15
 crashes	arcana-crashes@2026-10-29
+dumps	arcana-crashes@2026-10-29
 system	arcana-system@2026-10-29
 netstore	arcana-netstore@2026-10-29
 suricata-rules	arcana-suricata@2026-10-29

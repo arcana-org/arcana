@@ -180,31 +180,79 @@ static int
 put_file(struct work *w, const char *path, const char *text,
     const char **errp)
 {
-	const char	*tmp;
-	size_t		 off, len;
-	ssize_t		 n;
-	int		 fd, step;
+	int	step;
 
-	tmp = wfmt(w, "%s.arcana-new", path);
 	step = step_begin(w, STEP_FILE, "write", "%s", path);
-	if ((fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)) ==
-	    -1)
-		goto fail;
-	len = strlen(text);
-	for (off = 0; off < len; off += (size_t)n)
-		if ((n = write(fd, text + off, len - off)) <= 0) {
-			close(fd);
-			goto fail;
-		}
-	if (fsync(fd) == -1 || close(fd) == -1 || rename(tmp, path) == -1)
-		goto fail;
+	if (work_dry(w, step))
+		return (0);
+	if (file_replace(path, text, strlen(text), 0644) != 0) {
+		*errp = wfmt(w, "%s: %s", path, strerror(errno));
+		step_end(w, step, false, "%s", *errp);
+		return (-1);
+	}
 	step_end(w, step, true, NULL);
 	return (0);
-fail:
-	*errp = wfmt(w, "%s: %s", path, strerror(errno));
-	(void)unlink(tmp);
+}
+
+/*
+ * A file jail(8) reads back before anything is put in place, beside
+ * where it goes (its .include's are the directory's): written in a dry
+ * run too, with a private hidden name that rc.d/jail's *.conf never
+ * reads. The caller removes it after the check.
+ */
+static char *
+put_check(struct work *w, const char *path, const char *text,
+    const char **errp)
+{
+	char	*tmp;
+	int	 fd, step, error;
+
+	tmp = wfmt(w, "%s.XXXXXX", path);
+	step = step_begin(w, STEP_FILE, "write", "%s", path);
+	if ((fd = mkostemp(tmp, O_CLOEXEC)) == -1)
+		error = errno;
+	else if (close(fd) != 0 ||
+	    file_replace(tmp, text, strlen(text), 0600) != 0) {
+		error = errno;
+		(void)unlink(tmp);
+	} else {
+		step_end(w, step, true, NULL);
+		return (tmp);
+	}
+	*errp = wfmt(w, "%s: %s", path, strerror(error));
 	step_end(w, step, false, "%s", *errp);
-	return (-1);
+	return (NULL);
+}
+
+/* A file taken away; a dry run's said, not done. */
+static int
+rm_file(struct work *w, const char *path)
+{
+	int	step;
+
+	step = step_begin(w, STEP_FILE, "remove", "%s", path);
+	if (work_dry(w, step))
+		return (0);
+	if (unlink(path) == -1) {
+		step_end(w, step, false, "%s", strerror(errno));
+		return (-1);
+	}
+	step_end(w, step, true, NULL);
+	return (0);
+}
+
+/* jail.conf.d made where it is not; a dry run's said, not made. */
+static void
+conf_d_make(struct work *w)
+{
+
+	if (w->dry) {
+		if (access(opts.jail_conf_d, F_OK) != 0)
+			(void)work_dry(w, step_begin(w, STEP_FILE, "mkdir",
+			    "%s, mode 0755", opts.jail_conf_d));
+		return;
+	}
+	(void)mkdir_mode(opts.jail_conf_d, 0755);
 }
 
 /* A file's whole content, or NULL. */
@@ -288,6 +336,8 @@ send_recv(struct work *w, const char *snap, const char *ds,
 	rv[5] = NULL;
 	step = step_begin(w, STEP_EXEC, "zfs", "send %s | zfs recv -o "
 	    "%s %s", snap, mp, ds);
+	if (work_dry(w, step))
+		return (0);
 	if (pipe2(fd, O_CLOEXEC) == -1) {
 		*errp = wfmt(w, "pipe: %s", strerror(errno));
 		step_end(w, step, false, "%s", *errp);
@@ -337,7 +387,18 @@ static bool
 ds_exists(struct work *w, const char *ds)
 {
 
-	return (zfs(w, NULL, "list", "-H", "-o", "name", ds, NULL) == 0);
+	struct execres	 res;
+	char		*argv[7];
+
+	/* Only reads: a dry run asks it too. */
+	argv[0] = (char *)(uintptr_t)opts.zfs_bin;
+	argv[1] = (char *)(uintptr_t)"list";
+	argv[2] = (char *)(uintptr_t)"-H";
+	argv[3] = (char *)(uintptr_t)"-o";
+	argv[4] = (char *)(uintptr_t)"name";
+	argv[5] = (char *)(uintptr_t)ds;
+	argv[6] = NULL;
+	return (run_read(w, argv, &res) == 0);
 }
 
 /* The one value of zfs get, or NULL. */
@@ -355,7 +416,7 @@ ds_get(struct work *w, const char *ds, const char *prop)
 	argv[5] = (char *)(uintptr_t)prop;
 	argv[6] = (char *)(uintptr_t)ds;
 	argv[7] = NULL;
-	if (run_exec(w, argv, &res) != 0 || res.out == NULL)
+	if (run_read(w, argv, &res) != 0 || res.out == NULL)
 		return (NULL);
 	return (wtext(w, wstrndup(w, res.out, res.outlen > 0 &&
 	    res.out[res.outlen - 1] == '\n' ? res.outlen - 1 : res.outlen)));
@@ -582,7 +643,7 @@ jail_make(struct work *w, const struct arc_job_spec *sp, const char **errp)
 		*errp = wfmt(w, "a jail %s runs already", sp->jail);
 		return (-1);
 	}
-	(void)mkdir_mode(opts.jail_conf_d, 0755);
+	conf_d_make(w);
 	made = false;
 	top = "";
 	if (sp->dataset != NULL && sp->dataset[0] != '\0') {
@@ -611,15 +672,28 @@ jail_make(struct work *w, const struct arc_job_spec *sp, const char **errp)
 	if (one_jail_only(w, sp->text, sp->jail, errp) != 0)
 		goto undo;
 	tmp = wfmt(w, "%s/.%s.conf.arcana-check", opts.jail_conf_d, sp->jail);
-	if (put_file(w, tmp, sp->text, errp) != 0)
+	if (w->dry && access(opts.jail_conf_d, F_OK) != 0) {
+		/* No directory yet, and a dry run makes none: the file is
+		 * not read back, and the step says so. */
+		step_end(w, step_begin(w, STEP_EXEC, "jail -e", "%s not there "
+		    "yet: the file is read back when the job makes it",
+		    opts.jail_conf_d), true, NULL);
+		tmp = NULL;
+	} else if ((tmp = put_check(w, tmp, sp->text, errp)) == NULL)
 		goto undo;
-	if (reads_back(w, tmp, sp->jail, sp->path, errp) != 0) {
+	if (tmp != NULL && reads_back(w, tmp, sp->jail, sp->path, errp) != 0) {
 		(void)unlink(tmp);
 		goto undo;
 	}
-	(void)unlink(tmp);
+	if (tmp != NULL)
+		(void)unlink(tmp);
 	if (put_file(w, file, sp->text, errp) != 0)
 		goto undo;
+	if (sp->start && w->dry) {
+		(void)work_dry(w, step_begin(w, STEP_DAEMON, "jail", "-c %s, "
+		    "started from its new file", sp->jail));
+		return (0);
+	}
 	if (sp->start) {
 		memset(&ar, 0, sizeof(ar));
 		do_action(w, sp->jail, ARC_ACTION_START, &ar);
@@ -665,7 +739,7 @@ jail_edit(struct work *w, const struct arc_job_spec *sp, const char **errp)
 	if (one_jail_only(w, sp->text, sp->jail, errp) != 0)
 		return (-1);
 	tmp = wfmt(w, "%s/.%s.conf.arcana-check", opts.jail_conf_d, sp->jail);
-	if (put_file(w, tmp, sp->text, errp) != 0)
+	if ((tmp = put_check(w, tmp, sp->text, errp)) == NULL)
 		return (-1);
 	if (reads_back(w, tmp, sp->jail, path, errp) != 0) {
 		(void)unlink(tmp);
@@ -727,7 +801,7 @@ jail_unmake(struct work *w, const struct arc_job_spec *sp, const char **errp)
 	}
 	if (write_backup(w, file, buf, len, errp) != 0)
 		return (-1);
-	if (unlink(file) == -1) {
+	if (rm_file(w, file) == -1) {
 		*errp = wfmt(w, "%s: %s", file, strerror(errno));
 		return (-1);
 	}
@@ -749,6 +823,33 @@ jail_defaults(struct work *w, const struct arc_job_spec *sp,
 	size_t		 n, len;
 
 	old = get_file(w, opts.jail_conf, &len);
+	/*
+	 * A dry run's: read back by jail(8) beside it, as a hidden file
+	 * of the same directory (its .include's are that directory's),
+	 * taken away at once; refused as the job would be, the file
+	 * itself not written.
+	 */
+	if (w->dry) {
+		const char	*tmp, *slash;
+
+		slash = strrchr(opts.jail_conf, '/');
+		tmp = slash != NULL ? wfmt(w, "%.*s/.%s.arcana-check",
+		    (int)(slash - opts.jail_conf), opts.jail_conf, slash + 1) :
+		    wfmt(w, ".%s.arcana-check", opts.jail_conf);
+		if ((tmp = put_check(w, tmp, sp->text, errp)) == NULL)
+			return (-1);
+		if (conf_scope_read(w, tmp, &js, &n, &e) == -1) {
+			(void)unlink(tmp);
+			*errp = wfmt(w, "jail(8) does not take it: %s", e !=
+			    NULL ? e : "no reason given");
+			return (-1);
+		}
+		(void)unlink(tmp);
+		if (old != NULL && write_backup(w, opts.jail_conf, old, len,
+		    errp) != 0)
+			return (-1);
+		return (put_file(w, opts.jail_conf, sp->text, errp));
+	}
 	if (old != NULL && write_backup(w, opts.jail_conf, old, len, errp) != 0)
 		return (-1);
 	if (put_file(w, opts.jail_conf, sp->text, errp) != 0)
@@ -792,6 +893,74 @@ includers(struct work *w, const char *inc)
 	return (who);
 }
 
+/*
+ * A template run dry: each jail that includes it read back by jail(8)
+ * with the new text, as hidden copies beside them (the template's and
+ * each includer's, the includer's .include of it naming the copy),
+ * taken away at once; refused as the job would be, the template itself
+ * not written.
+ */
+static int
+template_dry(struct work *w, const struct arc_job_spec *sp, const char *file,
+    const char **errp)
+{
+	struct dirent	*d;
+	DIR		*dir;
+	struct cjail	*js;
+	const char	*tmp, *f, *e, *at;
+	char		*old, *buf, *copy, *cf;
+	size_t		 len, n, flen;
+	int		 rc;
+
+	rc = 0;
+	conf_d_make(w);
+	old = get_file(w, file, &len);
+	tmp = wfmt(w, "%s/.%s.inc.arcana-check", opts.jail_conf_d,
+	    sp->names.v[0]);
+	if ((dir = opendir(opts.jail_conf_d)) != NULL) {
+		if ((tmp = put_check(w, tmp, sp->text, errp)) == NULL) {
+			closedir(dir);
+			return (-1);
+		}
+		flen = strlen(file);
+		while (rc == 0 && (d = readdir(dir)) != NULL) {
+			if (strlen(d->d_name) < 6 || strcmp(d->d_name + strlen(
+			    d->d_name) - 5, ".conf") != 0 || d->d_name[0] == '.')
+				continue;
+			f = wfmt(w, "%s/%s", opts.jail_conf_d, d->d_name);
+			if ((buf = get_file(w, f, &len)) == NULL || strstr(buf,
+			    file) == NULL)
+				continue;
+			/* Each .include of the template, the copy's. */
+			copy = wstrdup(w, "");
+			for (at = buf; (e = strstr(at, file)) != NULL; at = e +
+			    flen)
+				copy = wfmt(w, "%s%.*s%s", copy, (int)(e - at), at,
+				    tmp);
+			copy = wfmt(w, "%s%s", copy, at);
+			cf = wfmt(w, "%s/.%s.arcana-check", opts.jail_conf_d,
+			    d->d_name);
+			if ((cf = put_check(w, cf, copy, errp)) == NULL) {
+				rc = -1;
+				break;
+			}
+			if (conf_scope_read(w, cf, &js, &n, &e) == -1) {
+				*errp = wfmt(w, "%s does not read with it: %s",
+				    d->d_name, e != NULL ? e : "no reason given");
+				rc = -1;
+			}
+			(void)unlink(cf);
+		}
+		closedir(dir);
+		(void)unlink(tmp);
+	}
+	if (rc != 0)
+		return (-1);
+	if (old != NULL && write_backup(w, file, old, len, errp) != 0)
+		return (-1);
+	return (put_file(w, file, sp->text, errp));
+}
+
 static int
 jail_template(struct work *w, const struct arc_job_spec *sp, bool rm,
     const char **errp)
@@ -809,12 +978,14 @@ jail_template(struct work *w, const struct arc_job_spec *sp, bool rm,
 			*errp = wfmt(w, "%s is included by %s: kept", file, who);
 			return (-1);
 		}
-		if (unlink(file) == -1) {
+		if (rm_file(w, file) == -1) {
 			*errp = wfmt(w, "%s: %s", file, strerror(errno));
 			return (-1);
 		}
 		return (0);
 	}
+	if (w->dry)
+		return (template_dry(w, sp, file, errp));
 	(void)mkdir_mode(opts.jail_conf_d, 0755);
 	old = get_file(w, file, &len);
 	if (old != NULL && write_backup(w, file, old, len, errp) != 0)

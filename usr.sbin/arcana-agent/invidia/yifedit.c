@@ -164,36 +164,6 @@ yif_running(struct ietf_interfaces *data, cbl_yarena *a)
 typedef struct ietf_interfaces_interfaces_interface_ip_ipv6_v6ur_ipv6_router_advertisements
     yra;
 
-/* rc.subr's checkyesno. */
-static bool
-yes(const char *on)
-{
-
-	return (on != NULL && (strcasecmp(on, "YES") == 0 || strcasecmp(on,
-	    "TRUE") == 0 || strcasecmp(on, "ON") == 0 || strcmp(on, "1") == 0));
-}
-
-/* rtadvd_interfaces as rc.d/rtadvd reads it: unset, empty or "auto",
- * every IPv6 interface but lo0; "none", none; else the words. */
-enum rtl { RTL_AUTO, RTL_NONE, RTL_LIST };
-
-static enum rtl
-rtadvd_list(const char *list)
-{
-	size_t	n;
-
-	if (list == NULL)
-		return (RTL_AUTO);
-	list += strspn(list, " \t");
-	n = strcspn(list, " \t");
-	if (list[n + strspn(list + n, " \t")] != '\0')
-		return (RTL_LIST);
-	if (n == 0 || (n == 4 && strncasecmp(list, "auto", 4) == 0))
-		return (RTL_AUTO);
-	return (n == 4 && strncasecmp(list, "none", 4) == 0 ? RTL_NONE :
-	    RTL_LIST);
-}
-
 /* Whether rtadvd(8) advertises on ifname: rtadvd_enable, and the
  * interface on rtadvd_interfaces, or not lo0 where it is auto. */
 static bool
@@ -203,7 +173,7 @@ advertises(struct rca *x, const char *ifname)
 	char		*copy, *p, *w;
 	bool		 found = false;
 
-	if (!yes(rca_get(x, "rtadvd_enable")))
+	if (!rtadvd_enabled(rca_get(x, "rtadvd_enable")))
 		return (false);
 	switch (rtadvd_list(list)) {
 	case RTL_AUTO:
@@ -582,11 +552,11 @@ lne_move(struct work *w, cbl_req *req, const char *ifname, const char *from,
 	conf_read(w, &conf);
 	kf = from != NULL && conf_jail(&conf, from) != NULL;
 	kt = to != NULL && conf_jail(&conf, to) != NULL;
-	if (from != NULL && do_if_vnet(w, ifname, from, true, kf, errp) != 0)
+	if (from != NULL && do_if_vnet(w, ifname, from, true, kf, NULL, errp) != 0)
 		return (-1);
-	if (to != NULL && do_if_vnet(w, ifname, to, false, kt, errp) != 0) {
+	if (to != NULL && do_if_vnet(w, ifname, to, false, kt, NULL, errp) != 0) {
 		if (from != NULL)
-			(void)do_if_vnet(w, ifname, from, false, kf, &e);
+			(void)do_if_vnet(w, ifname, from, false, kf, NULL, &e);
 		return (-1);
 	}
 	if (req != NULL && ((from != NULL && !kf) || (to != NULL && !kt)))
@@ -994,7 +964,7 @@ keep_ra(struct work *w, struct rca *x, struct rtadv_change *rt,
 		if ((error = rca_keep(x, opts.rtadvd_conf)) != 0)
 			return (error);
 		rt->read = true;
-		rt->was_on = yes(rca_get(x, "rtadvd_enable"));
+		rt->was_on = rtadvd_enabled(rca_get(x, "rtadvd_enable"));
 		rt->was = words(w, rca_get(x, "rtadvd_interfaces"), &rt->nwas);
 		rt->names = wcalloc(w, 64, sizeof(*rt->names));
 	}
@@ -1005,7 +975,7 @@ keep_ra(struct work *w, struct rca *x, struct rtadv_change *rt,
 	rt->changed = true;
 	if (rt->nnames < 64)
 		rt->names[rt->nnames++] = wstrdup(w, ifname);
-	on = yes(rca_get(x, "rtadvd_enable"));
+	on = rtadvd_enabled(rca_get(x, "rtadvd_enable"));
 	kind = rtadvd_list(rca_get(x, "rtadvd_interfaces"));
 	if (on && kind == RTL_AUTO) {
 		if (send != (strcmp(ifname, "lo0") != 0)) {
@@ -1056,7 +1026,7 @@ same_set(struct work *w, struct rca *x, const struct rtadv_change *rt)
 	size_t	  n;
 	bool	  same = true;
 
-	if (yes(rca_get(x, "rtadvd_enable")) != rt->was_on)
+	if (rtadvd_enabled(rca_get(x, "rtadvd_enable")) != rt->was_on)
 		return (false);
 	now = words(w, rca_get(x, "rtadvd_interfaces"), &n);
 	if (n != rt->nwas)
@@ -1084,7 +1054,7 @@ rtadvd_again(struct work *w, struct rca *x, const struct rtadv_change *rt,
 {
 	struct execres	 res;
 	char		*argv[70];
-	bool		 none = !yes(rca_get(x, "rtadvd_enable")) ||
+	bool		 none = !rtadvd_enabled(rca_get(x, "rtadvd_enable")) ||
 			    rtadvd_list(rca_get(x, "rtadvd_interfaces")) ==
 			    RTL_NONE;
 
@@ -1109,8 +1079,7 @@ rtadvd_again(struct work *w, struct rca *x, const struct rtadv_change *rt,
 	}
 	argv[0] = (char *)(uintptr_t)opts.service_bin;
 	argv[1] = (char *)(uintptr_t)"rtadvd";
-	argv[2] = (char *)(uintptr_t)(none || !yes(rca_get(x,
-	    "rtadvd_enable")) ? "onestop" : "onerestart");
+	argv[2] = (char *)(uintptr_t)(none ? "onestop" : "onerestart");
 	argv[3] = NULL;
 	if (run_exec(w, argv, &res) != 0 && strcmp(argv[2], "onestop") != 0) {
 		*errp = wtext(w, exec_error(w, &res, "service rtadvd"));

@@ -86,11 +86,15 @@
 
 #include "amclust.h"
 #include "console.h"
+#include "restconf.h"
 
 #define	STATE_FILE	"sdwan-state.json"
 #define	LOCK_FILE	"sdwan.lock"
-#define	APPLY_LOCK	"sdwan.apply"	/* the cluster's, of an apply */
-#define	APPLY_LOCK_MS	120000	/* held unless renewed before a step */
+#define	APPLY_LOCK	"sdwan.apply"	/* shared by applies and maintenance */
+#define	APPLY_LOCK_MS	120000	/* renewed as work proceeds */
+#define	APPLY_CHECK_S	30	/* check even during a blocking request */
+#define	APPLY_WAIT_MS	1000	/* allow a brief state publication to finish */
+#define	STATE_POLL_MS	50
 #define	UNIT_FIRST	100	/* tunnels' and VLANs' units, from here */
 #define	WG_PORT		51000	/* + the unit: a wg tunnel's port */
 #define	WG_REMOTE_PORT	51820	/* a remote end point's, unless said */
@@ -284,21 +288,255 @@ sdwan_applied(void)
 {
 	ucl_object_t	*st, *a;
 
-	pthread_mutex_lock(&st_lock);
 	st = state_load();
-	pthread_mutex_unlock(&st_lock);
 	a = ucl_object_copy(ucl_object_lookup(st, "applied"));
 	ucl_object_unref(st);
 	return (a);
 }
 
+/* Serialize state writes with an apply, including another worker's. */
+static int
+state_lockfile(void)
+{
+	char	path[MAXPATHLEN];
+	int	error, fd;
+
+	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, LOCK_FILE);
+	if ((fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600)) == -1)
+		return (-1);
+	if (flock(fd, LOCK_EX | LOCK_NB) == -1) {
+		error = errno;
+		close(fd);
+		errno = error;
+		return (-1);
+	}
+	return (fd);
+}
+
+/* An apply can move its lease to another thread. The renewal thread
+ * keeps its own copy of the lock identity until it is joined. */
+struct state_renewal {
+	pthread_t	 thread;
+	pthread_mutex_t	 lock;
+	pthread_cond_t	 wake;
+	char		 holder[128];
+	uint64_t	 token;
+	bool		 held, stopping;
+};
+
+struct state_lease {
+	int		 fd;
+	char		 holder[128];
+	uint64_t	 token;
+	const char	*operation;
+	bool		*active;
+	bool		 lost;
+	struct state_renewal *renewal;
+};
+
+static void *
+state_renew(void *arg)
+{
+	struct state_renewal	*r = arg;
+	struct timespec		 until;
+	int			 error;
+
+	pthread_mutex_lock(&r->lock);
+	while (!r->stopping && r->held) {
+		clock_gettime(CLOCK_MONOTONIC, &until);
+		until.tv_sec += APPLY_CHECK_S;
+		do {
+			error = pthread_cond_clockwait(&r->wake, &r->lock,
+			    CLOCK_MONOTONIC, &until);
+		} while (error == 0 && !r->stopping && r->held);
+		if (!r->stopping && r->held)
+			r->held = error == ETIMEDOUT && cluster_lock_held(
+			    APPLY_LOCK, r->holder, r->token);
+	}
+	pthread_mutex_unlock(&r->lock);
+	return (NULL);
+}
+
+static int
+state_renew_start(struct state_lease *lease)
+{
+	struct state_renewal	*r;
+	int			 error;
+
+	r = xcalloc(1, sizeof(*r));
+	r->token = lease->token;
+	strlcpy(r->holder, lease->holder, sizeof(r->holder));
+	r->held = true;
+	if ((error = pthread_mutex_init(&r->lock, NULL)) != 0)
+		goto out;
+	if ((error = pthread_cond_init(&r->wake, NULL)) != 0)
+		goto mutex;
+	if ((error = pthread_create(&r->thread, NULL, state_renew, r)) == 0) {
+		lease->renewal = r;
+		return (0);
+	}
+	pthread_cond_destroy(&r->wake);
+mutex:
+	pthread_mutex_destroy(&r->lock);
+out:
+	free(r);
+	return (error);
+}
+
 static void
-state_save(const ucl_object_t *st)
+state_release(struct state_lease *lease)
+{
+	struct state_renewal	*r = lease->renewal;
+
+	if (r != NULL) {
+		pthread_mutex_lock(&r->lock);
+		r->stopping = true;
+		pthread_cond_signal(&r->wake);
+		pthread_mutex_unlock(&r->lock);
+		pthread_join(r->thread, NULL);
+		pthread_cond_destroy(&r->wake);
+		pthread_mutex_destroy(&r->lock);
+		free(r);
+		lease->renewal = NULL;
+	}
+	if (lease->token != 0)
+		cluster_unlock_as(APPLY_LOCK, lease->holder);
+	if (lease->active != NULL) {
+		pthread_mutex_lock(&st_lock);
+		*lease->active = false;
+		pthread_mutex_unlock(&st_lock);
+	}
+	close(lease->fd);
+	lease->fd = -1;
+}
+
+/* Take the lock locally and then from the cluster, which catches us up. */
+static bool
+state_claim(struct state_lease *lease, const char *operation, bool *active,
+    char *why, size_t wlen)
+{
+	const char	*self, *busy;
+	unsigned int	 left, wait;
+	int		 error;
+
+	wait = active == &applying ? APPLY_WAIT_MS : 0;
+	for (left = wait; ; left -= STATE_POLL_MS) {
+		/* The file lock covers the whole operation. The mutex only
+		 * protects the local activity flags. */
+		if ((lease->fd = state_lockfile()) != -1)
+			break;
+		error = errno;
+		pthread_mutex_lock(&st_lock);
+		busy = rekeying ? "a key rotation is running" : applying ?
+		    "an apply is running" : NULL;
+		pthread_mutex_unlock(&st_lock);
+		if (busy != NULL || error != EWOULDBLOCK || left < STATE_POLL_MS) {
+			snprintf(why, wlen, "%s", busy != NULL ? busy :
+			    "SD-WAN state is busy");
+			return (false);
+		}
+		usleep(STATE_POLL_MS * 1000);
+	}
+	lease->active = active;
+	lease->operation = operation;
+	lease->lost = false;
+	lease->renewal = NULL;
+	if (active != NULL) {
+		pthread_mutex_lock(&st_lock);
+		*active = true;
+		pthread_mutex_unlock(&st_lock);
+	}
+	self = cluster_self();
+	snprintf(lease->holder, sizeof(lease->holder), "%s/%s/%08x",
+	    self != NULL ? self : "", operation, arc4random());
+	if (!cluster_lock_as(APPLY_LOCK, lease->holder, APPLY_LOCK_MS, wait,
+	    &lease->token)) {
+		state_release(lease);
+		snprintf(why, wlen, "SD-WAN is busy on another node of the "
+		    "cluster, or its lock was not available");
+		return (false);
+	}
+	if (lease->token != 0 && (error = state_renew_start(lease)) != 0) {
+		state_release(lease);
+		snprintf(why, wlen, "could not start SD-WAN lease renewal: %s",
+		    strerror(error));
+		return (false);
+	}
+	return (true);
+}
+
+static bool
+state_held(struct state_lease *lease)
+{
+	struct state_renewal	*r = lease->renewal;
+	bool			 held;
+
+	if (lease->lost)
+		return (false);
+	if (r != NULL) {
+		/* A step and the renewal thread share this check. */
+		pthread_mutex_lock(&r->lock);
+		held = r->held && cluster_lock_held(APPLY_LOCK, lease->holder,
+		    lease->token);
+		r->held = held;
+		pthread_mutex_unlock(&r->lock);
+	} else
+		held = cluster_lock_held(APPLY_LOCK, lease->holder, lease->token);
+	if (held)
+		return (true);
+	lease->lost = true;
+	thread_log(LOG_ERR, "sdwan: %s stopped after losing the cluster "
+	    "lock (token %ju)", lease->operation, (uintmax_t)lease->token);
+	return (false);
+}
+
+/* The lease serializes writes. Readers can use the last atomic snapshot
+ * while this save waits for disk or for the cluster. */
+static bool
+state_save(struct state_lease *lease, const ucl_object_t *st, bool finished)
+{
+	const struct cluster_fence fence = { .name = APPLY_LOCK,
+	    .holder = lease->holder, .token = lease->token };
+	int	error;
+
+	if (!state_held(lease))
+		return (false);
+	error = store_save_fenced(STATE_FILE, st, &fence);
+	if (finished && lease->active != NULL) {
+		pthread_mutex_lock(&st_lock);
+		*lease->active = false;
+		pthread_mutex_unlock(&st_lock);
+	}
+	if (error != 0) {
+		lease->lost = true;
+		thread_log(LOG_ERR, "sdwan: %s stopped after a state write "
+		    "failed", lease->operation);
+	}
+	return (error == 0);
+}
+
+static bool
+state_value_matches(const ucl_object_t *a, const ucl_object_t *b)
 {
 
-	pthread_mutex_lock(&st_lock);
-	(void)store_save(STATE_FILE, st);
-	pthread_mutex_unlock(&st_lock);
+	return (a == NULL || b == NULL ? a == b : ucl_object_compare(a, b) == 0);
+}
+
+/* State that can change the meaning of a plan built outside the lock. */
+static bool
+plan_state_matches(const ucl_object_t *before, const ucl_object_t *after)
+{
+	static const char *const keys[] = { "apply", "alloc", "applied",
+	    "applied_l3nm" };
+	const ucl_object_t *a, *b;
+
+	for (size_t i = 0; i < nitems(keys); i++) {
+		a = ucl_object_lookup(before, keys[i]);
+		b = ucl_object_lookup(after, keys[i]);
+		if (!state_value_matches(a, b))
+			return (false);
+	}
+	return (true);
 }
 
 /* A unit no allocation has: the lowest from UNIT_FIRST. */
@@ -3086,27 +3324,47 @@ dnf_inner(const char *s)
 /* A zone's DNF's names with a * inside, its Block's and Quarantine's,
  * which the zone's Squid ends (sdconf.c); NULL for none. */
 static ucl_object_t *
-zone_dnf_wild(const ucl_object_t *sw, const ucl_object_t *zone)
+zone_dnf_wild(const ucl_object_t *sw, const ucl_object_t *zone,
+    ucl_object_t **reportp)
 {
-	const ucl_object_t	*f, *e;
+	const ucl_object_t	*f, *e, *notify;
 	ucl_object_iter_t	 it;
-	ucl_object_t		*out;
+	ucl_object_t		*out, *quarantine = NULL;
+	const char		*name;
 	int			 k;
 
+	if (reportp != NULL)
+		*reportp = NULL;
 	if ((f = zone_fn(sw, zone, "dnf")) == NULL)
 		return (NULL);
 	out = ucl_object_typed_new(UCL_ARRAY);
 	for (k = 0; k < 2; k++) {
 		it = NULL;
 		while ((e = ucl_object_iterate(ucl_object_lookup(f, k == 0 ?
-		    "block" : "quarantine"), &it, true)) != NULL)
-			if (dnf_inner(ucl_object_tostring_forced(e)))
-				ucl_array_append(out, S(ucl_object_tostring_forced(
-				    e)));
+		    "block" : "quarantine"), &it, true)) != NULL) {
+			name = ucl_object_tostring(e);
+			if (!dnf_inner(name) || in_list(out, name))
+				continue;
+			ucl_array_append(out, S(name));
+			/* A name that is also in Block keeps that precedence. */
+			if (k == 1 && reportp != NULL) {
+				if (quarantine == NULL)
+					quarantine = ucl_object_typed_new(UCL_ARRAY);
+				ucl_array_append(quarantine, S(name));
+			}
+		}
 	}
 	if (ucl_array_size(out) == 0) {
 		ucl_object_unref(out);
 		return (NULL);
+	}
+	notify = ucl_object_lookup(f, "notify");
+	if (reportp != NULL && (quarantine != NULL || notify != NULL)) {
+		*reportp = ucl_object_typed_new(UCL_OBJECT);
+		if (quarantine != NULL)
+			put(*reportp, "quarantine", quarantine);
+		if (notify != NULL)
+			put(*reportp, "notify", ucl_object_copy(notify));
 	}
 	return (out);
 }
@@ -3125,7 +3383,7 @@ zone_proxied(const ucl_object_t *sw, const ucl_object_t *zone)
 		if (strcmp(fn_proxy[i], "mbsf") != 0 && zone_fn(sw, zone,
 		    fn_proxy[i]) != NULL)
 			return (true);
-	if ((w = zone_dnf_wild(sw, zone)) == NULL)
+	if ((w = zone_dnf_wild(sw, zone, NULL)) == NULL)
 		return (false);
 	ucl_object_unref(w);
 	return (true);
@@ -3457,7 +3715,7 @@ ep_own4(struct plan *pl, const ucl_object_t *sw, const ucl_object_t *ep,
  * the service has them.  The named lists of a zone's URLF go in
  * *listsp, an object of names (<zone>-allow, <zone>-block) to texts,
  * files of the instance's: its Allow, then its Block and Quarantine
- * together.
+ * together, with a comment marking Quarantine for the log watcher.
  */
 static ucl_object_t *
 proxy_spec(struct plan *pl, const ucl_object_t *sw, const char *sid,
@@ -3466,10 +3724,11 @@ proxy_spec(struct plan *pl, const ucl_object_t *sw, const char *sid,
 	const ucl_object_t	*o, *zone, *uf, *mb, *md, *e;
 	ucl_object_iter_t	 it, zit;
 	ucl_object_t		*spec, *owns, *listen, *zones, *z, *pfx, *lists;
-	ucl_object_t		*hosts, *dw;
+	ucl_object_t		*hosts, *dw, *report;
 	struct buf		*t;
 	char			 zn[16], an[40];
-	int			 zi, pass, k, n;
+	size_t			 i, nblock;
+	int			 zi, pass, k;
 
 	spec = ucl_object_typed_new(UCL_OBJECT);
 	put(spec, "flavor", S("sdwan"));
@@ -3509,7 +3768,7 @@ proxy_spec(struct plan *pl, const ucl_object_t *sw, const char *sid,
 			uf = zone_fn(sw, zone, "urlf");
 			mb = zone_fn(sw, zone, "mbsf");
 			md = zone_fn(sw, zone, "mdr");
-			dw = zone_dnf_wild(sw, zone);
+			dw = zone_dnf_wild(sw, zone, &report);
 			snprintf(zn, sizeof(zn), "z%d", zi);
 			z = ucl_object_typed_new(UCL_OBJECT);
 			put(z, "name", S(zn));
@@ -3519,6 +3778,8 @@ proxy_spec(struct plan *pl, const ucl_object_t *sw, const char *sid,
 				if (str(zone_fn(sw, zone, "dnf"), "id") != NULL)
 					put(z, "dnf_id", S(str(zone_fn(sw, zone,
 					    "dnf"), "id")));
+				if (report != NULL)
+					put(z, "dnf_report", report);
 			}
 			if (zone_default(zone))
 				put(z, "default", B(true));
@@ -3546,17 +3807,23 @@ proxy_spec(struct plan *pl, const ucl_object_t *sw, const char *sid,
 			 * Quarantine together, each a file. */
 			for (k = 0; uf != NULL && k < 2; k++) {
 				hosts = ucl_object_typed_new(UCL_ARRAY);
-				for (n = 0; n < 3; n++)
-					if ((n == 2) == (k == 0))
-						sfp_strings(uf, sfl[n], false,
-						    pl->lists, false, hosts);
+				sfp_strings(uf, sfl[k == 0 ? 2 : 0], false,
+				    pl->lists, false, hosts);
+				nblock = ucl_array_size(hosts);
+				if (k != 0)
+					sfp_strings(uf, "quarantine", false, pl->lists,
+					    false, hosts);
 				if (ucl_array_size(hosts) > 0) {
 					t = buf_alloc(4096);
 					it = NULL;
+					i = 0;
 					while ((e = ucl_object_iterate(hosts, &it,
-					    true)) != NULL)
+					    true)) != NULL) {
+						if (i++ == nblock)
+							buf_appendf(t, "# arcana quarantine\n");
 						buf_appendf(t, ".%s\n",
 						    ucl_object_tostring(e));
+					}
 					snprintf(an, sizeof(an), "%s-%s", zn, k == 0 ?
 					    "allow" : "block");
 					ucl_object_insert_key(lists, S(buf_stringify(t,
@@ -8732,10 +8999,9 @@ struct run {
 	ucl_object_t	*steps;		/* st's apply.steps */
 	ucl_object_t	*alloc;		/* allocations, to keep at the end */
 	ucl_object_t	*keys;		/* resolved: what was read, cached */
-	int		 lockfd;
-	char		 holder[128];	/* of the cluster's apply lock */
-	uint64_t	 token;		/* and its fencing token */
-	bool		 lost;		/* the lock gone: nothing more done */
+	ucl_object_t	*document;	/* a user's full apply, kept on success */
+	ucl_object_t	*by;		/* who applied the document */
+	struct state_lease lease;
 };
 
 static ucl_object_t *
@@ -9144,14 +9410,18 @@ accept_query(const ucl_object_t *j, char *q, size_t len)
 /* The host's rpc op of its fleet entry, with input in (consumed), the
  * query q after it. */
 static int
-host_rpc(const char *sid, const char *uri, const char *peer,
-    const char *name, const char *op, const char *q, ucl_object_t *in,
-    char *why, size_t wlen)
+host_rpc(struct state_lease *lease, const char *sid, const char *uri,
+    const char *peer, const char *name, const char *op, const char *q,
+    ucl_object_t *in, char *why, size_t wlen)
 {
 	ucl_object_t	*body;
 	char		 path[512], *json;
 	int		 status;
 
+	if (!state_held(lease)) {
+		ucl_object_unref(in);
+		return (503);
+	}
 	snprintf(path, sizeof(path), "/restconf/data/arcana-fleet:fleet/"
 	    "host=%s/ietf-netconf:%s%s", sid, op, q);
 	body = ucl_object_typed_new(UCL_OBJECT);
@@ -9174,8 +9444,9 @@ host_rpc(const char *sid, const char *uri, const char *peer,
  * it may ask (warns) and was not accepted refuses it, said so.
  */
 static bool
-edit_run(const char *sid, const char *uri, const char *peer,
-    const char *name, const ucl_object_t *j, char *why, size_t wlen)
+edit_run(struct state_lease *lease, const char *sid, const char *uri,
+    const char *peer, const char *name, const ucl_object_t *j, char *why,
+    size_t wlen)
 {
 	ucl_object_t	*in, *c, *body;
 	char		 path[1024], q[256], tok[40], w2[200];
@@ -9207,6 +9478,10 @@ edit_run(const char *sid, const char *uri, const char *peer,
 	snprintf(path, sizeof(path), "/restconf/ds/ietf-datastores:candidate/"
 	    "arcana-fleet:fleet/host=%s/%s%s", sid, p, q);
 	free(p);
+	if (!state_held(lease)) {
+		ucl_object_unref(body);
+		return (false);
+	}
 	json = hosts_restconf(sid, uri, peer, name, method, path, body,
 	    &status);
 	if (del && status == 404) {
@@ -9217,7 +9492,7 @@ edit_run(const char *sid, const char *uri, const char *peer,
 		rc_why(json, status, why, wlen);
 		unaccepted(j, why, wlen);
 		free(json);
-		(void)host_rpc(sid, uri, peer, name, "discard-changes", "",
+		(void)host_rpc(lease, sid, uri, peer, name, "discard-changes", "",
 		    ucl_object_typed_new(UCL_OBJECT), w2, sizeof(w2));
 		return (false);
 	}
@@ -9230,16 +9505,21 @@ edit_run(const char *sid, const char *uri, const char *peer,
 	put(in, "confirmed", c);
 	put(in, "confirm-timeout", I(EDIT_CONFIRM_S));
 	put(in, "persist", S(tok));
-	if (host_rpc(sid, uri, peer, name, "commit", q, in, why, wlen) >= 300) {
+	if (host_rpc(lease, sid, uri, peer, name, "commit", q, in, why,
+	    wlen) >= 300) {
+		if (lease->lost)
+			return (false);
 		unaccepted(j, why, wlen);
-		(void)host_rpc(sid, uri, peer, name, "discard-changes", "",
+		(void)host_rpc(lease, sid, uri, peer, name, "discard-changes", "",
 		    ucl_object_typed_new(UCL_OBJECT), w2, sizeof(w2));
 		return (false);
 	}
 	in = ucl_object_typed_new(UCL_OBJECT);
 	put(in, "persist-id", S(tok));
-	if (host_rpc(sid, uri, peer, name, "commit", q, in, w2, sizeof(w2)) >=
-	    300) {
+	if (host_rpc(lease, sid, uri, peer, name, "commit", q, in, w2,
+	    sizeof(w2)) >= 300) {
+		if (lease->lost)
+			return (false);
 		snprintf(why, wlen, "not confirmed, so undone by the host in "
 		    "%d s: %s", EDIT_CONFIRM_S, w2);
 		return (false);
@@ -9248,7 +9528,8 @@ edit_run(const char *sid, const char *uri, const char *peer,
 }
 
 static bool
-job_run(const char *sid, const ucl_object_t *j, char *why, size_t wlen)
+job_run(struct state_lease *lease, const char *sid, const ucl_object_t *j,
+    char *why, size_t wlen)
 {
 	char		 uri[256], peer[256], name[128], *json, jail[64];
 	const char	*e, *st, *note;
@@ -9257,6 +9538,9 @@ job_run(const char *sid, const ucl_object_t *j, char *why, size_t wlen)
 	time_t		 until;
 	int		 status;
 
+	why[0] = '\0';
+	if (!state_held(lease))
+		return (false);
 	if (!edge_ref(sid, uri, sizeof(uri), peer, sizeof(peer), name,
 	    sizeof(name), jail, sizeof(jail))) {
 		snprintf(why, wlen, "no server %s", sid);
@@ -9269,7 +9553,8 @@ job_run(const char *sid, const ucl_object_t *j, char *why, size_t wlen)
 		char	hsid[64], hj[64];
 
 		if (jail[0] == '\0')
-			return (edit_run(sid, uri, peer, name, j, why, wlen));
+			return (edit_run(lease, sid, uri, peer, name, j, why,
+			    wlen));
 		if (str(j, "path") == NULL || strcmp(str(j, "path"),
 		    IKL_PATH) != 0 || !sdwan_edge_split(sid, hsid, sizeof(hsid),
 		    hj, sizeof(hj))) {
@@ -9278,7 +9563,7 @@ job_run(const char *sid, const ucl_object_t *j, char *why, size_t wlen)
 			    "path") : "the host");
 			return (false);
 		}
-		return (edit_run(hsid, uri, peer, name, j, why, wlen));
+		return (edit_run(lease, hsid, uri, peer, name, j, why, wlen));
 	}
 	/* SSL inspection's CA, the console's own ask (inspect_build()): a
 	 * jail's edge's its own SSLproxy's. */
@@ -9381,6 +9666,8 @@ job_run(const char *sid, const ucl_object_t *j, char *why, size_t wlen)
 	until = time(NULL) + JOB_WAIT_S;
 	for (;;) {
 		usleep(JOB_POLL_US);
+		if (!state_held(lease))
+			return (false);
 		json = hosts_job(uri, peer, name, id, &status);
 		jr = parse(json);
 		free(json);
@@ -9456,7 +9743,7 @@ sysctl_of(const char *sid, const char *oid)
 	return (n);
 }
 
-static void
+static bool
 step_set(struct run *r, ucl_object_t *s, const char *state,
     const char *detail)
 {
@@ -9465,7 +9752,7 @@ step_set(struct run *r, ucl_object_t *s, const char *state,
 	if (detail != NULL)
 		put(s, "detail", S(detail));
 	put(s, "at", I(time(NULL)));
-	state_save(r->st);
+	return (state_save(&r->lease, r->st, false));
 }
 
 static ucl_object_t *
@@ -9588,7 +9875,9 @@ do_unmake(struct run *r, ucl_object_t *s)
 	it = NULL;
 	while ((j = ucl_object_iterate(ucl_object_lookup(s, "unmake"), &it,
 	    true)) != NULL)
-		if (!job_run(str(s, "server"), j, why, sizeof(why))) {
+		if (!job_run(&r->lease, str(s, "server"), j, why, sizeof(why))) {
+			if (r->lease.lost)
+				return (false);
 			ok = false;
 			snprintf(all + strlen(all), sizeof(all) - strlen(all),
 			    "%s%s", all[0] != '\0' ? "; " : "", why);
@@ -9599,8 +9888,7 @@ do_unmake(struct run *r, ucl_object_t *s)
 	if (strcmp(str(s, "key"), "probes") == 0)
 		(void)ucl_object_delete_key((ucl_object_t *)(uintptr_t)
 		    ucl_object_lookup(r->st, "stamp_sent"), str(s, "server"));
-	step_set(r, s, ok ? "done" : "failed", ok ? NULL : all);
-	return (ok);
+	return (step_set(r, s, ok ? "done" : "failed", ok ? NULL : all) && ok);
 }
 
 /* What is to be made, made: its jobs in order; the first failing stops. */
@@ -9652,7 +9940,7 @@ do_make(struct run *r, ucl_object_t *s)
 	while ((j = ucl_object_iterate(ucl_object_lookup(s, "make"), &it,
 	    true)) != NULL) {
 		if ((ready = job_ready(r, j, why, sizeof(why))) == NULL ||
-		    !job_run(str(s, "server"), ready, why, sizeof(why))) {
+		    !job_run(&r->lease, str(s, "server"), ready, why, sizeof(why))) {
 			const ucl_object_t	*u;
 			ucl_object_iter_t	 uit;
 			char			 e2[300];
@@ -9661,12 +9949,13 @@ do_make(struct run *r, ucl_object_t *s)
 				ucl_object_unref(ready);
 			/* What it made already taken away: none left half. */
 			uit = NULL;
-			while (done > 0 && (u = ucl_object_iterate(un, &uit,
-			    true)) != NULL)
-				(void)job_run(str(s, "server"), u, e2,
+			while (done > 0 && !r->lease.lost && (u =
+			    ucl_object_iterate(un, &uit, true)) != NULL)
+				(void)job_run(&r->lease, str(s, "server"), u, e2,
 				    sizeof(e2));
 			ucl_object_unref(un);
-			step_set(r, s, "failed", why);
+			if (!r->lease.lost)
+				step_set(r, s, "failed", why);
 			return (false);
 		}
 		done++;
@@ -9697,29 +9986,7 @@ made:
 	else if (strncmp(str(s, "key"), "stampkey:", 9) == 0)
 		(void)stamp_read(str(s, "server"), str(s, "key") + 9, "the "
 		    "apply made its pair");
-	step_set(r, s, "done", why[0] != '\0' ? why : NULL);
-	return (true);
-}
-
-/*
- * Still this apply's to do, right before a step's jobs go to an edge: of
- * a cluster, its lock still held with the token it was given (renewed
- * when due); a console of no cluster, always.  Lost, the step fails and
- * nothing more is done, undone neither: another node may be applying.
- */
-static bool
-fenced(struct run *r, ucl_object_t *s)
-{
-
-	if (!r->lost && cluster_lock_held(APPLY_LOCK, r->holder, r->token))
-		return (true);
-	if (!r->lost)
-		thread_log(LOG_ERR, "sdwan: the cluster's apply lock lost "
-		    "(token %ju): the apply stops", (uintmax_t)r->token);
-	r->lost = true;
-	step_set(r, s, "failed", "the cluster's apply lock was lost: "
-	    "another node may be applying");
-	return (false);
+	return (step_set(r, s, "done", why[0] != '\0' ? why : NULL));
 }
 
 static void *
@@ -9736,8 +10003,8 @@ run_main(void *arg)
 	ok = true;
 	/* Taken away first, the last made first: a UNI's static route
 	 * before the UNI it is reached by. */
-	for (ph = PHASES; ph >= 1; ph--) {
-		for (k = ucl_array_size(r->steps); k > 0; k--) {
+	for (ph = PHASES; ph >= 1 && !r->lease.lost; ph--) {
+		for (k = ucl_array_size(r->steps); k > 0 && !r->lease.lost; k--) {
 			s = (ucl_object_t *)(uintptr_t)ucl_array_find_index(
 			    r->steps, k - 1);
 			ch = str(s, "change");
@@ -9746,9 +10013,7 @@ run_main(void *arg)
 			    "remake") != 0) || ucl_array_size(
 			    ucl_object_lookup(s, "unmake")) == 0)
 				continue;
-			if (!fenced(r, s))
-				ok = false;
-			else if (strcmp(ch, "unmake") == 0)
+			if (strcmp(ch, "unmake") == 0)
 				(void)do_unmake(r, s);
 			else if (strcmp(str(s, "key"), "probes") != 0 &&
 			    strcmp(str(s, "key"), "rules") != 0 &&
@@ -9762,14 +10027,16 @@ run_main(void *arg)
 	}
 	/* Each unmade one with nothing to undo is simply forgotten. */
 	it = NULL;
-	while ((s = (ucl_object_t *)(uintptr_t)ucl_object_iterate(r->steps,
-	    &it, true)) != NULL)
+	while (!r->lease.lost && (s = (ucl_object_t *)(uintptr_t)ucl_object_iterate(
+	    r->steps, &it, true)) != NULL)
 		if (strcmp(str(s, "change"), "unmake") == 0 && strcmp(str(s,
 		    "state"), "pending") == 0) {
 			(void)ucl_object_delete_key(applied_of(r, str(s,
 			    "server")), str(s, "key"));
 			step_set(r, s, "done", NULL);
 		}
+	if (r->lease.lost)
+		goto out;
 	/* Then made, step by step, every edge before the next step; what
 	 * this apply makes is remembered, to be taken away again should
 	 * a later step fail. */
@@ -9786,7 +10053,7 @@ run_main(void *arg)
 				continue;
 			put(s, "unmake", ucl_object_copy(ucl_object_lookup(s,
 			    "unmake_new")));
-			ok = fenced(r, s) && do_make(r, s);
+			ok = do_make(r, s);
 			if (ok)
 				ucl_array_append(made_now, ucl_object_ref(s));
 			else
@@ -9801,7 +10068,7 @@ run_main(void *arg)
 	 * were before the apply, but for that.
 	 */
 	rolled = false;
-	while (!ok && !r->lost && ucl_array_size(made_now) > 0) {
+	while (!ok && !r->lease.lost && ucl_array_size(made_now) > 0) {
 		ucl_object_t	*m = ucl_array_pop_last(made_now);
 		bool		 undone;
 
@@ -9813,9 +10080,16 @@ run_main(void *arg)
 		ucl_object_unref(m);
 	}
 	ucl_object_unref(made_now);
+	if (r->lease.lost)
+		goto out;
 	/* All made: only the allocations of what is there now are kept. */
 	if (ok)
 		put(r->st, "alloc", ucl_object_ref(r->alloc));
+	if (ok && r->document != NULL) {
+		put(r->st, "applied_l3nm", ucl_object_ref(r->document));
+		put(r->st, "applied_by", ucl_object_ref(r->by));
+		put(r->st, "applied_at", I(time(NULL)));
+	}
 	ap = (ucl_object_t *)(uintptr_t)ucl_object_lookup(r->st, "apply");
 	it = NULL;
 	while (!ok && (s = (ucl_object_t *)(uintptr_t)ucl_object_iterate(
@@ -9897,20 +10171,17 @@ run_main(void *arg)
 		while (ucl_array_size(hist) > 50)
 			ucl_object_unref(ucl_array_pop_first(hist));
 	}
-	state_save(r->st);
-	thread_log(ok ? LOG_NOTICE : LOG_ERR, "sdwan: apply %s", ok ? "done" :
-	    rolled ? "rolled back" : "failed");
+	if (state_save(&r->lease, r->st, false))
+		thread_log(ok ? LOG_NOTICE : LOG_ERR, "sdwan: apply %s",
+		    ok ? "done" : rolled ? "rolled back" : "failed");
+out:
 	ucl_object_unref(r->st);
 	ucl_object_unref(r->alloc);
 	ucl_object_unref(r->keys);
-	/* Given back; lost, another's (if any) stays its. */
-	cluster_unlock_as(APPLY_LOCK, r->holder);
-	if (r->lockfd != -1)
-		close(r->lockfd);
+	ucl_object_unref(r->document);
+	ucl_object_unref(r->by);
+	state_release(&r->lease);
 	free(r);
-	pthread_mutex_lock(&st_lock);
-	applying = false;
-	pthread_mutex_unlock(&st_lock);
 	return (NULL);
 }
 
@@ -9919,6 +10190,7 @@ run_main(void *arg)
  * lists, versioned and named by the security policies -------------------- */
 
 #define	LISTS_FILE	"sdwan-lists.json"
+#define	LISTS_LOCK	"sdwan-lists.lock"
 #define	LIST_MAX_BYTES	(8 * 1024 * 1024)
 #define	LIST_MAX_ENTRIES	200000
 #define	FEED_INTERVAL_H	6
@@ -9929,17 +10201,41 @@ run_main(void *arg)
  * {"version", "fetched_at", "entries", "error"}}, "fetched_at"}.
  */
 static ucl_object_t *
-lists_kept(void)
+lists_load(bool write)
 {
 	ucl_object_t	*o;
+	struct stat	 sb;
+	char		 path[MAXPATHLEN];
 
-	if ((o = store_load(LISTS_FILE)) == NULL)
+	o = store_load(LISTS_FILE);
+	if (ucl_object_type(o) != UCL_OBJECT) {
+		ucl_object_unref(o);
+		if (write) {
+			snprintf(path, sizeof(path), "%s/%s", cfg.datadir,
+			    LISTS_FILE);
+			if (lstat(path, &sb) == 0 || errno != ENOENT)
+				return (NULL);
+		}
 		o = ucl_object_typed_new(UCL_OBJECT);
+	}
 	if (ucl_object_lookup(o, "feeds") == NULL)
 		put(o, "feeds", ucl_object_typed_new(UCL_ARRAY));
 	if (ucl_object_lookup(o, "lists") == NULL)
 		put(o, "lists", ucl_object_typed_new(UCL_OBJECT));
+	if (write && (ucl_object_type(ucl_object_lookup(o, "feeds")) !=
+	    UCL_ARRAY || ucl_object_type(ucl_object_lookup(o, "lists")) !=
+	    UCL_OBJECT)) {
+		ucl_object_unref(o);
+		return (NULL);
+	}
 	return (o);
+}
+
+static ucl_object_t *
+lists_kept(void)
+{
+
+	return (lists_load(false));
 }
 
 /* A name a list may have: letters, digits, - and _, 32 at most. */
@@ -10109,58 +10405,124 @@ list_get(const char *url, char *why, size_t wlen)
 	return (buf);
 }
 
-/*
- * Every feed fetched by the console (list_get()), each pasted list
- * taken as it is; what is kept written.  Run by the manager at the
- * interval, and on request.
- */
-static void
-lists_fetch(ucl_object_t *kept, const char *only)
+/* Collect the results before taking the lock, since a fetch can wait. */
+static ucl_object_t *
+lists_collect(const ucl_object_t *base, const char *only)
 {
 	const ucl_object_t	*f;
+	const char		*name, *url;
 	ucl_object_iter_t	 it;
-	ucl_object_t		*entries;
+	ucl_object_t		*results, *result, *entries;
 	char			*buf, why[200];
 
+	results = ucl_object_typed_new(UCL_OBJECT);
 	it = NULL;
-	while ((f = ucl_object_iterate(ucl_object_lookup(kept, "feeds"), &it,
+	while ((f = ucl_object_iterate(ucl_object_lookup(base, "feeds"), &it,
 	    true)) != NULL) {
-		if (str(f, "name") == NULL || (only != NULL && strcmp(str(f,
-		    "name"), only) != 0))
+		name = str(f, "name");
+		if (name == NULL || (only != NULL && strcmp(name, only) != 0))
 			continue;
-		entries = ucl_object_typed_new(UCL_ARRAY);
-		if (str(f, "url") == NULL) {
-			/* Pasted: its entries are what was given. */
-			if (ucl_object_lookup(f, "entries") != NULL) {
+		result = ucl_object_typed_new(UCL_OBJECT);
+		url = str(f, "url");
+		if (url == NULL) {
+			entries = ucl_object_lookup(f, "entries") != NULL ?
+			    ucl_object_copy(ucl_object_lookup(f, "entries")) :
+			    ucl_object_typed_new(UCL_ARRAY);
+			put(result, "entries", entries);
+		} else {
+			entries = ucl_object_typed_new(UCL_ARRAY);
+			buf = list_get(url, why, sizeof(why));
+			if (buf != NULL && list_parse(buf, entries, why,
+			    sizeof(why)))
+				put(result, "entries", entries);
+			else {
 				ucl_object_unref(entries);
-				entries = ucl_object_copy(ucl_object_lookup(f,
-				    "entries"));
+				put(result, "error", S(why));
+				thread_log(LOG_WARNING, "sdwan: list %s not "
+				    "refreshed: %s", name, why);
 			}
-			list_keep(kept, str(f, "name"), entries, NULL);
-			continue;
-		}
-		if ((buf = list_get(str(f, "url"), why, sizeof(why))) == NULL) {
-			ucl_object_unref(entries);
-			list_keep(kept, str(f, "name"), NULL, why);
-			thread_log(LOG_WARNING, "sdwan: list %s not fetched from "
-			    "%s: %s", str(f, "name"), str(f, "url"), why);
-			continue;
-		}
-		if (!list_parse(buf, entries, why, sizeof(why))) {
 			free(buf);
-			ucl_object_unref(entries);
-			list_keep(kept, str(f, "name"), NULL, why);
-			thread_log(LOG_WARNING, "sdwan: list %s from %s: %s", str(f,
-			    "name"), str(f, "url"), why);
-			continue;
 		}
-		free(buf);
-		list_keep(kept, str(f, "name"), entries, NULL);
+		put(results, name, result);
 	}
-	put(kept, "fetched_at", I(time(NULL)));
-	pthread_mutex_lock(&st_lock);
-	(void)store_save(LISTS_FILE, kept);
-	pthread_mutex_unlock(&st_lock);
+	return (results);
+}
+
+/* A refresh must still match the feed definition and the previous result
+ * for that list. Keep unrelated edits and results from other refreshes. */
+static bool
+lists_merge(ucl_object_t *current, const ucl_object_t *base,
+    const ucl_object_t *results)
+{
+	const ucl_object_t	*result, *entries, *oldfeeds, *newfeeds;
+	const ucl_object_t	*oldlists, *newlists;
+	ucl_object_iter_t	 it = NULL;
+	const char		*name;
+	bool			 changed = false;
+
+	oldfeeds = ucl_object_lookup(base, "feeds");
+	newfeeds = ucl_object_lookup(current, "feeds");
+	oldlists = ucl_object_lookup(base, "lists");
+	newlists = ucl_object_lookup(current, "lists");
+	while ((result = ucl_object_iterate(results, &it, true)) != NULL) {
+		name = ucl_object_key(result);
+		if (!state_value_matches(by(oldfeeds, "name", name),
+		    by(newfeeds, "name", name)) || !state_value_matches(
+		    ucl_object_lookup(oldlists, name),
+		    ucl_object_lookup(newlists, name)))
+			continue;
+		entries = ucl_object_lookup(result, "entries");
+		list_keep(current, name, entries != NULL ?
+		    ucl_object_copy(entries) : NULL, str(result, "error"));
+		changed = true;
+	}
+	return (changed);
+}
+
+static int
+lists_commit(struct store_lock *lock, ucl_object_t *current,
+    const struct principal *who, char *why, size_t len)
+{
+	if (who == NULL && !cluster_leads())
+		return (0);
+	if (who != NULL && principal_fleet_current(who, lock) < CROLE_OPERATOR) {
+		snprintf(why, len, "access changed before the lists could be kept");
+		return (403);
+	}
+	put(current, "fetched_at", I(time(NULL)));
+	if (store_lock_save(lock, LISTS_FILE, current) == 0)
+		return (0);
+	snprintf(why, len, "the lists could not be kept");
+	return (500);
+}
+
+static int
+lists_fetch(const ucl_object_t *base, const char *only,
+    const struct principal *who, char *why, size_t len)
+{
+	struct store_lock	 lock;
+	ucl_object_t		*results, *current;
+	int			 rc = 0;
+
+	results = lists_collect(base, only);
+	if (results->len == 0)
+		goto out;
+	if (!store_lock_take(&lock, LISTS_LOCK)) {
+		snprintf(why, len, "cannot lock the lists store");
+		rc = 503;
+		goto out;
+	}
+	current = lists_load(true);
+	if (current == NULL) {
+		snprintf(why, len, "the saved lists could not be read");
+		rc = 500;
+	} else if (lists_merge(current, base, results))
+		rc = lists_commit(&lock, current, who, why, len);
+	ucl_object_unref(current);
+	store_lock_give(&lock);
+out:
+	ucl_object_unref(results);
+	return (rc);
 }
 
 /*
@@ -10203,6 +10565,7 @@ lists_tick(time_t now)
 {
 	ucl_object_t	*kept;
 	int64_t		 hours, d;
+	char		 why[200];
 
 	kept = lists_kept();
 	hours = ucl_object_lookup(kept, "interval") != NULL ? ucl_object_toint(
@@ -10211,8 +10574,8 @@ lists_tick(time_t now)
 		hours = d;
 	if (ucl_array_size(ucl_object_lookup(kept, "feeds")) > 0 && now -
 	    ucl_object_toint(ucl_object_lookup(kept, "fetched_at")) >= hours *
-	    3600)
-		lists_fetch(kept, NULL);
+	    3600 && lists_fetch(kept, NULL, NULL, why, sizeof(why)) != 0)
+		thread_log(LOG_WARNING, "sdwan: %s", why);
 	ucl_object_unref(kept);
 }
 
@@ -10230,169 +10593,254 @@ sdwan_list_exists(const char *name)
 	return (yes);
 }
 
-/*
- * GET sdwan/lists: the feeds and the pasted lists, the interval, and
- * each list as kept (version, fetched_at, count, error).  PUT: the feeds
- * and the interval, checked, the pasted lists' entries parsed; what was
- * kept of a list that is gone, gone.  POST sdwan/fetch-lists, {"name"}
- * or {}: fetched now.
- */
-int
-api_sdwan_lists(struct http_request *req)
+static ucl_object_t *
+lists_prepare(const ucl_object_t *body, char *why, size_t len)
 {
-	ucl_object_t		*kept, *body, *out, *feeds, *f2, *ls, *entries;
-	const ucl_object_t	*f, *l;
-	ucl_object_iter_t	 it;
-	char			 why[200], name[33];
-	bool			 fetch;
+	const ucl_object_t	*f, *interval;
+	const char		*name, *url, *text;
+	ucl_object_iter_t	 it = NULL;
+	ucl_object_t		*feeds, *feed, *entries;
+	char			 err[200];
 
-	fetch = path_is(req, "sdwan/fetch-lists");
-	if (req->method == HTTP_METHOD_GET) {
-		if (!guard(req, false))
-			return (WEB_OK);
-		kept = lists_kept();
-		out = ucl_object_typed_new(UCL_OBJECT);
-		put(out, "interval", I(ucl_object_lookup(kept, "interval") != NULL
-		    ? ucl_object_toint(ucl_object_lookup(kept, "interval")) :
-		    FEED_INTERVAL_H));
-		put(out, "feeds", ucl_object_copy(ucl_object_lookup(kept, "feeds")));
-		ls = ucl_object_typed_new(UCL_OBJECT);
-		it = NULL;
-		while ((l = ucl_object_iterate(ucl_object_lookup(kept, "lists"),
-		    &it, true)) != NULL) {
-			f2 = ucl_object_typed_new(UCL_OBJECT);
-			put(f2, "version", I(ucl_object_toint(ucl_object_lookup(l,
-			    "version"))));
-			if (ucl_object_lookup(l, "fetched_at") != NULL)
-				put(f2, "fetched_at", I(ucl_object_toint(
-				    ucl_object_lookup(l, "fetched_at"))));
-			put(f2, "count", I((int64_t)ucl_array_size(ucl_object_lookup(
-			    l, "entries"))));
-			if (str(l, "error") != NULL)
-				put(f2, "error", S(str(l, "error")));
-			put(ls, ucl_object_key(l), f2);
-		}
-		put(out, "lists", ls);
-		ucl_object_unref(kept);
-		return (reply_json(req, 200, out));
+	if (body == NULL) {
+		snprintf(why, len, "an object with feeds and interval");
+		return (NULL);
 	}
-	if (!guard(req, true))
-		return (WEB_OK);
-	kept = lists_kept();
-	if (fetch) {
-		body = read_json(req);
-		lists_fetch(kept, body != NULL ? str(body, "name") : NULL);
-		if (body != NULL)
-			ucl_object_unref(body);
-		ucl_object_unref(kept);
-		out = ucl_object_typed_new(UCL_OBJECT);
-		put(out, "fetched", B(true));
-		return (reply_json(req, 200, out));
-	}
-	if ((body = read_json(req)) == NULL) {
-		ucl_object_unref(kept);
-		return (reply_error(req, 400, "json", "an object with feeds and "
-		    "interval"));
-	}
-	if (ucl_object_lookup(body, "interval") != NULL && (ucl_object_type(
-	    ucl_object_lookup(body, "interval")) != UCL_INT || ucl_object_toint(
-	    ucl_object_lookup(body, "interval")) < 1 || ucl_object_toint(
-	    ucl_object_lookup(body, "interval")) > 24 * 30)) {
-		ucl_object_unref(body);
-		ucl_object_unref(kept);
-		return (reply_error(req, 400, "interval", "interval is hours, 1 "
-		    "to 720"));
+	interval = ucl_object_lookup(body, "interval");
+	if (interval != NULL && (ucl_object_type(interval) != UCL_INT ||
+	    ucl_object_toint(interval) < 1 || ucl_object_toint(interval) >
+	    24 * 30)) {
+		snprintf(why, len, "interval is hours, 1 to 720");
+		return (NULL);
 	}
 	feeds = ucl_object_typed_new(UCL_ARRAY);
-	it = NULL;
-	while ((f = ucl_object_iterate(ucl_object_lookup(body, "feeds"), &it,
-	    true)) != NULL) {
-		if (!list_name_ok(str(f, "name")) || by(feeds, "name", str(f,
-		    "name")) != NULL || (str(f, "url") == NULL && str(f, "text") ==
-		    NULL) || ucl_array_size(feeds) >= 64) {
-			ucl_object_unref(feeds);
-			ucl_object_unref(body);
-			ucl_object_unref(kept);
-			return (reply_error(req, 400, "feeds", "each feed a name "
-			    "of letters, digits, - and _ (32 at most, once) and a "
-			    "url, or text pasted; 64 at most"));
+	while ((f = ucl_object_iterate(ucl_object_lookup(body, "feeds"),
+	    &it, true)) != NULL) {
+		name = str(f, "name");
+		url = str(f, "url");
+		text = str(f, "text");
+		if (!list_name_ok(name) || by(feeds, "name", name) != NULL ||
+		    (url == NULL && text == NULL) ||
+		    ucl_array_size(feeds) >= 64) {
+			snprintf(why, len, "each feed a name of letters, digits, "
+			    "- and _ (32 at most, once) and a url, or text "
+			    "pasted; 64 at most");
+			goto bad;
 		}
-		/* The name kept apart: body is freed before a refusal. */
-		snprintf(name, sizeof(name), "%s", str(f, "name"));
-		if (str(f, "url") != NULL && (strlen(str(f, "url")) > 500 ||
-		    !list_url_ok(str(f, "url")))) {
-			ucl_object_unref(feeds);
-			ucl_object_unref(body);
-			ucl_object_unref(kept);
-			return (reply_error(req, 400, "feeds", "list %s: only "
-			    "http(s) URLs are accepted (500 characters at most)",
-			    name));
-		}
-		/* From the internet, as a threat feed is: what resolves to
-		 * private space refused unless Settings let it through. */
-		if (str(f, "url") != NULL && !feeds_url_ok(str(f, "url"), why,
-		    sizeof(why))) {
-			ucl_object_unref(feeds);
-			ucl_object_unref(body);
-			ucl_object_unref(kept);
-			return (reply_error(req, 400, "feeds", "list %s: %s",
-			    name, why));
-		}
-		f2 = ucl_object_typed_new(UCL_OBJECT);
-		put(f2, "name", S(str(f, "name")));
-		if (str(f, "url") != NULL)
-			put(f2, "url", S(str(f, "url")));
-		else {
-			entries = ucl_object_typed_new(UCL_ARRAY);
-			if (!list_parse(str(f, "text"), entries, why, sizeof(why))) {
-				ucl_object_unref(entries);
-				ucl_object_unref(f2);
-				ucl_object_unref(feeds);
-				ucl_object_unref(body);
-				ucl_object_unref(kept);
-				return (reply_error(req, 400, "feeds", "list %s: %s",
-				    name, why));
+		entries = NULL;
+		if (url != NULL) {
+			if (strlen(url) > 500 || !list_url_ok(url)) {
+				snprintf(why, len, "list %s: only http(s) URLs "
+				    "are accepted (500 characters at most)",
+				    name);
+				goto bad;
 			}
-			put(f2, "entries", entries);
+			if (!feeds_url_ok(url, err, sizeof(err))) {
+				snprintf(why, len, "list %s: %s", name, err);
+				goto bad;
+			}
+		} else {
+			entries = ucl_object_typed_new(UCL_ARRAY);
+			if (!list_parse(text, entries, err, sizeof(err))) {
+				snprintf(why, len, "list %s: %s", name, err);
+				ucl_object_unref(entries);
+				goto bad;
+			}
 		}
-		ucl_array_append(feeds, f2);
+		feed = ucl_object_typed_new(UCL_OBJECT);
+		put(feed, "name", S(name));
+		if (url != NULL)
+			put(feed, "url", S(url));
+		else
+			put(feed, "entries", entries);
+		ucl_array_append(feeds, feed);
 	}
-	put(kept, "feeds", feeds);
-	if (ucl_object_lookup(body, "interval") != NULL)
-		put(kept, "interval", I(ucl_object_toint(ucl_object_lookup(body,
-		    "interval"))));
-	/* What was kept of a list that is no more, gone. */
-	{
-		ucl_object_t		*all = (ucl_object_t *)(uintptr_t)
-		    ucl_object_lookup(kept, "lists");
-		ucl_object_t		*gone = ucl_object_typed_new(UCL_ARRAY);
-		const ucl_object_t	*g;
-		ucl_object_iter_t	 git;
+	return (feeds);
+bad:
+	ucl_object_unref(feeds);
+	return (NULL);
+}
 
-		it = NULL;
-		while ((l = ucl_object_iterate(all, &it, true)) != NULL)
-			if (by(feeds, "name", ucl_object_key(l)) == NULL)
-				ucl_array_append(gone, S(ucl_object_key(l)));
-		git = NULL;
-		while ((g = ucl_object_iterate(gone, &git, true)) != NULL)
-			(void)ucl_object_delete_key(all, ucl_object_tostring(g));
-		ucl_object_unref(gone);
-	}
-	/* The pasted ones take effect at once; the feeds at the next
-	 * fetch, or now when asked. */
-	lists_fetch(kept, "");
+/* Remove deleted records and publish pasted entries in the same save. */
+static void
+lists_replace(ucl_object_t *current, ucl_object_t *feeds,
+    const ucl_object_t *interval)
+{
+	ucl_object_t		*all, *gone;
+	const ucl_object_t	*l, *f, *entries;
+	ucl_object_iter_t	 it;
+
+	put(current, "feeds", ucl_object_ref(feeds));
+	if (interval != NULL)
+		put(current, "interval", ucl_object_copy(interval));
+	all = (ucl_object_t *)(uintptr_t)ucl_object_lookup(current, "lists");
+	gone = ucl_object_typed_new(UCL_ARRAY);
 	it = NULL;
-	while ((f = ucl_object_iterate(feeds, &it, true)) != NULL)
-		if (str(f, "url") == NULL)
-			lists_fetch(kept, str(f, "name"));
-	ucl_object_unref(body);
-	ucl_object_unref(kept);
+	while ((l = ucl_object_iterate(all, &it, true)) != NULL)
+		if (by(feeds, "name", ucl_object_key(l)) == NULL)
+			ucl_array_append(gone, S(ucl_object_key(l)));
+	it = NULL;
+	while ((l = ucl_object_iterate(gone, &it, true)) != NULL)
+		(void)ucl_object_delete_key(all, ucl_object_tostring(l));
+	ucl_object_unref(gone);
+	it = NULL;
+	while ((f = ucl_object_iterate(feeds, &it, true)) != NULL) {
+		entries = ucl_object_lookup(f, "entries");
+		if (entries != NULL)
+			list_keep(current, str(f, "name"), ucl_object_copy(entries),
+			    NULL);
+	}
+}
+
+static int
+lists_save(const ucl_object_t *base, const ucl_object_t *body,
+    const struct principal *who, char *why, size_t len)
+{
+	struct store_lock	 lock;
+	ucl_object_t		*feeds, *current;
+	int			 rc;
+
+	feeds = lists_prepare(body, why, len);
+	if (feeds == NULL)
+		return (400);
+	if (!store_lock_take(&lock, LISTS_LOCK)) {
+		ucl_object_unref(feeds);
+		snprintf(why, len, "cannot lock the lists store");
+		return (503);
+	}
+	current = lists_load(true);
+	if (current == NULL) {
+		snprintf(why, len, "the saved lists could not be read");
+		rc = 500;
+	} else if (!state_value_matches(ucl_object_lookup(base, "feeds"),
+	    ucl_object_lookup(current, "feeds")) || !state_value_matches(
+	    ucl_object_lookup(base, "interval"),
+	    ucl_object_lookup(current, "interval"))) {
+		snprintf(why, len, "the list definitions changed while checking "
+		    "the edit");
+		rc = 409;
+	} else {
+		lists_replace(current, feeds, ucl_object_lookup(body, "interval"));
+		rc = lists_commit(&lock, current, who, why, len);
+	}
+	ucl_object_unref(current);
+	store_lock_give(&lock);
+	ucl_object_unref(feeds);
+	return (rc);
+}
+
+static int
+lists_get(struct http_request *req)
+{
+	ucl_object_t		*kept, *out, *ls, *item;
+	const ucl_object_t	*l, *interval, *when;
+	ucl_object_iter_t	 it = NULL;
+
+	kept = lists_kept();
 	out = ucl_object_typed_new(UCL_OBJECT);
-	put(out, "kept", B(true));
+	interval = ucl_object_lookup(kept, "interval");
+	put(out, "interval", I(interval != NULL ? ucl_object_toint(interval) :
+	    FEED_INTERVAL_H));
+	put(out, "feeds", ucl_object_copy(ucl_object_lookup(kept, "feeds")));
+	ls = ucl_object_typed_new(UCL_OBJECT);
+	while ((l = ucl_object_iterate(ucl_object_lookup(kept, "lists"), &it,
+	    true)) != NULL) {
+		item = ucl_object_typed_new(UCL_OBJECT);
+		put(item, "version", I(ucl_object_toint(ucl_object_lookup(l,
+		    "version"))));
+		if ((when = ucl_object_lookup(l, "fetched_at")) != NULL)
+			put(item, "fetched_at", I(ucl_object_toint(when)));
+		put(item, "count", I((int64_t)ucl_array_size(ucl_object_lookup(l,
+		    "entries"))));
+		if (str(l, "error") != NULL)
+			put(item, "error", S(str(l, "error")));
+		put(ls, ucl_object_key(l), item);
+	}
+	put(out, "lists", ls);
+	ucl_object_unref(kept);
 	return (reply_json(req, 200, out));
 }
 
-static bool	 apply_now(ucl_object_t *, char *, size_t);
+struct lists_work {
+	struct task	 task;
+	ucl_object_t	*body;
+	char		 why[512];
+	bool		 fetch;
+};
+
+static int
+lists_run(struct task *task)
+{
+	struct lists_work	*w = (struct lists_work *)task;
+	ucl_object_t		*base;
+	int			 rc;
+
+	if (principal_fleet_current(&task->who, NULL) < CROLE_OPERATOR) {
+		snprintf(w->why, sizeof(w->why), "access changed before the "
+		    "lists could be changed");
+		return (403);
+	}
+	base = lists_load(true);
+	if (base == NULL) {
+		snprintf(w->why, sizeof(w->why),
+		    "the saved lists could not be read");
+		return (500);
+	}
+	if (w->fetch)
+		rc = lists_fetch(base, str(w->body, "name"), &task->who,
+		    w->why, sizeof(w->why));
+	else
+		rc = lists_save(base, w->body, &task->who, w->why, sizeof(w->why));
+	ucl_object_unref(base);
+	return (rc);
+}
+
+void
+api_sdwan_lists_free(struct http_request *req)
+{
+	struct lists_work *w = req->hdlr_extra;
+
+	if (w == NULL || !task_finished(&w->task))
+		return;
+	task_destroy(&w->task);
+	ucl_object_unref(w->body);
+	free(w);
+	req->hdlr_extra = NULL;
+}
+
+int
+api_sdwan_lists(struct http_request *req)
+{
+	struct lists_work	*w;
+	ucl_object_t		*out;
+
+	if ((w = req->hdlr_extra) != NULL) {
+		if (!task_finished(&w->task)) {
+			http_request_sleep(req);
+			return (WEB_RETRY);
+		}
+		if (w->task.result != 0)
+			return (restconf_error(req, w->task.result, w->why));
+		out = ucl_object_typed_new(UCL_OBJECT);
+		put(out, w->fetch ? "fetched" : "kept", B(true));
+		return (reply_json(req, 200, out));
+	}
+	if (req->method == HTTP_METHOD_GET)
+		return (guard(req, false) ? lists_get(req) : WEB_OK);
+	if (!guard(req, true))
+		return (WEB_OK);
+	w = xcalloc(1, sizeof(*w));
+	w->fetch = path_is(req, "sdwan/fetch-lists");
+	w->body = read_json(req);
+	req->hdlr_extra = w;
+	task_create(&w->task, lists_run);
+	task_bind_request(&w->task, req);
+	http_request_sleep(req);
+	task_run(&w->task);
+	return (WEB_RETRY);
+}
+
+static bool	 apply_now(char *, size_t);
 static bool	 apply_console(const ucl_object_t *, const char *, char *,
 		    size_t);
 
@@ -10541,10 +10989,10 @@ identity_session(ucl_object_t *reads, const char *sid, const char *ifn,
  * its session where the edge has its peer.
  */
 static ucl_object_t *
-identities_list(const ucl_object_t *doc, ucl_object_t *st)
+identities_list(const ucl_object_t *y, const ucl_object_t *st)
 {
 	struct plan		 pl;
-	ucl_object_t		*arr, *o, *reads;
+	ucl_object_t		*arr, *o, *reads, *doc;
 	const ucl_object_t	*sw, *ep, *r, *id;
 	ucl_object_iter_t	 it, eit, iit;
 	char			 addr[80];
@@ -10553,8 +11001,9 @@ identities_list(const ucl_object_t *doc, ucl_object_t *st)
 
 	arr = ucl_object_typed_new(UCL_ARRAY);
 	reads = ucl_object_typed_new(UCL_OBJECT);
+	doc = mef_export(y);
 	host_refs();
-	planned = plan_kept(&pl, st);
+	planned = plan_build(&pl, y, st);
 	now = time(NULL);
 	it = NULL;
 	while ((sw = ucl_object_iterate(ucl_object_lookup(doc, "swvcs"), &it,
@@ -10598,6 +11047,7 @@ identities_list(const ucl_object_t *doc, ucl_object_t *st)
 		}
 	}
 	ucl_object_unref(reads);
+	ucl_object_unref(doc);
 	plan_free(&pl);
 	return (arr);
 }
@@ -10619,7 +11069,7 @@ identity_config(struct plan *pl, const ucl_object_t *doc,
 	struct buf		*b;
 	struct net		 n;
 	char			 addr[80], own[80], uri[256], peer[256], hname[128];
-	char			*json, *text, jail[64];
+	char			*json, *text, *config, jail[64];
 	const char		*endpoint, *key;
 	int			 status, k;
 
@@ -10685,261 +11135,235 @@ identity_config(struct plan *pl, const ucl_object_t *doc,
 	}
 	buf_appendf(b, "\nPersistentKeepalive = 25\n");
 	text = buf_stringify(b, NULL);
-	text = strdup(text);
+	config = strdup(text);
+	explicit_bzero(text, strlen(text));
 	buf_free(b);
 	if (ans != NULL)
 		ucl_object_unref(ans);
-	return (text);
+	return (config);
 }
 
-/*
- * sdwan/identities: GET lists every remote end point's
- * identities with their addresses; POST {swvc, end_point, name, zone,
- * user} issues one, a console user's (a sign-in key's name) or a
- * name's, its key pair made here, the private half in the WireGuard
- * configuration answered once and kept nowhere, the identity in the
- * document in place of one of the name, and the edges applied
- * (issue-identity); revoke-identity {swvc, end_point, name} revokes
- * one, its peer removed by the apply
- * that follows.
- */
-int
-api_sdwan_identities(struct http_request *req)
-{
-	ucl_object_t		*doc, *st, *body, *out, *ids, *id, *o;
-	const ucl_object_t	*sw, *ep, *r, *e, *g;
-	ucl_object_iter_t	 it;
-	struct plan		 pl;
-	char			 where[300], rzone[64], rsw[80], rep[80], rnm[80];
-	char			 why[300], priv[64], pub[64], *v, *swvc, *epid;
-	char			*name, *conf;
-	const char		*zone, *group;
-	bool			 user, applied;
-	int			 i;
+struct identity_work {
+	struct task		 task;
+	ucl_object_t		*body;
+	char			*config;
+	char			 why[300], zone[64], where[300];
+	char			 priv[64], pub[64];
+	uint64_t		 acl;
+	bool			 revoke, applied;
+};
 
-	if (req->method == HTTP_METHOD_GET) {
-		if (!guard(req, false))
-			return (WEB_OK);
-		doc = sdwan_load();
-		pthread_mutex_lock(&st_lock);
-		st = state_load();
-		pthread_mutex_unlock(&st_lock);
-		out = ucl_object_typed_new(UCL_OBJECT);
-		put(out, "identities", identities_list(doc, st));
-		ucl_object_unref(doc);
-		ucl_object_unref(st);
-		return (reply_json(req, 200, out));
+/* Edit only this identity in the SD-WAN snapshot under the store lock. */
+static int
+identity_edit(ucl_object_t *doc, void *arg, char *why, size_t len)
+{
+	struct identity_work	*w = arg;
+	const ucl_object_t	*sw, *ep, *remote, *old, *g;
+	ucl_object_t		*ids, *id;
+	const char		*swvc, *end, *name, *edge, *zone, *group;
+
+	swvc = str(w->body, "swvc");
+	end = str(w->body, "end_point");
+	name = str(w->body, "name");
+	if (!w->revoke && ucl_flag(w->body, "user") && !cred_named(name)) {
+		snprintf(why, len, "no console user %s: no sign-in key of that "
+		    "name", name);
+		return (404);
 	}
-	if (!guard(req, true))
-		return (WEB_OK);
-	/* Revoked: arcana-console's revoke-identity, its input. */
-	if (path_is(req, "sdwan/revoke-identity")) {
-		swvc = epid = name = NULL;
-		if ((body = read_json(req)) != NULL) {
-			snprintf(rsw, sizeof(rsw), "%s", str(body, "swvc") !=
-			    NULL ? str(body, "swvc") : "");
-			snprintf(rep, sizeof(rep), "%s", str(body, "end_point") !=
-			    NULL ? str(body, "end_point") : "");
-			snprintf(rnm, sizeof(rnm), "%s", str(body, "name") !=
-			    NULL ? str(body, "name") : "");
-			ucl_object_unref(body);
-			swvc = rsw;
-			epid = rep;
-			name = rnm;
+	remote = remote_of(doc, swvc, end, &sw, &ep);
+	if (remote == NULL) {
+		snprintf(why, len, "no remote end point %s in service %s",
+		    end != NULL ? end : "?", swvc != NULL ? swvc : "?");
+		return (404);
+	}
+	edge = str(ep, "edge");
+	if (!edge_ok(edge, why, len))
+		return (403);
+	snprintf(w->where, sizeof(w->where), "%s, end point %s of %s",
+	    server_name_of(edge), end, swvc);
+	ids = (ucl_object_t *)(uintptr_t)ucl_object_lookup(remote, "identities");
+	old = by(ids, "name", name);
+	if (w->revoke) {
+		if (old == NULL) {
+			snprintf(why, len, "no identity %s", name != NULL ? name :
+			    "?");
+			return (404);
 		}
-		doc = sdwan_load();
-		if ((r = remote_of(doc, swvc, epid, &sw, &ep)) == NULL) {
-			ucl_object_unref(doc);
-			return (reply_error(req, 404, "end_point", "no remote end "
-			    "point %s in service %s", epid != NULL ? epid : "?", swvc
-			    != NULL ? swvc : "?"));
-		}
-		/* Its edge's to change, by whom this is. */
-		if (!edge_ok(str(ep, "edge"), why, sizeof(why))) {
-			ucl_object_unref(doc);
-			return (reply_error(req, 403, "role", "%s", why));
-		}
-		ids = (ucl_object_t *)(uintptr_t)ucl_object_lookup(r,
-		    "identities");
-		i = 0;
-		it = NULL;
-		while ((e = ucl_object_iterate(ids, &it, true)) != NULL && (str(e,
-		    "name") == NULL || name == NULL || strcmp(str(e, "name"), name)
-		    != 0))
-			i++;
-		if (e == NULL) {
-			ucl_object_unref(doc);
-			return (reply_error(req, 404, "identity", "no identity %s",
-			    name != NULL ? name : "?"));
-		}
-		snprintf(rzone, sizeof(rzone), "%s", ident_zone(r, e) != NULL ?
-		    ident_zone(r, e) : "");
-		ucl_object_unref(ucl_array_delete(ids, (ucl_object_t *)(uintptr_t)
-		    e));
-		if (sdwan_store(doc, why, sizeof(why)) != 0) {
-			ucl_object_unref(doc);
-			return (reply_error(req, 409, "invalid", "%s", why));
-		}
-		/* A Subject Actor's access taken away (MEF 118.1 §15). */
-		snprintf(where, sizeof(where), "%s, end point %s of %s", str(ep,
-		    "edge") != NULL ? server_name_of(str(ep, "edge")) : "?", epid,
-		    swvc);
-		audit_add("identity-revoked", "Block", rzone, "its WireGuard peer "
-		    "taken away by the apply, its address out of the zone table",
-		    where, session_who(req), "identity %s revoked by the System "
-		    "Administrator", name);
-		why[0] = '\0';
-		applied = apply_now(doc, why, sizeof(why));
-		log_msg(LOG_NOTICE, "identity %s of %s/%s revoked%s%s", name, swvc,
-		    epid, applied ? ", the edges applied" : ": no apply, ",
-		    applied ? "" : why);
-		out = ucl_object_typed_new(UCL_OBJECT);
-		put(out, "revoked", S(name));
-		put(out, "applied", B(applied));
-		if (!applied)
-			put(out, "why", S(why));
-		return (reply_json(req, 200, out));
+		zone = ident_zone(remote, old);
+		strlcpy(w->zone, zone != NULL ? zone : "", sizeof(w->zone));
+		ucl_object_unref(ucl_array_delete(ids,
+		    (ucl_object_t *)(uintptr_t)old));
+		return (0);
 	}
-	if ((body = read_json(req)) == NULL)
-		return (reply_error(req, 400, "invalid", "a JSON body: swvc, "
-		    "end_point, name, zone or group, user"));
-	/* Copied: the replies below are made after the body is freed. */
-	snprintf(rsw, sizeof(rsw), "%s", str(body, "swvc") != NULL ? str(body,
-	    "swvc") : "?");
-	snprintf(rep, sizeof(rep), "%s", str(body, "end_point") != NULL ?
-	    str(body, "end_point") : "?");
-	swvc = str(body, "swvc") != NULL ? rsw : NULL;
-	epid = str(body, "end_point") != NULL ? rep : NULL;
-	name = (char *)(uintptr_t)str(body, "name");
-	if (name != NULL && strlen(name) < sizeof(rnm)) {
-		snprintf(rnm, sizeof(rnm), "%s", name);
-		name = rnm;
-	}
-	zone = str(body, "zone");
-	user = ucl_flag(body, "user");
-	for (i = 0; name != NULL && name[i] != '\0'; i++)
-		if (name[i] < 0x20 || name[i] > 0x7e)
-			break;
-	if (name == NULL || name[0] == '\0' || name[i] != '\0' || i > 64) {
-		ucl_object_unref(body);
-		return (reply_error(req, 400, "name", "an identity's name is "
-		    "printable ASCII, 64 at most"));
-	}
-	if (user && !cred_named(name)) {
-		ucl_object_unref(body);
-		return (reply_error(req, 404, "user", "no console user %s: no "
-		    "sign-in key of that name", name));
-	}
-	doc = sdwan_load();
-	if ((r = remote_of(doc, swvc, epid, &sw, &ep)) == NULL) {
-		ucl_object_unref(doc);
-		ucl_object_unref(body);
-		return (reply_error(req, 404, "end_point", "no remote end point "
-		    "%s in service %s", epid != NULL ? epid : "?", swvc != NULL ?
-		    swvc : "?"));
-	}
-	if (!edge_ok(str(ep, "edge"), why, sizeof(why))) {
-		ucl_object_unref(doc);
-		ucl_object_unref(body);
-		return (reply_error(req, 403, "role", "%s", why));
-	}
-	/* In a group of the remote's, the zone is the group's. */
-	group = str(body, "group");
+	zone = str(w->body, "zone");
+	group = str(w->body, "group");
 	if (group != NULL && group[0] == '\0')
 		group = NULL;
+	/* In a group of the remote's, the zone is the group's. */
 	if (group != NULL) {
-		if ((g = by(ucl_object_lookup(r, "groups"), "name", group)) ==
-		    NULL) {
-			ucl_object_unref(doc);
-			ucl_object_unref(body);
-			return (reply_error(req, 400, "group", "the group is one "
-			    "of end point %s's", epid));
+		g = by(ucl_object_lookup(remote, "groups"), "name", group);
+		if (g == NULL) {
+			snprintf(why, len, "the group is one of end point %s's",
+			    end);
+			return (400);
 		}
 		zone = str(g, "zone");
-	} else if (zone == NULL || by(ucl_object_lookup(sw, "zones"), "name",
-	    zone) == NULL) {
-		ucl_object_unref(doc);
-		ucl_object_unref(body);
-		return (reply_error(req, 400, "zone", "the zone is one of service "
-		    "%s's", swvc));
+	} else if (by(ucl_object_lookup(sw, "zones"), "name", zone) == NULL) {
+		snprintf(why, len, "the zone is one of service %s's", swvc);
+		return (400);
 	}
-	if (!wg_keypair(priv, sizeof(priv), pub, sizeof(pub))) {
-		ucl_object_unref(doc);
-		ucl_object_unref(body);
-		return (reply_error(req, 500, "key", "no key pair could be made"));
+	if (!wg_keypair(w->priv, sizeof(w->priv), w->pub, sizeof(w->pub))) {
+		snprintf(why, len, "no key pair could be made");
+		return (500);
 	}
-	/* In place of one of the name: issued again, with a new pair. */
-	ids = (ucl_object_t *)(uintptr_t)ucl_object_lookup(r, "identities");
+	strlcpy(w->zone, zone != NULL ? zone : "", sizeof(w->zone));
 	if (ids == NULL) {
 		ids = ucl_object_typed_new(UCL_ARRAY);
-		ucl_object_insert_key((ucl_object_t *)(uintptr_t)r, ids,
+		ucl_object_insert_key((ucl_object_t *)(uintptr_t)remote, ids,
 		    "identities", 0, false);
-	}
-	it = NULL;
-	while ((e = ucl_object_iterate(ids, &it, true)) != NULL)
-		if (str(e, "name") != NULL && strcmp(str(e, "name"), name) == 0) {
-			ucl_object_unref(ucl_array_delete(ids, (ucl_object_t *)
-			    (uintptr_t)e));
-			break;
-		}
+	} else if (old != NULL)
+		ucl_object_unref(ucl_array_delete(ids,
+		    (ucl_object_t *)(uintptr_t)old));
 	id = ucl_object_typed_new(UCL_OBJECT);
 	put(id, "name", S(name));
 	if (group != NULL)
 		put(id, "group", S(group));
 	else
 		put(id, "zone", S(zone));
-	put(id, "public_key", S(pub));
+	put(id, "public_key", S(w->pub));
 	put(id, "issued", I(time(NULL)));
-	if (user)
+	if (ucl_flag(w->body, "user"))
 		put(id, "user", B(true));
 	ucl_array_append(ids, id);
-	if (sdwan_store(doc, why, sizeof(why)) != 0) {
-		explicit_bzero(priv, sizeof(priv));
-		ucl_object_unref(doc);
-		ucl_object_unref(body);
-		return (reply_error(req, 409, "invalid", "%s", why));
-	}
-	/* Its configuration, from the plan the apply will make. */
-	pthread_mutex_lock(&st_lock);
-	st = state_load();
-	pthread_mutex_unlock(&st_lock);
+	return (0);
+}
+
+static int
+identity_run(struct task *task)
+{
+	struct identity_work	*w = (struct identity_work *)task;
+	const ucl_object_t	*sw, *ep;
+	ucl_object_t		*doc, *st;
+	struct plan		 pl;
+	const char		*swvc, *end, *name;
+	bool			 user;
+	int			 status;
+
 	host_refs();
-	conf = NULL;
-	if (plan_kept(&pl, st))
-		conf = identity_config(&pl, doc, sw, ep, name, priv);
-	plan_free(&pl);
-	ucl_object_unref(st);
-	explicit_bzero(priv, sizeof(priv));
-	/* A Subject Actor authenticated by its key and let in, its Role
-	 * its zone (MEF 118.1 §9.1). */
-	snprintf(where, sizeof(where), "%s, end point %s of %s", str(ep,
-	    "edge") != NULL ? server_name_of(str(ep, "edge")) : "?", epid, swvc);
-	audit_add("identity-issued", "Allow", zone, "a WireGuard peer, its key "
-	    "pair made by the console, the private half given once", where,
-	    session_who(req), "identity %s%s issued by the System "
-	    "Administrator", name, user ? ", a console user's," : "");
-	why[0] = '\0';
-	applied = apply_now(doc, why, sizeof(why));
-	log_msg(LOG_NOTICE, "identity %s of %s/%s issued%s%s%s", name, swvc,
-	    epid, user ? ", a console user's" : "", applied ? ", the edges "
-	    "applied" : ": no apply, ", applied ? "" : why);
-	out = ucl_object_typed_new(UCL_OBJECT);
-	put(out, "name", S(name));
-	put(out, "public_key", S(pub));
-	o = ucl_object_typed_new(UCL_OBJECT);
-	put(out, "config", conf != NULL ? S(conf) : ucl_object_typed_new(
-	    UCL_NULL));
-	ucl_object_unref(o);
-	if (conf != NULL) {
-		explicit_bzero(conf, strlen(conf));
-		free(conf);
+	status = l3nm_sdwan_edit(identity_edit, w, w->acl, &doc, w->why,
+	    sizeof(w->why));
+	if (status != 0) {
+		explicit_bzero(w->priv, sizeof(w->priv));
+		return (status);
 	}
-	put(out, "applied", B(applied));
-	if (!applied)
-		put(out, "why", S(why));
-	ucl_object_unref(body);
-	(void)v;
-	return (reply_json(req, 200, out));
+	swvc = str(w->body, "swvc");
+	end = str(w->body, "end_point");
+	name = str(w->body, "name");
+	user = ucl_flag(w->body, "user");
+	if (w->revoke)
+		audit_add("identity-revoked", "Block", w->zone, "its WireGuard "
+		    "peer taken away by the apply, its address out of the "
+		    "zone table", w->where, task->words, "identity %s revoked "
+		    "by the System Administrator", name);
+	else {
+		/* The private half goes only into this request's response. */
+		st = state_load();
+		if (plan_kept(&pl, st) &&
+		    remote_of(doc, swvc, end, &sw, &ep) != NULL)
+			w->config = identity_config(&pl, doc, sw, ep, name,
+			    w->priv);
+		plan_free(&pl);
+		ucl_object_unref(st);
+		explicit_bzero(w->priv, sizeof(w->priv));
+		audit_add("identity-issued", "Allow", w->zone, "a WireGuard "
+		    "peer, its key pair made by the console, the private "
+		    "half given once", w->where, task->words, "identity "
+		    "%s%s issued by the System Administrator", name,
+		    user ? ", a console user's," : "");
+	}
+	ucl_object_unref(doc);
+	w->why[0] = '\0';
+	w->applied = apply_now(w->why, sizeof(w->why));
+	thread_log(LOG_NOTICE, "identity %s of %s/%s %s%s%s", name, swvc, end,
+	    w->revoke ? "revoked" : "issued", w->applied ?
+	    ", the edges applied" : ": no apply, ", w->applied ? "" : w->why);
+	return (0);
+}
+
+void
+api_sdwan_identities_free(struct http_request *req)
+{
+	struct identity_work *w = req->hdlr_extra;
+
+	if (w == NULL || !task_finished(&w->task))
+		return;
+	task_destroy(&w->task);
+	ucl_object_unref(w->body);
+	if (w->config != NULL) {
+		explicit_bzero(w->config, strlen(w->config));
+		free(w->config);
+	}
+	free(w);
+	req->hdlr_extra = NULL;
+}
+
+/* Apply a saved issue or revocation. */
+int
+api_sdwan_identities(struct http_request *req)
+{
+	struct identity_work	*w;
+	ucl_object_t		*body, *out;
+	const char		*name;
+	bool			 revoke;
+	size_t			 n;
+
+	if ((w = req->hdlr_extra) != NULL) {
+		if (!task_finished(&w->task)) {
+			http_request_sleep(req);
+			return (WEB_RETRY);
+		}
+		if (w->task.result != 0)
+			return (restconf_error(req, w->task.result, w->why));
+		out = ucl_object_typed_new(UCL_OBJECT);
+		put(out, w->revoke ? "revoked" : "name", S(str(w->body, "name")));
+		if (!w->revoke) {
+			put(out, "public_key", S(w->pub));
+			put(out, "config", w->config != NULL ? S(w->config) :
+			    ucl_object_typed_new(UCL_NULL));
+		}
+		put(out, "applied", B(w->applied));
+		if (!w->applied)
+			put(out, "why", S(w->why));
+		return (reply_json(req, 200, out));
+	}
+	if (!guard(req, true))
+		return (WEB_OK);
+	revoke = path_is(req, "sdwan/revoke-identity");
+	body = read_json(req);
+	if (!revoke) {
+		if (body == NULL)
+			return (restconf_error(req, 400, "a JSON body: swvc, "
+			    "end_point, name, zone or group, user"));
+		name = str(body, "name");
+		n = 0;
+		while (name != NULL && name[n] >= 0x20 && name[n] <= 0x7e)
+			n++;
+		if (n == 0 || n > 64 || name[n] != '\0') {
+			ucl_object_unref(body);
+			return (restconf_error(req, 400, "an identity's name "
+			    "is printable ASCII, 64 at most"));
+		}
+	}
+	w = xcalloc(1, sizeof(*w));
+	w->body = body;
+	w->revoke = revoke;
+	w->acl = acl_generation();
+	req->hdlr_extra = w;
+	task_create(&w->task, identity_run);
+	task_bind_request(&w->task, req);
+	http_request_sleep(req);
+	task_run(&w->task);
+	return (WEB_RETRY);
 }
 
 /*
@@ -11013,52 +11437,124 @@ identities_tick(const ucl_object_t *doc, time_t now)
 
 /* ---- The record: what the edges' security rules logged ----- */
 
-/*
- * GET sdwan/record[?swvc=&policy=&edge=&since=&jail=]: the edges'
- * records (each agent keeps a day of what its logged rules saw) read
- * now and put together, newest first, each with its edge and, of a
- * vnet jail's own rules, its jail; a service or a policy picks by the
- * rules' comments, since by the time, jail by the jail ("-": the
- * host's own alone).  As CSV where Accept says text/csv.
- */
-int
-api_sdwan_record(struct http_request *req)
+struct sdwan_live_read {
+	struct task	 task;
+	ucl_object_t	*body;
+	uint64_t	 acl;
+};
+
+static int
+sdwan_live_start(struct http_request *req, struct sdwan_live_read *w,
+    task_fn *run)
 {
-	ucl_object_t		*doc, *out, *all, *e2;
-	const ucl_object_t	*edge, *e, *swvc, *policy, *since, *only;
-	ucl_object_iter_t	 it, eit;
-	char			 name[128], *v, *jv;
-	char			 want[130];
-	ucl_object_t		*ans;
-	struct buf		*b;
-	int			 status;
-	int64_t			 from;
-	bool			 csv;
+
+	w->acl = acl_generation();
+	req->hdlr_extra = w;
+	task_create(&w->task, run);
+	task_bind_request(&w->task, req);
+	http_request_sleep(req);
+	task_run(&w->task);
+	return (WEB_RETRY);
+}
+
+static int
+sdwan_live_wait(struct http_request *req, struct sdwan_live_read *w)
+{
+
+	if (!task_finished(&w->task)) {
+		http_request_sleep(req);
+		return (WEB_RETRY);
+	}
+	if (w->acl != acl_generation())
+		return (restconf_error(req, 409, "access changed while "
+		    "reading SD-WAN state: try again"));
+	return (0);
+}
+
+void
+api_sdwan_live_free(struct http_request *req)
+{
+	struct sdwan_live_read	*w = req->hdlr_extra;
+
+	if (w == NULL || !task_finished(&w->task))
+		return;
+	task_destroy(&w->task);
+	ucl_object_unref(w->body);
+	free(w);
+	req->hdlr_extra = NULL;
+}
+
+static int
+sdwan_live_view(struct http_request *req, task_fn *run)
+{
+	struct sdwan_live_read	*w;
+	int			 rc;
 
 	if (!guard(req, false))
 		return (WEB_OK);
-	csv = want_csv(req);
-	swvc = policy = since = only = NULL;
-	want[0] = '\0';
-	if (http_argument_get_string(req, "swvc", &v))
-		snprintf(want, sizeof(want), "%.30s", v);
-	if (http_argument_get_string(req, "policy", &v) && want[0] != '\0')
-		snprintf(want + strlen(want), sizeof(want) - strlen(want), " %.30s",
-		    v);
-	from = 0;
-	if (http_argument_get_string(req, "since", &v))
-		from = strtoll(v, NULL, 10);
-	jv = NULL;
-	(void)http_argument_get_string(req, "jail", &jv);
-	v = NULL;
-	(void)http_argument_get_string(req, "edge", &v);
+	if ((w = req->hdlr_extra) != NULL) {
+		if ((rc = sdwan_live_wait(req, w)) != 0)
+			return (rc);
+		return (reply_json(req, 200, ucl_object_ref(w->body)));
+	}
+	w = xcalloc(1, sizeof(*w));
+	return (sdwan_live_start(req, w, run));
+}
+
+static int
+sdwan_identities_read_run(struct task *task)
+{
+	struct sdwan_live_read	*w = (struct sdwan_live_read *)task;
+	ucl_object_t		*y, *st;
+
+	y = l3nm_kept();
+	st = state_load();
+	w->body = ucl_object_typed_new(UCL_OBJECT);
+	put(w->body, "identities", identities_list(y, st));
+	ucl_object_unref(y);
+	ucl_object_unref(st);
+	return (0);
+}
+
+int
+api_sdwan_identities_read(struct http_request *req)
+{
+
+	return (sdwan_live_view(req, sdwan_identities_read_run));
+}
+
+struct sdwan_record_read {
+	struct sdwan_live_read	 read;
+	char			*edge, *jail;
+	char			 want[130];
+	int64_t			 from;
+	bool			 csv;
+};
+
+/*
+ * GET sdwan/record[?swvc=&policy=&edge=&since=&jail=]: the edges'
+ * records (each agent keeps a day of what its logged rules saw), each
+ * with its edge and its vnet jail if any.  A service or policy filters
+ * by rule comment; since filters by time; jail filters by jail ("-"
+ * selects the host).  As CSV where Accept says text/csv.
+ */
+static int
+sdwan_record_run(struct task *task)
+{
+	struct sdwan_record_read *w = (struct sdwan_record_read *)task;
+	ucl_object_t		*doc, *all, *e2, *ans;
+	const ucl_object_t	*edge, *e;
+	ucl_object_iter_t	 it, eit;
+	char			 name[128];
+	int			 status;
+
 	host_refs();
 	doc = sdwan_load();
 	all = ucl_object_typed_new(UCL_ARRAY);
 	it = NULL;
 	while ((edge = ucl_object_iterate(ucl_object_lookup(doc, "edges"), &it,
 	    true)) != NULL) {
-		if (v != NULL && strcmp(v, str(edge, "server")) != 0)
+		if (w->edge != NULL && strcmp(w->edge, str(edge, "server")) != 0)
 			continue;
 		if ((ans = sdwan_read(str(edge, "server"), name, sizeof(name),
 		    &status)) == NULL)
@@ -11066,15 +11562,16 @@ api_sdwan_record(struct http_request *req)
 		eit = NULL;
 		while (ans != NULL && (e = ucl_object_iterate(at_path(at_path(ans,
 		    "data", "record"), "last", NULL), &eit, true)) != NULL) {
-			if (from > 0 && ucl_object_toint(ucl_object_lookup(e, "t")) <
-			    from)
+			if (w->from > 0 && ucl_object_toint(ucl_object_lookup(e,
+			    "t")) < w->from)
 				continue;
-			if (want[0] != '\0' && (str(e, "comment") == NULL ||
+			if (w->want[0] != '\0' && (str(e, "comment") == NULL ||
 			    strncmp(str(e, "comment"), "security ", 9) != 0 ||
-			    strncmp(str(e, "comment") + 9, want, strlen(want)) != 0))
+			    strncmp(str(e, "comment") + 9, w->want,
+			    strlen(w->want)) != 0))
 				continue;
-			if (jv != NULL && jv[0] != '\0' && strcmp(jv, str(e,
-			    "jail") != NULL ? str(e, "jail") : "-") != 0)
+			if (w->jail != NULL && w->jail[0] != '\0' && strcmp(w->jail,
+			    str(e, "jail") != NULL ? str(e, "jail") : "-") != 0)
 				continue;
 			e2 = ucl_object_copy(e);
 			put(e2, "edge", S(str(edge, "server")));
@@ -11085,19 +11582,20 @@ api_sdwan_record(struct http_request *req)
 			ucl_object_unref(ans);
 	}
 	ucl_object_unref(doc);
-	(void)swvc;
-	(void)policy;
-	(void)since;
-	(void)only;
-	if (!csv) {
-		out = ucl_object_typed_new(UCL_OBJECT);
-		put(out, "record", all);
-		return (reply_json(req, 200, out));
-	}
+	w->read.body = all;
+	return (0);
+}
+
+static int
+sdwan_record_csv(struct http_request *req, const ucl_object_t *all)
+{
+	const ucl_object_t	*e;
+	ucl_object_iter_t	 eit = NULL;
+	struct buf		*b;
+
 	b = buf_alloc(4096);
 	buf_appendf(b, "time,edge,rule,action,source,destination,interface,"
 	    "comment,jail\n");
-	eit = NULL;
 	while ((e = ucl_object_iterate(all, &eit, true)) != NULL) {
 		char	when[32];
 		time_t	t = (time_t)ucl_object_toint(ucl_object_lookup(e, "t"));
@@ -11111,13 +11609,59 @@ api_sdwan_record(struct http_request *req)
 		    "iface") : "", str(e, "comment") != NULL ? str(e, "comment") :
 		    "", str(e, "jail") != NULL ? str(e, "jail") : "");
 	}
-	ucl_object_unref(all);
 	http_response_header(req, "content-type", "text/csv; charset=utf-8");
 	http_response_header(req, "content-disposition", "attachment; "
 	    "filename=\"sdwan-record.csv\"");
 	http_response(req, 200, b->data, b->offset);
 	buf_free(b);
 	return (WEB_OK);
+}
+
+void
+api_sdwan_record_free(struct http_request *req)
+{
+	struct sdwan_record_read *w = req->hdlr_extra;
+
+	if (w == NULL || !task_finished(&w->read.task))
+		return;
+	free(w->edge);
+	free(w->jail);
+	api_sdwan_live_free(req);
+}
+
+int
+api_sdwan_record(struct http_request *req)
+{
+	struct sdwan_record_read *w;
+	const char		*v;
+	ucl_object_t		*out;
+	int			 rc;
+
+	if (!guard(req, false))
+		return (WEB_OK);
+	if ((w = req->hdlr_extra) != NULL) {
+		if ((rc = sdwan_live_wait(req, &w->read)) != 0)
+			return (rc);
+		if (w->csv)
+			return (sdwan_record_csv(req, w->read.body));
+		out = ucl_object_typed_new(UCL_OBJECT);
+		put(out, "record", ucl_object_ref(w->read.body));
+		return (reply_json(req, 200, out));
+	}
+	w = xcalloc(1, sizeof(*w));
+	w->csv = want_csv(req);
+	if (http_argument_get_string(req, "swvc", &v))
+		snprintf(w->want, sizeof(w->want), "%.30s", v);
+	if (http_argument_get_string(req, "policy", &v) && w->want[0] != '\0')
+		snprintf(w->want + strlen(w->want), sizeof(w->want) -
+		    strlen(w->want), " %.30s", v);
+	if (http_argument_get_string(req, "since", &v))
+		w->from = strtoll(v, NULL, 10);
+	if (http_argument_get_string(req, "jail", &v))
+		w->jail = xstrdup(v);
+	if (http_argument_get_string(req, "edge", &v))
+		w->edge = xstrdup(v);
+	return (sdwan_live_start(req, &w->read, sdwan_record_run));
 }
 
 /*
@@ -11128,17 +11672,16 @@ api_sdwan_record(struct http_request *req)
  * altmark, ipfw's count rules read by IP_FW3).  An edge not reached has
  * no blocks: its links pair with nothing.
  */
-int
-api_sdwan_altmark(struct http_request *req)
+static int
+sdwan_altmark_run(struct task *task)
 {
+	struct sdwan_live_read	*w = (struct sdwan_live_read *)task;
 	const ucl_object_t	*t, *e, *r, *b;
 	ucl_object_iter_t	 it, eit, rit, bit;
-	ucl_object_t		*y, *tuns, *states, *ans, *arr, *o, *bs, *bo, *top;
+	ucl_object_t		*y, *tuns, *states, *ans, *arr, *o, *bs, *bo;
 	char			 name[128];
 	int			 status;
 
-	if (!guard(req, false))
-		return (WEB_OK);
 	host_refs();
 	y = l3nm_kept();
 	tuns = y != NULL && ucl_object_lookup_path(y,
@@ -11189,13 +11732,20 @@ api_sdwan_altmark(struct http_request *req)
 			put(states, str(e, "edge"), arr);
 		}
 	}
-	top = am_view(tuns, states);
+	w->body = am_view(tuns, states);
 	ucl_object_unref(states);
 	if (tuns != NULL)
 		ucl_object_unref(tuns);
 	if (y != NULL)
 		ucl_object_unref(y);
-	return (reply_json(req, 200, top));
+	return (0);
+}
+
+int
+api_sdwan_altmark(struct http_request *req)
+{
+
+	return (sdwan_live_view(req, sdwan_altmark_run));
 }
 
 /* ---- The manager: each policy's tunnels ordered by performance ------ */
@@ -11427,45 +11977,50 @@ rekey_keys_of(const char *sid, const char *ifn, char *why, size_t wlen)
 	return (out);
 }
 
-/* What is known of a tunnel's rotation, kept and written as it goes. */
-static void
-rekey_set(ucl_object_t *st, const char *id, const char *state,
-    const char *step, const char *why)
+static ucl_object_t *
+rekey_records(ucl_object_t *st)
 {
-	ucl_object_t	*all, *rk;
+	ucl_object_t	*all;
 
 	if ((all = (ucl_object_t *)(uintptr_t)ucl_object_lookup(st,
 	    "rekeys")) == NULL) {
 		all = ucl_object_typed_new(UCL_OBJECT);
 		put(st, "rekeys", all);
 	}
+	return (all);
+}
+
+/* What is known of a tunnel's rotation, kept and written as it goes. */
+static bool
+rekey_set(struct state_lease *lease, ucl_object_t *st, const char *id,
+    const char *state, const char *step, const char *why)
+{
+	ucl_object_t	*rk;
+
+	if (lease->lost)
+		return (false);
 	rk = ucl_object_typed_new(UCL_OBJECT);
 	put(rk, "at", I(time(NULL)));
 	put(rk, "state", S(state));
 	put(rk, "step", S(step));
 	if (why != NULL)
 		put(rk, "why", S(why));
-	put(all, id, rk);
-	pthread_mutex_lock(&st_lock);
-	if (!applying)
-		state_save(st);
-	/* Ended: no reader sees it done and still turning. */
-	if (strcmp(state, "running") != 0)
-		rekeying = false;
-	pthread_mutex_unlock(&st_lock);
+	put(rekey_records(st), id, rk);
+	return (state_save(lease, st, strcmp(state, "running") != 0));
 }
 
 /* One step of a rotation on an end: an edit of its lists, run and
  * freed; false and why. */
 static bool
-rekey_step(const char *sid, ucl_object_t *j, const char *what, char *why,
-    size_t wlen)
+rekey_step(struct state_lease *lease, const char *sid, ucl_object_t *j,
+    const char *what, char *why, size_t wlen)
 {
 	char	w2[300];
 	bool	ok;
 
-	if (!(ok = job_run(sid, j, w2, sizeof(w2))))
-		snprintf(why, wlen, "%s, %s: %s", server_name_of(sid), what, w2);
+	if (!(ok = job_run(lease, sid, j, w2, sizeof(w2))))
+		snprintf(why, wlen, "%s, %s: %s", server_name_of(sid), what,
+		    lease->lost ? "the SD-WAN lock was lost" : w2);
 	ucl_object_unref(j);
 	return (ok);
 }
@@ -11513,11 +12068,11 @@ rekey_put(ucl_object_t *e)
  * the end it went wrong on says so as a fault (key-rotation).
  */
 static bool
-rekey_run(ucl_object_t *st, const char *id, char *why, size_t wlen)
+rekey_run(struct state_lease *lease, ucl_object_t *st, const char *id)
 {
 	ucl_object_t		*end[2], *keys;
 	const ucl_object_t	*eo[2], *ei[2];
-	char			 sid[2][40], *next[2], *was[2], w2[300];
+	char			 sid[2][96], *next[2], *was[2], w2[300], why[300];
 	char			 nm[2][96], nn[2][96];
 	const char		*pair[2], *stage, *gone[2];
 	char			 kif[2][64];
@@ -11525,22 +12080,16 @@ rekey_run(ucl_object_t *st, const char *id, char *why, size_t wlen)
 	size_t			 k;
 	bool			 ok;
 
-	pthread_mutex_lock(&st_lock);
-	rekeying = true;
-	pthread_mutex_unlock(&st_lock);
 	end[0] = rekey_end(ucl_object_lookup(st, "applied"), id, NULL, sid[0],
 	    sizeof(sid[0]));
 	end[1] = end[0] != NULL ? rekey_end(ucl_object_lookup(st, "applied"),
 	    id, sid[0], sid[1], sizeof(sid[1])) : NULL;
 	if (end[1] == NULL) {
-		snprintf(why, wlen, "%s is not a uswe tunnel applied on two "
+		snprintf(why, sizeof(why), "%s is not a uswe tunnel applied on two "
 		    "edges", id);
 		if (end[0] != NULL)
 			ucl_object_unref(end[0]);
-		rekey_set(st, id, "failed", "ends", why);
-		pthread_mutex_lock(&st_lock);
-		rekeying = false;
-		pthread_mutex_unlock(&st_lock);
+		(void)rekey_set(lease, st, id, "failed", "ends", why);
 		return (false);
 	}
 	for (k = 0; k < 2; k++) {
@@ -11551,14 +12100,13 @@ rekey_run(ucl_object_t *st, const char *id, char *why, size_t wlen)
 		    "@"), pair[k]);
 	}
 	next[0] = next[1] = was[0] = was[1] = NULL;
-	ok = true;
 	stage = "keys";
-	rekey_set(st, id, "running", stage, NULL);
+	ok = rekey_set(lease, st, id, "running", stage, NULL);
 	/* A new pair on each end: its generation turned. */
 	for (k = 0; ok && k < 2; k++) {
 		if ((keys = rekey_keys_of(sid[k], kif[k], w2, sizeof(w2))) ==
 		    NULL) {
-			snprintf(why, wlen, "%s", w2);
+			snprintf(why, sizeof(why), "%s", w2);
 			ok = false;
 			break;
 		}
@@ -11566,8 +12114,8 @@ rekey_run(ucl_object_t *st, const char *id, char *why, size_t wlen)
 		    "public")) : NULL;
 		gen = ucl_object_toint(ucl_object_lookup(keys, "generation"));
 		ucl_object_unref(keys);
-		ok = rekey_step(sid[k], pair_edit(pair[k], (gen + 1) &
-		    0xffffffff), "a new pair", why, wlen);
+		ok = rekey_step(lease, sid[k], pair_edit(pair[k], (gen + 1) &
+		    0xffffffff), "a new pair", why, sizeof(why));
 	}
 	/* Its public half, read from each: another than before. */
 	for (k = 0; ok && k < 2; k++) {
@@ -11579,7 +12127,7 @@ rekey_run(ucl_object_t *st, const char *id, char *why, size_t wlen)
 				snprintf(w2, sizeof(w2), "%s has no new half for "
 				    "%s (or one that is no key)",
 				    server_name_of(sid[k]), pair[k]);
-			snprintf(why, wlen, "%s", w2);
+			snprintf(why, sizeof(why), "%s", w2);
 			ok = false;
 		} else
 			next[k] = strdup(str(keys, "public"));
@@ -11589,33 +12137,33 @@ rekey_run(ucl_object_t *st, const char *id, char *why, size_t wlen)
 	/* The new SAs in on both, beside the old. */
 	if (ok) {
 		stage = "in";
-		rekey_set(st, id, "running", stage, NULL);
+		ok = rekey_set(lease, st, id, "running", stage, NULL);
 	}
 	for (k = 0; ok && k < 2; k++)
-		ok = rekey_step(sid[k], rekey_put(rekey_sa(ei[k], ".next",
-		    next[!k], nn[k], sizeof(nn[k]))), "in", why, wlen);
+		ok = rekey_step(lease, sid[k], rekey_put(rekey_sa(ei[k], ".next",
+		    next[!k], nn[k], sizeof(nn[k]))), "in", why, sizeof(why));
 	/* Then out on both, the old out taken out after the new is in. */
 	if (ok) {
 		stage = "out";
-		rekey_set(st, id, "running", stage, NULL);
+		ok = rekey_set(lease, st, id, "running", stage, NULL);
 	}
 	for (k = 0; ok && k < 2; k++) {
-		ok = rekey_step(sid[k], rekey_put(rekey_sa(eo[k], ".next",
-		    next[!k], nn[k], sizeof(nn[k]))), "out", why, wlen);
+		ok = rekey_step(lease, sid[k], rekey_put(rekey_sa(eo[k], ".next",
+		    next[!k], nn[k], sizeof(nn[k]))), "out", why, sizeof(why));
 		gone[0] = str(eo[k], "name");
 		if (ok)
-			ok = rekey_step(sid[k], sad_remove(gone, 1), "the old "
-			    "out", why, wlen);
+			ok = rekey_step(lease, sid[k], sad_remove(gone, 1),
+			    "the old out", why, sizeof(why));
 	}
 	/* The old in taken out on both; the next made the tunnel's own. */
 	if (ok) {
 		stage = "commit";
-		rekey_set(st, id, "running", stage, NULL);
+		ok = rekey_set(lease, st, id, "running", stage, NULL);
 	}
 	for (k = 0; ok && k < 2; k++) {
 		gone[0] = str(ei[k], "name");
-		ok = rekey_step(sid[k], sad_remove(gone, 1), "the old in", why,
-		    wlen);
+		ok = rekey_step(lease, sid[k], sad_remove(gone, 1), "the old in",
+		    why, sizeof(why));
 	}
 	for (k = 0; ok && k < 2; k++) {
 		ucl_object_t	*list;
@@ -11625,27 +12173,28 @@ rekey_run(ucl_object_t *st, const char *id, char *why, size_t wlen)
 		    sizeof(nm[0])));
 		ucl_array_append(list, rekey_sa(ei[k], "", next[!k], nm[1],
 		    sizeof(nm[1])));
-		ok = rekey_step(sid[k], sad_edit(list), "commit", why, wlen);
+		ok = rekey_step(lease, sid[k], sad_edit(list), "commit", why,
+		    sizeof(why));
 		snprintf(nn[0], sizeof(nn[0]), "%s.next", nm[0]);
 		snprintf(nn[1], sizeof(nn[1]), "%s.next", nm[1]);
 		gone[0] = nn[0];
 		gone[1] = nn[1];
 		if (ok)
-			ok = rekey_step(sid[k], sad_remove(gone, 2), "commit",
-			    why, wlen);
+			ok = rekey_step(lease, sid[k], sad_remove(gone, 2),
+			    "commit", why, sizeof(why));
 	}
-	rekey_set(st, id, ok ? "done" : "failed", stage, ok ? NULL : why);
-	thread_log(ok ? LOG_INFO : LOG_WARNING, "sdwan: the keys of %s %s", id,
-	    ok ? "turned" : why);
+	if (rekey_set(lease, st, id, ok ? "done" : "failed", stage,
+	    ok ? NULL : why))
+		thread_log(ok ? LOG_INFO : LOG_WARNING, "sdwan: the keys of %s %s",
+		    id, ok ? "turned" : why);
+	else
+		ok = false;
 	free(next[0]);
 	free(next[1]);
 	free(was[0]);
 	free(was[1]);
 	ucl_object_unref(end[0]);
 	ucl_object_unref(end[1]);
-	pthread_mutex_lock(&st_lock);
-	rekeying = false;
-	pthread_mutex_unlock(&st_lock);
 	return (ok);
 }
 
@@ -11679,7 +12228,7 @@ rekey_tick(ucl_object_t *st, time_t now)
 	const ucl_object_t	*ap, *s, *d, *rk, *j, *eo, *ei;
 	ucl_object_iter_t	 it, dit;
 	ucl_object_t		*spec, *seen;
-	char			 far[16], farif[32], why[300], kif[64];
+	char			 far[16], farif[32], kif[64];
 	const char		*id, *peer;
 
 	ap = ucl_object_lookup(st, "applied");
@@ -11699,12 +12248,11 @@ rekey_tick(ucl_object_t *st, time_t now)
 				continue;
 			}
 			put(seen, id, B(true));
-			/* Not twice at once, nor right after a failure. */
+			/* Let a failed rotation settle before retrying it. */
 			rk = at_path(st, "rekeys", id);
-			if (rk != NULL && str(rk, "state") != NULL && (strcmp(str(rk,
-			    "state"), "running") == 0 || (strcmp(str(rk, "state"),
+			if (str(rk, "state") != NULL && strcmp(str(rk, "state"),
 			    "failed") == 0 && now - ucl_object_toint(
-			    ucl_object_lookup(rk, "at")) < MGR_REKEY_RETRY_S))) {
+			    ucl_object_lookup(rk, "at")) < MGR_REKEY_RETRY_S) {
 				ucl_object_unref(spec);
 				continue;
 			}
@@ -11718,8 +12266,22 @@ rekey_tick(ucl_object_t *st, time_t now)
 			    "key-pair"));
 			if (rekey_due(ucl_object_key(s), kif, now) ||
 			    (far[0] != '\0' &&
-			    rekey_due(far, farif, now)))
-				(void)rekey_run(st, id, why, sizeof(why));
+			    rekey_due(far, farif, now))) {
+				struct state_lease	 lease;
+				ucl_object_t		*current;
+
+				if (state_claim(&lease, "rekey", &rekeying, NULL,
+				    0)) {
+					current = state_load();
+					if (plan_state_matches(st, current) &&
+					    state_value_matches(rk,
+					    at_path(current, "rekeys", id)))
+						(void)rekey_run(&lease,
+						    current, id);
+					ucl_object_unref(current);
+					state_release(&lease);
+				}
+			}
 			ucl_object_unref(spec);
 		}
 	}
@@ -11896,24 +12458,89 @@ live_keep(ucl_object_t *live, const char *sid, const ucl_object_t *data,
 	put(live, sid, o);
 }
 
+/* Hold the lease only while sending and keeping the new steering. */
+static bool
+manager_publish(ucl_object_t *st, const ucl_object_t *pending, time_t now)
+{
+	struct state_lease	 lease;
+	const ucl_object_t	*entries, *answer;
+	ucl_object_t		*all, *body, *sent, *current;
+	ucl_object_iter_t	 it = NULL;
+	char			 uri[256], peer[256], name[128], jail[64];
+	char			*json, *text;
+	const char		*sid;
+	int			 status;
+	bool			 saved = false;
+
+	if (!cluster_leads() || !state_claim(&lease, "steering", NULL, NULL, 0))
+		return (false);
+	current = state_load();
+	if (!plan_state_matches(st, current) || !state_value_matches(
+	    ucl_object_lookup(st, "steer_sent"),
+	    ucl_object_lookup(current, "steer_sent")))
+		goto out;
+	all = (ucl_object_t *)(uintptr_t)ucl_object_lookup(st, "steer_sent");
+	if (all == NULL) {
+		all = ucl_object_typed_new(UCL_OBJECT);
+		put(st, "steer_sent", all);
+	}
+	while ((entries = ucl_object_iterate(pending, &it, true)) != NULL) {
+		sid = ucl_object_key(entries);
+		if (!edge_ref(sid, uri, sizeof(uri), peer, sizeof(peer), name,
+		    sizeof(name), jail, sizeof(jail)))
+			continue;
+		if (!state_held(&lease))
+			break;
+		body = ucl_object_typed_new(UCL_OBJECT);
+		put(body, "entries", ucl_object_copy(entries));
+		if (jail[0] != '\0')
+			put(body, "jail", S(jail));
+		text = emit(body);
+		ucl_object_unref(body);
+		json = hosts_sdwan_set(uri, peer, name, "steer", text, &status);
+		free(text);
+		answer = parse(json);
+		free(json);
+		if (status == 200 && answer != NULL && ucl_flag(answer, "ok")) {
+			sent = ucl_object_typed_new(UCL_OBJECT);
+			put(sent, "at", I(now));
+			put(sent, "entries", ucl_object_copy(entries));
+			put(all, sid, sent);
+			thread_log(LOG_INFO, "sdwan: %s steered by the "
+			    "performance", name);
+		} else
+			thread_log(LOG_WARNING, "sdwan: %s not steered: %s",
+			    name, str(answer, "error") != NULL ?
+			    str(answer, "error") : "no answer");
+		ucl_object_unref((ucl_object_t *)(uintptr_t)answer);
+	}
+	if (!lease.lost) {
+		put(current, "steer_sent", ucl_object_copy(all));
+		put(current, "steer_live", ucl_object_copy(ucl_object_lookup(st,
+		    "steer_live")));
+		saved = state_save(&lease, current, false);
+	}
+out:
+	ucl_object_unref(current);
+	state_release(&lease);
+	return (saved);
+}
+
 /* One tick: every edge's steering looked at, and sent where changed. */
 static void
 manager_tick(void)
 {
-	ucl_object_t		*st, *doc, *entries, *sent, *e, *cands, *all;
-	ucl_object_t		*live, *due;
-	const ucl_object_t	*ap, *s, *spec, *sw, *pol, *perf, *was, *w;
+	ucl_object_t		*st, *doc, *entries, *e, *cands;
+	ucl_object_t		*live, *due, *pending;
+	const ucl_object_t	*ap, *s, *spec, *sw, *pol, *perf, *was;
 	ucl_object_iter_t	 it, eit;
-	char			 uri[256], peer[256], name[128], *json, *text;
-	char			 jail[64];
 	const char		*sid, *current;
 	int			 status;
-	bool			 changed, busy;
+	bool			 changed, observed, saved;
 	time_t			 now;
 
 	pthread_mutex_lock(&st_lock);
-	busy = applying;
-	st = busy ? NULL : state_load();
+	st = applying || rekeying ? NULL : state_load();
 	pthread_mutex_unlock(&st_lock);
 	if (st == NULL)
 		return;
@@ -11924,16 +12551,13 @@ manager_tick(void)
 		doc = ucl_object_typed_new(UCL_OBJECT);
 	now = time(NULL);
 	identities_tick(doc, now);
-	all = (ucl_object_t *)(uintptr_t)ucl_object_lookup(st, "steer_sent");
-	if (all == NULL) {
-		all = ucl_object_typed_new(UCL_OBJECT);
-		put(st, "steer_sent", all);
-	}
 	live = (ucl_object_t *)(uintptr_t)ucl_object_lookup(st, "steer_live");
 	if (live == NULL) {
 		live = ucl_object_typed_new(UCL_OBJECT);
 		put(st, "steer_live", live);
 	}
+	observed = false;
+	pending = ucl_object_typed_new(UCL_OBJECT);
 	it = NULL;
 	while ((s = ucl_object_iterate(ap, &it, true)) != NULL) {
 		ucl_object_t	*sd;
@@ -11945,9 +12569,7 @@ manager_tick(void)
 		entries = (ucl_object_t *)(uintptr_t)ucl_object_lookup(
 		    ucl_array_find_index(ucl_object_lookup(spec, "make"), 0),
 		    "entries");
-		if (entries == NULL || ucl_array_size(entries) == 0 ||
-		    !edge_ref(sid, uri, sizeof(uri), peer, sizeof(peer), name,
-		    sizeof(name), jail, sizeof(jail))) {
+		if (entries == NULL || ucl_array_size(entries) == 0) {
 			ucl_object_unref((ucl_object_t *)(uintptr_t)spec);
 			continue;
 		}
@@ -11962,6 +12584,7 @@ manager_tick(void)
 		/* Its steering as the edge has it, why each choice
 		 * (arcana-steer), for sdwan/steering. */
 		live_keep(live, sid, ucl_object_lookup(sd, "data"), now);
+		observed = true;
 		was = sent_of(st, sid);
 		changed = was == NULL || now - ucl_object_toint(ucl_object_lookup(
 		    was, "at")) > MGR_RESEND_S;
@@ -12002,154 +12625,198 @@ manager_tick(void)
 			    ucl_array_find_index(cands, 0), "id"), current) != 0)
 				changed = true;
 		}
-		if (changed) {
-			ucl_object_t	*body;
-
-			body = ucl_object_typed_new(UCL_OBJECT);
-			put(body, "entries", ucl_object_copy(entries));
-			if (jail[0] != '\0')
-				put(body, "jail", S(jail));
-			text = emit(body);
-			ucl_object_unref(body);
-			json = hosts_sdwan_set(uri, peer, name, "steer", text,
-			    &status);
-			free(text);
-			w = parse(json);
-			free(json);
-			if (status == 200 && w != NULL && ucl_flag(w, "ok")) {
-				sent = ucl_object_typed_new(UCL_OBJECT);
-				put(sent, "at", I(now));
-				put(sent, "entries", ucl_object_copy(entries));
-				put(all, sid, sent);
-				thread_log(LOG_INFO, "sdwan: %s steered by the "
-				    "performance", name);
-			} else
-				thread_log(LOG_WARNING, "sdwan: %s not steered: "
-				    "%s", name, w != NULL && str(w, "error") !=
-				    NULL ? str(w, "error") : "no answer");
-			if (w != NULL)
-				ucl_object_unref((ucl_object_t *)(uintptr_t)w);
-		}
+		if (changed)
+			put(pending, sid, ucl_object_copy(entries));
 		ucl_object_unref(sd);
 		ucl_object_unref((ucl_object_t *)(uintptr_t)spec);
 	}
 	ucl_object_unref(doc);
+	saved = !observed || manager_publish(st, pending, now);
+	ucl_object_unref(pending);
 	rekey_tick(st, now);
 	lists_tick(now);
 	due = ucl_object_typed_new(UCL_OBJECT);
 	stamp_tick(st, now, due);
-	pthread_mutex_lock(&st_lock);
-	if (!applying)
-		(void)store_save(STATE_FILE, st);
-	pthread_mutex_unlock(&st_lock);
-	ucl_object_unref(st);
-	/* After the state is written: the apply writes its own. */
-	if (due->len > 0)
+	if (saved && due->len > 0)
 		stamp_apply(due);
 	ucl_object_unref(due);
+	ucl_object_unref(st);
 }
+
+struct rekey_request {
+	struct state_lease	 lease;
+	ucl_object_t		*state;
+	char			 id[151];
+};
 
 /* A rotation asked for by hand, in a thread of the console. */
 static void *
 rekey_main(void *arg)
 {
-	ucl_object_t	*st;
-	char		 why[300];
+	struct rekey_request	*r = arg;
 
-	pthread_mutex_lock(&st_lock);
-	st = state_load();
-	pthread_mutex_unlock(&st_lock);
-	(void)rekey_run(st, arg, why, sizeof(why));
-	ucl_object_unref(st);
-	free(arg);
+	(void)rekey_run(&r->lease, r->state, r->id);
+	ucl_object_unref(r->state);
+	state_release(&r->lease);
+	free(r);
 	return (NULL);
+}
+
+struct rekey_start {
+	struct task	 task;
+	char		 id[151], why[300];
+};
+
+static bool
+rekey_authorized(const struct principal *p, char *why, size_t len)
+{
+
+	if (principal_fleet_current(p, NULL) >= CROLE_OPERATOR)
+		return (true);
+	snprintf(why, len, "access changed before the key rotation could start");
+	return (false);
+}
+
+static int
+rekey_start_run(struct task *task)
+{
+	struct rekey_start	*w = (struct rekey_start *)task;
+	struct state_lease	 lease;
+	struct rekey_request	*r;
+	ucl_object_t		*st, *e0, *e1, *current;
+	pthread_t		 tid;
+	char			 sid[2][96];
+	int			 error, status;
+
+	if (!rekey_authorized(&task->who, w->why, sizeof(w->why)))
+		return (403);
+	st = state_load();
+	/* A rotation requires one applied end on each of two edges. */
+	e0 = rekey_end(ucl_object_lookup(st, "applied"), w->id, NULL, sid[0],
+	    sizeof(sid[0]));
+	e1 = e0 != NULL ? rekey_end(ucl_object_lookup(st, "applied"), w->id,
+	    sid[0], sid[1], sizeof(sid[1])) : NULL;
+	status = e1 != NULL ? 0 : 404;
+	ucl_object_unref(e0);
+	ucl_object_unref(e1);
+	if (status != 0) {
+		snprintf(w->why, sizeof(w->why), "no uswe tunnel %s applied "
+		    "on two edges", w->id);
+		goto fail;
+	}
+	host_refs();
+	if (!edge_ok(sid[0], w->why, sizeof(w->why)) ||
+	    !edge_ok(sid[1], w->why, sizeof(w->why))) {
+		status = 403;
+		goto fail;
+	}
+	if (!state_claim(&lease, "rekey", &rekeying, w->why, sizeof(w->why))) {
+		status = 409;
+		goto fail;
+	}
+	/* The lease can wait for the cluster. Recheck both the applied
+	 * tunnel and the caller before handing it to the rotation thread. */
+	current = state_load();
+	if (!plan_state_matches(st, current)) {
+		ucl_object_unref(current);
+		snprintf(w->why, sizeof(w->why), "SD-WAN state changed while "
+		    "checking the tunnel: retry the key rotation");
+		status = 409;
+		goto release;
+	}
+	ucl_object_unref(st);
+	st = current;
+	host_refs();
+	if (!rekey_authorized(&task->who, w->why, sizeof(w->why)) ||
+	    !edge_ok(sid[0], w->why, sizeof(w->why)) ||
+	    !edge_ok(sid[1], w->why, sizeof(w->why))) {
+		status = 403;
+		goto release;
+	}
+	r = xmalloc(sizeof(*r));
+	r->lease = lease;
+	r->state = st;
+	strlcpy(r->id, w->id, sizeof(r->id));
+	hosts_need(ROLE_OPERATOR);
+	if ((error = hosts_thread(&tid, rekey_main, r)) != 0) {
+		free(r);
+		snprintf(w->why, sizeof(w->why), "%s", strerror(error));
+		status = 500;
+		goto release;
+	}
+	(void)pthread_detach(tid);
+	return (0);
+
+release:
+	state_release(&lease);
+fail:
+	ucl_object_unref(st);
+	return (status);
+}
+
+void
+api_sdwan_rekey_free(struct http_request *req)
+{
+	struct rekey_start *w = req->hdlr_extra;
+
+	if (w == NULL || !task_finished(&w->task))
+		return;
+	task_destroy(&w->task);
+	free(w);
+	req->hdlr_extra = NULL;
 }
 
 int
 api_sdwan_rekey(struct http_request *req)
 {
-	ucl_object_t	*st, *body, *e0, *e1;
-	pthread_t	 tid;
-	const char	*id;
-	char		 sid[2][40], *arg, why[300];
+	struct rekey_start	*w;
+	ucl_object_t		*st, *body;
+	const char		*id;
+	bool			 busy;
 
+	if ((w = req->hdlr_extra) != NULL) {
+		if (!task_finished(&w->task)) {
+			http_request_sleep(req);
+			return (WEB_RETRY);
+		}
+		if (w->task.result != 0)
+			return (restconf_error(req, w->task.result, w->why));
+		body = ucl_object_typed_new(UCL_OBJECT);
+		put(body, "tunnel", S(w->id));
+		return (reply_json(req, 200, body));
+	}
 	if (req->method == HTTP_METHOD_GET) {
 		if (!guard(req, false))
 			return (WEB_OK);
 		pthread_mutex_lock(&st_lock);
 		st = state_load();
+		busy = rekeying;
 		pthread_mutex_unlock(&st_lock);
 		body = ucl_object_typed_new(UCL_OBJECT);
 		put(body, "rekeys", ucl_object_lookup(st, "rekeys") != NULL ?
 		    ucl_object_copy(ucl_object_lookup(st, "rekeys")) :
 		    ucl_object_typed_new(UCL_OBJECT));
-		put(body, "rekeying", B(rekeying));
+		put(body, "rekeying", B(busy));
 		ucl_object_unref(st);
 		return (reply_json(req, 200, body));
 	}
 	if (!guard(req, true))
 		return (WEB_OK);
 	body = read_json(req);
-	id = body != NULL ? str(body, "tunnel") : NULL;
-	if (id == NULL || id[0] == '\0' || strlen(id) > 150) {
-		if (body != NULL)
-			ucl_object_unref(body);
-		return (reply_error(req, 400, "tunnel", "say which tunnel: its "
-		    "id"));
-	}
-	pthread_mutex_lock(&st_lock);
-	if (applying || rekeying) {
-		bool	keys = !applying;
-
-		pthread_mutex_unlock(&st_lock);
+	id = str(body, "tunnel");
+	if (id == NULL || id[0] == '\0' || strlen(id) >= sizeof(w->id)) {
 		ucl_object_unref(body);
-		return (reply_error(req, 409, "busy", keys ? "a key rotation is "
-		    "running" : "an apply is running"));
+		return (restconf_error(req, 400, "say which tunnel: its id"));
 	}
-	st = state_load();
-	pthread_mutex_unlock(&st_lock);
-	/* Both ends applied, else there is nothing to turn. */
-	e0 = rekey_end(ucl_object_lookup(st, "applied"), id, NULL, sid[0],
-	    sizeof(sid[0]));
-	e1 = e0 != NULL ? rekey_end(ucl_object_lookup(st, "applied"), id,
-	    sid[0], sid[1], sizeof(sid[1])) : NULL;
-	ucl_object_unref(st);
-	if (e0 != NULL)
-		ucl_object_unref(e0);
-	if (e1 != NULL)
-		ucl_object_unref(e1);
-	if (e1 == NULL) {
-		/* id is the body's: said before it goes. */
-		(void)reply_error(req, 404, "tunnel", "no uswe tunnel %s "
-		    "applied on two edges", id);
-		ucl_object_unref(body);
-		return (WEB_OK);
-	}
-	host_refs();
-	/* Both ends theirs to change; the thread acts for them. */
-	if (!edge_ok(sid[0], why, sizeof(why)) || !edge_ok(sid[1], why,
-	    sizeof(why))) {
-		ucl_object_unref(body);
-		return (reply_error(req, 403, "role", "%s", why));
-	}
-	arg = strdup(id);
-	pthread_mutex_lock(&st_lock);
-	rekeying = true;
-	pthread_mutex_unlock(&st_lock);
-	hosts_need(ROLE_OPERATOR);
-	if (hosts_thread(&tid, rekey_main, arg) != 0) {
-		pthread_mutex_lock(&st_lock);
-		rekeying = false;
-		pthread_mutex_unlock(&st_lock);
-		free(arg);
-		ucl_object_unref(body);
-		return (reply_error(req, 500, "thread", "%s", strerror(errno)));
-	}
-	(void)pthread_detach(tid);
-	st = ucl_object_typed_new(UCL_OBJECT);
-	put(st, "tunnel", S(id));
+	w = xcalloc(1, sizeof(*w));
+	strlcpy(w->id, id, sizeof(w->id));
 	ucl_object_unref(body);
-	return (reply_json(req, 200, st));
+	req->hdlr_extra = w;
+	task_create(&w->task, rekey_start_run);
+	task_bind_request(&w->task, req);
+	http_request_sleep(req);
+	task_run(&w->task);
+	return (WEB_RETRY);
 }
 
 /*
@@ -12166,8 +12833,10 @@ manager(void *arg __unused)
 	for (;;) {
 		sleep(MGR_TICK_S);
 		/* Of a cluster, the leader's alone. */
-		if (cluster_leads())
+		if (cluster_leads()) {
+			l3nm_sdwan_migrate();
 			manager_tick();
+		}
 	}
 	return (NULL);
 }
@@ -12181,7 +12850,8 @@ sdwan_init(void)
 	int		fd;
 
 	/* A document kept before the L3NM was: imported, once. */
-	l3nm_sdwan_migrate();
+	if (!cluster_on())
+		l3nm_sdwan_migrate();
 	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, MGR_LOCK);
 	if ((fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600)) == -1)
 		return;
@@ -12200,17 +12870,17 @@ server_name_of(const char *sid)
 {
 	static __thread char	 buf[4][160];
 	static __thread int	 k;
-	const struct server	*s;
-	char			 srv[64], jail[64];
+	char			 srv[64], jail[64], name[128];
 
+	if (sid == NULL)
+		return ("?");
 	if (!sdwan_edge_split(sid, srv, sizeof(srv), jail, sizeof(jail)))
 		return (sid);
-	if (jail[0] == '\0')
-		return ((s = server_find(sid)) != NULL ? s->name : sid);
-	/* A jail's edge: its server's name and the jail, name/jail. */
+	if (!servers_name(srv, name, sizeof(name)))
+		strlcpy(name, srv, sizeof(name));
 	k = (k + 1) % 4;
-	snprintf(buf[k], sizeof(buf[k]), "%s/%s", (s = server_find(srv)) !=
-	    NULL ? s->name : srv, jail);
+	snprintf(buf[k], sizeof(buf[k]), "%s%s%s", name,
+	    jail[0] != '\0' ? "/" : "", jail);
 	return (buf[k]);
 }
 
@@ -12773,63 +13443,47 @@ apply_begin(struct plan *plp, const ucl_object_t *y, ucl_object_t *st,
     ucl_object_t *chg, bool fresh, const ucl_object_t *acc, char *why,
     size_t wlen, int *statusp)
 {
-	ucl_object_t		*ap, *steps, *s;
+	ucl_object_t		*ap, *steps, *s, *current;
 	const ucl_object_t	*o;
 	ucl_object_iter_t	 it;
 	struct principal	 who;
+	struct state_lease	 lease;
 	struct run		*r;
 	pthread_t		 tid;
-	char			 path[MAXPATHLEN], holder[128];
-	uint64_t		 token;
-	int			 fd, nsteps, error;
+	int			 nsteps, error;
 
 	if (!edges_ours(chg, "server", why, wlen)) {
-		ucl_object_unref(chg);
-		plan_free(plp);
-		ucl_object_unref(st);
 		*statusp = 403;
-		return (-1);
+		goto reject;
 	}
-	/* One apply at a time, in this worker and every other. */
-	pthread_mutex_lock(&st_lock);
-	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, LOCK_FILE);
-	fd = -1;
-	if (applying || rekeying || (fd = open(path, O_RDWR | O_CREAT |
-	    O_CLOEXEC, 0600)) == -1 || flock(fd, LOCK_EX | LOCK_NB) == -1) {
-		bool	keys = !applying && rekeying;
-
-		pthread_mutex_unlock(&st_lock);
-		if (fd != -1)
-			close(fd);
-		ucl_object_unref(chg);
-		plan_free(plp);
-		ucl_object_unref(st);
-		snprintf(why, wlen, "%s", keys ? "a key rotation is running" :
-		    "an apply is running");
+	if (!state_claim(&lease, "apply", &applying, why, wlen)) {
 		*statusp = 409;
-		return (-1);
+		goto reject;
 	}
-	applying = true;
-	pthread_mutex_unlock(&st_lock);
-	/* And on every other node of a cluster: its lock, asked once; held
-	 * by another, refused as an apply running here is. */
-	snprintf(holder, sizeof(holder), "%s/apply/%08x", cluster_self() !=
-	    NULL ? cluster_self() : "", arc4random());
-	if (!cluster_lock_as(APPLY_LOCK, holder, APPLY_LOCK_MS, 0, &token)) {
-		close(fd);
-		ucl_object_unref(chg);
-		plan_free(plp);
-		ucl_object_unref(st);
-		pthread_mutex_lock(&st_lock);
-		applying = false;
-		pthread_mutex_unlock(&st_lock);
-		snprintf(why, wlen, "an apply is running on another node of "
-		    "the cluster, or its lock was not had");
+	/* The cluster lock also catches this worker up to committed writes. */
+	current = state_load();
+	if (!plan_state_matches(st, current)) {
+		ucl_object_unref(current);
+		snprintf(why, wlen, "SD-WAN state changed while building the "
+		    "plan: review the new plan and apply again");
 		*statusp = 409;
-		return (-1);
+		goto release;
 	}
-	/* The servers as they are now, for the thread. */
+	ucl_object_unref(st);
+	st = current;
+	/* The caller and the hosts may have changed while taking the lease. */
 	host_refs();
+	hosts_acting(&who);
+	if (who.kind != P_CONSOLE && principal_fleet_current(&who, NULL) <
+	    CROLE_OPERATOR) {
+		snprintf(why, wlen, "access changed before the apply could start");
+		*statusp = 403;
+		goto release;
+	}
+	if (!edges_ours(chg, "server", why, wlen)) {
+		*statusp = 403;
+		goto release;
+	}
 	/* The steps: each change but what stays as it is. */
 	steps = ucl_object_typed_new(UCL_ARRAY);
 	it = NULL;
@@ -12862,18 +13516,6 @@ apply_begin(struct plan *plp, const ucl_object_t *y, ucl_object_t *st,
 	put(ap, "steps", steps);
 	put(ap, "tunnels", ucl_object_copy(plp->tunnels));
 	put(st, "apply", ap);
-	/*
-	 * Applied by one checked for each edge it changes (edges_ours()):
-	 * the L3NM it made, with who, is what the console then keeps by
-	 * itself (identities run out, steering).  The console's own apply
-	 * changes it not.
-	 */
-	hosts_acting(&who);
-	if (who.kind != P_CONSOLE && y != NULL) {
-		put(st, "applied_l3nm", ucl_object_copy(y));
-		put(st, "applied_by", principal_record(&who));
-		put(st, "applied_at", I(time(NULL)));
-	}
 	/* The allocations of what is made: new ones now, gone ones after. */
 	{
 		ucl_object_t		*keep;
@@ -12891,56 +13533,62 @@ apply_begin(struct plan *plp, const ucl_object_t *y, ucl_object_t *st,
 			abort();
 		r->alloc = keep;
 	}
-	state_save(st);
 	r->st = st;
 	r->steps = (ucl_object_t *)(uintptr_t)ucl_object_lookup(ap, "steps");
 	r->keys = ucl_object_typed_new(UCL_OBJECT);
-	r->lockfd = fd;
-	strlcpy(r->holder, holder, sizeof(r->holder));
-	r->token = token;
+	/* Background maintenance uses the last full apply that succeeded. */
+	if (who.kind != P_CONSOLE && y != NULL) {
+		r->document = ucl_object_copy(y);
+		r->by = principal_record(&who);
+	}
+	r->lease = lease;
 	ucl_object_unref(chg);
 	plan_free(plp);
 	/* Counted before the thread runs: it frees r when it is done. */
 	nsteps = (int)ucl_array_size(r->steps);
+	if (!state_save(&r->lease, r->st, false)) {
+		snprintf(why, wlen, "could not write SD-WAN apply state");
+		*statusp = 503;
+		goto fail;
+	}
 	hosts_need(ROLE_OPERATOR);
 	if ((error = hosts_thread(&tid, run_main, r)) != 0) {
 		snprintf(why, wlen, "%s", strerror(error));
-		cluster_unlock_as(APPLY_LOCK, holder);
-		close(fd);
-		ucl_object_unref(r->st);
-		ucl_object_unref(r->alloc);
-		ucl_object_unref(r->keys);
-		free(r);
-		pthread_mutex_lock(&st_lock);
-		applying = false;
-		pthread_mutex_unlock(&st_lock);
 		*statusp = 500;
-		return (-1);
+		goto fail;
 	}
 	(void)pthread_detach(tid);
 	return (nsteps);
+fail:
+	state_release(&r->lease);
+	ucl_object_unref(r->st);
+	ucl_object_unref(r->alloc);
+	ucl_object_unref(r->keys);
+	ucl_object_unref(r->document);
+	ucl_object_unref(r->by);
+	free(r);
+	return (-1);
+release:
+	state_release(&lease);
+reject:
+	ucl_object_unref(chg);
+	plan_free(plp);
+	ucl_object_unref(st);
+	return (-1);
 }
 
 /*
- * An apply of the L3NM kept, for a user's change of an identity (issued
- * or revoked, the document doc checked first): each edge it changes the
- * user's to change (apply_begin()).  doc is consumed.
+ * Apply the saved L3NM after an identity change. The caller has
+ * already validated and saved the change under the store lock.
  */
 static bool
-apply_now(ucl_object_t *doc, char *why, size_t wlen)
+apply_now(char *why, size_t wlen)
 {
 	struct plan	 pl;
 	ucl_object_t	*st, *chg, *needs, *y;
 	int		 n, status;
 
-	if (!sdwan_valid(doc, why, wlen)) {
-		ucl_object_unref(doc);
-		return (false);
-	}
-	ucl_object_unref(doc);
-	pthread_mutex_lock(&st_lock);
 	st = state_load();
-	pthread_mutex_unlock(&st_lock);
 	y = l3nm_kept();
 	if (!plan_build(&pl, y, st)) {
 		snprintf(why, wlen, "%s", pl.why);
@@ -12984,9 +13632,7 @@ apply_console(const ucl_object_t *edges, const char *only, char *why,
 	char			 sid[64], jail[64];
 	int			 n, status, left;
 
-	pthread_mutex_lock(&st_lock);
 	st = state_load();
-	pthread_mutex_unlock(&st_lock);
 	if (applied_l3nm(st) == NULL) {
 		snprintf(why, wlen, "no user has applied the services yet: the "
 		    "console applies nothing by itself before");
@@ -13038,40 +13684,40 @@ apply_console(const ucl_object_t *edges, const char *only, char *why,
 	return (n >= 0);
 }
 
-/*
- * POST sdwan/pin: {"edge", "table", "prefix", "candidate"} an
- * entry of an edge's steering pinned to one of its candidates in
- * arcana-steer (none: the pin cleared), the console's override; the
- * edge refuses a candidate that is not one of the entry's.
- */
+struct steer_pin_work {
+	struct task	 task;
+	ucl_object_t	*input;
+	char		 why[300];
+};
+
 static int
-steer_pin(struct http_request *req)
+steer_pin_call(struct steer_pin_work *w)
 {
-	ucl_object_t		*body, *pin;
-	const ucl_object_t	*w;
-	char			 uri[256], peer[256], name[128], jail[64], *json;
-	char			*text, why[300];
-	const char		*edge, *table, *prefix, *cand;
+	struct task		*task = &w->task;
+	ucl_object_t		*pin, *answer;
+	char			 uri[256], peer[256], name[128], jail[64];
+	char			*json, *text;
+	const char		*edge, *table, *prefix, *cand, *why;
 	int			 status;
 
-	if ((body = read_json(req)) == NULL || (edge = str(body, "edge")) ==
-	    NULL || (table = str(body, "table")) == NULL || (prefix = str(body,
-	    "prefix")) == NULL) {
-		if (body != NULL)
-			ucl_object_unref(body);
-		return (reply_error(req, 400, "invalid", "a JSON object: edge, "
-		    "table, prefix and candidate (none: the pin cleared)"));
+	if (principal_fleet_current(&task->who, NULL) < CROLE_OPERATOR) {
+		snprintf(w->why, sizeof(w->why), "access changed before "
+		    "the pin could be applied");
+		return (403);
 	}
-	cand = str(body, "candidate");
+	host_refs();
+	edge = str(w->input, "edge");
 	if (!edge_ref(edge, uri, sizeof(uri), peer, sizeof(peer), name,
 	    sizeof(name), jail, sizeof(jail))) {
-		ucl_object_unref(body);
-		return (reply_error(req, 404, "unknown", "no such edge"));
+		snprintf(w->why, sizeof(w->why), "no such edge");
+		return (404);
 	}
-	if (!edge_ok(edge, why, sizeof(why))) {
-		ucl_object_unref(body);
-		return (reply_error(req, 403, "role", "%s", why));
-	}
+	if (!principal_reach(&task->who, uri, ROLE_OPERATOR, w->why,
+	    sizeof(w->why)))
+		return (403);
+	table = str(w->input, "table");
+	prefix = str(w->input, "prefix");
+	cand = str(w->input, "candidate");
 	pin = ucl_object_typed_new(UCL_OBJECT);
 	if (jail[0] != '\0')
 		put(pin, "jail", S(jail));
@@ -13081,29 +13727,98 @@ steer_pin(struct http_request *req)
 		put(pin, "candidate", S(cand));
 	text = emit(pin);
 	ucl_object_unref(pin);
+	if (text == NULL) {
+		snprintf(w->why, sizeof(w->why), "the pin could not be encoded");
+		return (500);
+	}
+	hosts_need(ROLE_OPERATOR);
 	json = hosts_sdwan_set(uri, peer, name, "pin", text, &status);
 	free(text);
-	w = parse(json);
+	answer = parse(json);
 	free(json);
-	if (status != 200 || w == NULL || !ucl_flag(w, "ok")) {
-		status = reply_error(req, 409, "refused", "%s", w != NULL &&
-		    str(w, "error") != NULL ? str(w, "error") : "no answer");
-		if (w != NULL)
-			ucl_object_unref((ucl_object_t *)(uintptr_t)w);
-		ucl_object_unref(body);
-		return (status);
+	if (status != 200 || !ucl_flag(answer, "ok")) {
+		why = str(answer, "error");
+		if (why == NULL)
+			why = str(ucl_object_lookup(answer, "error"), "message");
+		snprintf(w->why, sizeof(w->why), "%s", why != NULL ? why :
+		    "no answer");
+		ucl_object_unref(answer);
+		return (status == 403 ? 403 : 409);
 	}
-	ucl_object_unref((ucl_object_t *)(uintptr_t)w);
+	ucl_object_unref(answer);
 	audit_add("steering-pinned", "Administer", table, cand != NULL &&
 	    cand[0] != '\0' ? "a far prefix pinned to a candidate, chosen while "
 	    "its far end is not down" : "a far prefix's pin cleared: the "
-	    "policy's order again", name, session_who(req), "%s %s%s%s",
+	    "policy's order again", name, task->words, "%s %s%s%s",
 	    prefix, cand != NULL && cand[0] != '\0' ? "by " : "unpinned",
 	    cand != NULL ? cand : "", jail[0] != '\0' ? " (a jail's edge)" : "");
-	ucl_object_unref(body);
-	body = ucl_object_typed_new(UCL_OBJECT);
-	put(body, "ok", B(true));
-	return (reply_json(req, 200, body));
+	return (0);
+}
+
+static int
+steer_pin_run(struct task *task)
+{
+	struct steer_pin_work	*w = (struct steer_pin_work *)task;
+	int			 fd, rc;
+
+	/* The Agent edit reads and replaces the pins as a group. */
+	if ((fd = store_local_lock("sdwan-pins.lock")) == -1) {
+		snprintf(w->why, sizeof(w->why), "cannot lock steering pins");
+		return (503);
+	}
+	rc = steer_pin_call(w);
+	close(fd);
+	return (rc);
+}
+
+void
+api_sdwan_pin_free(struct http_request *req)
+{
+	struct steer_pin_work *w = req->hdlr_extra;
+
+	if (w == NULL || !task_finished(&w->task))
+		return;
+	task_destroy(&w->task);
+	ucl_object_unref(w->input);
+	free(w);
+	req->hdlr_extra = NULL;
+}
+
+/* A missing or empty candidate clears the pin. */
+int
+api_sdwan_pin(struct http_request *req)
+{
+	struct steer_pin_work	*w;
+	ucl_object_t		*body;
+
+	if ((w = req->hdlr_extra) != NULL) {
+		if (!task_finished(&w->task)) {
+			http_request_sleep(req);
+			return (WEB_RETRY);
+		}
+		if (w->task.result != 0)
+			return (restconf_error(req, w->task.result, w->why));
+		body = ucl_object_typed_new(UCL_OBJECT);
+		put(body, "ok", B(true));
+		return (reply_json(req, 200, body));
+	}
+	if (!guard(req, true))
+		return (WEB_OK);
+	body = read_json(req);
+	if (str(body, "edge") == NULL || str(body, "table") == NULL ||
+	    str(body, "prefix") == NULL) {
+		ucl_object_unref(body);
+		return (restconf_error(req, 400, "a JSON object: edge, table, "
+		    "prefix and candidate (none: the pin cleared)"));
+	}
+	w = xcalloc(1, sizeof(*w));
+	w->input = body;
+	req->hdlr_extra = w;
+	task_create(&w->task, steer_pin_run);
+	task_bind_request(&w->task, req);
+	http_request_sleep(req);
+	task_run(&w->task);
+	return (WEB_RETRY);
 }
 
 /* Is edge sid one of only's (its id, host or host/jail, or its name)? */
@@ -13164,169 +13879,260 @@ changes_only(const struct plan *pl, ucl_object_t *chg,
 	return (out);
 }
 
-int
-api_sdwan_edges(struct http_request *req)
+struct sdwan_apply_work {
+	struct task	 task;
+	ucl_object_t	*input;
+	char		 why[512];
+	int		 steps;
+};
+
+static int
+apply_request(struct task *task)
 {
-	ucl_object_t		*doc, *st, *chg, *body, *needs;
-	ucl_object_t		*acc, *listed, *only;
+	struct sdwan_apply_work	*w = (struct sdwan_apply_work *)task;
+	const ucl_object_t	*acc, *only;
+	ucl_object_t		*doc, *st, *chg, *needs, *listed;
 	struct plan		 pl;
-	char			 why[300];
-	bool			 apply, fresh, invalid;
+	bool			 fresh;
 	int			 n, status;
 
-	apply = path_is(req, "sdwan/apply") || path_is(req,
-	    "sdwan/apply-state");
-	if (req->method == HTTP_METHOD_GET) {
-		if (!guard(req, false))
-			return (WEB_OK);
-		if (path_is(req, "sdwan/steering")) {
-			pthread_mutex_lock(&st_lock);
-			st = state_load();
-			pthread_mutex_unlock(&st_lock);
-			body = ucl_object_typed_new(UCL_OBJECT);
-			put(body, "sent", ucl_object_lookup(st, "steer_sent") !=
-			    NULL ? ucl_object_copy(ucl_object_lookup(st,
-			    "steer_sent")) : ucl_object_typed_new(UCL_OBJECT));
-			put(body, "live", ucl_object_lookup(st, "steer_live") !=
-			    NULL ? ucl_object_copy(ucl_object_lookup(st,
-			    "steer_live")) : ucl_object_typed_new(UCL_OBJECT));
-			ucl_object_unref(st);
-			return (reply_json(req, 200, body));
-		}
-		if (apply) {
-			pthread_mutex_lock(&st_lock);
-			st = state_load();
-			pthread_mutex_unlock(&st_lock);
-			body = ucl_object_typed_new(UCL_OBJECT);
-			put(body, "apply", ucl_object_lookup(st, "apply") !=
-			    NULL ? ucl_object_copy(ucl_object_lookup(st,
-			    "apply")) : ucl_object_typed_new(UCL_OBJECT));
-			put(body, "applying", B(applying));
-			put(body, "history", ucl_object_lookup(st, "history") !=
-			    NULL ? ucl_object_copy(ucl_object_lookup(st,
-			    "history")) : ucl_object_typed_new(UCL_ARRAY));
-			ucl_object_unref(st);
-			return (reply_json(req, 200, body));
-		}
-	} else if (!guard(req, true))
-		return (WEB_OK);
-	if (path_is(req, "sdwan/pin"))
-		return (steer_pin(req));
-	/* The L3NM kept, as the planner reads it (l3nm_plan.c). */
+	if (principal_fleet_current(&task->who, NULL) < CROLE_OPERATOR) {
+		snprintf(w->why, sizeof(w->why), "access changed before the "
+		    "apply could start");
+		return (403);
+	}
 	doc = l3nm_kept();
-	pthread_mutex_lock(&st_lock);
 	st = state_load();
-	pthread_mutex_unlock(&st_lock);
 	if (!plan_build(&pl, doc, st)) {
-		snprintf(why, sizeof(why), "%s", pl.why);
-		invalid = pl.invalid;
-		plan_free(&pl);
-		ucl_object_unref(doc);
-		ucl_object_unref(st);
-		if (invalid)
-			return (reply_error(req, 409, "invalid", "the kept "
-			    "document is not one to make: %s", why));
-		return (reply_error(req, 409, "unplanned", "%s", why));
+		snprintf(w->why, sizeof(w->why), pl.invalid ? "the kept "
+		    "document is not one to make: %s" : "%s", pl.why);
+		status = 409;
+		goto refuse;
 	}
-	if (path_is(req, "sdwan/ledger")) {
-		body = ledger_reply(&pl);
-		plan_free(&pl);
-		ucl_object_unref(doc);
-		ucl_object_unref(st);
-		return (reply_json(req, 200, body));
-	}
-	fresh = false;
-	acc = NULL;
-	only = NULL;
-	if (apply && (body = read_json(req)) != NULL) {
-		fresh = ucl_flag(body, "fresh");
-		if (ucl_object_lookup(body, "accept") != NULL)
-			acc = ucl_object_copy(ucl_object_lookup(body,
-			    "accept"));
-		/* One edge, or some, alone: the others' changes wait. */
-		if (ucl_object_type(ucl_object_lookup(body, "edges")) ==
-		    UCL_ARRAY && ucl_array_size(ucl_object_lookup(body,
-		    "edges")) > 0)
-			only = ucl_object_copy(ucl_object_lookup(body,
-			    "edges"));
-		ucl_object_unref(body);
-	} else if (!apply) {
-		const char	*q;
-		char		*copy, *it, *e;
-
-		/* ?edges=a,b: the plan of those alone. */
-		if (http_argument_get_string(req, "edges", &q) && q[0] !=
-		    '\0') {
-			only = ucl_object_typed_new(UCL_ARRAY);
-			copy = xstrdup(q);
-			for (it = copy; (e = strsep(&it, ",")) != NULL; )
-				if (*e != '\0')
-					ucl_array_append(only, S(e));
-			free(copy);
-		}
-	}
+	fresh = ucl_flag(w->input, "fresh");
+	acc = ucl_object_lookup(w->input, "accept");
+	only = ucl_object_lookup(w->input, "edges");
+	if (ucl_object_type(only) != UCL_ARRAY || ucl_array_size(only) == 0)
+		only = NULL;
 	chg = changes(&pl, st, fresh);
-	if (only != NULL && (chg = changes_only(&pl, chg, only, why,
-	    sizeof(why))) == NULL) {
-		ucl_object_unref(only);
-		if (acc != NULL)
-			ucl_object_unref(acc);
-		plan_free(&pl);
-		ucl_object_unref(doc);
-		ucl_object_unref(st);
-		return (reply_error(req, 404, "no-edge", "%s", why));
-	}
-	if (!apply) {
-		body = plan_reply(&pl, chg);
-		ucl_object_unref(chg);
-		if (only != NULL)
-			ucl_object_unref(only);
-		plan_free(&pl);
-		ucl_object_unref(doc);
-		ucl_object_unref(st);
-		return (reply_json(req, 200, body));
+	if (only != NULL && (chg = changes_only(&pl, chg, only, w->why,
+	    sizeof(w->why))) == NULL) {
+		status = 404;
+		goto refuse;
 	}
 	needs = plan_needs(&pl);
 	listed = accepts(chg);
-	if (!needs_met(needs, why, sizeof(why)) || !accept_ok(acc, listed,
-	    why, sizeof(why))) {
-		bool	missing = !needs_met(needs, NULL, 0);
-
-		ucl_object_unref(needs);
-		ucl_object_unref(listed);
-		if (acc != NULL)
-			ucl_object_unref(acc);
-		if (only != NULL)
-			ucl_object_unref(only);
-		ucl_object_unref(chg);
-		plan_free(&pl);
-		ucl_object_unref(doc);
-		ucl_object_unref(st);
-		return (missing ? reply_error(req, 409, "missing", "%s", why) :
-		    reply_error(req, 400, "invalid", "%s", why));
-	}
+	status = 0;
+	if (!needs_met(needs, w->why, sizeof(w->why)))
+		status = 409;
+	else if (!accept_ok(acc, listed, w->why, sizeof(w->why)))
+		status = 400;
 	ucl_object_unref(needs);
 	ucl_object_unref(listed);
-	/* Some edges alone: the document is not all applied, so not kept
-	 * as the one applied. */
+	if (status != 0) {
+		ucl_object_unref(chg);
+		goto refuse;
+	}
+	/* A partial apply does not change the last fully applied document. */
 	n = apply_begin(&pl, only == NULL ? doc : NULL, st, chg, fresh, acc,
-	    why, sizeof(why), &status);
-	if (acc != NULL)
-		ucl_object_unref(acc);
-	if (only != NULL)
-		ucl_object_unref(only);
+	    w->why, sizeof(w->why), &status);
 	ucl_object_unref(doc);
 	if (n < 0)
-		return (reply_error(req, status, status == 409 ? "busy" :
-		    status == 403 ? "role" : "thread", "%s", why));
-	/* The Policies sent to the Policy End Points, the edges. */
+		return (status);
+	w->steps = n;
 	audit_add("policies-applied", "Administer", "the services' document",
 	    fresh ? "every job made again on the edges" : "the changes made on "
 	    "the edges, in their order", "the edges (Policy End Points)",
-	    session_who(req), "%d step%s of the apply", n, n == 1 ? "" : "s");
+	    task->words, "%d step%s of the apply", n, n == 1 ? "" : "s");
+	return (0);
+
+refuse:
+	plan_free(&pl);
+	ucl_object_unref(doc);
+	ucl_object_unref(st);
+	return (status);
+}
+
+void
+api_sdwan_apply_free(struct http_request *req)
+{
+	struct sdwan_apply_work *w = req->hdlr_extra;
+
+	if (w == NULL || !task_finished(&w->task))
+		return;
+	task_destroy(&w->task);
+	ucl_object_unref(w->input);
+	free(w);
+	req->hdlr_extra = NULL;
+}
+
+int
+api_sdwan_apply(struct http_request *req)
+{
+	struct sdwan_apply_work	*w;
+	ucl_object_t		*body;
+
+	if ((w = req->hdlr_extra) != NULL) {
+		if (!task_finished(&w->task)) {
+			http_request_sleep(req);
+			return (WEB_RETRY);
+		}
+		if (w->task.result != 0)
+			return (restconf_error(req, w->task.result, w->why));
+		body = ucl_object_typed_new(UCL_OBJECT);
+		put(body, "steps", I(w->steps));
+		return (reply_json(req, 200, body));
+	}
+	if (!guard(req, true))
+		return (WEB_OK);
+	w = xcalloc(1, sizeof(*w));
+	w->input = read_json(req);
+	req->hdlr_extra = w;
+	task_create(&w->task, apply_request);
+	task_bind_request(&w->task, req);
+	http_request_sleep(req);
+	task_run(&w->task);
+	return (WEB_RETRY);
+}
+
+int
+api_sdwan_edges(struct http_request *req)
+{
+	ucl_object_t	*st, *body;
+	bool		 busy;
+
+	if (!guard(req, false))
+		return (WEB_OK);
+	if (path_is(req, "sdwan/steering")) {
+		st = state_load();
+		body = ucl_object_typed_new(UCL_OBJECT);
+		put(body, "sent", ucl_object_lookup(st, "steer_sent") !=
+		    NULL ? ucl_object_copy(ucl_object_lookup(st,
+		    "steer_sent")) : ucl_object_typed_new(UCL_OBJECT));
+		put(body, "live", ucl_object_lookup(st, "steer_live") !=
+		    NULL ? ucl_object_copy(ucl_object_lookup(st,
+		    "steer_live")) : ucl_object_typed_new(UCL_OBJECT));
+		ucl_object_unref(st);
+		return (reply_json(req, 200, body));
+	}
+	pthread_mutex_lock(&st_lock);
+	st = state_load();
+	busy = applying;
+	pthread_mutex_unlock(&st_lock);
 	body = ucl_object_typed_new(UCL_OBJECT);
-	put(body, "steps", I(n));
+	put(body, "apply", ucl_object_lookup(st, "apply") !=
+	    NULL ? ucl_object_copy(ucl_object_lookup(st, "apply")) :
+	    ucl_object_typed_new(UCL_NULL));
+	put(body, "applying", B(busy));
+	put(body, "history", ucl_object_lookup(st, "history") !=
+	    NULL ? ucl_object_copy(ucl_object_lookup(st, "history")) :
+	    ucl_object_typed_new(UCL_ARRAY));
+	ucl_object_unref(st);
 	return (reply_json(req, 200, body));
+}
+
+struct plan_read {
+	struct task	 task;
+	ucl_object_t	*body;
+	char		*edges;
+	const char	*error;
+	uint64_t	 acl;
+	char		 why[384];
+	bool		 ledger;
+};
+
+static int
+plan_read_run(struct task *task)
+{
+	struct plan_read	*w = (struct plan_read *)task;
+	ucl_object_t		*doc, *st, *chg, *only;
+	struct plan		 pl;
+	char			*it, *edge;
+	int			 status = 0;
+
+	doc = l3nm_kept();
+	st = state_load();
+	if (!plan_build(&pl, doc, st)) {
+		w->error = pl.invalid ? "invalid" : "unplanned";
+		snprintf(w->why, sizeof(w->why), "%s%s", pl.invalid ?
+		    "the kept document is not one to make: " : "", pl.why);
+		status = 409;
+	} else if (w->ledger) {
+		w->body = ledger_reply(&pl);
+	} else {
+		only = NULL;
+		/* ?edges=a,b: the plan of those alone. */
+		if (w->edges != NULL) {
+			only = ucl_object_typed_new(UCL_ARRAY);
+			for (it = w->edges; (edge = strsep(&it, ",")) != NULL; )
+				if (*edge != '\0')
+					ucl_array_append(only, S(edge));
+		}
+		chg = changes(&pl, st, false);
+		if (only != NULL)
+			chg = changes_only(&pl, chg, only, w->why, sizeof(w->why));
+		ucl_object_unref(only);
+		if (chg != NULL)
+			w->body = plan_reply(&pl, chg);
+		else {
+			w->error = "no-edge";
+			status = 404;
+		}
+		ucl_object_unref(chg);
+	}
+	plan_free(&pl);
+	ucl_object_unref(doc);
+	ucl_object_unref(st);
+	return (status);
+}
+
+void
+api_sdwan_plan_free(struct http_request *req)
+{
+	struct plan_read *w = req->hdlr_extra;
+
+	if (w == NULL || !task_finished(&w->task))
+		return;
+	task_destroy(&w->task);
+	ucl_object_unref(w->body);
+	free(w->edges);
+	free(w);
+	req->hdlr_extra = NULL;
+}
+
+int
+api_sdwan_plan(struct http_request *req)
+{
+	struct plan_read	*w;
+	const char		*edges;
+
+	if (!guard(req, false))
+		return (WEB_OK);
+	if ((w = req->hdlr_extra) != NULL) {
+		if (!task_finished(&w->task)) {
+			http_request_sleep(req);
+			return (WEB_RETRY);
+		}
+		if (w->acl != acl_generation())
+			return (restconf_error(req, 409, "access changed while "
+			    "reading the plan: try again"));
+		if (w->task.result != 0)
+			return (reply_error(req, w->task.result, w->error, "%s",
+			    w->why));
+		return (reply_json(req, 200, ucl_object_ref(w->body)));
+	}
+	w = xcalloc(1, sizeof(*w));
+	w->ledger = path_is(req, "sdwan/ledger");
+	if (!w->ledger && http_argument_get_string(req, "edges", &edges) &&
+	    edges[0] != '\0')
+		w->edges = xstrdup(edges);
+	w->acl = acl_generation();
+	req->hdlr_extra = w;
+	task_create(&w->task, plan_read_run);
+	task_bind_request(&w->task, req);
+	http_request_sleep(req);
+	task_run(&w->task);
+	return (WEB_RETRY);
 }
 
 /*
@@ -13370,9 +14176,7 @@ sdwan_plan_tunnels(const ucl_object_t *y)
 	ucl_object_iter_t	 it, et;
 	ucl_object_t		*st, *t = NULL, *end;
 
-	pthread_mutex_lock(&st_lock);
 	st = state_load();
-	pthread_mutex_unlock(&st_lock);
 	if (plan_build(&pl, y, st)) {
 		t = ucl_object_copy(pl.tunnels);
 		it = NULL;

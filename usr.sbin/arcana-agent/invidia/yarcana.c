@@ -2633,8 +2633,11 @@ arcana_log_logs_read_action(cbl_req *req, const struct cbl_bytes *target,
 	if (scope_enter_jail(w, in->jail, &e, false) != 0)
 		return (said(req, e));
 	memset(&r, 0, sizeof(r));
+	/* Its program and its severity, as syslog's lines say them. */
+	log_match(in->tag, in->has_severity ? (int)in->severity : -1);
 	(void)do_log(w, in->name, in->filter, in->has_position,
 	    in->position, in->has_lines ? in->lines : 0, &r);
+	log_match(NULL, -1);
 	if (!r.ok)
 		return (said(req, r.error));
 	if ((error = ylog_read_from_json(r.json, a, out)) != 0)
@@ -3518,13 +3521,18 @@ sd_arena(cbl_yarena *a, const char *text)
 /* A rendered file of an instance's, the arena's; NULL: none. */
 static const char *
 sd_rendered(struct work *w, cbl_yarena *a, const char *kind,
-    const char *name, const char *ext)
+    const char *name)
 {
 	const char	*p;
 	char		*text;
 
-	if (name == NULL || (text = sdwan_kept_read(wfmt(w, "sdwan-%s-%s.%s",
-	    kind, name, ext))) == NULL)
+	if (name == NULL || name[0] == '\0' || strchr(name, '/') != NULL)
+		return (NULL);
+	if (w->jail != NULL)
+		return (sd_arena(a, scope_slurp(w, wfmt(w,
+		    "/var/run/arcana-sdwan-%s-%s.conf", kind, name), NULL)));
+	if ((text = sdwan_kept_read(wfmt(w, "sdwan-%s-%s.conf", kind,
+	    name))) == NULL)
 		return (NULL);
 	p = sd_arena(a, text);
 	free(text);
@@ -3532,16 +3540,14 @@ sd_rendered(struct work *w, cbl_yarena *a, const char *kind,
 }
 
 /*
- * The host's instances' files as the agent rendered them from their
- * forms, the conf leaves (config false); a jail's BIRD, dnsmasq and
- * unbound files are the jail's own.
+ * The files as the agent rendered them from each instance's form,
+ * from the host or jail in scope.
  */
-#define	SD_RENDERED(w, a, o, list, type, kind, ext) do {		\
+#define	SD_RENDERED(w, a, o, list, type, kind) do {			\
 	for (size_t i_ = 0; i_ < (o)->list.n; i_++) {			\
 		struct type *in_ = (void *)(uintptr_t)&(o)->list.v[i_];	\
 									\
-		in_->conf = sd_rendered((w), (a), (kind), in_->name,	\
-		    (ext));						\
+		in_->conf = sd_rendered((w), (a), (kind), in_->name);	\
 	}								\
 } while (0)
 
@@ -3578,19 +3584,30 @@ sd_sec_rendered(struct work *w, cbl_yarena *a, const char *jail,
 static void
 sd_conf_rendered(struct work *w, cbl_yarena *a, struct arcana_sdwan_sdwan *o)
 {
+	const struct arcana_sdwan_sdwan_jail	*j;
+	const char				*why;
 
-	SD_RENDERED(w, a, o, bird_instance, arcana_sdwan_bird_instance, "bird",
-	    "conf");
-	SD_RENDERED(w, a, o, dhcp_instance, arcana_sdwan_dhcp_instance,
-	    "dhcp", "conf");
-	SD_RENDERED(w, a, o, dns_instance, arcana_sdwan_dns_instance,
-	    "dns", "conf");
+	SD_RENDERED(w, a, o, bird_instance, arcana_sdwan_bird_instance, "bird");
+	SD_RENDERED(w, a, o, dhcp_instance, arcana_sdwan_dhcp_instance, "dhcp");
+	SD_RENDERED(w, a, o, dns_instance, arcana_sdwan_dns_instance, "dns");
 	sd_sec_rendered(w, a, NULL, o->proxy_instance.n, o->proxy_instance.v,
 	    o->ids_instance.n, o->ids_instance.v);
-	for (size_t k = 0; k < o->jail.n; k++)
-		sd_sec_rendered(w, a, o->jail.v[k].name,
-		    o->jail.v[k].proxy_instance.n, o->jail.v[k].proxy_instance.v,
-		    o->jail.v[k].ids_instance.n, o->jail.v[k].ids_instance.v);
+	for (size_t k = 0; k < o->jail.n; k++) {
+		j = &o->jail.v[k];
+		if ((j->bird_instance.n != 0 || j->dhcp_instance.n != 0 ||
+		    j->dns_instance.n != 0) && scope_enter(w, j->name, &why) ==
+		    0) {
+			SD_RENDERED(w, a, j, bird_instance,
+			    arcana_sdwan_bird_instance, "bird");
+			SD_RENDERED(w, a, j, dhcp_instance,
+			    arcana_sdwan_dhcp_instance, "dhcp");
+			SD_RENDERED(w, a, j, dns_instance,
+			    arcana_sdwan_dns_instance, "dns");
+			(void)scope_enter(w, NULL, NULL);
+		}
+		sd_sec_rendered(w, a, j->name, j->proxy_instance.n,
+		    j->proxy_instance.v, j->ids_instance.n, j->ids_instance.v);
+	}
 }
 
 int
@@ -3787,12 +3804,19 @@ sd_said(cbl_req *req, const char *why, int kind, const char *jail)
 }
 
 static int
-sd_set(struct work *w, int kind, const char *json, const char **errp)
+sd_set(struct work *w, int kind, const char *json, bool *changed,
+    const char **errp)
 {
 
+	/* A previous part may have entered a different edge's jail. */
+	w->jail = NULL;
+	w->jid = 0;
+	w->jroot = NULL;
+	if (changed != NULL)
+		*changed = true;
 	switch (kind) {
 	case SD_RULES:
-		return (do_sdwan_rules(w, json, errp));
+		return (do_sdwan_rules(w, json, changed, errp));
 	case SD_STEER:
 		return (do_sdwan_steer(w, json, errp));
 	case SD_BIRD:
@@ -3895,20 +3919,20 @@ arcana_sdwan_sdwan_edit(cbl_req *req, const struct arcana_sdwan *before,
 		step = step_begin(&w, STEP_DAEMON, "arcana-agent",
 		    "sdwan %s%s%s", sd_kinds[p->v[k].kind], p->v[k].jail != NULL ?
 		    " of " : "", p->v[k].jail != NULL ? p->v[k].jail : "");
-		rc = sd_set(&w, p->v[k].kind, p->v[k].now, &why);
+		rc = sd_set(&w, p->v[k].kind, p->v[k].now, &p->v[k].done, &why);
 		step_end(&w, step, rc == 0, rc == 0 ? NULL : "%s", why);
-		p->v[k].done = true;
 	}
-	/* One failed: those set before it, and it, as they were, the last
-	 * first; the edit refused. */
+	/* One failed: restore the parts it changed, the last first. */
 	for (m = k; rc != 0 && m-- > 0;) {
 		const char	*e = NULL;
 
+		if (!p->v[m].done)
+			continue;
 		step = step_begin(&w, STEP_DAEMON, "arcana-agent",
 		    "sdwan %s%s%s as it was", sd_kinds[p->v[m].kind],
 		    p->v[m].jail != NULL ? " of " : "", p->v[m].jail != NULL ?
 		    p->v[m].jail : "");
-		if (sd_set(&w, p->v[m].kind, p->v[m].was, &e) != 0) {
+		if (sd_set(&w, p->v[m].kind, p->v[m].was, NULL, &e) != 0) {
 			step_end(&w, step, false, "%s", e);
 			logmsg(LOG_WARNING, "sdwan %s: not as it was: %s",
 			    sd_kinds[p->v[m].kind], e != NULL ? e : "failed");
@@ -4014,7 +4038,7 @@ arcana_sdwan_sdwan_apply_action(cbl_req *req, const struct cbl_bytes *target,
 	    "sdwan %s%s%s set again", sd_kinds[kind], jail != NULL ? " of " :
 	    "", jail != NULL ? jail : "");
 	why = NULL;
-	rc = sd_set(&w, kind, json, &why);
+	rc = sd_set(&w, kind, json, NULL, &why);
 	change_end();
 	step_end(&w, root, rc == 0, rc == 0 ? NULL : "%s", why);
 	free(json);
@@ -4337,7 +4361,7 @@ arcana_services_jail_services_read_action(cbl_req *req,
 		else {
 			memset(&cq, 0, sizeof(cq));
 			cq.service = in->name;
-			(void)do_service_config(w, &cq, &one);
+			(void)do_service_config(w, &cq, &one, NULL);
 		}
 		ok = one.ok;
 		e = one.error;
@@ -5030,6 +5054,33 @@ arcana_wireguard_wireguard_read_action(cbl_req *req,
 }
 
 /*
+ * The agent's own TLS certificate: when it runs out, and the whole days
+ * left until then (below 0 once it has), into the agent's part.
+ */
+static void
+host_tls(struct work *w, cbl_yarena *a, struct arcana_host_host *out)
+{
+	struct arcana_host_host_agent	*ag;
+	struct tm			 tm;
+	time_t				 nb, na, now;
+	char				 buf[32], *t;
+
+	if (out->agent == NULL || !tls_cert_dates(w, &nb, &na) || na == 0 ||
+	    gmtime_r(&na, &tm) == NULL || strftime(buf, sizeof(buf),
+	    "%Y-%m-%dT%H:%M:%SZ", &tm) == 0 || (t = cbl_yarena_alloc(a,
+	    strlen(buf) + 1)) == NULL)
+		return;
+	memcpy(t, buf, strlen(buf) + 1);
+	/* yhost_from()'s, in the arena: ours to fill. */
+	ag = (struct arcana_host_host_agent *)(uintptr_t)out->agent;
+	now = time(NULL);
+	ag->tls_not_after = t;
+	ag->has_tls_days_left = true;
+	ag->tls_days_left = (int32_t)(na >= now ? (na - now) / 86400 :
+	    -((now - na + 86399) / 86400));
+}
+
+/*
  * The host: hello's facts and the stats, what the console polls; the
  * certificates are the read-certificates action's, read when asked.
  */
@@ -5052,6 +5103,7 @@ arcana_host_host_get(cbl_req *req, struct arcana_host *data, cbl_yarena *a)
 		return (ENOMEM);
 	if ((error = yhost_from(&h, &st, a, o)) != 0)
 		return (error);
+	host_tls(w, a, o);
 	o->has_reboot_required = true;
 	o->reboot_required = yboot_reboot_required(a);
 	data->host = o;

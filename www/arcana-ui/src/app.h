@@ -638,6 +638,7 @@ struct app {
 	char		 net_jail[256];	/* whose network the tab shows: a vnet jail, or "" the host */
 	int		 netsect;	/* the Network section's tab: NETSECT_* */
 	int		 settab;	/* the Settings section's tab: SET_* */
+	bool		 settings_schema;
 	char		 ipsec_auth[8];	/* the connection form: how the peer is known */
 	char		 filter[64];
 	char		 case_filter[2][64]; /* the cases': mail's, Telegram's */
@@ -1168,6 +1169,8 @@ enum { NETSECT_MAP, NETSECT_GROUPS, NETSECT_TRACE, NETSECT_BGP, NETSECT_OSPF,
     NETSECT_FEEDS };
 void		 view_traceroute(struct html *);
 bool		 mtr_action(const char *, const char *, const char *);
+void		 view_pingdns(struct html *);
+bool		 pingdns_action(const char *, const char *, const char *);
 void		 mtr_tick(double);
 int		 topo_if_mtu(int, const char *);
 const char	*topo_host_addr(int, int);

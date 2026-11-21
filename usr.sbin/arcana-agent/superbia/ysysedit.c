@@ -395,7 +395,7 @@ arcana_sysctl_sysctl_edit(cbl_req *req, const struct arcana_sysctl *before,
 		if (was != NULL && strcmp(was, k->value) == 0)
 			continue;
 		e = NULL;
-		if (do_sysctl_set(&w, k->name, k->value, false, &e) != 0) {
+		if (do_sysctl_set(&w, k->name, k->value, false, NULL, &e) != 0) {
 			(void)snprintf(err, sizeof(err), "%s: %s", k->name, e !=
 			    NULL ? e : "sysctl(8) refused it");
 			error = EIO;

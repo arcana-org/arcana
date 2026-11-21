@@ -169,12 +169,11 @@ TESTDIRS+=	usr.sbin/arcana-agent/tests \
 # failed or broken test fails the target, with kyua's report on it
 # (less the environment, which can hold secrets).  Each line names its
 # suite's directory, then its case.  One case a CPU: at one and a half
-# the load went past twice the CPUs and cases ran out of time.  At most
-# 24 on a big host: 48 side by side, each Chromium and agents, put
-# the load at 30 and a page's timing off.
+# the load went past twice the CPUs and cases ran out of time.  Default
+# to one case per CPU up to 12 to limit contention on the shared host.
 CHECK_JOBS?=	12
 .if !defined(CHECK_PARALLEL)
-CHECK_PARALLEL!=	n=$$(sysctl -n hw.ncpu); [ $$n -gt 24 ] && n=24; echo $$n
+CHECK_PARALLEL!=	n=$$(sysctl -n hw.ncpu); [ $$n -gt 12 ] && n=12; echo $$n
 .endif
 # check-root's cases: those of the host's shared state are exclusive.
 CHECK_ROOT_PARALLEL?=	6

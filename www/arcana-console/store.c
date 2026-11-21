@@ -9,6 +9,7 @@
  * libucl, replaced atomically.
  */
 
+#include <sys/file.h>
 #include <sys/param.h>
 #include <sys/stat.h>
 
@@ -24,27 +25,102 @@
 
 #include "console.h"
 
-/* The document, or NULL if there is none yet or it cannot be read. */
+#define	STORE_LOCK_TTL_MS	30000
+#define	STORE_LOCK_WAIT_MS	10000
+
+/* A missing document is successful with no object. */
+int
+store_read(const char *name, ucl_object_t **doc)
+{
+	struct ucl_parser	*p;
+	struct stat		 sb;
+	char			 path[MAXPATHLEN];
+	int			 fd;
+
+	*doc = NULL;
+	if (snprintf(path, sizeof(path), "%s/%s", cfg.datadir, name) >=
+	    (int)sizeof(path))
+		return (-1);
+	if (stat(path, &sb) == -1) {
+		if (errno == ENOENT && lstat(path, &sb) == -1 && errno == ENOENT)
+			return (0);
+		return (-1);
+	}
+	if (!S_ISREG(sb.st_mode) || (fd = open(path, O_RDONLY | O_CLOEXEC |
+	    O_NONBLOCK)) == -1)
+		return (-1);
+	if (fstat(fd, &sb) == -1 || !S_ISREG(sb.st_mode)) {
+		close(fd);
+		return (-1);
+	}
+	p = ucl_parser_new(UCL_PARSER_NO_IMPLICIT_ARRAYS |
+	    UCL_PARSER_DISABLE_MACRO);
+	if (p == NULL) {
+		close(fd);
+		return (-1);
+	}
+	if (ucl_parser_add_fd(p, fd))
+		*doc = ucl_parser_get_object(p);
+	else
+		thread_log(LOG_ERR, "%s: %s", path, ucl_parser_get_error(p));
+	ucl_parser_free(p);
+	close(fd);
+	return (*doc != NULL ? 0 : -1);
+}
+
+/* The document, or NULL if absent or unreadable. */
 ucl_object_t *
 store_load(const char *name)
 {
-	struct ucl_parser	*p;
-	ucl_object_t		*o;
-	char			 path[MAXPATHLEN];
+	ucl_object_t	*doc;
 
-	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, name);
-	if (access(path, F_OK) == -1)
+	(void)store_read(name, &doc);
+	return (doc);
+}
+
+/* Open an object for merging, initializing a missing object or member. */
+static ucl_object_t *
+store_load_container(const char *name, const char *key, ucl_type_t type)
+{
+	const ucl_object_t	*member;
+	ucl_object_t		*doc, *empty;
+
+	if (store_read(name, &doc) != 0)
 		return (NULL);
-	p = ucl_parser_new(UCL_PARSER_NO_IMPLICIT_ARRAYS |
-	    UCL_PARSER_DISABLE_MACRO);
-	if (!ucl_parser_add_file(p, path)) {
-		thread_log(LOG_ERR, "%s: %s", path, ucl_parser_get_error(p));
-		ucl_parser_free(p);
+	if (doc == NULL && (doc = ucl_object_typed_new(UCL_OBJECT)) == NULL)
 		return (NULL);
+	if (ucl_object_type(doc) != UCL_OBJECT)
+		goto invalid;
+	if (key != NULL) {
+		member = ucl_object_lookup(doc, key);
+		if (member == NULL) {
+			if ((empty = ucl_object_typed_new(type)) == NULL)
+				goto invalid;
+			if (!ucl_object_insert_key(doc, empty, key, 0, true)) {
+				ucl_object_unref(empty);
+				goto invalid;
+			}
+		} else if (ucl_object_type(member) != type)
+			goto invalid;
 	}
-	o = ucl_parser_get_object(p);
-	ucl_parser_free(p);
-	return (o);
+	return (doc);
+invalid:
+	ucl_object_unref(doc);
+	return (NULL);
+}
+
+ucl_object_t *
+store_load_map(const char *name, const char *key)
+{
+
+	return (store_load_container(name, key, UCL_OBJECT));
+}
+
+ucl_object_t *
+store_load_list(const char *name, const char *key)
+{
+
+	return (store_load_container(name, key, UCL_ARRAY));
 }
 
 /*
@@ -133,21 +209,37 @@ store_write1(const char *name, const void *body, size_t len)
 	return (0);
 }
 
-/* A document taken away: here, or through the cluster from every node. */
+/* Remove the document here. */
 int
-store_remove(const char *name)
+store_unlink(const char *name)
 {
 	char	path[MAXPATHLEN];
 
-	if (cluster_on())
-		return (cluster_save(name, NULL, 0, true));
 	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, name);
 	return (unlink(path) == -1 && errno != ENOENT ? -1 : 0);
 }
 
+/* A document taken away: here, or through the cluster from every node. */
+static int
+remove_document(const char *name, const struct cluster_fence *fence)
+{
+
+	if (cluster_on())
+		return (cluster_save(name, NULL, 0, true, fence));
+	return (store_unlink(name));
+}
+
+int
+store_remove(const char *name)
+{
+
+	return (remove_document(name, NULL));
+}
+
 /* A document saved: here, or through the cluster to every node. */
 int
-store_save(const char *name, const ucl_object_t *o)
+store_save_fenced(const char *name, const ucl_object_t *o,
+    const struct cluster_fence *fence)
 {
 	unsigned char	*json;
 	int		 rc;
@@ -155,9 +247,90 @@ store_save(const char *name, const ucl_object_t *o)
 	if ((json = ucl_object_emit(o, UCL_EMIT_JSON)) == NULL)
 		return (-1);
 	rc = cluster_on() ? cluster_save(name, json, strlen((char *)json),
-	    false) : store_write(name, json, strlen((char *)json));
+	    false, fence) : store_write(name, json, strlen((char *)json));
 	free(json);
 	return (rc);
+}
+
+int
+store_save(const char *name, const ucl_object_t *o)
+{
+
+	return (store_save_fenced(name, o, NULL));
+}
+
+/* Serialize access to a store in this node's data directory. */
+int
+store_local_lock(const char *name)
+{
+	char	path[MAXPATHLEN];
+	int	fd;
+
+	if (snprintf(path, sizeof(path), "%s/%s", cfg.datadir, name) >=
+	    (int)sizeof(path))
+		return (-1);
+	if ((fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600)) == -1)
+		return (-1);
+	while (flock(fd, LOCK_EX) == -1) {
+		if (errno == EINTR)
+			continue;
+		close(fd);
+		return (-1);
+	}
+	return (fd);
+}
+
+/* Serialize local writers, then wait for the cluster's latest write. */
+bool
+store_lock_take(struct store_lock *lock, const char *name)
+{
+	const char	*self;
+	int		 fd;
+
+	lock->fence.has_accounts = false;
+	if ((fd = store_local_lock(name)) == -1)
+		return (false);
+	self = cluster_self();
+	snprintf(lock->holder, sizeof(lock->holder), "%s/store/%08x%08x",
+	    self != NULL ? self : "", arc4random(), arc4random());
+	if (!cluster_lock_as(name, lock->holder, STORE_LOCK_TTL_MS,
+	    STORE_LOCK_WAIT_MS, &lock->fence.token)) {
+		close(fd);
+		return (false);
+	}
+	lock->fence.name = name;
+	lock->fence.holder = lock->holder;
+	lock->fd = fd;
+	return (true);
+}
+
+void
+store_lock_give(struct store_lock *lock)
+{
+
+	cluster_unlock_as(lock->fence.name, lock->fence.holder);
+	close(lock->fd);
+}
+
+int
+store_lock_save(const struct store_lock *lock, const char *name,
+    const ucl_object_t *o)
+{
+	const struct cluster_fence *fence = &lock->fence;
+
+	if (!cluster_lock_held(fence->name, fence->holder, fence->token))
+		return (-1);
+	return (store_save_fenced(name, o, fence));
+}
+
+int
+store_lock_remove(const struct store_lock *lock, const char *name)
+{
+	const struct cluster_fence *fence = &lock->fence;
+
+	if (!cluster_lock_held(fence->name, fence->holder, fence->token))
+		return (-1);
+	return (remove_document(name, fence));
 }
 
 /*

@@ -1614,43 +1614,39 @@ bird_conf_undo(struct work *w, const char *path, const char *text,
 }
 
 /*
- * A job's verbs in safe mode.  Enable and disable are undone by their
- * opposite, from the protocol's state before: "down" is disabled, any
- * other state (up, start, …) is enabled, as show protocols says it.
+ * BIRD distinguishes a change to the enabled flag from a request that
+ * leaves it alone. The operational state in "show protocols" does not
+ * tell us the flag, and can change independently.
  */
 int
-bird_proto_enabled(struct work *w, const char *name, bool *enabledp,
-    const char **errp)
+bird_proto_toggle(struct work *w, const char *name, bool enable,
+    bool *unchangedp, const char **errp)
 {
 	struct execres	 res;
-	const char	*line, *nl, *p;
-	size_t		 nl_len, col;
+	const char	*verb, *reply;
 
-	if (birdc(w, true, "show", "protocols", name, &res) != 0) {
+	if (strcmp(name, "all") == 0) {
+		*errp = "safe mode requires one named BIRD protocol";
+		return (-1);
+	}
+	verb = enable ? "enable" : "disable";
+	if (birdc(w, false, verb, name, NULL, &res) != 0) {
 		*errp = wtext(w, exec_error(w, &res, "birdc"));
 		return (-1);
 	}
-	nl_len = strlen(name);
-	for (line = res.out; line != NULL && *line != '\0'; line = *nl !=
-	    '\0' ? nl + 1 : nl) {
-		nl = line + strcspn(line, "\n");
-		if (strncmp(line, "No protocols match", 18) == 0)
-			break;
-		if (strncmp(line, name, nl_len) != 0 || (line[nl_len] != ' ' &&
-		    line[nl_len] != '\t'))
-			continue;
-		/* Name, Proto, Table, State: the fourth word. */
-		p = line + nl_len;
-		for (col = 1; col < 3; col++) {
-			p += strspn(p, " \t");
-			p += strcspn(p, " \t\n");
-		}
-		p += strspn(p, " \t");
-		*enabledp = strncmp(p, "down", 4) != 0 || (p[4] != ' ' &&
-		    p[4] != '\t' && p[4] != '\n' && p[4] != '\0');
+	reply = said(w, &res);
+	if (strcmp(reply, wfmt(w, "%s: %sd", name, verb)) == 0) {
+		if (unchangedp != NULL)
+			*unchangedp = false;
 		return (0);
 	}
-	*errp = wfmt(w, "BIRD has no protocol %s", name);
+	if (strcmp(reply, wfmt(w, "%s: already %sd", name, verb)) == 0) {
+		if (unchangedp != NULL)
+			*unchangedp = true;
+		return (0);
+	}
+	*errp = wfmt(w, "BIRD did not acknowledge %s for %s: %s", verb, name,
+	    reply);
 	return (-1);
 }
 

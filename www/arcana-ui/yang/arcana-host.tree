@@ -19,6 +19,8 @@ module: arcana-host
      |  +--ro feature*          string
      |  +--ro safe-wait?        uint32
      |  +--ro terminal-users?   boolean
+     |  +--ro tls-not-after?    yang:date-and-time
+     |  +--ro tls-days-left?    int32
      +--ro plugin*              identityref
      +--ro stats
      |  +--ro cpu?               decimal64

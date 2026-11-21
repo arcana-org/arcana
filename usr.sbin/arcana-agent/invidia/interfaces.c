@@ -47,8 +47,6 @@ static bool		 parse_addr(struct work *, const char *, int *,
 static const char	*ifq(struct work *, const char *, const char *,
 			    const char *);
 static bool		 host_is_up(const char *, bool *);
-static const char	*host_prefix(struct work *, const char *,
-			    const char *);
 static void		 host_current(const char *, unsigned int *, int *, int *,
 			    char *,
 			    size_t);
@@ -403,49 +401,144 @@ host_is_up(const char *ifname, bool *upp)
 }
 
 /*
- * address as the interface has it now, with its prefix length: what
- * puts it back after it was taken off.  NULL when it is not there.
- * Without an interface named, as whichever interface has it.
+ * Read an address's prefix, and its point-to-point destination when
+ * requested. A successful read can find no address.
  */
-static const char *
-host_prefix(struct work *w, const char *ifname, const char *address)
+static bool
+host_prefix(struct work *w, const char *ifname, const char *address,
+    bool with_peer, const char **out)
 {
 	struct ifaddrs	*ifap, *ifa;
-	const char	*addr, *out;
-	char		 buf[NI_MAXHOST];
+	const char	*addr, *peer;
+	char		 buf[NI_MAXHOST], want[INET6_ADDRSTRLEN], dst[NI_MAXHOST];
+	unsigned char	 raw[16];
 	int		 af, plen;
+	bool		 ok;
 
+	*out = NULL;
 	if (!parse_addr(w, address, &af, &addr, &plen) || getifaddrs(&ifap) ==
 	    -1)
-		return (NULL);
-	out = NULL;
-	for (ifa = ifap; ifa != NULL && out == NULL; ifa = ifa->ifa_next) {
+		return (false);
+	ok = inet_pton(af, addr, raw) == 1 &&
+	    inet_ntop(af, raw, want, sizeof(want)) != NULL;
+	for (ifa = ifap; ok && ifa != NULL; ifa = ifa->ifa_next) {
 		if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != af ||
 		    (ifname != NULL && strcmp(ifa->ifa_name, ifname) != 0) ||
 		    numeric(ifa->ifa_addr, buf, sizeof(buf)) == NULL)
 			continue;
 		buf[strcspn(buf, "%")] = '\0';
-		if (strcmp(buf, addr) == 0 && prefixlen(ifa->ifa_netmask) >= 0)
-			out = wfmt(w, "%s/%d", addr, prefixlen(
-			    ifa->ifa_netmask));
+		if (strcmp(buf, want) != 0)
+			continue;
+		plen = prefixlen(ifa->ifa_netmask);
+		if (plen < 0) {
+			ok = false;
+			break;
+		}
+		peer = NULL;
+		if (with_peer && (ifa->ifa_flags & IFF_POINTOPOINT) != 0 &&
+		    ifa->ifa_dstaddr != NULL && ifa->ifa_dstaddr->sa_family == af)
+			peer = numeric(ifa->ifa_dstaddr, dst, sizeof(dst));
+		if (with_peer && (ifa->ifa_flags & IFF_POINTOPOINT) != 0 &&
+		    af == AF_INET && peer == NULL) {
+			ok = false;
+			break;
+		}
+		*out = peer == NULL ? wfmt(w, "%s/%d", addr, plen) :
+		    wfmt(w, "%s/%d\t%s", addr, plen, peer);
+		break;
 	}
 	freeifaddrs(ifap);
-	return (out);
+	return (ok && !w->oom);
 }
 
-/*
- * Add an address to an interface as an alias, or take it off; with
- * persist, in rc.conf as well.
- */
-int
-do_if_address(struct work *w, const char *ifname, const char *address,
-    bool remove, bool persist, const char **errp)
+/* With no prefix, remove an address by its bare spelling. */
+static int
+if_live_address(struct work *w, const char *ifname, int af, const char *addr,
+    int plen, const char *destination, const char *alias, const char **errp)
 {
 	struct execres	 res;
-	const char	*addr;
-	char		*argv[6];
-	int		 af, plen, n;
+	char		*argv[9];
+	int		 n;
 
+	n = 0;
+	argv[n++] = (char *)(uintptr_t)opts.ifconfig_bin;
+	argv[n++] = (char *)(uintptr_t)ifname;
+	argv[n++] = (char *)(uintptr_t)(af == AF_INET ? "inet" : "inet6");
+	if (destination != NULL && af == AF_INET6) {
+		argv[n++] = (char *)(uintptr_t)addr;
+		argv[n++] = (char *)(uintptr_t)destination;
+		argv[n++] = (char *)(uintptr_t)"prefixlen";
+		argv[n++] = wfmt(w, "%d", plen);
+	} else {
+		argv[n++] = plen < 0 ? (char *)(uintptr_t)addr :
+		    wfmt(w, "%s/%d", addr, plen);
+		if (destination != NULL)
+			argv[n++] = (char *)(uintptr_t)destination;
+	}
+	if (alias != NULL)
+		argv[n++] = (char *)(uintptr_t)alias;
+	argv[n] = NULL;
+	if (run_exec(w, argv, &res) != 0) {
+		*errp = wtext(w, exec_error(w, &res, "ifconfig"));
+		return (-1);
+	}
+	return (0);
+}
+
+/* The live alias, with its prefix and peer where applicable. */
+int
+if_alias_snapshot(struct work *w, const char *ifname, const char *addr,
+    int af, struct if_alias_change *change, const char **state,
+    const char **errp)
+{
+	const char	*before_addr;
+	char		*saved, *peer;
+	int		 before_af;
+
+	change->address = addr;
+	change->af = af;
+	change->before_plen = -1;
+	*state = ifq(w, "alias-state", ifname, addr);
+	if (*state == NULL) {
+		*errp = "the live address could not be read";
+		return (-1);
+	}
+	saved = wstrndup(w, *state, strcspn(*state, "\n"));
+	if ((peer = strchr(saved, '\t')) != NULL)
+		*peer++ = '\0';
+	if (saved[0] != '\0') {
+		if (!parse_addr(w, saved, &before_af, &before_addr,
+		    &change->before_plen) || before_af != af ||
+		    strcmp(before_addr, addr) != 0) {
+			*errp = "the live address was not listed as expected";
+			return (-1);
+		}
+		change->peer = peer;
+	}
+	return (0);
+}
+
+bool
+if_alias_differs(struct work *w, const char *ifname, const char *addr,
+    const char *before)
+{
+	const char	*now;
+
+	now = ifq(w, "alias-state", ifname, addr);
+	return (now == NULL || strcmp(now, before) != 0);
+}
+
+/* Add or remove an interface alias, optionally with its boot entry. */
+int
+do_if_address_tracked(struct work *w, const char *ifname, const char *address,
+    bool remove, bool persist, struct if_alias_change *change,
+    const char **errp)
+{
+	const char	*addr, *before, *e;
+	int		 af, plen, rc;
+
+	if (change != NULL)
+		memset(change, 0, sizeof(*change));
 	/*
 	 * A member of a bridge takes no address: the bridge is where the
 	 * host's addresses on that network belong, and one on a member
@@ -472,28 +565,61 @@ do_if_address(struct work *w, const char *ifname, const char *address,
 		    "without a prefix length", address);
 		return (-1);
 	}
-	n = 0;
-	argv[n++] = (char *)(uintptr_t)opts.ifconfig_bin;
-	argv[n++] = (char *)(uintptr_t)ifname;
-	argv[n++] = (char *)(uintptr_t)(af == AF_INET ? "inet" : "inet6");
-	argv[n++] = remove ? (char *)(uintptr_t)addr : wfmt(w, "%s/%d", addr,
-	    plen);
-	argv[n++] = (char *)(uintptr_t)(remove ? "-alias" : "alias");
-	argv[n] = NULL;
-	if (run_exec(w, argv, &res) != 0) {
-		*errp = wtext(w, exec_error(w, &res, "ifconfig"));
-		return (-1);
+	before = NULL;
+	if (change != NULL && !w->dry) {
+		if (if_alias_snapshot(w, ifname, addr, af, change, &before,
+		    errp) != 0)
+			return (-1);
+		if (remove && change->before_plen < 0) {
+			*errp = wfmt(w, "%s is not on %s", addr, ifname);
+			return (-1);
+		}
 	}
-	if (persist && rc_alias(w, ifname, af == AF_INET ? "inet" : "inet6",
-	    addr, wfmt(w, "%s/%d", addr, plen), remove, errp) != 0) {
-		/* Not kept: not left half done either. */
-		argv[3] = remove ? wfmt(w, "%s/%d", addr, plen) :
-		    (char *)(uintptr_t)addr;
-		argv[4] = (char *)(uintptr_t)(remove ? "alias" : "-alias");
-		(void)run_exec(w, argv, &res);
-		return (-1);
+	/* Keeping a live alias need not remove and recreate it. */
+	if (remove || before == NULL || plen != change->before_plen) {
+		if (if_live_address(w, ifname, af, addr, remove ? -1 : plen,
+		    !remove && before != NULL ? change->peer : NULL,
+		    remove ? "-alias" : "alias", errp) != 0) {
+			if (before != NULL)
+				change->live = if_alias_differs(w, ifname, addr,
+				    before);
+			return (-1);
+		}
+		if (change != NULL && !w->dry)
+			change->live = true;
 	}
-	return (0);
+	if (!persist)
+		return (0);
+	if (change != NULL)
+		exec_set_secret(true);
+	rc = rc_alias_tracked(w, ifname, af == AF_INET ? "inet" : "inet6",
+	    addr, wfmt(w, "%s/%d", addr, plen), remove,
+	    change != NULL ? &change->kept : NULL, errp);
+	if (change != NULL)
+		exec_set_secret(false);
+	else if (rc != 0)
+		(void)if_live_address(w, ifname, af, addr, remove ? plen : -1,
+		    NULL, remove ? "alias" : "-alias", &e);
+	return (rc);
+}
+
+int
+do_if_address(struct work *w, const char *ifname, const char *address,
+    bool remove, bool persist, const char **errp)
+{
+
+	return (do_if_address_tracked(w, ifname, address, remove, persist,
+	    NULL, errp));
+}
+
+int
+if_alias_undo_live(struct work *w, const char *ifname,
+    const struct if_alias_change *change, const char **errp)
+{
+
+	return (if_live_address(w, ifname, change->af, change->address,
+	    change->before_plen, change->peer, change->before_plen < 0 ?
+	    "-alias" : "alias", errp));
 }
 
 /* Bring an interface up or down. */
@@ -593,15 +719,27 @@ ifset_word(struct work *w, const char *ifname, const char *word,
  * it, the kernel's own).
  */
 static int	 if_addressing(struct work *, const char *, const char *, bool,
-		    const char **);
+		    unsigned int *, const char **);
+
+static int
+if_rc_unset(struct work *w, const char *name, const char **errp)
+{
+
+	if (rc_unset(w, name) == 0)
+		return (0);
+	*errp = wfmt(w, "could not unset %s", name);
+	return (-1);
+}
 
 int
-do_if_set(struct work *w, const char *ifname, const struct if_change *ch,
-    bool persist, const char **errp)
+do_if_set_tracked(struct work *w, const char *ifname,
+    const struct if_change *ch, bool persist, unsigned int *changed,
+    const char **errp)
 {
-	const char	*descr;
+	const char	*descr, *name;
 	int		 i;
 
+	*changed = 0;
 	descr = ch->descr;
 	if (!if_exists(w, ifname)) {
 		*errp = wfmt(w, "no interface %s %s", ifname, w->jail != NULL ?
@@ -622,9 +760,13 @@ do_if_set(struct work *w, const char *ifname, const struct if_change *ch,
 		if (ifset_word(w, ifname, "mtu", wfmt(w, "%u", ch->mtu),
 		    errp) != 0)
 			return (-1);
-		if (persist && rc_word(w, ifname, "mtu", wfmt(w, "%u",
-		    ch->mtu), errp) != 0)
-			return (-1);
+		*changed |= IF_SET_MTU;
+		if (persist) {
+			*changed |= IF_SET_RC;
+			if (rc_word(w, ifname, "mtu", wfmt(w, "%u", ch->mtu),
+			    errp) != 0)
+				return (-1);
+		}
 	}
 	for (i = 0; i < 2; i++) {
 		const char	*word = i == 0 ? "fib" : "tunnelfib";
@@ -634,12 +776,16 @@ do_if_set(struct work *w, const char *ifname, const struct if_change *ch,
 			continue;
 		if (ifset_word(w, ifname, word, wfmt(w, "%d", v), errp) != 0)
 			return (-1);
-		if (persist && rc_word(w, ifname, word, v != 0 ? wfmt(w, "%d",
-		    v) : NULL, errp) != 0)
-			return (-1);
+		*changed |= i == 0 ? IF_SET_FIB : IF_SET_TUNFIB;
+		if (persist) {
+			*changed |= IF_SET_RC;
+			if (rc_word(w, ifname, word, v != 0 ? wfmt(w, "%d",
+			    v) : NULL, errp) != 0)
+				return (-1);
+		}
 	}
 	if (ch->addressing != NULL && if_addressing(w, ifname, ch->addressing,
-	    persist, errp) != 0)
+	    persist, changed, errp) != 0)
 		return (-1);
 	if (descr != NULL) {
 		struct execres	 res;
@@ -655,14 +801,24 @@ do_if_set(struct work *w, const char *ifname, const struct if_change *ch,
 			*errp = wtext(w, exec_error(w, &res, "ifconfig"));
 			return (-1);
 		}
-		if (persist && descr[0] == '\0')
-			rc_unset(w, wfmt(w, "ifconfig_%s_descr", rc_ifname(w,
-			    ifname)));
-		else if (persist && rc_set(w, wfmt(w, "ifconfig_%s_descr",
-		    rc_ifname(w, ifname)), "=", descr, errp) != 0)
-			return (-1);
+		*changed |= IF_SET_DESCR;
+		if (persist) {
+			*changed |= IF_SET_RC_DESCR;
+			name = wfmt(w, "ifconfig_%s_descr", rc_ifname(w, ifname));
+			return (descr[0] == '\0' ? if_rc_unset(w, name, errp) :
+			    rc_set(w, name, "=", descr, errp));
+		}
 	}
 	return (0);
+}
+
+int
+do_if_set(struct work *w, const char *ifname, const struct if_change *ch,
+    bool persist, const char **errp)
+{
+	unsigned int	changed;
+
+	return (do_if_set_tracked(w, ifname, ch, persist, &changed, errp));
 }
 
 /*
@@ -711,29 +867,34 @@ addr_keep(struct work *w, ucl_object_t *all)
 	char		*json;
 	const char	*e;
 
+	/* A dry run's: said, not kept. */
+	if (w->dry && work_dry(w, step_begin(w, STEP_FILE, "write", "%s, "
+	    "the addressing as it was, for was", ADDR_WAS_FILE)))
+		return;
 	json = (char *)ucl_object_emit(all, UCL_EMIT_JSON_COMPACT);
 	e = NULL;
 	if (json == NULL || sdwan_conf_write(ADDR_WAS_FILE, json, &e) != 0)
 		logmsg(LOG_WARNING, "%s: %s", ADDR_WAS_FILE, e != NULL ? e :
 		    "not written");
-	(void)w;
 	free(json);
 }
 
 /* How the interface is addressed now, by rc.conf's words. */
-void
-if_addr_state(struct work *w, const char *ifname, struct addr_state *a)
+int
+if_addr_state(struct work *w, const char *ifname, struct addr_state *a,
+    const char **errp)
 {
-	const char	*v;
+	const char	*rcif;
 
 	memset(a, 0, sizeof(*a));
-	v = rc_get(w, wfmt(w, "ifconfig_%s", rc_ifname(w, ifname)));
-	a->rc = v != NULL ? wstrdup(w, v) : NULL;
-	v = rc_get(w, wfmt(w, "ifconfig_%s_ipv6", rc_ifname(w, ifname)));
-	a->rc6 = v != NULL ? wstrdup(w, v) : NULL;
+	rcif = rc_ifname(w, ifname);
+	if (rc_read(w, wfmt(w, "ifconfig_%s", rcif), &a->rc, errp) != 0 ||
+	    rc_read(w, wfmt(w, "ifconfig_%s_ipv6", rcif), &a->rc6, errp) != 0)
+		return (-1);
 	a->dhcp = a->rc != NULL && (strstr(a->rc, "DHCP") != NULL);
 	a->slaac = a->rc6 != NULL && strstr(a->rc6, "-accept_rtadv") == NULL &&
 	    strstr(a->rc6, "accept_rtadv") != NULL;
+	return (0);
 }
 
 /* What was kept of it let go. */
@@ -765,13 +926,11 @@ if_addr_restore(struct work *w, const char *ifname,
 	rcn = wfmt(w, "ifconfig_%s", rc_ifname(w, ifname));
 	rc6 = wfmt(w, "ifconfig_%s_ipv6", rc_ifname(w, ifname));
 	if (persist) {
-		if (a->rc == NULL)
-			rc_unset(w, rcn);
-		else if (rc_set(w, rcn, "=", a->rc, errp) != 0)
+		if ((a->rc == NULL ? if_rc_unset(w, rcn, errp) :
+		    rc_set(w, rcn, "=", a->rc, errp)) != 0)
 			return (-1);
-		if (a->rc6 == NULL)
-			rc_unset(w, rc6);
-		else if (rc_set(w, rc6, "=", a->rc6, errp) != 0)
+		if ((a->rc6 == NULL ? if_rc_unset(w, rc6, errp) :
+		    rc_set(w, rc6, "=", a->rc6, errp)) != 0)
 			return (-1);
 	}
 	argv[0] = (char *)(uintptr_t)opts.ifconfig_bin;
@@ -883,7 +1042,7 @@ if_addr_record_set(struct work *w, const char *ifname, const char *json)
 	if (k == NULL)
 		return;
 	all = addr_kept();
-	ucl_object_insert_key(all, k, addr_key(w, ifname), 0, true);
+	ucl_object_replace_key(all, k, addr_key(w, ifname), 0, true);
 	addr_keep(w, all);
 	ucl_object_unref(all);
 }
@@ -897,7 +1056,7 @@ if_addr_record_set(struct work *w, const char *ifname, const char *json)
  */
 static int
 if_addr_was(struct work *w, const char *ifname, bool persist,
-    const char **errp)
+    unsigned int *changed, const char **errp)
 {
 	ucl_object_t		*all;
 	const ucl_object_t	*k;
@@ -916,7 +1075,10 @@ if_addr_was(struct work *w, const char *ifname, bool persist,
 	memset(&a, 0, sizeof(a));
 	a.dhcp = ucl_object_toboolean(ucl_object_lookup(k, "dhcp"));
 	a.slaac = ucl_object_toboolean(ucl_object_lookup(k, "slaac"));
-	if_addr_state(w, ifname, &now);
+	if (if_addr_state(w, ifname, &now, errp) != 0) {
+		ucl_object_unref(all);
+		return (-1);
+	}
 	{
 		static const char *const v4[] = { "DHCP", "SYNCDHCP", NULL };
 		static const char *const v6[] = { "inet6", "accept_rtadv",
@@ -951,9 +1113,11 @@ if_addr_was(struct work *w, const char *ifname, bool persist,
 	    "%s: addressed as before: %s%s%s", ifname, a.dhcp ? "DHCP" :
 	    "static", a.slaac ? ", SLAAC" : "", a.rc != NULL ? wfmt(w,
 	    " (ifconfig_%s=\"%s\")", rc_ifname(w, ifname), a.rc) : "");
+	*changed |= IF_SET_ADDR | (persist ? IF_SET_RC | IF_SET_RC6 : 0);
 	rc = if_addr_restore(w, ifname, &a, persist, errp);
 	step_end(w, step, rc == 0, rc == 0 ? NULL : "%s", *errp);
 	if (rc == 0) {
+		*changed |= IF_SET_ADDR_RECORD;
 		(void)ucl_object_delete_key(all, addr_key(w, ifname));
 		addr_keep(w, all);
 	}
@@ -962,15 +1126,18 @@ if_addr_was(struct work *w, const char *ifname, bool persist,
 }
 
 /* The addressing as it is, kept unless something is already. */
-static void
-if_addr_record(struct work *w, const char *ifname)
+static int
+if_addr_record(struct work *w, const char *ifname, const char **errp)
 {
 	ucl_object_t		*all, *k;
 	struct addr_state	 a;
 
 	all = addr_kept();
 	if (ucl_object_lookup(all, addr_key(w, ifname)) == NULL) {
-		if_addr_state(w, ifname, &a);
+		if (if_addr_state(w, ifname, &a, errp) != 0) {
+			ucl_object_unref(all);
+			return (-1);
+		}
 		k = ucl_object_typed_new(UCL_OBJECT);
 		if (a.rc != NULL)
 			ucl_object_insert_key(k, ucl_object_fromstring(a.rc),
@@ -986,6 +1153,7 @@ if_addr_record(struct work *w, const char *ifname)
 		addr_keep(w, all);
 	}
 	ucl_object_unref(all);
+	return (0);
 }
 
 /*
@@ -998,7 +1166,7 @@ if_addr_record(struct work *w, const char *ifname)
  */
 static int
 if_addressing(struct work *w, const char *ifname, const char *how,
-    bool persist, const char **errp)
+    bool persist, unsigned int *changed, const char **errp)
 {
 	struct execres	 res;
 	const char	*v, *rcn, *rc6;
@@ -1008,7 +1176,7 @@ if_addressing(struct work *w, const char *ifname, const char *how,
 	dhcp = strcmp(how, "dhcp") == 0;
 	slaac = strcmp(how, "slaac") == 0;
 	if (strcmp(how, "was") == 0)
-		return (if_addr_was(w, ifname, persist, errp));
+		return (if_addr_was(w, ifname, persist, changed, errp));
 	if (!dhcp && !slaac && strcmp(how, "static") != 0) {
 		*errp = "addressing is dhcp, slaac, static or was";
 		return (-1);
@@ -1020,14 +1188,17 @@ if_addressing(struct work *w, const char *ifname, const char *how,
 	}
 	/* What it was before Arcana's first change, for was; a static
 	 * chosen lets that go. */
-	if (dhcp || slaac)
-		if_addr_record(w, ifname);
-	else
+	if (dhcp || slaac) {
+		if (if_addr_record(w, ifname, errp) != 0)
+			return (-1);
+	} else
 		if_addr_forget(w, ifname);
+	*changed |= IF_SET_ADDR_RECORD;
 	rcn = wfmt(w, "ifconfig_%s", rc_ifname(w, ifname));
 	rc6 = wfmt(w, "ifconfig_%s_ipv6", rc_ifname(w, ifname));
 	if (persist) {
 		/* ifconfig_<if>: DHCP first, or neither word. */
+		*changed |= IF_SET_RC;
 		out[0] = '\0';
 		if (dhcp)
 			strlcpy(out, "DHCP", sizeof(out));
@@ -1042,11 +1213,11 @@ if_addressing(struct work *w, const char *ifname, const char *how,
 				    strlen(out), "%s%s", out[0] != '\0' ? " " :
 				    "", word);
 		}
-		if (out[0] == '\0')
-			rc_unset(w, rcn);
-		else if (rc_set(w, rcn, "=", out, errp) != 0)
+		if ((out[0] == '\0' ? if_rc_unset(w, rcn, errp) :
+		    rc_set(w, rcn, "=", out, errp)) != 0)
 			return (-1);
 		/* ifconfig_<if>_ipv6: inet6 accept_rtadv, or without it. */
+		*changed |= IF_SET_RC6;
 		out[0] = '\0';
 		words = wstrdup(w, (v = rc_get(w, rc6)) != NULL ? v : "");
 		for (rest = words; (word = strsep(&rest, " ")) != NULL; ) {
@@ -1064,12 +1235,12 @@ if_addressing(struct work *w, const char *ifname, const char *how,
 			    "%sinet6 accept_rtadv", out[0] != '\0' ? " " : "");
 		else if (out[0] != '\0')
 			memmove(out, wfmt(w, "inet6 %s", out), strlen(out) + 7);
-		if (out[0] == '\0')
-			rc_unset(w, rc6);
-		else if (rc_set(w, rc6, "=", out, errp) != 0)
+		if ((out[0] == '\0' ? if_rc_unset(w, rc6, errp) :
+		    rc_set(w, rc6, "=", out, errp)) != 0)
 			return (-1);
 	}
 	/* Now: the kernel's flag, and the daemons. */
+	*changed |= IF_SET_ADDR;
 	argv[0] = (char *)(uintptr_t)opts.ifconfig_bin;
 	argv[1] = (char *)(uintptr_t)ifname;
 	argv[2] = (char *)(uintptr_t)"inet6";
@@ -1171,13 +1342,16 @@ if_clonable(struct work *w, const char *name, const char **basep)
 
 /* Destroy a cloned interface; with persist, forget it in rc.conf. */
 int
-do_if_destroy(struct work *w, const char *ifname, bool persist,
-    const char **errp)
+do_if_destroy_tracked(struct work *w, const char *ifname, bool persist,
+    unsigned int *changed, const char **errp)
 {
 	struct execres	 res;
-	const char	*base, *e;
+	const char	*base, *e, **rcerr;
 	char		*argv[4];
 
+	if (changed != NULL)
+		*changed = 0;
+	rcerr = changed != NULL ? errp : NULL;
 	base = clone_base(w, ifname);
 	if (cloner_of(base) == -1) {
 		*errp = wfmt(w, "%s is not an interface that was made: only "
@@ -1192,16 +1366,96 @@ do_if_destroy(struct work *w, const char *ifname, bool persist,
 		*errp = wtext(w, exec_error(w, &res, "ifconfig"));
 		return (-1);
 	}
+	if (changed != NULL && !w->dry)
+		*changed |= IF_DESTROY_LIVE;
 	if (persist) {
 		e = NULL;
-		(void)rc_set(w, "cloned_interfaces", "-=", base, &e);
+		if (rc_set(w, "cloned_interfaces", "-=", base, &e) != 0 &&
+		    rcerr != NULL) {
+			*errp = e;
+			return (-1);
+		}
+		if (changed != NULL && !w->dry)
+			*changed |= IF_DESTROY_RC;
 		wg_forget(w, ifname);
 		/* Of a pair, both sides: whichever was named. */
 		if (base != ifname) {
-			rc_forget_if(w, wfmt(w, "%sa", base));
-			rc_forget_if(w, wfmt(w, "%sb", base));
-		} else
-			rc_forget_if(w, ifname);
+			if (rc_forget_if(w, wfmt(w, "%sa", base), rcerr) != 0 ||
+			    rc_forget_if(w, wfmt(w, "%sb", base), rcerr) != 0)
+				return (-1);
+		} else if (rc_forget_if(w, ifname, rcerr) != 0)
+			return (-1);
+	}
+	return (0);
+}
+
+int
+do_if_destroy(struct work *w, const char *ifname, bool persist,
+    const char **errp)
+{
+
+	return (do_if_destroy_tracked(w, ifname, persist, NULL, errp));
+}
+
+int
+if_create_undo(struct work *w, const char *name,
+    const struct if_create_change *change, const char **errp)
+{
+	const char	*e;
+	int		 rc;
+
+	*errp = NULL;
+	rc = name != NULL ? do_if_destroy(w, name, false, errp) : 0;
+	if (rc_restore_vars(w, change->saved, change->nsaved, &e) != 0) {
+		if (rc == 0)
+			*errp = e;
+		rc = -1;
+	}
+	return (rc);
+}
+
+struct clone_setting {
+	const char	*name;
+	const char	*op;
+	const char	*value;
+};
+
+/* Read every setting first and record the prefix actually written. */
+static int
+clone_keep(struct work *w, const struct clone_setting *settings, size_t n,
+    struct if_create_change *change, const char **errp)
+{
+	const struct clone_setting	*s;
+	const char			*before;
+	size_t				 i, k;
+	int				 rc;
+
+	for (i = 0, k = 0; i < n; i++) {
+		s = &settings[i];
+		if (s->value == NULL)
+			continue;
+		exec_set_secret(true);
+		rc = rc_read(w, s->name, &before, errp);
+		exec_set_secret(false);
+		if (rc != 0)
+			return (-1);
+		if (!rc_value_ok(before)) {
+			*errp = wfmt(w, "%s cannot be put back through sysrc",
+			    s->name);
+			return (-1);
+		}
+		change->saved[k].key = (char *)(uintptr_t)s->name;
+		change->saved[k].value = (char *)(uintptr_t)before;
+		k++;
+	}
+	for (i = 0; i < n; i++) {
+		s = &settings[i];
+		if (s->value == NULL)
+			continue;
+		if (rc_set(w, s->name, s->op, s->value, errp) != 0)
+			return (-1);
+		if (!w->dry)
+			change->nsaved++;
 	}
 	return (0);
 }
@@ -1211,17 +1465,20 @@ do_if_destroy(struct work *w, const char *ifname, bool persist,
  * by hand; what cannot be finished is destroyed again.  *namep is the
  * name it got.
  */
-int
-do_if_create(struct work *w, const struct arc_job_spec *sp,
-    const char **namep, const char **errp)
+static int
+if_create(struct work *w, const struct arc_job_spec *sp, bool restoring,
+    const char **namep, struct if_create_change *change, const char **errp)
 {
-	struct execres	 res;
-	const char	*name, *addr, *rcif, *e;
-	char		*argv[12], *create, *alias;
-	int		 how, n, af, plen;
-	bool		 wrote, six;
+	struct if_create_change	 local;
+	struct execres		 res;
+	const char		*name, *addr, *rcif, *rcvar, *before, *e, *boot;
+	char			*argv[12], *create, *alias;
+	int			 how, n, af, plen;
+	bool			 six, tunnel;
 
-	wrote = false;
+	if (change == NULL)
+		change = &local;
+	change->nsaved = 0;
 	*namep = NULL;
 	if ((how = cloner_of(sp->interface)) == -1) {
 		*errp = wfmt(w, "%s is not an interface that can be made: "
@@ -1236,7 +1493,7 @@ do_if_create(struct work *w, const struct arc_job_spec *sp,
 		return (-1);
 	}
 	if ((sp->tunnel_local != NULL) != (sp->tunnel_remote != NULL) ||
-	    (how == CL_TUNNEL && sp->tunnel_local == NULL)) {
+	    (!restoring && how == CL_TUNNEL && sp->tunnel_local == NULL)) {
 		*errp = "a tunnel needs both its ends: tunnel-local and "
 		    "tunnel-remote";
 		return (-1);
@@ -1245,6 +1502,7 @@ do_if_create(struct work *w, const struct arc_job_spec *sp,
 		*errp = "only a tunnel has tunnel ends";
 		return (-1);
 	}
+	tunnel = how == CL_TUNNEL && sp->tunnel_local != NULL;
 	/*
 	 * Both ends of one family; IPv6 ones are said so to ifconfig(8),
 	 * which takes the tunnel's ends as IPv4 otherwise, and prints its
@@ -1291,8 +1549,8 @@ do_if_create(struct work *w, const struct arc_job_spec *sp,
 		    "without a prefix length", sp->address);
 		return (-1);
 	}
-	if (sp->destination != NULL && (addr == NULL || !plain_addr(
-	    sp->destination))) {
+	if (sp->destination != NULL && (addr == NULL || (!restoring &&
+	    !plain_addr(sp->destination)))) {
 		*errp = "the far end's inner address is an address, and "
 		    "comes with this end's";
 		return (-1);
@@ -1344,10 +1602,16 @@ do_if_create(struct work *w, const struct arc_job_spec *sp,
 		    1] != 'a' ? wfmt(w, "%sa", sp->interface) : sp->interface;
 	*namep = name;
 	/* What rc.conf sets up under that name already is not replaced. */
-	if (sp->persist && rc_get(w, wfmt(w, "ifconfig_%s", name)) != NULL) {
-		e = wfmt(w, "rc.conf sets up %s already: take that out first, "
-		    "or do not keep this one", name);
-		goto undo_said;
+	rcif = rc_ifname(w, name);
+	rcvar = wfmt(w, "ifconfig_%s", rcif);
+	if (sp->persist) {
+		if (rc_read(w, rcvar, &before, &e) != 0)
+			goto undo_said;
+		if (before != NULL && before[0] != '\0') {
+			e = wfmt(w, "rc.conf sets up %s already: take that out "
+			    "first, or do not keep this one", name);
+			goto undo_said;
+		}
 	}
 
 	argv[1] = (char *)(uintptr_t)name;
@@ -1361,7 +1625,7 @@ do_if_create(struct work *w, const struct arc_job_spec *sp,
 	if (sp->has_tunnelfib && ifset_word(w, name, "tunnelfib", wfmt(w,
 	    "%u", sp->tunnelfib), &e) != 0)
 		goto undo_said;
-	if (how == CL_TUNNEL) {
+	if (tunnel) {
 		n = 2;
 		if (six)
 			argv[n++] = (char *)(uintptr_t)"inet6";
@@ -1381,29 +1645,20 @@ do_if_create(struct work *w, const struct arc_job_spec *sp,
 	}
 	alias = NULL;
 	if (addr != NULL) {
-		/* With a far end, a point-to-point address: this, then that. */
-		n = 2;
-		argv[n++] = (char *)(uintptr_t)(af == AF_INET ? "inet" :
-		    "inet6");
 		if (sp->destination != NULL && af == AF_INET6) {
-			argv[n++] = (char *)(uintptr_t)addr;
-			argv[n++] = (char *)(uintptr_t)sp->destination;
-			argv[n++] = (char *)(uintptr_t)"prefixlen";
-			argv[n++] = (char *)(uintptr_t)"128";
-			alias = wfmt(w, "inet6 %s %s prefixlen 128", addr,
-			    sp->destination);
+			if (!restoring)
+				plen = 128;
+			alias = wfmt(w, "inet6 %s %s prefixlen %d", addr,
+			    sp->destination, plen);
 		} else {
-			argv[n++] = wfmt(w, "%s/%d", addr, plen);
-			if (sp->destination != NULL)
-				argv[n++] = (char *)(uintptr_t)sp->destination;
 			alias = wfmt(w, "%s %s/%d%s%s", af == AF_INET ? "inet" :
 			    "inet6", addr, plen, sp->destination != NULL ?
 			    " " : "", sp->destination != NULL ?
 			    sp->destination : "");
 		}
-		argv[n] = NULL;
-		if (run_exec(w, argv, &res) != 0)
-			goto undo;
+		if (if_live_address(w, name, af, addr, plen, sp->destination,
+		    NULL, &e) != 0)
+			goto undo_said;
 	}
 	if (sp->has_mtu && sp->mtu != 0) {
 		if (sp->mtu < 68 || sp->mtu > 65535) {
@@ -1423,10 +1678,12 @@ do_if_create(struct work *w, const struct arc_job_spec *sp,
 		if (run_exec(w, argv, &res) != 0)
 			goto undo;
 	}
-	argv[2] = (char *)(uintptr_t)"up";
-	argv[3] = NULL;
-	if (run_exec(w, argv, &res) != 0)
-		goto undo;
+	if (!restoring) {
+		argv[2] = (char *)(uintptr_t)"up";
+		argv[3] = NULL;
+		if (run_exec(w, argv, &res) != 0)
+			goto undo;
+	}
 	if (!sp->persist)
 		return (0);
 	/*
@@ -1436,44 +1693,62 @@ do_if_create(struct work *w, const struct arc_job_spec *sp,
 	if (strncmp(name, "wg", 2) == 0)
 		return (0);
 
-	/* As rc(8) will make it again: the clone, its arguments, its setup. */
-	rcif = name;
-	e = NULL;
-	wrote = true;
-	if (rc_set(w, "cloned_interfaces", "+=", clone_base(w, name), &e) != 0)
-		goto undo_said;
-	if (create != NULL && rc_set(w, wfmt(w, "create_args_%s", name), "=",
-	    create, &e) != 0)
-		goto undo_said;
 	/* Its tables first, as above: at boot ifconfig(8) takes the words
 	 * in order. */
-	if (rc_set(w, wfmt(w, "ifconfig_%s", rcif), "=", wfmt(w, "%s%s%s%s%s"
+	boot = wfmt(w, "%s%s%s%s%s"
 	    "%s%s%sup", wfmt(w, "%s%s", sp->has_fib && sp->fib != 0 ?
 	    wfmt(w, "fib %u ", sp->fib) : "", sp->has_tunnelfib &&
 	    sp->tunnelfib != 0 ? wfmt(w, "tunnelfib %u ", sp->tunnelfib) :
-	    ""), how == CL_TUNNEL ? six ? "inet6 tunnel " : "tunnel " : "",
-	    how == CL_TUNNEL ? sp->tunnel_local : "", how == CL_TUNNEL ? " " :
-	    "", how == CL_TUNNEL ? sp->tunnel_remote : "", how == CL_TUNNEL ?
-	    " " : "", how == CL_BRIDGE && sp->parent != NULL ? wfmt(w,
+	    ""), tunnel ? six ? "inet6 tunnel " : "tunnel " : "",
+	    tunnel ? sp->tunnel_local : "", tunnel ? " " : "",
+	    tunnel ? sp->tunnel_remote : "", tunnel ? " " : "",
+	    how == CL_BRIDGE && sp->parent != NULL ? wfmt(w,
 	    "addm %s ", sp->parent) : "", sp->has_mtu && sp->mtu != 0 ?
-	    wfmt(w, "mtu %u ", sp->mtu) : ""), &e) != 0)
-		goto undo_said;
-	if (alias != NULL && rc_set(w, wfmt(w, "ifconfig_%s_alias0", rcif), "=",
-	    alias, &e) != 0)
-		goto undo_said;
-	if (sp->description != NULL && sp->description[0] != '\0' &&
-	    rc_set(w, wfmt(w, "ifconfig_%s_descr", rcif), "=", sp->description,
-	    &e) != 0)
-		goto undo_said;
+	    wfmt(w, "mtu %u ", sp->mtu) : "");
+	{
+		const struct clone_setting settings[] = {
+			{ "cloned_interfaces", "+=", clone_base(w, name) },
+			{ wfmt(w, "create_args_%s", rcif), "=", create },
+			{ rcvar, "=", boot },
+			{ wfmt(w, "ifconfig_%s_alias0", rcif), "=", alias },
+			{ wfmt(w, "ifconfig_%s_descr", rcif), "=",
+			    sp->description != NULL && sp->description[0] !=
+			    '\0' ? sp->description : NULL },
+		};
+
+		_Static_assert(nitems(settings) == nitems(change->saved),
+		    "clone boot settings must fit rollback");
+		if (clone_keep(w, settings, nitems(settings), change, &e) != 0)
+			goto undo_said;
+	}
 	return (0);
 undo:
 	e = wtext(w, exec_error(w, &res, "ifconfig"));
 undo_said:
-	/* It goes again, and from rc.conf only what was put there now. */
 	*errp = e;
-	e = NULL;
-	(void)do_if_destroy(w, name, wrote, &e);
+	if (if_create_undo(w, name, change, &e) != 0)
+		*errp = wfmt(w, "%s. Clone rollback failed: %s", *errp, e);
+	else {
+		*namep = NULL;
+		change->nsaved = 0;
+	}
 	return (-1);
+}
+
+int
+do_if_create_tracked(struct work *w, const struct arc_job_spec *sp,
+    const char **namep, struct if_create_change *change, const char **errp)
+{
+
+	return (if_create(w, sp, false, namep, change, errp));
+}
+
+int
+do_if_create(struct work *w, const struct arc_job_spec *sp,
+    const char **namep, const char **errp)
+{
+
+	return (do_if_create_tracked(w, sp, namep, NULL, errp));
 }
 
 /*
@@ -1660,9 +1935,11 @@ ifq_text(const char *what, const char *ifname, const char *arg)
 		out = strdup(!host_is_up(ifname, &up) ? "?" : up ? "1" : "0");
 	} else if (strcmp(what, "link") == 0) {
 		out = strdup(!host_link(ifname, &up) ? "?" : up ? "1" : "0");
-	} else if (strcmp(what, "prefix") == 0 && arg != NULL) {
-		s = host_prefix(&w, ifname, arg);
-		out = strdup(s != NULL ? s : "");
+	} else if (arg != NULL && (strcmp(what, "prefix") == 0 ||
+	    strcmp(what, "alias-state") == 0)) {
+		if (host_prefix(&w, ifname, arg, strcmp(what, "alias-state") ==
+		    0, &s))
+			out = strdup(s != NULL ? s : "");
 	}
 	work_free(&w);
 	return (out);
@@ -1685,7 +1962,8 @@ ifq(struct work *w, const char *what, const char *ifname, const char *arg)
 	argv[4] = (char *)(uintptr_t)(ifname != NULL ? ifname : "-");
 	argv[5] = (char *)(uintptr_t)(arg != NULL ? arg : "-");
 	argv[6] = NULL;
-	if (run_read_max(w, argv, &res, ARC_MAX_JSON) != 0 || res.out == NULL)
+	if (run_read_max(w, argv, &res, ARC_MAX_JSON) != 0 || res.out == NULL ||
+	    res.truncated)
 		return (NULL);
 	return (res.out);
 }
@@ -1793,38 +2071,42 @@ if_json(struct work *w)
 
 
 /*
- * One interface as do_interfaces() tells it, by name, for a safe
- * destroy's snapshot; NULL for none.  The caller unrefs it.
+ * One interface as do_interfaces() tells it. A successful read may
+ * find no match. The caller unrefs an interface it gets back.
  */
-ucl_object_t *
-if_object(struct work *w, const char *name)
+int
+if_snapshot(struct work *w, const char *name, ucl_object_t **found)
 {
 	struct ucl_parser	*p;
-	ucl_object_t		*top, *found;
-	const ucl_object_t	*o, *v;
+	ucl_object_t		*top;
+	const ucl_object_t	*list, *o, *v;
 	ucl_object_iter_t	 it;
 	const char		*json;
 
+	*found = NULL;
 	if ((json = if_json(w)) == NULL)
-		return (NULL);
+		return (-1);
 	p = ucl_parser_new(UCL_PARSER_NO_IMPLICIT_ARRAYS |
 	    UCL_PARSER_DISABLE_MACRO | UCL_PARSER_NO_TIME);
 	top = ucl_parser_add_string(p, json, 0) ? ucl_parser_get_object(p) :
 	    NULL;
 	ucl_parser_free(p);
 	if (top == NULL)
-		return (NULL);
-	found = NULL;
+		return (-1);
+	list = ucl_object_lookup(top, "interfaces");
+	if (list == NULL || ucl_object_type(list) != UCL_ARRAY) {
+		ucl_object_unref(top);
+		return (-1);
+	}
 	it = NULL;
-	while ((o = ucl_object_iterate(ucl_object_lookup(top, "interfaces"),
-	    &it, true)) != NULL)
+	while ((o = ucl_object_iterate(list, &it, true)) != NULL)
 		if ((v = ucl_object_lookup(o, "name")) != NULL && strcmp(
 		    ucl_object_tostring_forced(v), name) == 0) {
-			found = ucl_object_ref(o);
+			*found = ucl_object_ref(o);
 			break;
 		}
 	ucl_object_unref(top);
-	return (found);
+	return (0);
 }
 
 /*
@@ -1838,10 +2120,10 @@ if_recreate(struct work *w, const char *name, const ucl_object_t *o, int fib,
     int tunnelfib, const char **errp)
 {
 	struct arc_job_spec	 cs;
-	const ucl_object_t	*t, *a, *v;
+	const ucl_object_t	*t, *a, *v, *prefix;
 	ucl_object_iter_t	 it;
-	const char		*made, *addr;
-	int			 n;
+	const char		*made, *addr, *local, *destination, *zone;
+	int			 af, plen;
 
 	memset(&cs, 0, sizeof(cs));
 	cs.has_kind = true;
@@ -1869,30 +2151,43 @@ if_recreate(struct work *w, const char *name, const ucl_object_t *o, int fib,
 		cs.tunnelfib = (uint32_t)tunnelfib;
 	}
 	/* The first address with the creation, the rest after it. */
-	n = 0;
+	made = NULL;
 	it = NULL;
 	while ((a = ucl_object_iterate(ucl_object_lookup(o, "addresses"), &it,
 	    true)) != NULL) {
-		if ((v = ucl_object_lookup(a, "address")) == NULL ||
-		    strchr(ucl_object_tostring_forced(v), '%') != NULL ||
-		    strncasecmp(ucl_object_tostring_forced(v), "fe80:", 5) == 0)
+		addr = ucl_object_tostring(ucl_object_lookup(a, "address"));
+		if (addr == NULL || strchr(addr, '%') != NULL ||
+		    strncasecmp(addr, "fe80:", 5) == 0)
 			continue;
-		addr = wfmt(w, "%s/%lld", ucl_object_tostring_forced(v),
-		    (long long)ucl_object_toint(ucl_object_lookup(a,
-		    "prefixlen")));
-		if (n++ == 0) {
+		if ((prefix = ucl_object_lookup(a, "prefixlen")) != NULL)
+			addr = wfmt(w, "%s/%lld", addr,
+			    (long long)ucl_object_toint(prefix));
+		destination = ucl_object_tostring(ucl_object_lookup(a,
+		    "destination"));
+		/* A scoped destination belongs to the recreated interface. */
+		if (destination != NULL && (zone = strchr(destination, '%')) !=
+		    NULL)
+			destination = wfmt(w, "%.*s%%%s",
+			    (int)(zone - destination), destination, name);
+		if (made == NULL) {
 			cs.address = (char *)(uintptr_t)addr;
-			if (do_if_create(w, &cs, &made, errp) != 0)
+			cs.destination = (char *)(uintptr_t)destination;
+			if (if_create(w, &cs, true, &made, NULL, errp) != 0)
 				return (-1);
 			continue;
 		}
-		if (do_if_address(w, name, addr, false, false, errp) != 0)
+		if (!parse_addr(w, addr, &af, &local, &plen)) {
+			*errp = wfmt(w, "%s: invalid address in interface "
+			    "snapshot", addr);
+			return (-1);
+		}
+		if (if_live_address(w, made, af, local, plen, destination, "alias",
+		    errp) != 0)
 			return (-1);
 	}
-	if (n == 0 && do_if_create(w, &cs, &made, errp) != 0)
+	if (made == NULL && if_create(w, &cs, true, &made, NULL, errp) != 0)
 		return (-1);
-	if ((v = ucl_object_lookup(o, "up")) != NULL &&
-	    !ucl_object_toboolean(v) && do_if_state(w, name, false, errp) != 0)
-		return (-1);
-	return (0);
+	v = ucl_object_lookup(o, "up");
+	return (do_if_state(w, made, v == NULL || ucl_object_toboolean(v),
+	    errp));
 }

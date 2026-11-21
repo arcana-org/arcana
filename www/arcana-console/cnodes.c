@@ -127,8 +127,7 @@ static const struct cnode	cnodes[] = {
 	{ CO "trace-path", false, O, O, T_ANY, TK_WRITE },
 	{ CO "wireguard-keypair", false, O, O, T_ANY, TK_WRITE },
 	/* The L3NM and the virtual networks: the SD-WAN's services. */
-	{ "/restconf/data/ietf-l3vpn-ntw:l3vpn-ntw", false, O, O, T_FLEET,
-	    TK_WRITE },
+	{ L3NM_PATH, false, O, O, T_FLEET, TK_WRITE },
 	{ "/restconf/data/ietf-vn:access-point", false, O, O, T_FLEET,
 	    TK_WRITE },
 	{ "/restconf/data/ietf-vn:virtual-network", false, O, O, T_FLEET,

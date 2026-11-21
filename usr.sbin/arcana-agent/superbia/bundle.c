@@ -124,6 +124,7 @@ places(struct work *w, struct place *p, size_t max)
 	    opts.swanctl_dir), false);
 	P(true, "/usr/local/etc/wireguard", opts.wg_dir, true);
 	P(false, "/usr/local/etc/dnsmasq.conf", NULL, false);
+	P(false, "/usr/local/etc/rc.conf.d/arcana_relay", NULL, true);
 	P(true, "/usr/local/etc/arcana", arcana_dir(w), false);
 #undef P
 	return (n);

@@ -159,6 +159,85 @@ arcana_crashes_crashes_read_action(cbl_req *req, const struct cbl_bytes *target,
 	    "crashes/read/output", out, a, yfn_crashes, false));
 }
 
+/* The kernel's dumps savecore saved, the host's (crashes.c). */
+int
+arcana_crashes_crashes_dumps_action(cbl_req *req, const struct cbl_bytes *target,
+    const struct arcana_crashes_crashes_dumps_input *in,
+    struct arcana_crashes_crashes_dumps_output *out, cbl_yarena *a)
+{
+	struct json_rsp	 r;
+	struct work	*w;
+	int		 root;
+
+	(void)target;
+	(void)in;
+	if ((w = ywork_told(req, a, "the kernel's dumps", &root)) == NULL)
+		return (ENOMEM);
+	memset(&r, 0, sizeof(r));
+	do_dumps(w, &r);
+	return (answer(req, w, root, &r, "arcana-crashes",
+	    "crashes/dumps/output", out, a, NULL, false));
+}
+
+/* ping(8) of an address, from the host or a jail (network.c). */
+int
+arcana_troubleshoot_troubleshoot_ping_action(cbl_req *req,
+    const struct cbl_bytes *target,
+    const struct arcana_troubleshoot_troubleshoot_ping_input *in,
+    struct arcana_troubleshoot_troubleshoot_ping_output *out, cbl_yarena *a)
+{
+	struct json_rsp	 r;
+	struct work	*w;
+	const char	*addr, *src;
+	int		 root, error;
+
+	(void)target;
+	addr = in->has_address ? in->address.v.m0 : NULL;
+	src = in->has_source ? in->source.v.m0 : NULL;
+	if (addr == NULL || addr[0] == '-' || addr[strspn(addr,
+	    "0123456789abcdefABCDEF.:")] != '\0')
+		return (said(req, "an address to ping is needed"));
+	if (src != NULL && (src[0] == '-' || src[strspn(src,
+	    "0123456789abcdefABCDEF.:")] != '\0'))
+		return (said(req, "a source is an address"));
+	if ((w = ywork_told(req, a, "ping", &root)) == NULL)
+		return (ENOMEM);
+	if ((error = jail_in(req, in->jail, w)) != 0) {
+		step_end(w, root, false, NULL);
+		return (error);
+	}
+	memset(&r, 0, sizeof(r));
+	(void)do_ping(w, addr, in->has_count ? in->count : 3, in->has_size ?
+	    in->size : 56, src, in->has_fib, in->has_fib ? in->fib : 0, &r);
+	return (answer(req, w, root, &r, "arcana-troubleshoot",
+	    "troubleshoot/ping/output", out, a, NULL, false));
+}
+
+/* The DNS resolvers configured, of the host or a jail (network.c). */
+int
+arcana_troubleshoot_troubleshoot_resolvers_action(cbl_req *req,
+    const struct cbl_bytes *target,
+    const struct arcana_troubleshoot_troubleshoot_resolvers_input *in,
+    struct arcana_troubleshoot_troubleshoot_resolvers_output *out,
+    cbl_yarena *a)
+{
+	struct json_rsp	 r;
+	struct work	*w;
+	int		 root, error;
+
+	(void)target;
+	if ((w = ywork_told(req, a, "the DNS resolvers", &root)) == NULL)
+		return (ENOMEM);
+	if ((error = jail_in(req, in->jail, w)) != 0) {
+		step_end(w, root, false, NULL);
+		return (error);
+	}
+	memset(&r, 0, sizeof(r));
+	(void)do_resolvers(w, &r);
+	return (answer(req, w, root, &r, "arcana-troubleshoot",
+	    "troubleshoot/resolvers/output", out, a, NULL, false));
+}
+
 int
 arcana_system_system_get(cbl_req *req, struct arcana_system *data,
     cbl_yarena *a)

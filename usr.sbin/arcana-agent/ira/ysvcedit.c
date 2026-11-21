@@ -397,6 +397,7 @@ service_job_rc(struct work *w, const struct arc_job_spec *sp,
 	x->accept = sp->accept.v;
 	x->naccept = sp->accept.n;
 	x->dry = w->dry;
+	x->guarded = xp != NULL && !w->dry;
 	if (enable != 0)
 		error = rca_set(x, rcvar, enable > 0 ? "YES" : "NO", err,
 		    sizeof(err));
@@ -443,13 +444,13 @@ service_job_rc(struct work *w, const struct arc_job_spec *sp,
 	return (0);
 }
 
-/* A safe job's service change put back: every file as it was. */
+/* A safe job's service change rolled back wherever the file still matches. */
 int
 service_job_undo(struct work *w, struct rca *x, const char **errp)
 {
+	char	err[512];
 	int	step;
 
-	(void)errp;
 	step = step_begin(w, STEP_FILE, "write", "%s and your rc.conf "
 	    "files, as they were", RC_ARCANA);
 	if (w->dry) {
@@ -463,7 +464,11 @@ service_job_undo(struct work *w, struct rca *x, const char **errp)
 		    "a dry run", said);
 		return (0);
 	}
-	rca_undo(x);
+	if (rca_undo_detail(x, err, sizeof(err)) != 0) {
+		*errp = wtext(w, wstrdup(w, err));
+		step_end(w, step, false, "%s", *errp);
+		return (-1);
+	}
 	step_end(w, step, true, NULL);
 	return (0);
 }

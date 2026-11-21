@@ -15,6 +15,7 @@
 #include <sys/jail.h>
 #include <sys/socket.h>
 #include <sys/sockio.h>
+#include <sys/stat.h>
 
 #include <net/if.h>
 #include <netinet/in.h>
@@ -34,6 +35,238 @@
 
 #include "jailconf.h"
 #include "agent.h"
+
+struct jail_address_change {
+	const char		*jail;
+	const char		*key;
+	const char		*before_list;
+	const char		*after_list;
+	const char		*ifname;
+	const char		*path;
+	char			*before_file;
+	char			*after_file;
+	size_t			 before_len;
+	size_t			 after_len;
+	struct if_alias_change	 alias;
+	int			 jid;
+	bool			 remove;
+	bool			 updated;
+	bool			 write_attempted;
+};
+
+bool
+jail_address_changed(const struct jail_address_change *change)
+{
+
+	return (change != NULL && (change->updated || change->write_attempted ||
+	    change->alias.live));
+}
+
+void
+jail_address_forget(struct jail_address_change *change)
+{
+
+	if (change == NULL)
+		return;
+	if (change->before_file != NULL)
+		explicit_bzero(change->before_file, change->before_len);
+	if (change->after_file != NULL)
+		explicit_bzero(change->after_file, change->after_len);
+}
+
+static int
+address_live_read(struct work *w, int *jid, const char *key,
+    struct jailparam jp[3], const char **list, bool *vnet, const char **errp)
+{
+	char	*s;
+	int	 step;
+
+	step = step_begin(w, STEP_LIB, "jailparam_get(3)",
+	    "jid %d: %s, vnet", *jid, key);
+	if (jailparam_init(&jp[0], "jid") == -1 ||
+	    jailparam_init(&jp[1], key) == -1 ||
+	    jailparam_init(&jp[2], "vnet") == -1 ||
+	    jailparam_import_raw(&jp[0], jid, sizeof(*jid)) == -1 ||
+	    jailparam_get(jp, 3, 0) == -1) {
+		*errp = wfmt(w, "%s", jail_errmsg);
+		step_end(w, step, false, "%s", *errp);
+		return (-1);
+	}
+	s = jailparam_export(&jp[1]);
+	if (s == NULL && jp[1].jp_valuelen != 0) {
+		*errp = wfmt(w, "could not read the jail's %s list", key);
+		step_end(w, step, false, "%s", *errp);
+		return (-1);
+	}
+	*list = s != NULL ? wadopt(w, s) : "";
+	s = jailparam_export(&jp[2]);
+	*vnet = s != NULL && (strcmp(s, "new") == 0 || strcmp(s, "1") == 0);
+	free(s);
+	step_end(w, step, true, "%s = %s", key, **list != '\0' ? *list :
+	    "(none)");
+	return (0);
+}
+
+static int
+address_live_set(struct work *w, struct jailparam jp[3], const char *key,
+    const char *list, bool undo, const char **errp)
+{
+	int	step;
+
+	step = step_begin(w, STEP_LIB, "jailparam_set(3)", "%sJAIL_UPDATE %s = %s",
+	    undo ? "undo: " : "", key, *list != '\0' ? list : "(none)");
+	if (work_dry(w, step))
+		return (0);
+	if (w->oom && !undo) {
+		*errp = "out of memory";
+		step_end(w, step, false, "%s", *errp);
+		return (-1);
+	}
+	free(jp[1].jp_value);
+	jp[1].jp_value = NULL;
+	jp[1].jp_flags &= ~JP_RAWVALUE;
+	if ((*list == '\0' ? jailparam_import_raw(&jp[1], NULL, 0) :
+	    jailparam_import(&jp[1], list)) == -1 ||
+	    jailparam_set(jp, 2, JAIL_UPDATE) == -1) {
+		*errp = wfmt(w, "%s", jail_errmsg);
+		step_end(w, step, false, "%s", *errp);
+		return (-1);
+	}
+	step_end(w, step, true, NULL);
+	return (0);
+}
+
+/* Check which version is present before replacing a file. */
+static char *
+address_file_read(struct work *w, const char *path, size_t *len)
+{
+	struct stat	sb;
+
+	if (lstat(path, &sb) != 0 || !S_ISREG(sb.st_mode))
+		return (NULL);
+	return (scope_slurp(w, path, len));
+}
+
+static bool
+address_file_is(struct work *w, const char *path, const char *text, size_t len)
+{
+	char	*current;
+	size_t	 n;
+	bool	 same;
+
+	current = address_file_read(w, path, &n);
+	if (current == NULL)
+		return (false);
+	same = n == len && memcmp(current, text, n) == 0;
+	explicit_bzero(current, n);
+	return (same);
+}
+
+static int
+address_file_back(struct work *w, const struct jail_address_change *c,
+    const char **errp)
+{
+	char	ebuf[512];
+	char	*current;
+	size_t	 len;
+	bool	 before, after;
+	int	step;
+
+	step = step_begin(w, STEP_LIB, "jc_write(3)", "%s: restore the previous "
+	    "version", c->path);
+	if (work_dry(w, step))
+		return (0);
+	current = address_file_read(w, c->path, &len);
+	before = current != NULL && len == c->before_len &&
+	    memcmp(current, c->before_file, len) == 0;
+	after = current != NULL && len == c->after_len &&
+	    memcmp(current, c->after_file, len) == 0;
+	if (current != NULL)
+		explicit_bzero(current, len);
+	if (before) {
+		step_end(w, step, true, "already restored");
+		return (0);
+	}
+	if (!after) {
+		*errp = wfmt(w, "%s changed since the jail address edit or could "
+		    "not be read", c->path);
+		step_end(w, step, false, "%s", *errp);
+		return (-1);
+	}
+	if (jc_write(c->path, c->before_file, c->before_len, ebuf,
+	    sizeof(ebuf)) != 0) {
+		*errp = wtext(w, wstrdup(w, ebuf));
+		step_end(w, step, false, "%s", *errp);
+		return (-1);
+	}
+	step_end(w, step, true, NULL);
+	return (0);
+}
+
+static int
+address_live_back(struct work *w, const struct jail_address_change *c,
+    const char **errp)
+{
+	struct jailparam	 jp[3] = { 0 };
+	const char		*current;
+	int			 jid, rc;
+	bool			 vnet, reset;
+
+	rc = -1;
+	reset = c->updated;
+	if (c->updated && !w->dry) {
+		jid = jail_lookup(w, c->jail);
+		if (jid >= 0 && jid != c->jid) {
+			*errp = wfmt(w, "jail '%s' was replaced", c->jail);
+			goto out;
+		}
+		reset = jid >= 0;
+		if (reset) {
+			if (address_live_read(w, &jid, c->key, jp, &current, &vnet,
+			    errp) != 0)
+				goto out;
+			reset = strcmp(current, c->before_list) != 0;
+			if (vnet || (reset && strcmp(current, c->after_list) != 0)) {
+				*errp = wfmt(w, "jail '%s' changed since the "
+				    "address edit", c->jail);
+				goto out;
+			}
+		}
+	}
+	/* Put an alias back before admitting the address to the jail. */
+	if (c->alias.live && c->remove &&
+	    if_alias_undo_live(w, c->ifname, &c->alias, errp) != 0)
+		goto out;
+	if (reset && address_live_set(w, jp, c->key, c->before_list, true,
+	    errp) != 0)
+		goto out;
+	if (c->alias.live && !c->remove &&
+	    if_alias_undo_live(w, c->ifname, &c->alias, errp) != 0)
+		goto out;
+	rc = 0;
+out:
+	jailparam_free(jp, nitems(jp));
+	return (rc);
+}
+
+int
+jail_address_undo(struct work *w, const struct jail_address_change *c,
+    const char **errp)
+{
+	const char	*e;
+	int		 rc;
+
+	*errp = NULL;
+	if (c == NULL)
+		return (0);
+	rc = address_live_back(w, c, errp);
+	if (c->write_attempted && address_file_back(w, c, &e) != 0) {
+		if (rc == 0)
+			*errp = e;
+		rc = -1;
+	}
+	return (rc);
+}
 
 /*
  * Add or delete an interface alias with SIOCAIFADDR/SIOCDIFADDR (and
@@ -140,6 +373,32 @@ ifaddr_change_peer(struct work *w, const char *ifname, int af,
 	return (rc);
 }
 
+static int
+address_alias_apply(struct work *w, struct jail_address_change *c, int af,
+    const void *addr, int plen, bool add, const char *before, const char **errp)
+{
+	unsigned char	 peer[sizeof(struct in6_addr)];
+	const char	*p;
+	const void	*dst;
+	int		 rc;
+
+	if (c->alias.before_plen == (add ? plen : -1))
+		return (0);
+	dst = NULL;
+	if (add && c->alias.peer != NULL) {
+		p = wstrndup(w, c->alias.peer, strcspn(c->alias.peer, "%"));
+		if (inet_pton(af, p, peer) != 1) {
+			*errp = "could not read the live address's peer";
+			return (-1);
+		}
+		dst = peer;
+	}
+	rc = ifaddr_change_peer(w, c->ifname, af, addr, plen, dst, add, errp);
+	c->alias.live = rc == 0 || if_alias_differs(w, c->ifname,
+	    c->alias.address, before);
+	return (rc);
+}
+
 /*
  * Add or remove an IP address: live with jail_setv(3) (and an interface
  * alias when the interface is known), persistently by editing the
@@ -151,10 +410,11 @@ ifaddr_change_peer(struct work *w, const char *ifname, int af,
  * jail(8) does not read it as intended.
  */
 int
-do_address(struct work *w, const struct address_req *rq,
-    struct address_rsp *rsp)
+do_address_tracked(struct work *w, const struct address_req *rq,
+    struct address_rsp *rsp, struct jail_address_change **undop)
 {
 	struct jailparam	 jp[3];
+	struct jail_address_change *change;
 	struct jc_conf		 jc;
 	struct cconf		 conf;
 	const struct cjail	*cj;
@@ -163,15 +423,25 @@ do_address(struct work *w, const struct address_req *rq,
 	struct jc_file		*f;
 	unsigned char		 addr[sizeof(struct in6_addr)];
 	const char		*name, *key, *ifname, *bare, *cur, *nlist;
-	const char		*confval, *e;
-	char			*newbuf, *s;
+	const char		*confval, *e, *alias_before, *path;
+	char			 resolved[MAXPATHLEN], *newbuf, *s;
 	size_t			 newlen;
 	bool			 add, running, vnet, aliased, have_jp;
-	bool			 live_done;
+	bool			 live_done, dry;
 	int			 af, plen, jid, step;
 
 	name = rq->jail;
 	add = !rq->remove;
+	dry = rq->dry_run || w->dry;
+	change = NULL;
+	if (undop != NULL) {
+		if (!dry) {
+			change = wcalloc(w, 1, sizeof(*change));
+			change->jail = name;
+			change->remove = rq->remove;
+		}
+		*undop = change;
+	}
 	rsp->has_ok = true;
 	rsp->ok = false;
 	memset(jp, 0, sizeof(jp));
@@ -181,6 +451,7 @@ do_address(struct work *w, const struct address_req *rq,
 	f = NULL;
 	aliased = have_jp = live_done = false;
 	cur = "";
+	alias_before = NULL;
 	conf_read(w, &conf);
 	cj = conf_jail(&conf, name);
 
@@ -265,8 +536,22 @@ do_address(struct work *w, const struct address_req *rq,
 			goto out;
 		}
 		step_end(w, step, true, NULL);
-		s = jc_diff(f->path, f->buf, f->len, newbuf, newlen);
-		rsp->diff = wtext(w, wadopt(w, s));
+		if (change == NULL) {
+			s = jc_diff(f->path, f->buf, f->len, newbuf, newlen);
+			rsp->diff = wtext(w, wadopt(w, s));
+		}
+		if (change != NULL) {
+			if (realpath(f->path, resolved) == NULL) {
+				rsp->error = wfmt(w, "%s: %s", f->path,
+				    strerror(errno));
+				goto out;
+			}
+			change->path = wstrdup(w, resolved);
+			change->before_file = wstrndup(w, f->buf, f->len);
+			change->before_len = f->len;
+			change->after_file = newbuf;
+			change->after_len = newlen;
+		}
 	}
 
 	jid = jail_lookup(w, name);
@@ -276,27 +561,10 @@ do_address(struct work *w, const struct address_req *rq,
 		goto out;
 	}
 	if (rq->live && running) {
-		step = step_begin(w, STEP_LIB, "jailparam_get(3)",
-		    "jid %d: %s, vnet", jid, key);
 		have_jp = true;
-		if (jailparam_init(&jp[0], "jid") == -1 ||
-		    jailparam_init(&jp[1], key) == -1 ||
-		    jailparam_init(&jp[2], "vnet") == -1 ||
-		    jailparam_import_raw(&jp[0], &jid, sizeof(jid)) == -1 ||
-		    jailparam_get(jp, 3, 0) == -1) {
-			rsp->error = wfmt(w, "%s", jail_errmsg);
-			step_end(w, step, false, "%s", rsp->error);
+		if (address_live_read(w, &jid, key, jp, &cur, &vnet,
+		    &rsp->error) != 0)
 			goto out;
-		}
-		cur = wadopt(w, jailparam_export(&jp[1]));
-		if (cur == NULL)
-			cur = "";
-		s = jailparam_export(&jp[2]);
-		vnet = s != NULL && (strcmp(s, "new") == 0 ||
-		    strcmp(s, "1") == 0);
-		free(s);
-		step_end(w, step, true, "%s = %s", key,
-		    cur != NULL && *cur != '\0' ? cur : "(none)");
 		if (vnet) {
 			rsp->error = wfmt(w, "jail '%s' has its own network "
 			    "stack (vnet); configure addresses inside it",
@@ -309,39 +577,57 @@ do_address(struct work *w, const struct address_req *rq,
 			goto out;
 		}
 		nlist = list_edit(w, key, cur, bare, add);
-		if (rq->dry_run) {
+		if (change != NULL) {
+			change->jid = jid;
+			change->key = key;
+			change->before_list = cur;
+			change->after_list = nlist;
+			change->ifname = ifname;
+			if (ifname != NULL && if_alias_snapshot(w, ifname, bare,
+			    af, &change->alias, &alias_before, &rsp->error) != 0)
+				goto out;
+		}
+		if (dry) {
 			step = step_begin(w, STEP_LIB,
 			    "jailparam_set(3)", "dry run: would set %s = %s",
 			    key, *nlist != '\0' ? nlist : "(none)");
 			step_end(w, step, true, NULL);
 		} else {
-			if (add && ifname != NULL) {
-				if (ifaddr_change(w, ifname, af, addr, plen,
-				    true, &rsp->error) == -1)
-					goto out;
-				aliased = true;
+			if (w->oom) {
+				rsp->error = "out of memory";
+				goto out;
 			}
-			step = step_begin(w, STEP_LIB,
-			    "jailparam_set(3)", "JAIL_UPDATE %s = %s", key,
-			    *nlist != '\0' ? nlist : "(none)");
-			/* jailparam_import(3) does not free what
-			 * jailparam_get(3) allocated. */
-			free(jp[1].jp_value);
-			jp[1].jp_value = NULL;
-			if ((*nlist == '\0' ?
-			    jailparam_import_raw(&jp[1], NULL, 0) :
-			    jailparam_import(&jp[1], nlist)) == -1 ||
-			    jailparam_set(jp, 2, JAIL_UPDATE) == -1) {
-				rsp->error = wfmt(w, "%s", jail_errmsg);
-				step_end(w, step, false, "%s", rsp->error);
+			if (add && ifname != NULL) {
+				if ((change != NULL ? address_alias_apply(w,
+				    change, af, addr, plen, true, alias_before,
+				    &rsp->error) : ifaddr_change(w, ifname, af,
+				    addr, plen, true, &rsp->error)) != 0)
+					goto out;
+				aliased = change == NULL;
+			}
+			if (address_live_set(w, jp, key, nlist, false,
+			    &rsp->error) != 0) {
 				if (aliased)
 					(void)ifaddr_change(w, ifname, af,
 					    addr, plen, false, &e);
 				goto out;
 			}
-			step_end(w, step, true, NULL);
 			live_done = true;
-			if (!add && ifname != NULL)
+			if (change != NULL) {
+				struct jailparam after[3] = { 0 };
+				int rc;
+
+				change->updated = true;
+				rc = address_live_read(w, &jid, key, after,
+				    &change->after_list, &vnet, &rsp->error);
+				jailparam_free(after, nitems(after));
+				if (rc != 0)
+					goto out;
+				if (!add && ifname != NULL &&
+				    address_alias_apply(w, change, af, addr,
+				    plen, false, alias_before, &rsp->error) != 0)
+					goto out;
+			} else if (!add && ifname != NULL)
 				(void)ifaddr_change(w, ifname, af, addr, plen,
 				    false, &e);
 		}
@@ -357,7 +643,18 @@ do_address(struct work *w, const struct address_req *rq,
 		step_end(w, step, true, NULL);
 	}
 
-	if (rq->persist && !rq->dry_run) {
+	if (rq->persist && !dry) {
+		path = change != NULL ? change->path : f->path;
+		if (change != NULL && !address_file_is(w, path,
+		    change->before_file, change->before_len)) {
+			rsp->error = wfmt(w, "%s changed since it was read or "
+			    "could not be read", path);
+			goto out;
+		}
+		if (w->oom) {
+			rsp->error = "out of memory";
+			goto undo;
+		}
 		if (write_backup(w, f->path, f->buf, f->len,
 		    &rsp->error) == -1)
 			goto undo;
@@ -366,7 +663,10 @@ do_address(struct work *w, const struct address_req *rq,
 		{
 			char ebuf[512];
 
-			if (jc_write(f->path, newbuf, newlen, ebuf,
+			/* The write can report a sync failure after the rename. */
+			if (change != NULL)
+				change->write_attempted = true;
+			if (jc_write(path, newbuf, newlen, ebuf,
 			    sizeof(ebuf)) == -1) {
 				rsp->error = wtext(w, wstrdup(w, ebuf));
 				step_end(w, step, false, "%s", ebuf);
@@ -376,6 +676,12 @@ do_address(struct work *w, const struct address_req *rq,
 			/* jail(8) has the last word on what it now means. */
 			if (!verify_jail8(w, cj->scope, name, key,
 			    rq->address, add)) {
+				if (change != NULL) {
+					rsp->error = wfmt(w, "jail(8) does not "
+					    "read the edited %s as intended",
+					    path);
+					goto out;
+				}
 				step = step_begin(w, STEP_LIB,
 				    "jc_write(3)", "%s: restore the previous "
 				    "version", f->path);
@@ -398,25 +704,13 @@ do_address(struct work *w, const struct address_req *rq,
 
 undo:
 	/* The file is as it was: take the live change back as well. */
-	if (live_done) {
-		step = step_begin(w, STEP_LIB, "jailparam_set(3)",
-		    "undo: JAIL_UPDATE %s = %s", key, *cur != '\0' ? cur :
-		    "(none)");
-		free(jp[1].jp_value);
-		jp[1].jp_value = NULL;
-		jp[1].jp_flags &= ~JP_RAWVALUE;
-		if ((*cur == '\0' ? jailparam_import_raw(&jp[1], NULL, 0) :
-		    jailparam_import(&jp[1], cur)) == -1 ||
-		    jailparam_set(jp, 2, JAIL_UPDATE) == -1) {
-			step_end(w, step, false, "%s", jail_errmsg);
+	if (change == NULL && live_done) {
+		if (address_live_set(w, jp, key, cur, true, &e) != 0)
 			rsp->error = wfmt(w, "%s; the running jail keeps the "
 			    "change", rsp->error);
-		} else {
-			step_end(w, step, true, NULL);
-			if (ifname != NULL)
-				(void)ifaddr_change(w, ifname, af, addr, plen,
-				    !add, &e);
-		}
+		else if (ifname != NULL)
+			(void)ifaddr_change(w, ifname, af, addr, plen,
+			    !add, &e);
 	}
 
 out:
@@ -425,4 +719,12 @@ out:
 		jailparam_free(jp, 3);
 	jc_free(&jc);
 	return (0);
+}
+
+int
+do_address(struct work *w, const struct address_req *rq,
+    struct address_rsp *rsp)
+{
+
+	return (do_address_tracked(w, rq, rsp, NULL));
 }

@@ -1667,15 +1667,16 @@ sdwan_steer_json(void)
 
 /* Every table of the set gone, and its rules: before new ones, and
  * when there are to be none. */
-static void
-rules_clear(struct work *w, const struct edge *e, int s)
+static int
+rules_clear(struct work *w, const struct edge *e, int s, const char **errp)
 {
 	char	num[16], alt[72];
 	int	i;
 
 	snprintf(num, sizeof(num), "%d", s);
-	(void)ipfw_words(w, NULL, 1, "set", "disable", num, NULL);
-	(void)ipfw_words(w, NULL, 1, "-f", "delete", "set", num, NULL);
+	if (ipfw_words(w, errp, 1, "set", "disable", num, NULL) != 0 ||
+	    ipfw_words(w, errp, 1, "-f", "delete", "set", num, NULL) != 0)
+		return (-1);
 	for (i = 0; i < e->ntables; i++) {
 		(void)set_words(w, NULL, s, "table", e->tables[i].name,
 		    "destroy", NULL);
@@ -1691,6 +1692,7 @@ rules_clear(struct work *w, const struct edge *e, int s)
 		else
 			(void)ipfw_words(w, NULL, 1, e->objects[i].kind,
 			    e->objects[i].num, "delete", NULL);
+	return (0);
 }
 
 /*
@@ -1790,10 +1792,12 @@ object_module(struct work *w, const char *kind)
  * "outer", "kind", "port", "ipsec"}]}]}: the services' tunnels
  * measured by alternate marking, their rules and tables
  * (gula/altmark.c's) in the set around the console's.  With no rules,
- * the set is emptied.
+ * the set is emptied.  *changed, if requested, marks where an error
+ * can leave work for the caller's rollback.
  */
 int
-do_sdwan_rules(struct work *w, const char *json, const char **errp)
+do_sdwan_rules(struct work *w, const char *json, bool *changed,
+    const char **errp)
 {
 	ucl_object_t		*top;
 	const ucl_object_t	*t, *r, *e, *k;
@@ -1810,10 +1814,13 @@ do_sdwan_rules(struct work *w, const char *json, const char **errp)
 	FILE			*fp;
 	size_t			 blen;
 	int64_t			 s;
-	int			 n, nr, step, fd, nob, kk;
+	int			 n, nr, step, nob, kk;
 	const char		*line, *err, *jail, *rfile, *load, *e2;
-	bool			 ok, dn, natm, n64, empty, marked;
+	bool			 ok, dn, natm, n64, empty, marked, ignored;
 
+	if (changed == NULL)
+		changed = &ignored;
+	*changed = false;
 	am = NULL;
 	nam = nar = nfe = 0;
 	fe = NULL;
@@ -2007,6 +2014,7 @@ do_sdwan_rules(struct work *w, const char *json, const char **errp)
 			if (entries_same(ucl_object_lookup(t, "entries"),
 			    ucl_object_lookup(k, "entries")))
 				continue;
+			*changed = true;
 			snprintf(alt, sizeof(alt), "%s_alt", sval(t, "name"));
 			if (strcmp(sval(t, "valtype"), "legacy") == 0)
 				(void)set_words(w, NULL, (int)s, "table", alt,
@@ -2036,6 +2044,7 @@ do_sdwan_rules(struct work *w, const char *json, const char **errp)
 			*errp = err;
 			return (-1);
 		}
+		*changed = true;
 		if (sdwan_conf_write(rfile, json, &err) != 0) {
 			*errp = wfmt(w, "%s: %s", rfile, err);
 			return (-1);
@@ -2048,23 +2057,11 @@ do_sdwan_rules(struct work *w, const char *json, const char **errp)
 	/* The colour tables are the set's too, made and destroyed with it. */
 	if (nam > 0)
 		n += nam + 1;
-	/* Room for the tables: ipfw's limit raised when they would not fit
-	 * (the edge's vnet's). */
-	if (n * 2 > 128)
-		net_raise(w, ed, "net.inet.ip.fw.tables_max", n * 2 > 4096 ?
-		    n * 2 : 4096);
-	/* What IPsec decrypted goes past the firewall on its way in unless
-	 * net.inet.ipsec.filtertunnel says otherwise, and a tunnel's
-	 * payload with it: the rules would never see what comes in by an
-	 * IPsec-carried tunnel.  Both families' set, in the edge's vnet. */
-	net_raise(w, ed, "net.inet.ipsec.filtertunnel", 1);
-	net_raise(w, ed, "net.inet6.ipsec6.filtertunnel", 1);
 	/* The file ipfw reads: the tables, their entries, the rules; made
 	 * in memory, then put where the edge's ipfw reads it. */
 	sdwan_conf_path(rfile, path, sizeof(path));
 	buf = NULL;
 	blen = 0;
-	fd = -1;
 	if ((fp = open_memstream(&buf, &blen)) == NULL) {
 		*errp = wfmt(w, "open_memstream: %s", strerror(errno));
 		goto bad;
@@ -2155,31 +2152,36 @@ do_sdwan_rules(struct work *w, const char *json, const char **errp)
 			(void)mkdir_mode(tmp, SDWAN_DIR_MODE);
 		}
 		load = wfmt(w, "%s.load", path);
-		if ((fd = open(load, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC |
-		    O_NOFOLLOW, 0600)) == -1 || write(fd, buf, blen) !=
-		    (ssize_t)blen) {
-			*errp = wfmt(w, "%s: %s", load, strerror(errno));
-			if (fd != -1)
-				close(fd);
-			goto bad;
-		}
-		close(fd);
-	} else {
+	} else
 		load = "/var/run/arcana-sdwan-rules.load";
-		if (scope_replace(w, load, buf, blen, 0600, NULL) != 0) {
-			*errp = wfmt(w, "%s of %s: %s", load, jail,
-			    strerror(errno));
-			goto bad;
-		}
+	if (scope_replace(w, load, buf, blen, 0600, NULL) != 0) {
+		*errp = wfmt(w, "%s%s%s: %s", load, jail[0] != '\0' ? " of " :
+		    "", jail, strerror(errno));
+		goto bad;
 	}
+	/*
+	 * Raise the limits and send decrypted traffic through the firewall
+	 * only once the complete script is ready.
+	 */
+	*changed = true;
+	if (n * 2 > 128)
+		net_raise(w, ed, "net.inet.ip.fw.tables_max", n * 2 > 4096 ?
+		    n * 2 : 4096);
+	net_raise(w, ed, "net.inet.ipsec.filtertunnel", 1);
+	net_raise(w, ed, "net.inet6.ipsec6.filtertunnel", 1);
 	pthread_mutex_lock(&lock);
 	/* The old set and tables go, the new ones come, while disabled. */
 	step = step_begin(w, STEP_DAEMON, "arcana-agent", "set %s: %d "
 	    "table%s, %d rule%s, %d object%s", num, n, n == 1 ? "" : "s", nr,
 	    nr == 1 ? "" : "s", nob, nob == 1 ? "" : "s");
-	if (ed->set != 0)
-		rules_clear(w, ed, ed->set);
-	rules_clear(w, ed, (int)s);
+	err = NULL;
+	if ((ed->set != 0 && ed->set != s &&
+	    rules_clear(w, ed, ed->set, &err) != 0) ||
+	    rules_clear(w, ed, (int)s, &err) != 0) {
+		step_end(w, step, false, "%s", err);
+		*errp = err;
+		goto load_failed;
+	}
 	/* And the new tables' names, should an earlier agent have left
 	 * them in the kernel: a table is made anew, never reused. */
 	for (int ti = 0; ti < n; ti++) {
@@ -2202,27 +2204,31 @@ do_sdwan_rules(struct work *w, const char *json, const char **errp)
 		object_module(w, "nat");
 	if (n64)
 		object_module(w, "nat64");
-	if (nr > 0 && ipfw_words(w, &err, 1, load, NULL) != 0) {
+	/* An ngtee rule must stay disabled until its hooks are ready. */
+	if (ok && nr > 0 && ipfw_words(w, &err, 1, load, NULL) != 0)
 		ok = false;
-		rules_clear(w, ed, (int)s);
-		ed->ntables = 0;
-		ed->nobjects = 0;
-		ed->nrules = 0;
-		ed->set = 0;
-	} else if (nr > 0 && ipfw_words(w, &err, 1, "set", "enable", num,
+	if (ok && nr > 0 && nfe > 0 && netflow_set(w, fe, nfe, &err) != 0)
+		ok = false;
+	if (ok && nr > 0 && ipfw_words(w, &err, 1, "set", "enable", num,
 	    NULL) != 0)
 		ok = false;
-	else if (nr == 0)
+	if (!ok) {
+		if (rules_clear(w, ed, (int)s, &e2) == 0) {
+			ed->ntables = 0;
+			ed->nobjects = 0;
+			ed->nrules = 0;
+			ed->set = 0;
+		} else
+			err = wfmt(w, "%s. Set cleanup failed with %s", err, e2);
+	} else if (nr == 0)
 		ed->set = 0;
 	step_end(w, step, ok, ok ? NULL : "%s", err);
-	if (jail[0] == '\0')
-		(void)unlink(load);
-	else
-		(void)scope_rename(w, load, strrchr(load, '/') + 1, NULL);
+	(void)scope_unlink(w, load);
 	/* Measured from now in the set loaded; nothing where it is not. */
 	altmark_set(jail, ok ? ed->set : 0, am, ok && ed->set != 0 ? nam : 0);
 	/* The flows' nodes as the set loaded says; none where it is not. */
-	if (netflow_set(w, fe, ok && ed->set != 0 ? nfe : 0, &e2) != 0)
+	if ((ed->set == 0 || (ok && nfe == 0)) &&
+	    netflow_set(w, NULL, 0, &e2) != 0)
 		logmsg(LOG_WARNING, "sdwan%s%s: flow records: %s",
 		    jail[0] != '\0' ? " of " : "", jail, e2);
 	if (!ok) {
@@ -2251,6 +2257,9 @@ do_sdwan_rules(struct work *w, const char *json, const char **errp)
 		return (-1);
 	}
 	return (0);
+load_failed:
+	(void)scope_unlink(w, load);
+	pthread_mutex_unlock(&lock);
 bad:
 	free(nt);
 	free(no);
@@ -2296,7 +2305,7 @@ start_edge(const char *jail, const char *rfile, const char *pfile,
 	work_init(&w);
 	if ((json = sdwan_kept_read(rfile)) != NULL) {
 		e = NULL;
-		if (do_sdwan_rules(&w, json, &e) != 0)
+		if (do_sdwan_rules(&w, json, NULL, &e) != 0)
 			logmsg(LOG_WARNING, "%s: %s", rfile, e);
 		free(json);
 	}

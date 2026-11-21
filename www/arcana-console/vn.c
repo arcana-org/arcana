@@ -76,13 +76,11 @@
 #define	VN_PREFIX	"/restconf/data/ietf-vn:"
 #define	VN_AP		"access-point"
 #define	VN_VN		"virtual-network"
-/* The L3NM's entity-tags': the view changes with it. */
-#define	VN_URI		"console:l3nm"
 #define	ACC_MAX		256
 
 /* A view's making: the plan's tunnels, the edges' steering read. */
 struct vctx {
-	struct http_request *req;	/* whose: hosts it may not read unread */
+	const struct principal *who;
 	ucl_object_t	*tunnels;
 	ucl_object_t	*steer;		/* edge: its policies, or null */
 };
@@ -301,8 +299,8 @@ steer_at(struct vctx *x, const char *edge)
 		return (ucl_object_type(v) == UCL_ARRAY ? v : NULL);
 	arr = NULL;
 	if (sdwan_edge_split(edge, sid, sizeof(sid), jail, sizeof(jail)) &&
-	    host_role_ok(x->req, sid, false, false) && host_ref(sid, uri, sizeof(uri), peer, sizeof(peer), name,
-	    sizeof(name))) {
+	    principal_may_now(x->who, sid, ROLE_VIEWER) && host_ref(sid, uri,
+	    sizeof(uri), peer, sizeof(peer), name, sizeof(name))) {
 		snprintf(path, sizeof(path), "/restconf/data/arcana-fleet:"
 		    "fleet/host=%s/arcana-steer:steering/state", sid);
 		json = hosts_restconf(sid, uri, peer, name, HTTP_METHOD_GET,
@@ -582,13 +580,13 @@ vn_of(struct vctx *x, const ucl_object_t *s, ucl_object_t *aps)
  * service.
  */
 static ucl_object_t *
-view_make(struct http_request *req, const ucl_object_t *y, struct vctx *x)
+view_make(const struct principal *who, const ucl_object_t *y, struct vctx *x)
 {
 	const ucl_object_t	*s, *e;
 	ucl_object_iter_t	 it = NULL;
 	ucl_object_t		*top, *aps, *vns, *arr, *o, *vn;
 
-	x->req = req;
+	x->who = who;
 	x->tunnels = ucl_object_lookup_path(y, "vpn-services.vpn-service") !=
 	    NULL ? sdwan_plan_tunnels(y) : NULL;
 	x->steer = ucl_object_typed_new(UCL_OBJECT);
@@ -625,13 +623,13 @@ view_done(struct vctx *x)
 	ucl_object_unref(x->steer);
 }
 
-ucl_object_t *
-vn_view(struct http_request *req, const ucl_object_t *y)
+static ucl_object_t *
+vn_view(const struct principal *who, const ucl_object_t *y)
 {
 	struct vctx	 x;
 	ucl_object_t	*top;
 
-	top = view_make(req, y, &x);
+	top = view_make(who, y, &x);
 	view_done(&x);
 	return (top);
 }
@@ -683,32 +681,114 @@ vn_tree(const ucl_object_t *view, cbl_yarena *a, char *why, size_t len)
 	return (t);
 }
 
-/* /restconf/data's: the view into top, where the user may read it. */
-void
-vn_into(struct http_request *req, ucl_object_t *top)
+struct vn_read {
+	struct task	 task;
+	struct rcreq	*rc;
+	ucl_object_t	*doc, *view;
+	struct l3nm_tag	 tag;
+	uint64_t	 acl;
+	bool		 build_view;
+};
+
+static int
+vn_read_run(struct task *task)
 {
-	ucl_object_t		*y, *view;
+	struct vn_read	*w = (struct vn_read *)task;
+
+	if (w->rc == NULL)
+		w->doc = l3nm_saved(NULL);
+	if (w->build_view && w->doc != NULL)
+		w->view = vn_view(&task->who, w->doc);
+	return (0);
+}
+
+static int
+vn_read_start(struct http_request *req, struct rcreq *rc,
+    ucl_object_t *doc, const struct l3nm_tag *tag, bool build_view)
+{
+	struct vn_read	*w;
+
+	w = xcalloc(1, sizeof(*w));
+	w->rc = rc;
+	w->doc = doc;
+	if (tag != NULL)
+		w->tag = *tag;
+	w->acl = acl_generation();
+	w->build_view = build_view;
+	req->hdlr_extra = w;
+	task_create(&w->task, vn_read_run);
+	task_bind_request(&w->task, req);
+	http_request_sleep(req);
+	task_run(&w->task);
+	return (WEB_RETRY);
+}
+
+/* A view may contain live state from hosts accessible before an ACL edit. */
+static int
+vn_wait(struct http_request *req, struct task *task, uint64_t acl)
+{
+
+	if (!task_finished(task)) {
+		http_request_sleep(req);
+		return (WEB_RETRY);
+	}
+	if (acl != acl_generation())
+		return (restconf_error(req, 409, "access changed while "
+		    "reading the virtual networks: try again"));
+	return (0);
+}
+
+void
+api_vn_free(struct http_request *req)
+{
+	struct vn_read	*w = req->hdlr_extra;
+
+	if (w == NULL || !task_finished(&w->task))
+		return;
+	task_destroy(&w->task);
+	restconf_free(w->rc);
+	ucl_object_unref(w->doc);
+	ucl_object_unref(w->view);
+	free(w);
+	req->hdlr_extra = NULL;
+}
+
+/* /restconf/data's L3NM and VN view use the same saved document. */
+int
+l3nm_vn_into(struct http_request *req, ucl_object_t *top)
+{
+	struct vn_read		*w;
 	const ucl_object_t	*v;
 	ucl_object_iter_t	 it = NULL;
 	char			 why[300];
+	int			 rc;
+	bool			 l3nm, vn;
 
-	if (req_may_path(req, VN_PREFIX VN_VN, false, NULL, why,
-	    sizeof(why)) != 0)
-		return;
-	y = l3nm_kept();
-	view = vn_view(req, y);
-	ucl_object_unref(y);
-	while ((v = ucl_object_iterate(view, &it, true)) != NULL)
+	l3nm = req_may_path(req, L3NM_PATH, false, NULL, why, sizeof(why)) == 0;
+	vn = req_may_path(req, VN_PREFIX VN_VN, false, NULL, why,
+	    sizeof(why)) == 0;
+	if (!l3nm && !vn)
+		return (WEB_OK);
+	if ((w = req->hdlr_extra) == NULL)
+		return (vn_read_start(req, NULL, NULL, NULL, vn));
+	if ((rc = vn_wait(req, &w->task, w->acl)) != 0)
+		return (rc);
+	if (l3nm && w->doc != NULL)
+		ucl_object_insert_key(top, ucl_object_copy(w->doc), L3NM_MEMBER,
+		    0, false);
+	while (vn && (v = ucl_object_iterate(w->view, &it, true)) != NULL)
 		ucl_object_insert_key(top, ucl_object_copy(v),
 		    ucl_object_key(v), 0, true);
-	ucl_object_unref(view);
+	return (WEB_OK);
 }
 
 int
 api_vn(struct http_request *req)
 {
+	struct l3nm_tag	 tag;
+	struct vn_read	*w;
 	struct rcreq	*r;
-	ucl_object_t	*y, *view;
+	ucl_object_t	*y;
 	cbl_dtree	*t;
 	cbl_yarena	*a;
 	const char	*why = NULL;
@@ -724,33 +804,41 @@ api_vn(struct http_request *req)
 		    "services kept, and read alone: a change is made to them, "
 		    "at /restconf/data/ietf-l3vpn-ntw:l3vpn-ntw"));
 	}
-	if ((r = restconf_parse_own(req->path, req->query_string, &why)) ==
-	    NULL)
-		return (restconf_error(req, 400, why));
-	if ((st = restconf_prepare(r, req->method, NULL, NULL, &why)) == 0)
-		st = restconf_precondition(req, r, VN_URI);
-	if (st != 0) {
-		(void)restconf_refuse(req, r, VN_URI, st, why);
+	if ((w = req->hdlr_extra) == NULL) {
+		if ((r = restconf_parse_own(req->path, req->query_string,
+		    &why)) == NULL)
+			return (restconf_error(req, 400, why));
+		if ((st = restconf_prepare(r, req->method, NULL, NULL,
+		    &why)) != 0) {
+			(void)restconf_refuse(req, r, NULL, st, why);
+			restconf_free(r);
+			return (WEB_OK);
+		}
+		y = l3nm_kept_tag(&tag);
+		st = restconf_precondition_at(req, r, tag.value, tag.at);
+		if (st == 0)
+			return (vn_read_start(req, r, y, &tag, true));
+		ucl_object_unref(y);
+		if (st == 304) {
+			restconf_headers_at(req, r, st, tag.value, tag.at);
+			http_response(req, st, NULL, 0);
+		} else
+			(void)restconf_refuse(req, r, NULL, st, why);
 		restconf_free(r);
 		return (WEB_OK);
 	}
-	if ((a = cbl_yarena_new()) == NULL) {
-		restconf_free(r);
+	if ((st = vn_wait(req, &w->task, w->acl)) != 0)
+		return (st);
+	if ((a = cbl_yarena_new()) == NULL)
 		return (restconf_error(req, 500, "out of memory"));
-	}
-	y = l3nm_kept();
-	view = vn_view(req, y);
-	ucl_object_unref(y);
-	t = vn_tree(view, a, err, sizeof(err));
-	ucl_object_unref(view);
+	t = vn_tree(w->view, a, err, sizeof(err));
 	if (t == NULL) {
 		thread_log(LOG_ERR, "the VN view: %s", err);
 		cbl_yarena_free(a);
-		restconf_free(r);
 		return (restconf_error(req, 500, "the VN view could not be "
 		    "made of the services kept"));
 	}
-	restconf_run_own(r, t, a, &changed, &json, &status);
+	restconf_run_own(w->rc, t, a, &changed, &json, &status);
 	cbl_dtree_free(t);
 	cbl_yarena_free(a);
 	if (json == NULL) {
@@ -760,10 +848,9 @@ api_vn(struct http_request *req)
 	http_response_header(req, "content-type", "application/yang-data+json");
 	http_response_header(req, "cache-control", "no-store");
 	http_response_header(req, "x-content-type-options", "nosniff");
-	restconf_headers(req, r, VN_URI, status);
+	restconf_headers_at(req, w->rc, status, w->tag.value, w->tag.at);
 	http_response(req, status, json, strlen(json));
 	free(json);
-	restconf_free(r);
 	return (WEB_OK);
 }
 
@@ -1493,6 +1580,64 @@ diversity(struct mres *rs, size_t n, int bits)
 	}
 }
 
+struct vn_compute_work {
+	struct task		 task;
+	struct ask		 ask;
+	ucl_object_t		*body, *output;
+	const ucl_object_t	*members;
+	uint64_t		 acl;
+	int			 diversity;
+};
+
+static int
+vn_compute_run(struct task *task)
+{
+	struct vn_compute_work *w = (struct vn_compute_work *)task;
+	struct vctx		 x;
+	struct mres		*rs;
+	const ucl_object_t	*e;
+	ucl_object_iter_t	 it = NULL;
+	ucl_object_t		*y, *top, *list, *o;
+	size_t			 n, cap;
+
+	y = l3nm_kept();
+	top = view_make(&task->who, y, &x);
+	cap = ucl_array_size(w->members);
+	rs = xcalloc(cap > 0 ? cap : 1, sizeof(*rs));
+	n = 0;
+	while (n < cap && (e = ucl_object_iterate(w->members, &it, true)) !=
+	    NULL)
+		compute_one(&x, y, top, e, &w->ask, &rs[n++]);
+	if (w->diversity != 0)
+		diversity(rs, n, w->diversity);
+	list = ucl_object_typed_new(UCL_ARRAY);
+	for (size_t i = 0; i < n; i++)
+		ucl_array_append(list, rs[i].m);
+	free(rs);
+	ucl_object_unref(top);
+	ucl_object_unref(y);
+	view_done(&x);
+	o = ucl_object_typed_new(UCL_OBJECT);
+	ucl_object_insert_key(o, list, "vn-member-list", 0, false);
+	w->output = ucl_object_typed_new(UCL_OBJECT);
+	ucl_object_insert_key(w->output, o, "ietf-vn:output", 0, false);
+	return (0);
+}
+
+void
+api_restconf_operations_free(struct http_request *req)
+{
+	struct vn_compute_work *w = req->hdlr_extra;
+
+	if (w == NULL || !task_finished(&w->task))
+		return;
+	task_destroy(&w->task);
+	ucl_object_unref(w->body);
+	ucl_object_unref(w->output);
+	free(w);
+	req->hdlr_extra = NULL;
+}
+
 /*
  * /restconf/operations (RFC 8040 section 3.3.2): GET, the console's
  * operations; POST ietf-vn:vn-compute, each member of its input
@@ -1501,14 +1646,12 @@ diversity(struct mres *rs, size_t n, int bits)
 int
 api_restconf_operations(struct http_request *req)
 {
+	struct vn_compute_work *w;
 	struct ask		 d, ma;
-	struct vctx		 x;
-	struct mres		*rs;
 	const ucl_object_t	*in, *e, *ml;
 	ucl_object_iter_t	 it = NULL;
-	ucl_object_t		*body, *y, *top, *list, *o;
-	size_t			 n, cap;
-	int			 ok, vdis = 0;
+	ucl_object_t		*body, *top, *list, *o;
+	int			 rc, ok, vdis = 0;
 
 	if (!guard(req, false))
 		return (WEB_OK);
@@ -1534,6 +1677,11 @@ api_restconf_operations(struct http_request *req)
 		return (restconf_error(req, 404, "no such operation"));
 	if (req->method != HTTP_METHOD_POST)
 		return (restconf_error(req, 405, "an operation is POSTed"));
+	if ((w = req->hdlr_extra) != NULL) {
+		if ((rc = vn_wait(req, &w->task, w->acl)) != 0)
+			return (rc);
+		return (restconf_reply(req, ucl_object_ref(w->output)));
+	}
 	body = read_json(req);
 	in = ucl_object_lookup(body, "ietf-vn:input");
 	if (body == NULL || ucl_object_type(body) != UCL_OBJECT || in == NULL ||
@@ -1561,27 +1709,16 @@ api_restconf_operations(struct http_request *req)
 		    "disjointness and vn-level-diversity of node, link and "
 		    "srlg"));
 	}
-	y = l3nm_kept();
-	top = view_make(req, y, &x);
-	cap = ucl_array_size(ml);
-	rs = xcalloc(cap > 0 ? cap : 1, sizeof(*rs));
-	n = 0;
-	it = NULL;
-	while (n < cap && (e = ucl_object_iterate(ml, &it, true)) != NULL)
-		compute_one(&x, y, top, e, &d, &rs[n++]);
-	if (vdis != 0)
-		diversity(rs, n, vdis);
-	list = ucl_object_typed_new(UCL_ARRAY);
-	for (size_t i = 0; i < n; i++)
-		ucl_array_append(list, rs[i].m);
-	free(rs);
-	ucl_object_unref(top);
-	ucl_object_unref(y);
-	view_done(&x);
-	ucl_object_unref(body);
-	o = ucl_object_typed_new(UCL_OBJECT);
-	ucl_object_insert_key(o, list, "vn-member-list", 0, false);
-	top = ucl_object_typed_new(UCL_OBJECT);
-	ucl_object_insert_key(top, o, "ietf-vn:output", 0, false);
-	return (restconf_reply(req, top));
+	w = xcalloc(1, sizeof(*w));
+	w->ask = d;
+	w->body = body;
+	w->members = ml;
+	w->acl = acl_generation();
+	w->diversity = vdis;
+	req->hdlr_extra = w;
+	task_create(&w->task, vn_compute_run);
+	task_bind_request(&w->task, req);
+	http_request_sleep(req);
+	task_run(&w->task);
+	return (WEB_RETRY);
 }

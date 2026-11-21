@@ -14,6 +14,7 @@ arcana-cluster:*	the console nodes' family, between nodes by their certificates
 arcana-bird:/daemon/read	birdc -r (restricted) show status and protocols; in a vnet jail (its own birdc, jexec) an operator's (jail_prog_refused())
 arcana-bird:/daemon/routes	birdc -r show route, its words checked (route_words()); a viewer's on the host, an operator's in a vnet jail
 arcana-bird:/daemon/ospf	birdc -r show ospf, a protocol's name checked; a viewer's on the host, an operator's in a vnet jail
+arcana-crashes:/crashes/dumps	the kernel's dumps' names, sizes and info.N summaries (the panic's string, the kernel's version), no core's memory
 arcana-crashes:/crashes/read	the cores' names; a backtrace (char * arguments of the core's memory) an operator's, of a crash kmsg recorded alone
 arcana-events:/events/read	the agent's own events after a number
 arcana-firewall:/firewall/firewall/trace	dtrace of ipfw's rule-matched for an address checked as one: the rule and the ports, no payload; a viewer's
@@ -56,6 +57,8 @@ arcana-suricata:/suricata/read-rules	a page of the ruleset's rules
 arcana-suricata:/suricata/read-sources	suricata-update's cached index and the sources' names and states, no secret code; a source's url its host alone below an operator
 arcana-sysctl:/sysctl/read	the kernel's values by name; a vnet jail's by its own sysctl (jexec), an operator's
 arcana-troubleshoot:/troubleshoot/path-check	what the host would do with a packet, nothing sent
+arcana-troubleshoot:/troubleshoot/ping	ping(8) of an address checked as one, ten requests at most, from the host or a jail: echo requests, no connection, nothing fetched; a viewer's, as traceroute is
+arcana-troubleshoot:/troubleshoot/resolvers	resolv.conf and local-unbound's forward.conf read, beneath a jail's root: the resolvers' addresses, no secret
 arcana-troubleshoot:/troubleshoot/traceroute	one numeric traceroute to an address checked as one: probes, no connection, nothing fetched; a viewer's
 arcana-wireguard:/wireguard/read	wg show dump, the keys left out; in a vnet jail (its own wg) an operator's
 

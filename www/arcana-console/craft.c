@@ -471,6 +471,9 @@ craft_tick(struct craft *c, uint64_t now_ms)
 		c->heartbeat_at = now_ms + CRAFT_HEARTBEAT_MS;
 		return;
 	}
+	/* A replica with a storage failure keeps receiving the log. */
+	if (c->apply_blocked)
+		return;
 	/* A node that holds nothing yet waits to be sent it: the first
 	 * leader is the seed, whose base is the documents it had, so two
 	 * empty nodes never elect each other over them. */
@@ -515,7 +518,17 @@ bool
 craft_ready(const struct craft *c)
 {
 
-	return (c->role == CRAFT_LEADER && c->commit >= c->term_seq);
+	return (c->role == CRAFT_LEADER && c->applied >= c->term_seq);
+}
+
+/* Keep replicating the log while the local store is being repaired. */
+void
+craft_apply_blocked(struct craft *c, bool blocked)
+{
+
+	c->apply_blocked = blocked;
+	if (blocked && c->role != CRAFT_FOLLOWER)
+		become_follower(c, c->term, NULL);
 }
 
 /* Has it heard from a leader within the least election time, or does it
@@ -753,23 +766,25 @@ craft_snapshot_wanted(const struct craft *c, uint64_t term,
 	return (term >= c->term && last_seq > c->applied);
 }
 
-/*
- * The leader's documents, as of last_seq, are this node's now.  The
- * writes after it that this node holds stay when the one at last_seq is
- * of last_term: they agree with the leader's that far.
- */
+/* A snapshot request also establishes who is leading its term. */
 void
-craft_install_snapshot(struct craft *c, uint64_t term, uint64_t last_term,
-    uint64_t last_seq, const char *leader)
+craft_snapshot_contact(struct craft *c, uint64_t term, const char *leader)
 {
-	uint64_t	n;
-	size_t		i;
 
 	if (term < c->term)
 		return;
 	become_follower(c, term, leader);
 	c->heard_ms = c->now_ms;
-	if (!craft_snapshot_wanted(c, term, last_seq))
+}
+
+/* Retain the matching suffix when applying a committed snapshot. */
+void
+craft_apply_snapshot(struct craft *c, uint64_t last_term, uint64_t last_seq)
+{
+	uint64_t	n;
+	size_t		i;
+
+	if (last_seq <= c->applied)
 		return;
 	if (last_seq > c->base_seq && last_seq < craft_last_seq(c) &&
 	    term_at(c, last_seq) == last_term) {
@@ -790,25 +805,37 @@ craft_install_snapshot(struct craft *c, uint64_t term, uint64_t last_term,
 	c->log_dirty_from = 0;
 }
 
-/* The next committed write to apply, or NULL: good until the next call
- * that changes the log. */
-const struct craft_entry *
-craft_next_apply(struct craft *c)
+void
+craft_install_snapshot(struct craft *c, uint64_t term, uint64_t last_term,
+    uint64_t last_seq, const char *leader)
 {
-	const struct craft_entry *e;
 
-	while (c->applied < c->commit) {
-		c->applied++;
-		if ((e = craft_entry_at(c, c->applied)) != NULL) {
-			c->ring[e->seq % CRAFT_RING].seq = e->seq;
-			c->ring[e->seq % CRAFT_RING].term = e->term;
-			return (e);
-		}
-	}
-	return (NULL);
+	if (term < c->term)
+		return;
+	craft_snapshot_contact(c, term, leader);
+	craft_apply_snapshot(c, last_term, last_seq);
 }
 
-/* Was the write at seq, taken out to apply, of term?  What another
+/* The next committed write to apply, or NULL. */
+const struct craft_entry *
+craft_next_apply(const struct craft *c)
+{
+
+	return (c->applied < c->commit ? craft_entry_at(c, c->applied + 1) :
+	    NULL);
+}
+
+/* Advance only after the caller has applied this entry. */
+void
+craft_mark_applied(struct craft *c, const struct craft_entry *e)
+{
+
+	c->applied = e->seq;
+	c->ring[e->seq % CRAFT_RING].seq = e->seq;
+	c->ring[e->seq % CRAFT_RING].term = e->term;
+}
+
+/* Was the write applied at seq of term? What another
  * leader wrote in its place was not. */
 bool
 craft_applied_as(const struct craft *c, uint64_t seq, uint64_t term)

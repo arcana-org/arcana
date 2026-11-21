@@ -70,6 +70,8 @@
  * first second" and the wall clock's milliseconds at the end of
  * FAKEIPFW.log.  Any other IP_FW3 opcode is refused (EOPNOTSUPP).
  *
+ * With FAKEROUTEDUMP set, netlink route dumps fail with ENOMEM.
+ *
  * And, for the mapped logins' cases: getpwnam_r(3) and getpwent(3) of
  * the accounts in FAKEPASSWD's file (master.passwd(5) lines) when it is
  * there; getpeereid(3)'s uid FAKEPEERUID's; utmpx(5)'s active database
@@ -78,25 +80,38 @@
 
 #include <sys/param.h>
 #include <sys/event.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/jail.h>
+#include <sys/module.h>
 #include <sys/socket.h>
+#include <sys/sockio.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/user.h>
 
 #include <net/if.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/ip_fw.h>
 #include <arpa/inet.h>
+#include <netlink/netlink.h>
+#include <netlink/netlink_route.h>
 
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <ifaddrs.h>
+#include <libutil.h>
 #include <paths.h>
 #include <pthread.h>
+#include <pthread_np.h>
 #include <pwd.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -133,6 +148,44 @@ real(const char *name)
 	if ((fn = dlsym(RTLD_NEXT, name)) == NULL)
 		errno = ENOSYS;
 	return (fn);
+}
+
+/* A real test process, with the jail membership the fixture assigns it. */
+struct kinfo_proc *
+kinfo_getproc(pid_t pid)
+{
+	struct kinfo_proc *(*getproc)(pid_t);
+	struct kinfo_proc	*kp;
+	const char		*path;
+	FILE			*fp;
+	int			 p, jid;
+
+	if ((getproc = (struct kinfo_proc *(*)(pid_t))real("kinfo_getproc")) ==
+	    NULL || (kp = getproc(pid)) == NULL)
+		return (NULL);
+	path = getenv("FAKEPROCJIDS");
+	if (path != NULL && (fp = fopen(path, "re")) != NULL) {
+		while (fscanf(fp, "%d %d", &p, &jid) == 2)
+			if (p == pid) {
+				kp->ki_jid = jid;
+				break;
+			}
+		fclose(fp);
+	}
+	return (kp);
+}
+
+int
+modfind(const char *name)
+{
+	const char	*fixture;
+	int		(*fn)(const char *);
+
+	fixture = getenv("FAKENGIPFW");
+	if (fixture != NULL && strcmp(name, "ng_ipfw") == 0)
+		return (access(fixture, F_OK) == 0 ? 1 : -1);
+	fn = (int (*)(const char *))real("modfind");
+	return (fn != NULL ? fn(name) : -1);
 }
 
 /* The message the kernel gives back in errmsg, when asked for one. */
@@ -491,6 +544,29 @@ fj_put(struct fj *j, const char *name, const char *value, char *store,
 		j->f[j->n++] = store;
 }
 
+static bool
+fj_addr_list(const struct iovec *v, int af, char *text, size_t len)
+{
+	const unsigned char	*data = v->iov_base;
+	size_t			 size, i, used;
+
+	size = af == AF_INET ? sizeof(struct in_addr) : sizeof(struct in6_addr);
+	if (v->iov_len % size != 0)
+		return (false);
+	text[0] = '\0';
+	for (i = used = 0; i < v->iov_len; i += size) {
+		if (i != 0) {
+			if (used + 1 >= len)
+				return (false);
+			text[used++] = ',';
+		}
+		if (inet_ntop(af, data + i, text + used, len - used) == NULL)
+			return (false);
+		used += strlen(text + used);
+	}
+	return (true);
+}
+
 int
 jail_set(struct iovec *iov, unsigned int niov, int flags)
 {
@@ -500,7 +576,7 @@ jail_set(struct iovec *iov, unsigned int niov, int flags)
 	char		 store[FJ_FIELDS][256], pname[128], msg[128];
 	long		 after;
 	unsigned int	 i;
-	int		 nj, max, k, jid, ki, ns;
+	int		 nj, max, k, jid, ki, ns, af;
 
 	/* Not one of the file's: the kernel's, a jail made among them. */
 	js = NULL;
@@ -534,7 +610,16 @@ jail_set(struct iovec *iov, unsigned int niov, int flags)
 		pn = iov[i].iov_base;
 		if ((int)i == ki || pn == NULL || strcmp(pn, "errmsg") == 0)
 			continue;
-		if (iov[i + 1].iov_base == NULL) {
+		af = strcmp(pn, "ip4.addr") == 0 ? AF_INET :
+		    strcmp(pn, "ip6.addr") == 0 ? AF_INET6 : 0;
+		if (af != 0) {
+			if (!fj_addr_list(&iov[i + 1], af, pname, sizeof(pname))) {
+				free(js);
+				errno = EINVAL;
+				return (-1);
+			}
+			fj_put(&js[k], pn, pname, store[ns++], sizeof(store[0]));
+		} else if (iov[i + 1].iov_base == NULL) {
 			/* A boolean: set by its name, unset by its "no" one. */
 			dot = strrchr(pn, '.');
 			dot = dot == NULL ? pn : dot + 1;
@@ -784,18 +869,13 @@ kevent(int kq, const struct kevent *changelist, int nchanges,
 	}
 }
 
-/* The host's interface, or one FAKEIFS names: an index past the host's. */
-unsigned int
-if_nametoindex(const char *ifname)
+static unsigned int
+fake_if_index(const char *ifname)
 {
-	unsigned int	(*realf)(const char *);
 	const char	*list, *p;
 	unsigned int	 idx;
 	size_t		 n;
 
-	if ((realf = (unsigned int (*)(const char *))dlsym(RTLD_NEXT,
-	    "if_nametoindex")) != NULL && (idx = realf(ifname)) != 0)
-		return (idx);
 	if (ifname != NULL && (list = getenv("FAKEIFS")) != NULL) {
 		n = strlen(ifname);
 		for (p = list, idx = 0; *(p += strspn(p, " ")) != '\0';
@@ -808,6 +888,96 @@ if_nametoindex(const char *ifname)
 	}
 	errno = ENXIO;
 	return (0);
+}
+
+/* The host's interface, or one FAKEIFS names: an index past the host's. */
+unsigned int
+if_nametoindex(const char *ifname)
+{
+	unsigned int	(*realf)(const char *);
+	unsigned int	 idx;
+
+	if ((realf = (unsigned int (*)(const char *))dlsym(RTLD_NEXT,
+	    "if_nametoindex")) != NULL && (idx = realf(ifname)) != 0)
+		return (idx);
+	return (fake_if_index(ifname));
+}
+
+/* The live fields kept by the console tests' stand-in for ifconfig(8). */
+static bool
+fake_if_value(const char *dir, const char *name, const char *field, char *buf,
+    size_t len)
+{
+	char	path[PATH_MAX];
+	FILE	*fp;
+	bool	 read;
+
+	snprintf(path, sizeof(path), "%s/%s.%s", dir, name, field);
+	if ((fp = fopen(path, "re")) == NULL)
+		return (false);
+	read = fgets(buf, len, fp) != NULL;
+	fclose(fp);
+	if (read)
+		buf[strcspn(buf, "\n")] = '\0';
+	return (read);
+}
+
+int
+ioctl(int fd, unsigned long request, ...)
+{
+	typedef int ioctl_fn(int, unsigned long, ...);
+	ioctl_fn	*real;
+	struct ifreq	*ifr;
+	const char	*dir;
+	void		*arg;
+	va_list		 ap;
+	char		 buf[256];
+
+	va_start(ap, request);
+	arg = va_arg(ap, void *);
+	va_end(ap);
+	real = (ioctl_fn *)dlsym(RTLD_NEXT, "ioctl");
+	if (real == NULL) {
+		errno = ENOSYS;
+		return (-1);
+	}
+	dir = getenv("FAKEIFSTATE");
+	if (dir == NULL || arg == NULL || (request != SIOCGIFMTU &&
+	    request != SIOCGIFFIB && request != SIOCGTUNFIB &&
+	    request != SIOCGIFDESCR))
+		return (real(fd, request, arg));
+	ifr = arg;
+	if (fake_if_index(ifr->ifr_name) == 0 && !fake_if_value(dir,
+	    ifr->ifr_name, "present", buf, sizeof(buf)))
+		return (real(fd, request, arg));
+	switch (request) {
+	case SIOCGIFMTU:
+		ifr->ifr_mtu = fake_if_value(dir, ifr->ifr_name, "mtu", buf,
+		    sizeof(buf)) ? atoi(buf) : 1500;
+		return (0);
+	case SIOCGIFFIB:
+		ifr->ifr_fib = fake_if_value(dir, ifr->ifr_name, "fib", buf,
+		    sizeof(buf)) ? atoi(buf) : 0;
+		return (0);
+	case SIOCGTUNFIB:
+		if (!fake_if_value(dir, ifr->ifr_name, "tunnelfib", buf,
+		    sizeof(buf))) {
+			errno = ENOTTY;
+			return (-1);
+		}
+		ifr->ifr_fib = atoi(buf);
+		return (0);
+	case SIOCGIFDESCR:
+		if (!fake_if_value(dir, ifr->ifr_name, "description", buf,
+		    sizeof(buf)))
+			buf[0] = '\0';
+		if (ifr->ifr_buffer.length >= strlen(buf) + 1)
+			strlcpy(ifr->ifr_buffer.buffer, buf,
+			    ifr->ifr_buffer.length);
+		ifr->ifr_buffer.length = strlen(buf) + 1;
+		return (0);
+	}
+	return (real(fd, request, arg));
 }
 
 typedef int	sysctl_fn(const int *, u_int, void *, size_t *, const void *,
@@ -1033,7 +1203,7 @@ __xuname(int namesize, void *namebuf)
 	return (rc);
 }
 
-/* time(3), stepped by FAKETIME's file's seconds when it is set. */
+/* time(3), fixed or offset by a fixture's file. */
 time_t
 time(time_t *tp)
 {
@@ -1046,7 +1216,13 @@ time(time_t *tp)
 
 	(void)clock_gettime(CLOCK_REALTIME, &ts);
 	t = ts.tv_sec;
-	if ((file = getenv("FAKETIME")) != NULL) {
+	if ((file = getenv("FAKETIME_FIXED")) != NULL) {
+		if ((fp = fopen(file, "re")) != NULL) {
+			if (fgets(buf, sizeof(buf), fp) != NULL)
+				t = (time_t)strtoll(buf, NULL, 10);
+			fclose(fp);
+		}
+	} else if ((file = getenv("FAKETIME")) != NULL) {
 		(void)clock_gettime(CLOCK_MONOTONIC, &mono);
 		if (read_at < 0 || mono.tv_sec != read_at) {
 			read_at = mono.tv_sec;
@@ -1061,6 +1237,30 @@ time(time_t *tp)
 	if (tp != NULL)
 		*tp = t;
 	return (t);
+}
+
+ssize_t
+send(int fd, const void *buf, size_t len, int flags)
+{
+	typedef ssize_t send_fn(int, const void *, size_t, int);
+	struct sockaddr_storage addr;
+	struct nlmsghdr hdr;
+	send_fn *realf;
+	socklen_t addrlen = sizeof(addr);
+
+	if (getenv("FAKEROUTEDUMP") != NULL && len >= sizeof(hdr)) {
+		memcpy(&hdr, buf, sizeof(hdr));
+		if (hdr.nlmsg_type == RTM_GETROUTE &&
+		    (hdr.nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP &&
+		    getsockname(fd, (struct sockaddr *)&addr, &addrlen) == 0 &&
+		    addr.ss_family == AF_NETLINK) {
+			errno = ENOMEM;
+			return (-1);
+		}
+	}
+	if ((realf = (send_fn *)real("send")) == NULL)
+		return (-1);
+	return (realf(fd, buf, len, flags));
 }
 
 /* ---- ipfw's IP_FW3, FAKEIPFW's ------------------------------------- */
@@ -1457,4 +1657,241 @@ endutxent(void)
 	}
 	if ((realf = (endutxent_fn *)real("endutxent")) != NULL)
 		realf();
+}
+
+/* A console test holds one name's lookup until it has tried another
+ * request. Answer with a documentation address, without a DNS query. */
+int
+getaddrinfo(const char *host, const char *service, const struct addrinfo *hints,
+    struct addrinfo **result)
+{
+	typedef int resolver(const char *, const char *, const struct addrinfo *,
+	    struct addrinfo **);
+	resolver	*real;
+	FILE		*fp;
+	int		 i;
+
+	real = (resolver *)dlsym(RTLD_NEXT, "getaddrinfo");
+	if (real == NULL)
+		return (EAI_SYSTEM);
+	if (getenv("FAKE_HOST_DNS") != NULL && host != NULL && service == NULL &&
+	    strcmp(host, "hold-dns.invalid") == 0) {
+		if ((fp = fopen("dns.started", "we")) != NULL)
+			fclose(fp);
+		for (i = 0; i < 300 && access("dns.release", F_OK) == -1; i++)
+			usleep(20000);
+		host = "192.0.2.31";
+	}
+	return (real(host, service, hints, result));
+}
+
+static bool
+file_is(int fd, const char *name, bool prefix)
+{
+	struct kinfo_file	 kf = { .kf_structsize = sizeof(kf) };
+	const char		*base;
+
+	if (fcntl(fd, F_KINFO, &kf) == -1 || (base = strrchr(kf.kf_path,
+	    '/')) == NULL)
+		return (false);
+	base++;
+	return (prefix ? strncmp(base, name, strlen(name)) == 0 :
+	    strcmp(base, name) == 0);
+}
+
+static void
+pause_once(const char *hold, const char *started, const char *release)
+{
+	int	marker;
+
+	if (unlink(hold) == -1)
+		return;
+	marker = open(started, O_WRONLY | O_CREAT, 0600);
+	if (marker != -1)
+		close(marker);
+	for (int i = 0; i < 600 && access(release, F_OK) == -1; i++)
+		usleep(20000);
+}
+
+/* A plugin writer reads its state after checking the owner's accounts. */
+int
+stat(const char *path, struct stat *sb)
+{
+	const char	*base;
+	int		(*getstat)(const char *, struct stat *);
+
+	if ((getstat = (int (*)(const char *, struct stat *))real("stat")) ==
+	    NULL)
+		return (-1);
+	if (getenv("FAKE_CLUSTER_PLUGIN_SAVE") != NULL &&
+	    pthread_main_np() == 0 && (base = strrchr(path, '/')) != NULL &&
+	    strcmp(base + 1, "console-plugins.json") == 0)
+		pause_once("plugin-save.hold", "plugin-save.started",
+		    "plugin-save.release");
+	return (getstat(path, sb));
+}
+
+/* A Console host call initializes its trace lock before checking access. */
+int
+pthread_mutex_init(pthread_mutex_t *lock, const pthread_mutexattr_t *attr)
+{
+	int	(*init)(pthread_mutex_t *, const pthread_mutexattr_t *);
+
+	init = (int (*)(pthread_mutex_t *, const pthread_mutexattr_t *))
+	    real("pthread_mutex_init");
+	if (init == NULL)
+		return (ENOSYS);
+	if (getenv("FAKE_HOST_MOVE_READ") != NULL &&
+	    strcmp(getprogname(), "arcana-console") == 0 &&
+	    pthread_main_np() == 0)
+		pause_once("move-read.hold", "move-read.started",
+		    "move-read.release");
+	return (init(lock, attr));
+}
+
+/* Pause the Agent's interface read for a plan with a DHCP uplink. */
+int
+getifaddrs(struct ifaddrs **list)
+{
+	int	(*addrs)(struct ifaddrs **);
+
+	if ((addrs = (int (*)(struct ifaddrs **))real("getifaddrs")) == NULL)
+		return (-1);
+	if (getenv("FAKE_SDWAN_PLAN_READ") != NULL)
+		pause_once("plan-read.hold", "plan-read.started",
+		    "plan-read.release");
+	return (addrs(list));
+}
+
+/* The Agent scans its state directory for keys during the SD-WAN read. */
+DIR *
+opendir(const char *path)
+{
+	DIR	*(*open_dir)(const char *);
+
+	if ((open_dir = (DIR *(*)(const char *))real("opendir")) == NULL)
+		return (NULL);
+	if (getenv("FAKE_SDWAN_RECORD_READ") != NULL && strcmp(path, ".") == 0)
+		pause_once("record-read.hold", "plan-read.started",
+		    "plan-read.release");
+	return (open_dir(path));
+}
+
+/* Hold the cluster setup token's temporary file open before publication. */
+int
+fchmod(int fd, mode_t mode)
+{
+	int	(*chmod_fd)(int, mode_t);
+
+	if ((chmod_fd = (int (*)(int, mode_t))real("fchmod")) == NULL)
+		return (-1);
+	if (getenv("FAKE_CLUSTER_SETUP_SAVE") != NULL &&
+	    access("setup-save.hold", F_OK) == 0 &&
+	    file_is(fd, "setup-token.", true))
+		pause_once("setup-save.hold", "setup-save.started",
+		    "setup-save.release");
+	return (chmod_fd(fd, mode));
+}
+
+/* Interpose state saves before the atomic rename. */
+int
+fsync(int fd)
+{
+	static struct stat	 failed;
+	static int		 failed_fd = -1;
+	struct stat		 st;
+	const char		*fail, *leaked, *snapshot;
+	int			 marker;
+	int			(*sync)(int);
+
+	if ((sync = (int (*)(int))real("fsync")) == NULL)
+		return (-1);
+	if (getenv("FAKE_SDWAN_STATE_SAVE") != NULL &&
+	    access("state-save.hold", F_OK) == 0 &&
+	    file_is(fd, "sdwan-state.json.", true))
+		pause_once("state-save.hold", "state-save.started",
+		    "state-save.release");
+	if (getenv("FAKE_SDWAN_PIN_SAVE") != NULL &&
+	    access("pin-save.hold", F_OK) == 0 &&
+	    file_is(fd, "sdwan-pins.json.new", false))
+		pause_once("pin-save.hold", "pin-save.started", "pin-save.release");
+	if (getenv("FAKE_CLUSTER_ACCOUNT_SAVE") != NULL &&
+	    access("account-save.hold", F_OK) == 0 &&
+	    file_is(fd, "users.json.", true))
+		pause_once("account-save.hold", "account-save.started",
+		    "account-save.release");
+	if (getenv("FAKE_CLUSTER_LABEL_SAVE") != NULL &&
+	    access("label-save.fail", F_OK) == 0 &&
+	    file_is(fd, "labels.json.", true)) {
+		errno = EIO;
+		return (-1);
+	}
+	snapshot = getenv("FAKE_CLUSTER_SNAPSHOT_RELOAD");
+	if (snapshot != NULL &&
+	    access("snapshot-stage.hold", F_OK) == 0 &&
+	    file_is(fd, snapshot, true))
+		pause_once("snapshot-stage.hold", "snapshot-stage.started",
+		    "snapshot-stage.release");
+	if (getenv("FAKE_FEED_SAVE") != NULL && access("feed-save.fail", F_OK)
+	    == 0 && file_is(fd, "save-failure.json.", true)) {
+		errno = EIO;
+		return (-1);
+	}
+	fail = leaked = NULL;
+	if (getenv("FAKE_AGENT_FEED_SAVE") != NULL &&
+	    file_is(fd, ".feed_drop.", true)) {
+		fail = "agent-feed-save.fail";
+		leaked = "agent-feed-save.leaked";
+	} else if (getenv("FAKE_JAIL_CONF_SAVE") != NULL &&
+	    (file_is(fd, ".jail.conf.arcana-check.", true) ||
+	    file_is(fd, "..jail.conf.arcana-check.", true))) {
+		fail = "jail-conf-save.fail";
+		leaked = "jail-conf-save.leaked";
+	}
+	if (fail != NULL) {
+		if (failed_fd != -1 && failed_fd != fd &&
+		    fstat(failed_fd, &st) == 0 && st.st_dev == failed.st_dev &&
+		    st.st_ino == failed.st_ino) {
+			marker = open(leaked,
+			    O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+			if (marker != -1)
+				close(marker);
+		}
+		if (access(fail, F_OK) == 0 && fstat(fd, &failed) == 0) {
+			failed_fd = fd;
+			errno = EIO;
+			return (-1);
+		}
+	}
+	return (sync(fd));
+}
+
+/* Pause before taking the Console's local SD-WAN lease lock. */
+int
+flock(int fd, int op)
+{
+	int	 marker;
+	int	(*lock)(int, int);
+
+	if ((lock = (int (*)(int, int))real("flock")) == NULL)
+		return (-1);
+	if (op == (LOCK_EX | LOCK_NB) && getenv("FAKE_SDWAN_LEASE") != NULL &&
+	    access("state-lease.hold", F_OK) == 0 && file_is(fd, "sdwan.lock",
+	    false))
+		pause_once("state-lease.hold", "state-lease.started",
+		    "state-lease.release");
+	if (op == LOCK_EX && getenv("FAKE_CLUSTER_SNAPSHOT_RELOAD") != NULL &&
+	    access("snapshot-host.hold", F_OK) == 0 &&
+	    file_is(fd, "servers.lock", false))
+		pause_once("snapshot-host.hold", "snapshot-host.started",
+		    "snapshot-host.release");
+	if (op == LOCK_SH && getenv("FAKE_SDWAN_NOTICE_READ") != NULL &&
+	    (file_is(fd, "sdwan-sen.jsonl", false) || file_is(fd,
+	    "sdwan-san.jsonl", false))) {
+		marker = open("notice-read.started", O_WRONLY | O_CREAT |
+		    O_CLOEXEC, 0600);
+		if (marker != -1)
+			close(marker);
+	}
+	return (lock(fd, op));
 }

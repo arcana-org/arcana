@@ -60,6 +60,106 @@
  * a page's JavaScript. */
 #define	FILE_TAG(sb)	(((uint64_t)(sb).st_ino & 0xfff) + 1)
 
+/*
+ * A read's other criteria (log_match()): the line's program (syslog's
+ * tag), and its severity or a graver one, by the level syslogd -v wrote
+ * with it; the lines left out for having none counted.  This thread's,
+ * for the read it makes next.
+ */
+static _Thread_local const char	*match_tag;
+static _Thread_local int	 match_sev = -1;
+static _Thread_local uint32_t	 match_unleveled;
+
+void
+log_match(const char *tag, int severity)
+{
+
+	match_tag = tag != NULL && tag[0] != '\0' ? tag : NULL;
+	match_sev = severity;
+	match_unleveled = 0;
+}
+
+/* "auth.info", "4.6", "kern.err": the severity's number, -1 when it is
+ * none of syslog's. */
+static int
+level_sev(const char *level)
+{
+	static const char *const names[][3] = {
+		{ "emerg", "panic", NULL }, { "alert", NULL, NULL },
+		{ "crit", NULL, NULL }, { "err", "error", NULL },
+		{ "warning", "warn", NULL }, { "notice", NULL, NULL },
+		{ "info", NULL, NULL }, { "debug", NULL, NULL },
+	};
+	const char	*p, *e;
+	long		 n;
+	size_t		 i, k;
+
+	if (level == NULL)
+		return (-1);
+	p = (p = strrchr(level, '.')) != NULL ? p + 1 : level;
+	if (isdigit((unsigned char)p[0])) {
+		n = (long)strtonum(p, 0, 7, &e);
+		return (e == NULL ? (int)n : -1);
+	}
+	for (i = 0; i < nitems(names); i++)
+		for (k = 0; k < 3 && names[i][k] != NULL; k++)
+			if (strcasecmp(p, names[i][k]) == 0)
+				return ((int)i);
+	return (-1);
+}
+
+static ucl_object_t	*line_object(struct work *, char *);
+
+/*
+ * Is line p one the read keeps: its text (filter, whatever its case),
+ * its program (log_match()'s tag; dflt_tag, a kernel message's, when
+ * the line names none) and its severity.
+ */
+static bool
+keep_line(struct work *w, const char *p, const char *filter,
+    const char *dflt_tag)
+{
+	ucl_object_t	*o;
+	const char	*t;
+	int		 sev;
+	bool		 keep;
+
+	if (*p == '\0' || (filter != NULL && filter[0] != '\0' &&
+	    strcasestr(p, filter) == NULL))
+		return (false);
+	if (match_tag == NULL && match_sev < 0)
+		return (true);
+	o = line_object(w, wstrdup(w, p));
+	keep = true;
+	if (match_tag != NULL) {
+		t = ucl_object_tostring(ucl_object_lookup(o, "tag"));
+		if (t == NULL)
+			t = dflt_tag;
+		keep = t != NULL && strcasecmp(t, match_tag) == 0;
+	}
+	if (keep && match_sev >= 0) {
+		sev = level_sev(ucl_object_tostring(ucl_object_lookup(o,
+		    "level")));
+		if (sev < 0) {
+			match_unleveled++;
+			keep = false;
+		} else
+			keep = sev <= match_sev;
+	}
+	ucl_object_unref(o);
+	return (keep);
+}
+
+/* The count of lines left out for having no level, into the reply. */
+static void
+unleveled_put(ucl_object_t *top)
+{
+
+	if (match_sev >= 0)
+		ucl_object_insert_key(top, ucl_object_fromint(match_unleveled),
+		    "unleveled", 0, false);
+}
+
 /* A file's name in the log directory: no way out of it, nothing hidden. */
 bool
 log_name_ok(const char *name)
@@ -265,8 +365,8 @@ lines_reply(struct work *w, const char *name, char *buf, size_t len,
 		*e = '\0';
 		if (e - p > LOG_LINE_MAX)
 			p[LOG_LINE_MAX] = '\0';
-		if (*p == '\0' || (filter != NULL && filter[0] != '\0' &&
-		    strcasestr(p, filter) == NULL))
+		if (!keep_line(w, p, filter, strcmp(name, "@dmesg") == 0 ?
+		    "kernel" : NULL))
 			continue;
 		if (nkeep < max)
 			keep[nkeep++] = p;
@@ -277,6 +377,7 @@ lines_reply(struct work *w, const char *name, char *buf, size_t len,
 	}
 	top = ucl_object_typed_new(UCL_OBJECT);
 	str(top, "name", name);
+	unleveled_put(top);
 	arr = ucl_object_typed_new(UCL_ARRAY);
 	for (i = 0; i < nkeep; i++)
 		ucl_array_append(arr, line_object(w, keep[(first + i) %
@@ -327,6 +428,9 @@ kmsg_reply(struct work *w, const char *filter, bool from, uint64_t position,
 	str(top, "name", "@dmesg");
 	arr = ucl_object_typed_new(UCL_ARRAY);
 	for (i = 0; i < n; i++) {
+		/* The kernel's, by tag; with no level a severity leaves it. */
+		if (!keep_line(w, v[i].text, NULL, "kernel"))
+			continue;
 		o = line_object(w, v[i].text);
 		ucl_object_insert_key(o, ucl_object_fromint((int64_t)v[i].n),
 		    "seq", 0, false);
@@ -336,6 +440,7 @@ kmsg_reply(struct work *w, const char *filter, bool from, uint64_t position,
 		ucl_array_append(arr, o);
 	}
 	ucl_object_insert_key(top, arr, "lines", 0, false);
+	unleveled_put(top);
 	ucl_object_insert_key(top, ucl_object_fromint((int64_t)last),
 	    "position", 0, false);
 	/* A number from before the agent started: begun anew. */
@@ -627,8 +732,7 @@ do_log(struct work *w, const char *name, const char *filter, bool from,
 		*e = '\0';
 		if (e - p > LOG_LINE_MAX)
 			p[LOG_LINE_MAX] = '\0';
-		if (*p == '\0' || (filter != NULL && filter[0] != '\0' &&
-		    strcasestr(p, filter) == NULL))
+		if (!keep_line(w, p, filter, NULL))
 			continue;
 		/* The last max of them: a ring, read from first. */
 		if (nkeep < max)
@@ -642,6 +746,7 @@ do_log(struct work *w, const char *name, const char *filter, bool from,
 	    (intmax_t)start);
 	top = ucl_object_typed_new(UCL_OBJECT);
 	str(top, "name", name);
+	unleveled_put(top);
 	ucl_object_insert_key(top, files(w, dfd), "files", 0, false);
 	close(dfd);
 	arr = ucl_object_typed_new(UCL_ARRAY);

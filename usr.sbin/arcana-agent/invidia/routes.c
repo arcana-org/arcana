@@ -289,25 +289,345 @@ ifname_cloneable(const char *s)
 	return (true);
 }
 
-/*
- * Add a static route to destination by gateway, an address or the name
- * of an interface, or delete the route to destination; in the routing
- * table fib, and with persist in rc.conf as well.
- */
-int
-do_route(struct work *w, const char *destination, const char *gateway,
-    bool remove, uint32_t fib, const struct route_more *more, bool persist,
+/* Save a variable before its first successful write by this job. */
+static int
+route_rc_write(struct work *w, struct route_change *change, const char *name,
+    const char *op, const char *value, const char **errp)
+{
+	const char	*before = NULL;
+	bool		 save = false;
+	size_t		 i;
+
+	if (change != NULL) {
+		for (i = 0; i < change->nsaved; i++)
+			if (strcmp(change->saved[i].key, name) == 0)
+				break;
+		save = i == change->nsaved;
+		if (save && i == nitems(change->saved)) {
+			*errp = "the route would change too many boot variables";
+			return (-1);
+		}
+		if (save && rc_read(w, name, &before, errp) != 0)
+			return (-1);
+		if (save && !rc_value_ok(before)) {
+			*errp = wfmt(w, "%s cannot be put back through sysrc", name);
+			return (-1);
+		}
+	}
+	if (op != NULL) {
+		if (rc_set(w, name, op, value, errp) != 0)
+			return (-1);
+	} else if (rc_unset(w, name) != 0) {
+		*errp = wfmt(w, "could not unset %s", name);
+		return (-1);
+	}
+	if (save && !w->dry) {
+		change->saved[change->nsaved].key = (char *)(uintptr_t)name;
+		change->saved[change->nsaved].value = (char *)(uintptr_t)before;
+		change->nsaved++;
+	}
+	return (0);
+}
+
+/* Remove a named route from the boot list and unset its variable. */
+static int
+route_rc_forget(struct work *w, struct route_change *change, const char *pfx,
+    const char *list, const char *name, const char **errp)
+{
+	const char	*ignored, **ep;
+	int		 rc;
+
+	ep = change != NULL ? errp : &ignored;
+	if (route_rc_write(w, change, list, "-=", name, ep) != 0 &&
+	    change != NULL)
+		return (-1);
+	rc = route_rc_write(w, change, wfmt(w, "%sroute_%s", pfx, name),
+	    NULL, NULL, ep);
+	return (change != NULL ? rc : 0);
+}
+
+struct route_query {
+	const char	*destination;
+	uint32_t	 fib;
+	uint32_t	 metric;
+	int		 af;
+};
+
+struct route_multipath {
+	struct route_query	  query;
+	const char		**gateways;
+	size_t			  ngateways;
+};
+
+struct route_scan {
+	void		(*visit)(const ucl_object_t *, const char *, uint32_t,
+			    void *);
+	void		 *arg;
+	int		  prefixlen;
+	uint32_t	  metric;
+	bool		  complete;
+	bool		  bad;
+};
+
+static void
+route_scan_line(const char *line, void *arg)
+{
+	struct route_scan		*s = arg;
+	struct ucl_parser		*p;
+	ucl_object_t			*o;
+	const ucl_object_t		*prefixlen, *metric, *gateway;
+	const char			*gw;
+	int64_t				 cost;
+
+	if (s->bad)
+		return;
+	if (s->complete) {
+		s->bad = true;
+		return;
+	}
+	if (strncmp(line, "#total ", 7) == 0) {
+		s->complete = true;
+		return;
+	}
+	p = ucl_parser_new(UCL_PARSER_NO_IMPLICIT_ARRAYS |
+	    UCL_PARSER_DISABLE_MACRO | UCL_PARSER_NO_TIME);
+	o = p != NULL && ucl_parser_add_chunk(p, (const unsigned char *)line,
+	    strlen(line)) ? ucl_parser_get_object(p) : NULL;
+	if (p != NULL)
+		ucl_parser_free(p);
+	if (o == NULL) {
+		s->bad = true;
+		return;
+	}
+	prefixlen = ucl_object_lookup(o, "prefixlen");
+	metric = ucl_object_lookup(o, "metric");
+	gateway = ucl_object_lookup(o, "gateway");
+	if (prefixlen == NULL || ucl_object_type(prefixlen) != UCL_INT ||
+	    metric == NULL || ucl_object_type(metric) != UCL_INT ||
+	    (cost = ucl_object_toint(metric)) < 0 || cost > UINT32_MAX ||
+	    gateway == NULL || (gw = ucl_object_tostring(gateway)) == NULL)
+		s->bad = true;
+	else if (ucl_object_toint(prefixlen) == s->prefixlen &&
+	    (s->metric == 0 || cost == s->metric))
+		s->visit(o, gw, (uint32_t)cost, s->arg);
+	ucl_object_unref(o);
+}
+
+/* Of the routes covering this address, only one prefix of this length
+ * can match. The delete selector's zero metric matches any metric. */
+static bool
+route_scan(struct work *w, const struct route_query *q, const char *verb,
+    void (*visit)(const ucl_object_t *, const char *, uint32_t, void *),
+    void *arg)
+{
+	struct route_scan	 s = {
+		.visit = visit,
+		.arg = arg,
+		.metric = q->metric,
+	};
+	const char		*slash, *words[4];
+
+	slash = strchr(q->destination, '/');
+	s.prefixlen = slash != NULL ? atoi(slash + 1) : q->af == AF_INET ?
+	    32 : 128;
+	words[0] = q->af == AF_INET ? "4" : "6";
+	words[1] = wfmt(w, "%u", q->fib);
+	words[2] = strcmp(verb, "route-snapshot") == 0 ? wfmt(w, "%d",
+	    s.prefixlen) : "-";
+	words[3] = slash != NULL ? wstrndup(w, q->destination,
+	    (size_t)(slash - q->destination)) : q->destination;
+	return (helper_lines(w, verb, nitems(words), words,
+	    route_scan_line, &s) == 0 && s.complete && !s.bad);
+}
+
+struct route_matches {
+	const struct route_multipath	*route;
+	unsigned char			*counts;
+};
+
+static void
+route_count_path(const ucl_object_t *o __unused, const char *gw,
+    uint32_t cost __unused, void *arg)
+{
+	struct route_matches		*m = arg;
+	const struct route_multipath	*r = m->route;
+	size_t				 i, len;
+
+	/* Include scoped addresses when checking for ambiguity. */
+	len = strcspn(gw, "%");
+	for (i = 0; i < r->ngateways; i++)
+		if (strlen(r->gateways[i]) == len &&
+		    strncmp(r->gateways[i], gw, len) == 0 &&
+		    m->counts[i] < 2)
+			m->counts[i]++;
+}
+
+static unsigned char *
+route_matches(struct work *w, const struct route_multipath *r,
     const char **errp)
 {
+	struct route_matches	 m = { .route = r };
+
+	m.counts = wcalloc(w, r->ngateways, sizeof(*m.counts));
+	if (!route_scan(w, &r->query, "routes", route_count_path, &m)) {
+		*errp = wfmt(w, "the kernel did not list its nexthops for %s "
+		    "in FIB %u", r->query.destination, r->query.fib);
+		return (NULL);
+	}
+	return (m.counts);
+}
+
+/* Roll back each path whose gateway and metric still select it alone. */
+int
+route_undo_multipath(struct work *w, const struct route_multipath *r,
+    const char **errp)
+{
+	const struct route_query *q = &r->query;
+	struct route_more	 more = { .metric = q->metric };
+	const unsigned char	*counts;
+	const char		*e;
+	size_t			 i;
+	int			 rc;
+
+	counts = w->dry ? NULL : route_matches(w, r, errp);
+	if (!w->dry && counts == NULL)
+		return (-1);
+	rc = 0;
+	for (i = 0; i < r->ngateways; i++) {
+		if (counts != NULL && counts[i] == 0)
+			continue;
+		if (counts != NULL && counts[i] > 1)
+			e = wfmt(w, "multiple nexthops now match %s via %s "
+			    "in FIB %u", q->destination, r->gateways[i], q->fib);
+		else if (do_route(w, q->destination, r->gateways[i], true,
+		    q->fib, &more, false, &e) == 0 ||
+		    strstr(e, "there is no such route") != NULL)
+			continue;
+		if (rc == 0)
+			*errp = e;
+		rc = -1;
+	}
+	return (rc);
+}
+
+struct route_found {
+	struct work		*w;
+	const char		*gateway;
+	const char		*interface;
+	const char		*restore_gateway;
+	struct route_more	 more;
+	size_t			 n;
+	bool			 incomplete;
+};
+
+static void
+route_save_path(const ucl_object_t *o, const char *gw, uint32_t metric,
+    void *arg)
+{
+	struct route_found	*f = arg;
+	const ucl_object_t	*v;
+	const char		*ifname, *s;
+
+	v = ucl_object_lookup(o, "interface-name");
+	ifname = v != NULL ? ucl_object_tostring(v) : NULL;
+	if ((f->gateway != NULL && strcmp(f->gateway, gw) != 0) ||
+	    (f->interface != NULL && (ifname == NULL ||
+	    strcmp(f->interface, ifname) != 0)))
+		return;
+	if (++f->n != 1)
+		return;
+	if ((v = ucl_object_lookup(o, "path-details-missing")) != NULL &&
+	    ucl_object_toboolean(v)) {
+		f->incomplete = true;
+		return;
+	}
+	/* A route of an interface is restored by the interface's name. */
+	if (strncmp(gw, "link#", 5) == 0)
+		gw = ifname;
+	if (gw != NULL && gw[0] != '\0')
+		f->restore_gateway = wstrdup(f->w, gw);
+	f->more.metric = metric;
+	v = ucl_object_lookup(o, "weight");
+	if (v != NULL && ucl_object_toint(v) != 1)
+		f->more.weight = (uint32_t)ucl_object_toint(v);
+	v = ucl_object_lookup(o, "source");
+	if (v != NULL && (s = ucl_object_tostring(v)) != NULL &&
+	    s[0] != '\0' && strcmp(s, "-") != 0)
+		f->more.source = wstrdup(f->w, s);
+}
+
+/* The route dump writes numeric gateways in their canonical spelling. */
+static const char *
+route_gateway_text(struct work *w, const char *gw, int af)
+{
+	char		 text[INET6_ADDRSTRLEN];
+	unsigned char	 raw[16];
+	const char	*zone, *addr;
+
+	zone = strchr(gw, '%');
+	addr = zone != NULL ? wstrndup(w, gw, (size_t)(zone - gw)) : gw;
+	if (inet_pton(af, addr, raw) != 1 ||
+	    inet_ntop(af, raw, text, sizeof(text)) == NULL)
+		return (gw);
+	return (zone != NULL ? wfmt(w, "%s%s", text, zone) : wstrdup(w, text));
+}
+
+/* Save the one path that the kernel's delete selector can remove. */
+static int
+route_snapshot(struct work *w, const struct route_query *q, const char *gw,
+    int gaf, bool iface, struct route_change *change, const char **errp)
+{
+	struct route_found	f = { .w = w };
+	const char		*reason;
+
+	if (gw != NULL && gw[0] != '\0') {
+		if (iface)
+			f.interface = gw;
+		else
+			f.gateway = route_gateway_text(w, gw, gaf);
+	}
+	if (!route_scan(w, q, "route-snapshot", route_save_path, &f))
+		reason = "the kernel did not list its routes";
+	else if (f.n == 0)
+		reason = wfmt(w, "no route to %s in FIB %u matches",
+		    q->destination, q->fib);
+	else if (f.n > 1)
+		reason = wfmt(w, "%s in FIB %u has %zu ways matching the "
+		    "delete", q->destination, q->fib, f.n);
+	else if (f.incomplete)
+		reason = "the kernel did not identify the selected nexthop";
+	else if (f.restore_gateway == NULL)
+		reason = wfmt(w, "%s in FIB %u has no gateway or interface to "
+		    "add it back by", q->destination, q->fib);
+	else {
+		change->deleted_destination = q->destination;
+		change->deleted_gateway = f.restore_gateway;
+		change->deleted_more = f.more;
+		return (0);
+	}
+	*errp = wfmt(w, "not changed: it could not be put back: %s", reason);
+	return (-1);
+}
+
+/* Apply a route change and, for a safe job, record what took effect. */
+int
+do_route_tracked(struct work *w, const char *destination, const char *gateway,
+    bool remove, uint32_t fib, const struct route_more *more, bool persist,
+    struct route_change *change, const char **errp)
+{
 	static const struct route_more	none;
+	struct route_multipath *multipath = NULL;
+	struct route_query query;
 	struct execres	 res;
 	unsigned char	 raw[16];
 	struct kept	 k;
-	const char	*dest, *name, *old, *list, *e, *mods, *pfx, *var,
+	const char	*dest, *name, *old, *list, *e, *mods, *pfx, *var, *value,
 			*words[7];
 	bool		 iface, added;
-	int		 af, gaf, n;
+	int		 af, gaf, n, rc;
 
+	if (change != NULL)
+		memset(change, 0, sizeof(*change));
 	if (more == NULL)
 		more = &none;
 
@@ -326,7 +646,8 @@ do_route(struct work *w, const char *destination, const char *gateway,
 		 * Several gateways, each with its share after an @: one
 		 * route with as many next hops (ECMP).
 		 */
-		char	*copy, *it, *one, *at;
+		char	 addr[INET6_ADDRSTRLEN], *copy, *it, *one, *at;
+		size_t	 cap, i;
 		int	 n1;
 
 		if (remove) {
@@ -340,6 +661,14 @@ do_route(struct work *w, const char *destination, const char *gateway,
 			return (-1);
 		}
 		copy = wstrdup(w, gateway);
+		if (change != NULL) {
+			for (cap = 1, it = copy; *it != '\0'; it++)
+				if (*it == ',')
+					cap++;
+			multipath = wcalloc(w, 1, sizeof(*multipath));
+			multipath->gateways = wcalloc(w, cap,
+			    sizeof(*multipath->gateways));
+		}
 		for (it = copy; (one = strsep(&it, ",")) != NULL; ) {
 			if ((at = strchr(one, '@')) != NULL) {
 				*at++ = '\0';
@@ -360,6 +689,20 @@ do_route(struct work *w, const char *destination, const char *gateway,
 			}
 			if (gaf == AF_UNSPEC)
 				gaf = n1;
+			if (multipath == NULL)
+				continue;
+			if (inet_ntop(n1, raw, addr, sizeof(addr)) == NULL) {
+				*errp = wfmt(w, "could not read gateway %s", one);
+				return (-1);
+			}
+			for (i = 0; i < multipath->ngateways; i++)
+				if (strcmp(multipath->gateways[i], addr) == 0) {
+					*errp = wfmt(w, "gateway %s is listed "
+					    "more than once", addr);
+					return (-1);
+				}
+			multipath->gateways[multipath->ngateways++] =
+			    wstrdup(w, addr);
 		}
 	} else if (gateway != NULL && gateway[0] != '\0') {
 		const char	*zone;
@@ -438,6 +781,31 @@ do_route(struct work *w, const char *destination, const char *gateway,
 		    "digits and _, not first a digit, 64 at most", more->name);
 		return (-1);
 	}
+	query = (struct route_query){ .destination = words[0], .fib = fib,
+	    .metric = more->metric, .af = af };
+	if (change != NULL && remove && !more->rc_only && !w->dry &&
+	    route_snapshot(w, &query, gateway, gaf, iface, change, errp) != 0)
+		return (-1);
+	if (multipath != NULL) {
+		const unsigned char	*counts;
+		size_t			 i;
+
+		multipath->query = query;
+		if (!w->dry) {
+			counts = route_matches(w, multipath, errp);
+			if (counts == NULL)
+				return (-1);
+			for (i = 0; i < multipath->ngateways; i++)
+				if (counts[i] != 0) {
+					*errp = wfmt(w, "cannot distinguish a "
+					    "new nexthop via %s from one "
+					    "already in FIB %u",
+					    multipath->gateways[i], fib);
+					return (-1);
+				}
+		}
+		change->multipath = multipath;
+	}
 	if (more->rc_only)
 		;	/* the kernel's table as it is */
 	else if (run_exec(w, helper_argv(w, remove ? "route-del" : "route-add",
@@ -447,8 +815,11 @@ do_route(struct work *w, const char *destination, const char *gateway,
 		 * when that is asked. */
 		if (remove || !persist || strstr(*errp, "there already") == NULL)
 			return (-1);
-	} else
+	} else {
 		added = !remove;
+		if (change != NULL && !w->dry)
+			change->live = true;
+	}
 	if (!persist)
 		return (0);
 	list = af == AF_INET ? "static_routes" : "ipv6_static_routes";
@@ -469,11 +840,12 @@ do_route(struct work *w, const char *destination, const char *gateway,
 		var = wfmt(w, "%sdefaultrouter%s", pfx, fib != 0 ? wfmt(w,
 		    "_fib%u", fib) : "");
 		if (remove) {
-			rc_unset(w, var);
-			return (0);
+			rc = route_rc_write(w, change, var, NULL, NULL,
+			    change != NULL ? errp : &e);
+			return (change != NULL ? rc : 0);
 		}
-		if (rc_set(w, var, "=", gateway, errp) != 0) {
-			if (added) {
+		if (route_rc_write(w, change, var, "=", gateway, errp) != 0) {
+			if (added && change == NULL) {
 				e = NULL;
 				(void)do_route(w, destination, gateway, true, fib,
 				    more, false, &e);
@@ -481,19 +853,12 @@ do_route(struct work *w, const char *destination, const char *gateway,
 			return (-1);
 		}
 		/* Kept by a name before: that goes, the variable says it. */
-		if (old != NULL) {
-			e = NULL;
-			(void)rc_set(w, list, "-=", old, &e);
-			rc_unset(w, wfmt(w, "%sroute_%s", pfx, old));
-		}
+		if (old != NULL)
+			return (route_rc_forget(w, change, pfx, list, old, errp));
 		return (0);
 	}
-	if (remove) {
-		e = NULL;
-		(void)rc_set(w, list, "-=", name, &e);
-		rc_unset(w, wfmt(w, "%sroute_%s", pfx, name));
-		return (0);
-	}
+	if (remove)
+		return (route_rc_forget(w, change, pfx, list, name, errp));
 	/* A name is one route's: another's is not taken over. */
 	if (old == NULL || strcmp(old, name) != 0) {
 		const char	*v;
@@ -504,7 +869,7 @@ do_route(struct work *w, const char *destination, const char *gateway,
 		    !same_dest(w, other.dest, dest))) {
 			*errp = wfmt(w, "rc.conf keeps another route by the name "
 			    "%s: %s", name, v);
-			if (added) {
+			if (added && change == NULL) {
 				e = NULL;
 				(void)do_route(w, destination, gateway, true,
 				    fib, more, false, &e);
@@ -512,12 +877,13 @@ do_route(struct work *w, const char *destination, const char *gateway,
 			return (-1);
 		}
 	}
-	if (rc_set(w, wfmt(w, "%sroute_%s", pfx, name), "=", wfmt(w,
-	    "%s%s %s%s%s%s", dest, iface ? " -iface" : "", gateway, fib != 0 ?
-	    " -fib " : "", fib != 0 ? wfmt(w, "%u", fib) : "", mods), errp) !=
-	    0 || rc_set(w, list, "+=", name, errp) != 0) {
+	var = wfmt(w, "%sroute_%s", pfx, name);
+	value = wfmt(w, "%s%s %s%s%s%s", dest, iface ? " -iface" : "", gateway,
+	    fib != 0 ? " -fib " : "", fib != 0 ? wfmt(w, "%u", fib) : "", mods);
+	if (route_rc_write(w, change, var, "=", value, errp) != 0 ||
+	    route_rc_write(w, change, list, "+=", name, errp) != 0) {
 		/* Not kept: not left half done either. */
-		if (added) {
+		if (added && change == NULL) {
 			e = NULL;
 			(void)do_route(w, destination, gateway, true, fib, more,
 			    false, &e);
@@ -525,122 +891,19 @@ do_route(struct work *w, const char *destination, const char *gateway,
 		return (-1);
 	}
 	/* Renamed: the old name goes. */
-	if (old != NULL && strcmp(old, name) != 0) {
-		e = NULL;
-		(void)rc_set(w, list, "-=", old, &e);
-		rc_unset(w, wfmt(w, "%sroute_%s", pfx, old));
-	}
+	if (old != NULL && strcmp(old, name) != 0)
+		return (route_rc_forget(w, change, pfx, list, old, errp));
 	return (0);
-}
-
-/*
- * What the kernel has for a destination in a FIB, as its list says it,
- * before a safe delete without a gateway: the gateway (or interface),
- * cost, share and source to add it back with, and whether rc.conf keeps
- * it.  One line, or it cannot be put back: none is no such route, two
- * are two ways (ECMP) of which the delete takes both.
- */
-struct found {
-	struct work		*w;
-	const char		*dest;
-	const char		*gw;
-	struct route_more	 more;
-	int			 n;
-};
-
-static void
-found_line(const char *line, void *arg)
-{
-	struct found		*f = arg;
-	struct ucl_parser	*p;
-	ucl_object_t		*o;
-	const ucl_object_t	*v;
-	const char		*s;
-
-	if (line[0] != '{')
-		return;
-	p = ucl_parser_new(UCL_PARSER_NO_IMPLICIT_ARRAYS |
-	    UCL_PARSER_DISABLE_MACRO | UCL_PARSER_NO_TIME);
-	o = ucl_parser_add_chunk(p, (const unsigned char *)line, strlen(line)) ?
-	    ucl_parser_get_object(p) : NULL;
-	ucl_parser_free(p);
-	if (o == NULL)
-		return;
-	if ((v = ucl_object_lookup(o, "destination")) != NULL && (s =
-	    ucl_object_tostring(v)) != NULL && strcmp(s, f->dest) == 0) {
-		f->n++;
-		s = (v = ucl_object_lookup(o, "gateway")) != NULL ?
-		    ucl_object_tostring(v) : NULL;
-		/* A route of an interface, not of an address: by its name. */
-		if (s != NULL && strncmp(s, "link#", 5) == 0)
-			s = (v = ucl_object_lookup(o, "interface-name")) !=
-			    NULL ? ucl_object_tostring(v) : NULL;
-		f->gw = s != NULL ? wstrdup(f->w, s) : NULL;
-		f->more.metric = (v = ucl_object_lookup(o, "metric")) != NULL ?
-		    (uint32_t)ucl_object_toint(v) : 0;
-		/* The share of one among several: 1 alone is the kernel's default,
-		 * not a choice to carry into rc.conf. */
-		f->more.weight = (v = ucl_object_lookup(o, "weight")) != NULL &&
-		    ucl_object_toint(v) != 1 ? (uint32_t)ucl_object_toint(v) : 0;
-		f->more.source = (v = ucl_object_lookup(o, "source")) != NULL &&
-		    (s = ucl_object_tostring(v)) != NULL ? wstrdup(f->w, s) :
-		    NULL;
-	}
-	ucl_object_unref(o);
 }
 
 int
-route_snapshot(struct work *w, const char *destination, uint32_t fib,
-    const char **gwp, struct route_more *more, bool *keptp, const char **errp)
+do_route(struct work *w, const char *destination, const char *gateway,
+    bool remove, uint32_t fib, const struct route_more *more, bool persist,
+    const char **errp)
 {
-	struct found	 f;
-	struct kept	 k;
-	const char	*dest, *pfx, *words[4];
-	int		 af;
 
-	if (!parse_dest(w, destination, &af, &dest)) {
-		*errp = wfmt(w, "%s is not a destination: default, or an "
-		    "address with or without a prefix length", destination);
-		return (-1);
-	}
-	memset(&f, 0, sizeof(f));
-	f.w = w;
-	f.dest = dest;
-	words[0] = "0";
-	words[1] = wfmt(w, "%u", fib);
-	words[2] = dest;
-	words[3] = "-";
-	if (helper_lines(w, "routes", 4, words, found_line, &f) != 0) {
-		*errp = "the kernel did not list its routes";
-		return (-1);
-	}
-	if (f.n == 0) {
-		*errp = wfmt(w, "no route to %s in FIB %u", dest, fib);
-		return (-1);
-	}
-	if (f.n > 1) {
-		*errp = wfmt(w, "%s in FIB %u has %d ways: a route of several "
-		    "gateways is not put back from here", dest, fib, f.n);
-		return (-1);
-	}
-	if (f.gw == NULL) {
-		*errp = wfmt(w, "%s in FIB %u has no gateway or interface to "
-		    "add it back by", dest, fib);
-		return (-1);
-	}
-	*gwp = f.gw;
-	*more = f.more;
-	pfx = af == AF_INET6 || (af == AF_UNSPEC && strchr(f.gw, ':') != NULL) ?
-	    "ipv6_" : "";
-	/* Kept by its name, which it is put back by. */
-	if (kept_find(w, pfx, dest, fib, &k)) {
-		*keptp = true;
-		more->name = k.name;
-	} else
-		*keptp = strcmp(dest, "default") == 0 && rc_get(w, wfmt(w,
-		    "%sdefaultrouter%s", pfx, fib != 0 ? wfmt(w, "_fib%u", fib) :
-		    "")) != NULL;
-	return (0);
+	return (do_route_tracked(w, destination, gateway, remove, fib, more,
+	    persist, NULL, errp));
 }
 
 static void

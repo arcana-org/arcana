@@ -136,6 +136,42 @@ module: arcana-troubleshoot
      |        +--ro rtt?       decimal64
      |        +--ro note?      string
      |        +--ro lost?      boolean
+     +---x ping
+     |  +---w input
+     |  |  +---w address    inet:ip-address-no-zone
+     |  |  +---w count?     uint8
+     |  |  +---w size?      uint16
+     |  |  +---w source?    inet:ip-address-no-zone
+     |  |  +---w fib?       uint32
+     |  |  +---w jail?      string
+     |  +--ro output
+     |     +--ro address?       string
+     |     +--ro family?        enumeration
+     |     +--ro transmitted?   uint32
+     |     +--ro received?      uint32
+     |     +--ro loss?          decimal64
+     |     +--ro rtt-min?       decimal64
+     |     +--ro rtt-avg?       decimal64
+     |     +--ro rtt-max?       decimal64
+     |     +--ro rtt-stddev?    decimal64
+     |     +--ro reply* [sequence]
+     |     |  +--ro sequence    uint32
+     |     |  +--ro from?       string
+     |     |  +--ro bytes?      uint32
+     |     |  +--ro ttl?        uint8
+     |     |  +--ro rtt?        decimal64
+     |     +--ro note*          string
+     +---x resolvers
+     |  +---w input
+     |  |  +---w jail?   string
+     |  +--ro output
+     |     +--ro nameserver*      string
+     |     +--ro search*          string
+     |     +--ro option*          string
+     |     +--ro local-unbound?   boolean
+     |     +--ro forwarder*       string
+     |     +--ro forward-tls?     boolean
+     |     +--ro note*            string
      +---x capture
         +---w input
         |  +---w interface?   string

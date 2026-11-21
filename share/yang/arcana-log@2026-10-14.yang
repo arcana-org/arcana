@@ -121,6 +121,24 @@ module arcana-log {
           description
             "Only lines that have this text, whatever its case.";
         }
+        leaf tag {
+          type string {
+            length "1..64";
+            pattern '[^ \t\[\]:]+';
+          }
+          description
+            "Only lines of this program: syslog's tag as the line has
+             it (sshd, cron, kernel), whatever its case; the kernel's
+             messages (@dmesg) are kernel's.";
+        }
+        leaf severity {
+          type syslog:syslog-severity;
+          description
+            "Only lines of this severity or a graver one, by the level
+             syslogd wrote with them (syslogd -v, or -vv for names);
+             a line without one is left out, and counted in
+             unleveled.";
+        }
       }
       output {
         leaf name {
@@ -145,6 +163,12 @@ module arcana-log {
             "The file was turned over since the position given (or
              the agent started since the message number): read from
              its start.";
+        }
+        leaf unleveled {
+          type uint32;
+          description
+            "With severity, the lines left out for having no level
+             (syslogd writes one with -v).";
         }
         list line {
           description

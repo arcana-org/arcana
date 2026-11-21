@@ -617,7 +617,7 @@ interfaces(struct html *h, const struct server *s, const ucl_object_t *arr)
 		h_attr(h, "data-arg", name);
 		snprintf(buf, sizeof(buf), "%lld %lld %lld %s", (long long)jint(o,
 		    "mtu", 0), (long long)jint(o, "fib", 0), (long long)jint(o,
-		    "tunnelfib", 0), jstr(o, "description") != NULL ? jstr(o,
+		    "tunnelfib", -1), jstr(o, "description") != NULL ? jstr(o,
 		    "description") : "");
 		h_attr(h, "data-value", buf);
 		h_raw(h, ">Edit</button>");

@@ -14,6 +14,7 @@
  */
 
 #include <sys/param.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 
 #include <ctype.h>
@@ -482,53 +483,51 @@ sysctl_read_jail(struct work *w, const char *prefix, sysctl_value_f *fn,
 	return (0);
 }
 
-/*
- * sysctl.conf's text, the host's or the jail's own beneath its root (its
- * rc reads it as it starts), NUL-ended, into *np; NULL with *errp set
- * when it cannot be read.  An absent file is empty.  Under conf_lock.
- */
-static char *
-sysctl_conf_text(struct work *w, size_t *np, const char **errp)
+static const char *sysctl_get(struct work *, const char *, const char **);
+
+static const char *
+conf_path(struct work *w, char *path, size_t size)
 {
-	char	*text, path[MAXPATHLEN];
-	FILE	*fp;
-	size_t	 n;
 
-	text = wcalloc(w, SYSCTL_CONF_MAX + 1, 1);
-	n = 0;
-	if (w->jail != NULL) {
-		char	*j;
-		size_t	 jl;
-
-		if ((j = scope_slurp(w, "/etc/sysctl.conf", &jl)) != NULL) {
-			if (jl > SYSCTL_CONF_MAX) {
-				*errp = wfmt(w, "%s's /etc/sysctl.conf is larger "
-				    "than is edited from here", w->jail);
-				return (NULL);
-			}
-			memcpy(text, j, jl);
-			n = jl;
-		}
-	} else if ((fp = fopen(sysctl_conf_path(path, sizeof(path)), "re")) !=
-	    NULL) {
-		n = fread(text, 1, SYSCTL_CONF_MAX + 1, fp);
-		if (n > SYSCTL_CONF_MAX) {
-			fclose(fp);
-			*errp = wfmt(w, "%s is larger than is edited from "
-			    "here", path);
-			return (NULL);
-		}
-		fclose(fp);
-	} else if (errno != ENOENT) {
-		*errp = wfmt(w, "%s: %s", path, strerror(errno));
-		return (NULL);
-	}
-	text[n] = '\0';
-	*np = n;
-	return (text);
+	return (w->jail != NULL ? "/etc/sysctl.conf" :
+	    sysctl_conf_path(path, size));
 }
 
-/* Is this line of sysctl.conf the one that sets name?  Then the value. */
+/* Read complete text under conf_lock. NULL text represents absence. */
+static int
+sysctl_config_read(struct work *w, const char *path, char **text, mode_t *mode,
+    const char **errp)
+{
+	struct stat	sb;
+	size_t		len;
+
+	*mode = 0644;
+	*text = scope_slurp_stat(w, path, &len, &sb);
+	if (*text == NULL) {
+		if (errno == ENOENT)
+			return (0);
+		*errp = wfmt(w, "%s: %s", path, strerror(errno));
+		return (-1);
+	}
+	if (len > SYSCTL_CONF_MAX || memchr(*text, '\0', len) != NULL) {
+		*errp = wfmt(w, "%s: %s", path, len > SYSCTL_CONF_MAX ?
+		    "file is too large to edit" : "file contains a NUL byte");
+		explicit_bzero(*text, len);
+		*text = NULL;
+		return (-1);
+	}
+	*mode = sb.st_mode & ALLPERMS;
+	return (0);
+}
+
+static bool
+same_text(const char *a, const char *b)
+{
+
+	return (a == b || (a != NULL && b != NULL && strcmp(a, b) == 0));
+}
+
+/* Is this line of sysctl.conf the one that sets name? Then the value. */
 static const char *
 conf_line_sets(const char *line, const char *name, size_t nl)
 {
@@ -542,125 +541,160 @@ conf_line_sets(const char *line, const char *name, size_t nl)
 	return (s + strspn(s, " \t"));
 }
 
-/*
- * The value sysctl.conf sets name to, as written (quotes and a trailing
- * comment taken off), in w's pool; NULL when no line sets it, or the
- * file cannot be read.
- */
-const char *
-sysctl_conf_get(struct work *w, const char *name)
+/* Keep every byte outside the matching assignments. */
+static char *
+conf_edit(struct work *w, const char *text, const char *name,
+    const char *replacement)
 {
-	const char	*e, *v, *found;
-	char		*text, *p, *line, *out;
-	size_t		 n, nl, vl;
+	char		*out;
+	const char	*p, *next;
+	size_t		 used, nl, len, rlen;
+	bool		 found;
 
-	pthread_mutex_lock(&conf_lock);
-	e = NULL;
-	found = NULL;
-	if ((text = sysctl_conf_text(w, &n, &e)) != NULL) {
-		nl = strlen(name);
-		p = text;
-		while (p != NULL && *p != '\0' && (line = strsep(&p, "\n")) !=
-		    NULL)
-			if ((v = conf_line_sets(line, name, nl)) != NULL) {
-				found = v;
-				break;
+	rlen = replacement != NULL ? strlen(replacement) : 0;
+	out = wmalloc(w, (text != NULL ? strlen(text) : 0) + rlen + 2);
+	nl = strlen(name);
+	used = 0;
+	found = false;
+	for (p = text; p != NULL && *p != '\0'; p = next) {
+		next = p + strcspn(p, "\n");
+		if (*next == '\n')
+			next++;
+		len = (size_t)(next - p);
+		if (conf_line_sets(p, name, nl) == NULL) {
+			memcpy(out + used, p, len);
+			used += len;
+		} else if (!found) {
+			if (rlen != 0) {
+				memcpy(out + used, replacement, rlen);
+				used += rlen;
+				if (*next != '\0' && replacement[rlen - 1] != '\n')
+					out[used++] = '\n';
 			}
+			found = true;
+		}
 	}
-	pthread_mutex_unlock(&conf_lock);
-	if (found == NULL)
-		return (NULL);
-	out = wstrdup(w, found);
-	if (out[0] == '"') {
-		memmove(out, out + 1, strlen(out));
-		if ((p = strchr(out, '"')) != NULL)
-			*p = '\0';
-	} else if ((p = strchr(out, '#')) != NULL)
-		*p = '\0';
-	vl = strlen(out);
-	while (vl > 0 && (out[vl - 1] == ' ' || out[vl - 1] == '\t'))
-		out[--vl] = '\0';
+	if (!found && rlen != 0) {
+		if (used != 0 && out[used - 1] != '\n')
+			out[used++] = '\n';
+		memcpy(out + used, replacement, rlen);
+		used += rlen;
+	}
+	out[used] = '\0';
 	return (out);
 }
 
-/*
- * name=value in sysctl.conf, in place of the line that set the name
- * before, or as a new last line; with no value, the line goes.  The file
- * is written beside itself and moved into its place.
- */
 static int
-conf_set(struct work *w, const char *name, const char *value,
+conf_write(struct work *w, const char *path, const char *text, mode_t mode,
     const char **errp)
 {
-	const char *conf;
-	char	*text, *out, *p, *line, *tmp, path[MAXPATHLEN];
-	size_t	 n, cap, len, nl;
-	bool	 done, quote;
-	int	 fd, rc;
+	const char	*tmp;
+	size_t		 len;
+	int		 fd;
 
-	rc = -1;
-	pthread_mutex_lock(&conf_lock);
-	conf = sysctl_conf_path(path, sizeof(path));
-	if ((text = sysctl_conf_text(w, &n, errp)) == NULL)
-		goto out;
-	nl = strlen(name);
-	quote = value != NULL && strpbrk(value, " \t#") != NULL;
-	cap = n + nl + (value != NULL ? strlen(value) : 0) + 16;
-	out = wcalloc(w, cap, 1);
-	len = 0;
-	done = false;
-	p = text;
-	while (p != NULL && *p != '\0' && (line = strsep(&p, "\n")) != NULL) {
-		if (conf_line_sets(line, name, nl) != NULL) {
-			/* Once: a second line for the name goes. */
-			if (!done && value != NULL)
-				len += (size_t)snprintf(out + len, cap - len,
-				    "%s=%s%s%s\n", name, quote ? "\"" : "",
-				    value, quote ? "\"" : "");
-			done = true;
-			continue;
-		}
-		len += (size_t)snprintf(out + len, cap - len, "%s\n", line);
+	if (text == NULL) {
+		if (scope_unlink(w, path) == 0 || errno == ENOENT)
+			return (0);
+		*errp = wfmt(w, "%s: %s", path, strerror(errno));
+		return (-1);
 	}
-	if (!done && value != NULL)
-		len += (size_t)snprintf(out + len, cap - len, "%s=%s%s%s\n",
-		    name, quote ? "\"" : "", value, quote ? "\"" : "");
+	len = strlen(text);
+	if (len > SYSCTL_CONF_MAX) {
+		*errp = wfmt(w, "%s would be too large", path);
+		return (-1);
+	}
 	if (w->jail != NULL) {
-		if (scope_replace(w, "/etc/sysctl.conf", out, len, 0644, NULL) !=
-		    0) {
-			*errp = wfmt(w, "%s's /etc/sysctl.conf: %s", w->jail,
-			    strerror(errno));
-			goto out;
-		}
-		rc = 0;
-		goto out;
+		if (scope_replace(w, path, text, len, mode, NULL) == 0)
+			return (0);
+		*errp = wfmt(w, "%s's %s: %s", w->jail, path, strerror(errno));
+		return (-1);
 	}
-	tmp = wfmt(w, "%s.arcana-new", conf);
-	if ((fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)) ==
-	    -1 || write(fd, out, len) != (ssize_t)len || fsync(fd) == -1) {
+	tmp = wfmt(w, "%s.arcana-new", path);
+	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
+	    0600);
+	if (fd == -1 || fchmod(fd, mode) != 0 ||
+	    write(fd, text, len) != (ssize_t)len || fsync(fd) == -1) {
 		*errp = wfmt(w, "%s: %s", tmp, strerror(errno));
 		if (fd != -1) {
 			close(fd);
 			(void)unlink(tmp);
 		}
-		goto out;
+		return (-1);
 	}
 	close(fd);
-	if (rename(tmp, conf) == -1) {
-		*errp = wfmt(w, "%s: %s", conf, strerror(errno));
+	if (rename(tmp, path) == -1) {
+		*errp = wfmt(w, "%s: %s", path, strerror(errno));
 		(void)unlink(tmp);
+		return (-1);
+	}
+	return (0);
+}
+
+static int
+conf_set(struct work *w, const char *name, const char *value,
+    struct sysctl_change *change, const char **errp)
+{
+	char		 pathbuf[MAXPATHLEN], *text, *out;
+	const char	*path, *quote, *line;
+	mode_t		 mode;
+	int		 rc;
+
+	path = conf_path(w, pathbuf, sizeof(pathbuf));
+	pthread_mutex_lock(&conf_lock);
+	rc = sysctl_config_read(w, path, &text, &mode, errp);
+	if (rc != 0)
+		goto out;
+	if (change != NULL && (!same_text(text, change->conf_before) ||
+	    mode != change->conf_mode)) {
+		*errp = wfmt(w, "%s changed before the sysctl save", path);
+		rc = -1;
 		goto out;
 	}
-	rc = 0;
+	quote = strpbrk(value, " \t#") != NULL ? "\"" : "";
+	line = wfmt(w, "%s=%s%s%s\n", name, quote, value, quote);
+	out = conf_edit(w, text, name, line);
+	if (same_text(text, out))
+		goto out;
+	rc = conf_write(w, path, out, mode, errp);
+	if (rc == 0 && change != NULL)
+		change->conf_after = out;
 out:
+	if (text != NULL)
+		explicit_bzero(text, strlen(text));
 	pthread_mutex_unlock(&conf_lock);
 	return (rc);
 }
 
+int
+sysctl_prepare(struct work *w, const char *name, bool persist,
+    struct sysctl_change *change, const char **errp)
+{
+	char	path[MAXPATHLEN];
+	int	rc;
+
+	change->live_before = sysctl_get(w, name, errp);
+	if (change->live_before == NULL)
+		return (-1);
+	if (!persist)
+		return (0);
+	pthread_mutex_lock(&conf_lock);
+	rc = sysctl_config_read(w, conf_path(w, path, sizeof(path)),
+	    &change->conf_before, &change->conf_mode, errp);
+	pthread_mutex_unlock(&conf_lock);
+	return (rc);
+}
+
+bool
+sysctl_unchanged(const struct sysctl_change *change)
+{
+
+	return (same_text(change->live_before, change->live_after) &&
+	    change->conf_after == NULL);
+}
 
 int
 do_sysctl_set(struct work *w, const char *name, const char *value,
-    bool persist, const char **errp)
+    bool persist, struct sysctl_change *change, const char **errp)
 {
 	struct execres	 res;
 	char		*argv[3], path[MAXPATHLEN];
@@ -681,6 +715,18 @@ do_sysctl_set(struct work *w, const char *name, const char *value,
 		*errp = wtext(w, exec_error(w, &res, "sysctl"));
 		return (-1);
 	}
+	if (change != NULL) {
+		change->live = true;
+		change->live_after = sysctl_get(w, name, errp);
+		if (change->live_after == NULL) {
+			/*
+			 * After a failed readback, undo requires an exact
+			 * match to the requested value.
+			 */
+			change->live_after = value;
+			return (-1);
+		}
+	}
 	if (!persist)
 		return (0);
 	step = step_begin(w, STEP_FILE, w->jail != NULL ? wfmt(w,
@@ -688,7 +734,7 @@ do_sysctl_set(struct work *w, const char *name, const char *value,
 	    sizeof(path)), "%s=%s", name, value);
 	if (work_dry(w, step))
 		return (0);
-	if (conf_set(w, name, value, errp) != 0) {
+	if (conf_set(w, name, value, change, errp) != 0) {
 		step_end(w, step, false, "%s", *errp);
 		return (-1);
 	}
@@ -696,31 +742,138 @@ do_sysctl_set(struct work *w, const char *name, const char *value,
 	return (0);
 }
 
-/*
- * sysctl.conf as it was before a safe change: the line that set name
- * back, or none.  A step of its own, so the trace says what was put
- * back.
- */
-int
-sysctl_conf_restore(struct work *w, const char *name, const char *value,
+/* Count matching lines and copy the first with its original spelling. */
+static size_t
+conf_lines(struct work *w, const char *text, const char *name,
+    const char **line)
+{
+	const char	*p, *next;
+	size_t		 n, nl;
+
+	*line = NULL;
+	nl = strlen(name);
+	for (n = 0, p = text; p != NULL && *p != '\0'; p = next) {
+		next = p + strcspn(p, "\n");
+		if (*next == '\n')
+			next++;
+		if (conf_line_sets(p, name, nl) == NULL)
+			continue;
+		if (n++ == 0)
+			*line = wstrndup(w, p, (size_t)(next - p));
+	}
+	return (n);
+}
+
+static const char *
+conf_display_value(struct work *w, const char *name, const char *line)
+{
+	const char	*value, *end;
+
+	if (line == NULL)
+		return (NULL);
+	value = conf_line_sets(line, name, strlen(name));
+	if (*value == '"') {
+		value++;
+		end = value + strcspn(value, "\"\r\n");
+	} else {
+		end = value + strcspn(value, "#\r\n");
+		while (end > value && (end[-1] == ' ' || end[-1] == '\t'))
+			end--;
+	}
+	return (wstrndup(w, value, (size_t)(end - value)));
+}
+
+/* Restore the original file or merge its original line into a later edit. */
+static int
+conf_restore(struct work *w, const char *name, const struct sysctl_change *change,
     const char **errp)
 {
-	char	path[MAXPATHLEN];
-	int	step;
+	char		 pathbuf[MAXPATHLEN], *current;
+	const char	*path, *oldline, *new_line, *line, *restore, *value;
+	size_t		 old_count, count;
+	mode_t		 mode;
+	int		 rc, step;
 
-	step = step_begin(w, STEP_FILE, w->jail != NULL ? wfmt(w,
-	    "%s's /etc/sysctl.conf", w->jail) : sysctl_conf_path(path,
-	    sizeof(path)), value != NULL ?
-	    "%s=%s again" : "%s no longer set%s", name, value != NULL ? value :
-	    "");
-	if (work_dry(w, step))
+	path = conf_path(w, pathbuf, sizeof(pathbuf));
+	pthread_mutex_lock(&conf_lock);
+	rc = sysctl_config_read(w, path, &current, &mode, errp);
+	if (rc != 0 || same_text(current, change->conf_before))
+		goto out;
+	old_count = conf_lines(w, change->conf_before, name, &oldline);
+	if (same_text(current, change->conf_after))
+		restore = change->conf_before;
+	else {
+		count = conf_lines(w, current, name, &line);
+		if (old_count <= 1 && count <= 1 && same_text(line, oldline))
+			goto out;
+		(void)conf_lines(w, change->conf_after, name, &new_line);
+		if (old_count > 1 || count != 1 || !same_text(line, new_line)) {
+			*errp = wfmt(w, "%s's setting for %s changed since the "
+			    "sysctl save", path, name);
+			rc = -1;
+			goto out;
+		}
+		restore = conf_edit(w, current, name, oldline);
+	}
+	value = conf_display_value(w, name, oldline);
+	step = step_begin(w, STEP_FILE, path, value != NULL ? "%s=%s again" :
+	    "%s no longer set%s", name, value != NULL ? value : "");
+	if (!work_dry(w, step)) {
+		rc = conf_write(w, path, restore, mode, errp);
+		step_end(w, step, rc == 0, rc == 0 ? NULL : "%s",
+		    rc == 0 ? NULL : *errp);
+	}
+out:
+	if (current != NULL)
+		explicit_bzero(current, strlen(current));
+	pthread_mutex_unlock(&conf_lock);
+	return (rc);
+}
+
+int
+sysctl_undo(struct work *w, const char *name, const struct sysctl_change *change,
+    const char **errp)
+{
+	struct jinfo	 ji;
+	const char	*current, *live_error, *conf_error;
+
+	if (!change->live)
 		return (0);
-	if (conf_set(w, name, value, errp) != 0) {
-		step_end(w, step, false, "%s", *errp);
+	if (w->jail != NULL && (jail_named(w, w->jail, &ji) < 0 ||
+	    ji.jid != w->jid || strcmp(ji.path, w->jroot) != 0)) {
+		*errp = wfmt(w, "jail %s changed during the safe sysctl job",
+		    w->jail);
 		return (-1);
 	}
-	step_end(w, step, true, NULL);
-	return (0);
+	live_error = conf_error = NULL;
+	current = sysctl_get(w, name, &live_error);
+	if (current != NULL && strcmp(current, change->live_before) != 0) {
+		if (change->live_after == NULL)
+			live_error = wfmt(w, "%s's applied live value could not "
+			    "be verified", name);
+		else if (strcmp(current, change->live_after) != 0)
+			live_error = wfmt(w, "%s's live value changed since the "
+			    "sysctl edit", name);
+		else if (do_sysctl_set(w, name, change->live_before, false, NULL,
+		    &live_error) != 0)
+			live_error = wfmt(w, "%s: the kernel keeps %s=%s until "
+			    "it boots again", live_error, name, current);
+	}
+	if (change->conf_after != NULL)
+		(void)conf_restore(w, name, change, &conf_error);
+	if (live_error == NULL)
+		*errp = conf_error;
+	else if (conf_error != NULL)
+		*errp = wfmt(w, "%s. %s", live_error, conf_error);
+	else {
+		*errp = live_error;
+		if (change->conf_after != NULL && current != NULL &&
+		    same_text(current, change->live_after) &&
+		    !same_text(current, change->live_before))
+			*errp = wfmt(w, "%s, when sysctl.conf, put back as it "
+			    "was, sets it", live_error);
+	}
+	return (*errp == NULL ? 0 : -1);
 }
 
 /*
@@ -728,7 +881,7 @@ sysctl_conf_restore(struct work *w, const char *name, const char *value,
  * in its scope), in w's pool; NULL with *errp set when there is no such
  * sysctl, or sysctl(8) could not be run.
  */
-const char *
+static const char *
 sysctl_get(struct work *w, const char *name, const char **errp)
 {
 	struct execres	 res;
@@ -745,6 +898,12 @@ sysctl_get(struct work *w, const char *name, const char **errp)
 	argv[3] = NULL;
 	if (run_read(w, argv, &res) != 0) {
 		*errp = wtext(w, exec_error(w, &res, "sysctl"));
+		return (NULL);
+	}
+	if (res.truncated || (res.out != NULL &&
+	    memchr(res.out, '\0', res.outlen) != NULL)) {
+		*errp = wfmt(w, "%s's live value could not be read in full",
+		    name);
 		return (NULL);
 	}
 	n = res.outlen;

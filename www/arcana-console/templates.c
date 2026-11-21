@@ -29,22 +29,18 @@
  * file would become, what the hardware lacks), and only then written,
  * as a bundle is.  One without a value refuses the whole.
  *
- * Kept in templates.json, under flock(2): workers change it one at a
- * time; served as arcana-console's templates (cyang.c), changed through
- * template_keep() and template_forget().
+ * Kept in templates.json, under the store lock. Each request publishes
+ * its changes together from a task (cyang.c).
  */
 
 #include <sys/param.h>
-#include <sys/file.h>
 
 #include <ctype.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <syslog.h>
 #include <time.h>
-#include <unistd.h>
 
 #include "console.h"
 
@@ -171,32 +167,6 @@ render(const char *text, const ucl_object_t *values,
 	out[b->offset] = '\0';
 	buf_free(b);
 	return (out);
-}
-
-/* The lock all workers take to change the file; -1 when not had. */
-static int
-lock_take(void)
-{
-	char	path[MAXPATHLEN];
-	int	fd;
-
-	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, TEMPLATES_LOCK);
-	if ((fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600)) == -1)
-		return (-1);
-	(void)flock(fd, LOCK_EX);
-	/* And of the cluster's other nodes, when it is one. */
-	(void)cluster_lock(TEMPLATES_LOCK);
-	return (fd);
-}
-
-static void
-lock_give(int fd)
-{
-
-	if (fd != -1) {
-		cluster_unlock(TEMPLATES_LOCK);
-		close(fd);
-	}
 }
 
 /* {"templates": {name: template}}, an empty one when there is none. */
@@ -400,93 +370,6 @@ template_render(const char *name, const char *tenant,
 	return ((char *)json);
 }
 
-/*
- * Template name kept as body says, checked first; dry, checked alone.
- * 0, or the HTTP status and why.
- */
-static int
-template_keep(const char *name, const ucl_object_t *body, const char *who,
-    bool dry, char *why, size_t len)
-{
-	ucl_object_t	*all, *t, *tmpls;
-	const char	*e;
-	char		 w[300];
-	int		 fd, rc;
-
-	if (!template_name_ok(name)) {
-		snprintf(why, len, "a template is named with letters, digits, "
-		    ". _ and -");
-		return (400);
-	}
-	if ((e = check(body, w, sizeof(w))) != NULL) {
-		snprintf(why, len, "%s", e);
-		return (400);
-	}
-	fd = lock_take();
-	all = all_load();
-	tmpls = (ucl_object_t *)(uintptr_t)ucl_object_lookup(all, "templates");
-	if (ucl_object_lookup(tmpls, name) == NULL && obj_len(tmpls) >=
-	    TEMPLATES_MAX) {
-		ucl_object_unref(all);
-		lock_give(fd);
-		snprintf(why, len, "%d templates at most", TEMPLATES_MAX);
-		return (400);
-	}
-	if (dry) {
-		ucl_object_unref(all);
-		lock_give(fd);
-		return (0);
-	}
-	/* What the server says of it, not the body. */
-	t = ucl_object_copy(body);
-	(void)ucl_object_delete_key(t, "name");
-	(void)ucl_object_delete_key(t, "placeholders");
-	put(t, "updated", ucl_object_fromint(time(NULL)));
-	(void)ucl_object_delete_key(tmpls, name);
-	ucl_object_insert_key(tmpls, t, name, 0, true);
-	rc = store_save(TEMPLATES_FILE, all);
-	ucl_object_unref(all);
-	lock_give(fd);
-	if (rc != 0) {
-		snprintf(why, len, "the template was not kept");
-		return (500);
-	}
-	log_msg(LOG_NOTICE, "template %s kept by %s", name, who != NULL ? who :
-	    "?");
-	cyang_changed("templates");
-	return (0);
-}
-
-/* Template name forgotten: 0, or the HTTP status and why. */
-static int
-template_forget(const char *name, const char *who, char *why, size_t len)
-{
-	ucl_object_t	*all, *tmpls;
-	int		 fd, rc;
-
-	fd = lock_take();
-	all = all_load();
-	tmpls = (ucl_object_t *)(uintptr_t)ucl_object_lookup(all, "templates");
-	if (ucl_object_lookup(tmpls, name) == NULL) {
-		ucl_object_unref(all);
-		lock_give(fd);
-		snprintf(why, len, "no template %s", name);
-		return (404);
-	}
-	(void)ucl_object_delete_key(tmpls, name);
-	rc = store_save(TEMPLATES_FILE, all);
-	ucl_object_unref(all);
-	lock_give(fd);
-	if (rc != 0) {
-		snprintf(why, len, "not forgotten");
-		return (500);
-	}
-	log_msg(LOG_NOTICE, "template %s forgotten by %s", name, who != NULL ?
-	    who : "?");
-	cyang_changed("templates");
-	return (0);
-}
-
 /* ---- arcana-console's templates (cyang.c) ---------------------------- */
 
 static const char *const fkeys[] = { "path", "mode", "owner", "group",
@@ -579,8 +462,7 @@ templates_yang(struct http_request *req)
 	return (o);
 }
 
-/* A template's entry y as template_keep() takes it; NULL and why: its
- * facts are no JSON object. */
+/* A template's YANG entry as kept; NULL and why on invalid facts. */
 static ucl_object_t *
 body_of(const ucl_object_t *y, char *why, size_t len)
 {
@@ -630,75 +512,136 @@ body_of(const ucl_object_t *y, char *why, size_t len)
 	return (b);
 }
 
-/*
- * The templates changed from was to now, through template_keep() and
- * template_forget(): every change checked before any is kept.  0, or the
- * HTTP status and why.
- */
+/* Copy the changed entries and the request's tenant for the task. */
 int
-templates_yang_set(struct http_request *req, const ucl_object_t *was,
-    const ucl_object_t *now, char *why, size_t len)
+templates_yang_changes(struct http_request *req, const ucl_object_t *was,
+    const ucl_object_t *now, ucl_object_t **changes, char *why __unused,
+    size_t len __unused)
 {
 	const ucl_object_t	*t, *o;
 	ucl_object_iter_t	 it;
-	ucl_object_t		*b, *old;
-	const char		*name, *tenant, *tk;
-	char			 w[300];
-	int			 rc, pass;
+	ucl_object_t		*set;
+	const char		*name;
 
-	tenant = req_tenant(req);
-	for (pass = 0; pass < 2; pass++) {
-		it = NULL;
-		while ((t = ucl_object_iterate(ucl_object_lookup(now,
-		    "template"), &it, true)) != NULL) {
-			name = str(t, "name");
-			o = cyang_entry(ucl_object_lookup(was, "template"),
-			    "name", name);
-			if (o != NULL && cyang_same(o, t))
-				continue;
-			/* A name another tenant's template has is not
-			 * told, nor taken; one kept keeps its tenant. */
-			old = o == NULL ? template_get(name) : NULL;
-			if (old != NULL && !seen_by(old, tenant)) {
-				ucl_object_unref(old);
-				snprintf(why, len, "template %s: the name is "
-				    "taken: choose another", name);
-				return (409);
-			}
-			if (old != NULL)
-				ucl_object_unref(old);
-			if ((b = body_of(t, w, sizeof(w))) == NULL)
-				rc = 400;
-			else {
-				if (tenant[0] != '\0')
-					put(b, "tenant", ucl_object_fromstring(
-					    tenant));
-				else if ((old = template_get(name)) != NULL) {
-					if ((tk = str(old, "tenant")) != NULL)
-						put(b, "tenant",
-						    ucl_object_fromstring(tk));
-					ucl_object_unref(old);
-				}
-				rc = template_keep(name, b, session_who(req),
-				    pass == 0, w, sizeof(w));
-				ucl_object_unref(b);
-			}
-			if (rc != 0) {
-				snprintf(why, len, "template %s: %s", name, w);
-				return (rc);
-			}
-		}
-		if (pass == 0)
-			continue;
-		it = NULL;
-		while ((t = ucl_object_iterate(ucl_object_lookup(was,
-		    "template"), &it, true)) != NULL) {
-			name = str(t, "name");
-			if (cyang_entry(ucl_object_lookup(now, "template"),
-			    "name", name) == NULL && (rc = template_forget(name,
-			    session_who(req), why, len)) != 0)
-				return (rc);
-		}
+	was = ucl_object_lookup(was, "template");
+	now = ucl_object_lookup(now, "template");
+	set = ucl_object_typed_new(UCL_OBJECT);
+	it = NULL;
+	while ((t = ucl_object_iterate(now, &it, true)) != NULL) {
+		name = str(t, "name");
+		o = cyang_entry(was, "name", name);
+		if (o == NULL || !cyang_same(o, t))
+			put(set, name, ucl_object_copy(t));
 	}
+	it = NULL;
+	while ((t = ucl_object_iterate(was, &it, true)) != NULL) {
+		name = str(t, "name");
+		if (cyang_entry(now, "name", name) == NULL)
+			put(set, name, ucl_object_typed_new(UCL_NULL));
+	}
+	if (set->len == 0) {
+		ucl_object_unref(set);
+		return (0);
+	}
+	*changes = ucl_object_typed_new(UCL_OBJECT);
+	put(*changes, "tenant", ucl_object_fromstring(req_tenant(req)));
+	put(*changes, "templates", set);
+	return (0);
+}
+
+/* Apply to an in-memory copy under the lock, checking current ownership. */
+static int
+apply_changes(ucl_object_t *tmpls, const ucl_object_t *set,
+    const char *tenant, char *why, size_t len)
+{
+	ucl_object_iter_t	 it = NULL;
+	const ucl_object_t	*v, *old;
+	ucl_object_t		*b;
+	const char		*name, *owner, *bad;
+	char			 w[300];
+	time_t			 now;
+	bool			 added;
+
+	added = false;
+	now = time(NULL);
+	while ((v = ucl_object_iterate(set, &it, true)) != NULL) {
+		name = ucl_object_key(v);
+		old = ucl_object_lookup(tmpls, name);
+		if (ucl_object_type(v) == UCL_NULL) {
+			if (old == NULL || !seen_by(old, tenant)) {
+				snprintf(why, len, "no template %s", name);
+				return (404);
+			}
+			ucl_object_delete_key(tmpls, name);
+			continue;
+		}
+		if (old != NULL && !seen_by(old, tenant)) {
+			snprintf(why, len, "template %s: the name is taken: "
+			    "choose another", name);
+			return (409);
+		}
+		if (!template_name_ok(name)) {
+			snprintf(why, len, "template %s: a template is named "
+			    "with letters, digits, . _ and -", name);
+			return (400);
+		}
+		b = body_of(v, w, sizeof(w));
+		bad = b != NULL ? check(b, w, sizeof(w)) : w;
+		if (bad != NULL) {
+			snprintf(why, len, "template %s: %s", name, bad);
+			ucl_object_unref(b);
+			return (400);
+		}
+		owner = old != NULL ? str(old, "tenant") : tenant;
+		if (owner != NULL && owner[0] != '\0')
+			put(b, "tenant", ucl_object_fromstring(owner));
+		put(b, "updated", ucl_object_fromint(now));
+		added |= old == NULL;
+		put(tmpls, name, b);
+	}
+	if (added && obj_len(tmpls) > TEMPLATES_MAX) {
+		snprintf(why, len, "%d templates at most", TEMPLATES_MAX);
+		return (400);
+	}
+	return (0);
+}
+
+/* Publish the whole batch through one fenced save. */
+int
+templates_save(const ucl_object_t *changes, char *why, size_t len)
+{
+	struct store_lock	 lock;
+	const ucl_object_t	*set, *v;
+	ucl_object_t		*all, *tmpls;
+	ucl_object_iter_t	 it = NULL;
+	char			 who[256], peer[80];
+	int			 rc;
+
+	if (!store_lock_take(&lock, TEMPLATES_LOCK)) {
+		snprintf(why, len, "could not lock the templates");
+		return (503);
+	}
+	if ((all = store_load_map(TEMPLATES_FILE, "templates")) == NULL) {
+		store_lock_give(&lock);
+		snprintf(why, len, "cannot read the saved templates");
+		return (500);
+	}
+	tmpls = (ucl_object_t *)(uintptr_t)ucl_object_lookup(all, "templates");
+	set = ucl_object_lookup(changes, "templates");
+	rc = apply_changes(tmpls, set, str(changes, "tenant"), why, len);
+	if (rc == 0 && store_lock_save(&lock, TEMPLATES_FILE, all) != 0) {
+		snprintf(why, len, "the templates could not be written");
+		rc = 500;
+	}
+	ucl_object_unref(all);
+	store_lock_give(&lock);
+	if (rc != 0)
+		return (rc);
+	web_acting_words(who, sizeof(who), peer, sizeof(peer));
+	while ((v = ucl_object_iterate(set, &it, true)) != NULL)
+		log_msg(LOG_NOTICE, "template %s %s by %s", ucl_object_key(v),
+		    ucl_object_type(v) == UCL_NULL ? "forgotten" : "kept",
+		    who[0] != '\0' ? who : "?");
+	cyang_changed("templates");
 	return (0);
 }

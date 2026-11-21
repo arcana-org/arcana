@@ -52,16 +52,18 @@
 #include "restconf.h"
 
 #define	PUSH_FILE	"push.json"
+#define	PUSH_LOCK	"push.lock"
 #define	VAPID_FILE	"vapid.pem"
 #define	PUSH_MAX	16		/* devices */
 #define	PUSH_TIMEOUT	15		/* s, for a push service to answer */
 
 struct target {
-	char	*endpoint;
-	uint8_t	*p256dh;
-	uint8_t	*auth;
-	int	 status;		/* what the push service said; 0 none */
-	char	 said[201];		/* and in words, when it refused */
+	ucl_object_t	*subscription;
+	char		*endpoint;
+	uint8_t		*p256dh;
+	uint8_t		*auth;
+	int		 status;	/* what the push service said; 0 none */
+	char		 said[201];	/* and in words, when it refused */
 };
 
 struct send {
@@ -86,10 +88,10 @@ put(ucl_object_t *o, const char *key, ucl_object_t *v)
 }
 
 static ucl_object_t *
-sub_list(void)
+sub_list(const ucl_object_t *doc)
 {
 
-	return ((ucl_object_t *)(uintptr_t)ucl_object_lookup(subs,
+	return ((ucl_object_t *)(uintptr_t)ucl_object_lookup(doc,
 	    "subscriptions"));
 }
 
@@ -132,31 +134,29 @@ push_init(void)
 }
 
 /*
- * push.json: at start, and when another node of the cluster wrote it.
+ * push.json: at reload and before saving a change under the lock.
  * A subscription whose keys are not what a browser gives (the file
  * changed by hand, or broken) is dropped, and said: the encryption
  * reads 65 and 16 bytes of them.
  */
-void
-push_reload(void)
+static ucl_object_t *
+push_load(bool writing)
 {
 	const ucl_object_t	*e;
-	ucl_object_t		*kept;
+	ucl_object_t		*doc, *kept;
 	ucl_object_iter_t	 it;
 	const char		*bad;
 
-	if (subs != NULL)
-		ucl_object_unref(subs);
-	if ((subs = store_load(PUSH_FILE)) == NULL || sub_list() == NULL) {
-		if (subs != NULL)
-			ucl_object_unref(subs);
-		subs = ucl_object_typed_new(UCL_OBJECT);
-		put(subs, "subscriptions", ucl_object_typed_new(UCL_ARRAY));
-		return;
+	if ((doc = store_load_list(PUSH_FILE, "subscriptions")) == NULL) {
+		if (writing)
+			return (NULL);
+		doc = ucl_object_typed_new(UCL_OBJECT);
+		put(doc, "subscriptions", ucl_object_typed_new(UCL_ARRAY));
+		return (doc);
 	}
 	kept = ucl_object_typed_new(UCL_ARRAY);
 	it = NULL;
-	while ((e = ucl_object_iterate(sub_list(), &it, true)) != NULL) {
+	while ((e = ucl_object_iterate(sub_list(doc), &it, true)) != NULL) {
 		if ((bad = keys_bad(ucl_str(e, "p256dh"), ucl_str(e,
 		    "auth"))) != NULL) {
 			log_msg(LOG_WARNING, "%s: a subscription of %s dropped: "
@@ -166,7 +166,20 @@ push_reload(void)
 		}
 		ucl_array_append(kept, ucl_object_ref(e));
 	}
-	ucl_object_replace_key(subs, kept, "subscriptions", 0, false);
+	ucl_object_replace_key(doc, kept, "subscriptions", 0, false);
+	return (doc);
+}
+
+void
+push_reload(void)
+{
+	ucl_object_t	*doc;
+
+	doc = push_load(false);
+	if (subs != NULL && !cyang_same(subs, doc))
+		cyang_changed("push");
+	ucl_object_unref(subs);
+	subs = doc;
 }
 
 /* The host of an "https://host[:443]/path" address, and its path. */
@@ -403,6 +416,7 @@ send_free(struct send *s)
 	size_t	i;
 
 	for (i = 0; i < s->ntargets; i++) {
+		ucl_object_unref(s->targets[i].subscription);
 		free(s->targets[i].endpoint);
 		free(s->targets[i].p256dh);
 		free(s->targets[i].auth);
@@ -410,6 +424,27 @@ send_free(struct send *s)
 	s->ntargets = 0;
 	free(s->payload);
 	s->payload = NULL;
+}
+
+/* The task's replies apply only to the registrations it sent to. */
+static void
+send_expire(struct send *s)
+{
+	ucl_object_t	*expired;
+	struct target	*tg;
+
+	expired = NULL;
+	for (size_t i = 0; i < s->ntargets; i++) {
+		tg = &s->targets[i];
+		if (tg->status != 404 && tg->status != 410)
+			continue;
+		if (expired == NULL)
+			expired = ucl_object_typed_new(UCL_ARRAY);
+		ucl_array_append(expired, tg->subscription);
+		tg->subscription = NULL;
+	}
+	if (expired != NULL)
+		cyang_push_expire(expired);
 }
 
 /*
@@ -421,8 +456,10 @@ api_push_free(struct http_request *req)
 {
 	struct send	*s;
 
-	if ((s = req->hdlr_extra) != NULL && task_finished(&s->task))
+	if ((s = req->hdlr_extra) != NULL && task_finished(&s->task)) {
+		send_expire(s);
 		send_free(s);
+	}
 }
 
 /* Whose a subscription made by the request is: its user, "" for none. */
@@ -445,34 +482,26 @@ mine(const ucl_object_t *e, const char *user)
 
 /*
  * Remove the subscription with this address, user's alone when user is
- * not NULL; true if there was one.
+ * given.
  */
-static bool
-sub_remove(const char *endpoint, const char *user)
+static void
+sub_remove(ucl_object_t *doc, const char *endpoint, const char *user)
 {
 	const ucl_object_t	*e;
 	const char		*s;
-	ucl_object_t		*list, *keep;
+	ucl_object_t		*keep;
 	ucl_object_iter_t	 it;
-	bool			 found;
 
 	keep = ucl_object_typed_new(UCL_ARRAY);
-	found = false;
 	it = NULL;
-	while ((e = ucl_object_iterate(sub_list(), &it, true)) != NULL) {
+	while ((e = ucl_object_iterate(sub_list(doc), &it, true)) != NULL) {
 		s = ucl_str(e, "endpoint");
 		if (s != NULL && strcmp(s, endpoint) == 0 && (user == NULL ||
 		    mine(e, user)))
-			found = true;
-		else
-			ucl_array_append(keep, ucl_object_ref(
-			    (ucl_object_t *)(uintptr_t)e));
+			continue;
+		ucl_array_append(keep, ucl_object_ref(e));
 	}
-	list = ucl_object_typed_new(UCL_OBJECT);
-	put(list, "subscriptions", keep);
-	ucl_object_unref(subs);
-	subs = list;
-	return (found);
+	ucl_object_replace_key(doc, keep, "subscriptions", 0, false);
 }
 
 /*
@@ -503,18 +532,18 @@ keys_bad(const char *p256dh, const char *auth)
 
 /*
  * The subscription of user at endpoint made, or made again (the same
- * browser replaces what it had); not kept until push_save().  0, or the
+ * browser replaces what it had) in the document being saved.  0, or the
  * HTTP status and why.
  */
 static int
-sub_add(const char *user, const char *endpoint, const char *p256dh,
-    const char *auth, const char *name, int64_t added, char *why,
-    size_t len)
+sub_add(ucl_object_t *doc, const char *user, const char *endpoint,
+    const char *p256dh, const char *auth, const char *name, int64_t added,
+    char *why, size_t len)
 {
 	struct sockaddr_in	 sin;
 	ucl_object_t		*e;
 	const char		*bad, *path;
-	char			 host[256];
+	char			 host[256], revision[17];
 
 	if (endpoint == NULL || strlen(endpoint) > 1024 ||
 	    !endpoint_parse(endpoint, host, sizeof(host), &path)) {
@@ -538,12 +567,6 @@ sub_add(const char *user, const char *endpoint, const char *p256dh,
 		snprintf(why, len, "%s", bad);
 		return (400);
 	}
-	(void)sub_remove(endpoint, NULL);
-	if (ucl_array_size(sub_list()) >= PUSH_MAX) {
-		snprintf(why, len, "%d devices are subscribed already; remove "
-		    "one in Settings", PUSH_MAX);
-		return (409);
-	}
 	if (name == NULL)
 		name = "a browser";
 	e = ucl_object_typed_new(UCL_OBJECT);
@@ -553,20 +576,17 @@ sub_add(const char *user, const char *endpoint, const char *p256dh,
 	put(e, "name", ucl_object_fromlstring(name, strnlen(name, 80)));
 	put(e, "added", ucl_object_fromint(added));
 	put(e, "user", ucl_object_fromstring(user));
-	ucl_array_append(sub_list(), e);
-	return (0);
-}
-
-/* push.json written: 0, or 500 and why. */
-static int
-push_save(char *why, size_t len)
-{
-
-	if (store_save(PUSH_FILE, subs) == -1) {
-		snprintf(why, len, "cannot write %s", PUSH_FILE);
-		return (500);
+	snprintf(revision, sizeof(revision), "%08x%08x", arc4random(),
+	    arc4random());
+	put(e, "revision", ucl_object_fromstring(revision));
+	sub_remove(doc, endpoint, NULL);
+	if (ucl_array_size(sub_list(doc)) >= PUSH_MAX) {
+		ucl_object_unref(e);
+		snprintf(why, len, "%d devices are subscribed already; remove "
+		    "one in Settings", PUSH_MAX);
+		return (409);
 	}
-	cyang_changed("push");
+	ucl_array_append(sub_list(doc), e);
 	return (0);
 }
 
@@ -633,7 +653,6 @@ api_push_send(struct http_request *req)
 	char			 host[256];
 	size_t			 i, len;
 	int			 sent, gone;
-	bool			 changed;
 
 	if (req->hdlr_extra != NULL) {
 		s = req->hdlr_extra;
@@ -643,23 +662,15 @@ api_push_send(struct http_request *req)
 		}
 		/* 404 and 410: the browser has left; forget it. */
 		sent = gone = 0;
-		changed = false;
 		for (i = 0; i < s->ntargets; i++) {
 			if (s->targets[i].status >= 200 &&
 			    s->targets[i].status < 300)
 				sent++;
 			else if (s->targets[i].status == 404 ||
-			    s->targets[i].status == 410) {
+			    s->targets[i].status == 410)
 				gone++;
-				changed |= sub_remove(s->targets[i].endpoint,
-				    NULL);
-			}
 		}
-		if (changed) {
-			char	why[64];
-
-			(void)push_save(why, sizeof(why));
-		}
+		send_expire(s);
 		o = ucl_object_typed_new(UCL_OBJECT);
 		put(o, "sent", ucl_object_fromint(sent));
 		put(o, "gone", ucl_object_fromint(gone));
@@ -707,7 +718,7 @@ api_push_send(struct http_request *req)
 	    session_user(req)) == CROLE_OWNER;
 	s->payload = payload(title, text);
 	it = NULL;
-	while ((e = ucl_object_iterate(sub_list(), &it, true)) != NULL &&
+	while ((e = ucl_object_iterate(sub_list(subs), &it, true)) != NULL &&
 	    s->ntargets < PUSH_MAX) {
 		ep = ucl_str(e, "endpoint");
 		k = ucl_str(e, "p256dh");
@@ -737,6 +748,7 @@ api_push_send(struct http_request *req)
 			free(tg->auth);
 			continue;
 		}
+		tg->subscription = ucl_object_copy(e);
 		s->ntargets++;
 	}
 	ucl_object_unref(body);
@@ -773,7 +785,7 @@ push_yang(struct http_request *req)
 		put(o, "public-key", ucl_object_fromstring(vapid_pub));
 	a = ucl_object_typed_new(UCL_ARRAY);
 	it = NULL;
-	while ((e = ucl_object_iterate(sub_list(), &it, true)) != NULL) {
+	while ((e = ucl_object_iterate(sub_list(subs), &it, true)) != NULL) {
 		if (!mine(e, user) || ucl_str(e, "endpoint") == NULL)
 			continue;
 		d = ucl_object_typed_new(UCL_OBJECT);
@@ -795,12 +807,12 @@ push_yang(struct http_request *req)
 
 /* user's subscription at endpoint, as kept; NULL: none. */
 static const ucl_object_t *
-sub_of(const char *endpoint, const char *user)
+sub_of(const ucl_object_t *doc, const char *endpoint, const char *user)
 {
 	const ucl_object_t	*e;
 	ucl_object_iter_t	 it = NULL;
 
-	while ((e = ucl_object_iterate(sub_list(), &it, true)) != NULL)
+	while ((e = ucl_object_iterate(sub_list(doc), &it, true)) != NULL)
 		if (ucl_str(e, "endpoint") != NULL && strcmp(ucl_str(e,
 		    "endpoint"), endpoint) == 0 && mine(e, user))
 			return (e);
@@ -810,36 +822,37 @@ sub_of(const char *endpoint, const char *user)
 /*
  * The request's user's subscriptions changed from was to now: one made
  * needs its keys; one changed keeps those it had unless given others;
- * one left out removed.  All checked before push.json is written.  0,
- * or the HTTP status and why.
+ * one left out removed.  Apply the edit to the document read under the
+ * store lock.  0, or the HTTP status and why.
  */
-int
-push_yang_set(struct http_request *req, const ucl_object_t *was,
-    const ucl_object_t *now, char *why, size_t len)
+static int
+push_edit(struct store_lock *lock, ucl_object_t *doc,
+    const ucl_object_t *changes, char *why, size_t len)
 {
-	const ucl_object_t	*e, *o, *k;
-	ucl_object_t		*keep;
+	struct principal	 who = { .kind = P_USER };
+	const ucl_object_t	*was, *now, *e, *o, *k;
 	ucl_object_iter_t	 it;
 	const char		*user, *ep, *p256dh, *auth;
 	int64_t			 added;
 	int			 rc;
 
-	user = owner_of(req);
-	/* What was, to go back to when a change is refused. */
-	keep = ucl_object_copy(subs);
-	rc = 0;
+	user = ucl_str(changes, "user");
+	if (!name_copy(who.name, sizeof(who.name), user) || !name_copy(who.uid,
+	    sizeof(who.uid), ucl_str(changes, "uid")) ||
+	    principal_console_current(&who, lock) < CROLE_MEMBER) {
+		snprintf(why, len, "the user can no longer change subscriptions");
+		return (403);
+	}
+	was = ucl_object_lookup(changes, "was");
+	now = ucl_object_lookup(changes, "now");
 	it = NULL;
-	while (rc == 0 && (o = ucl_object_iterate(ucl_object_lookup(was,
-	    "subscription"), &it, true)) != NULL)
-		if (cyang_entry(ucl_object_lookup(now, "subscription"),
-		    "endpoint", ucl_str(o, "endpoint")) == NULL)
-			(void)sub_remove(ucl_str(o, "endpoint"), user);
+	while ((o = ucl_object_iterate(was, &it, true)) != NULL)
+		if (cyang_entry(now, "endpoint", ucl_str(o, "endpoint")) == NULL)
+			sub_remove(doc, ucl_str(o, "endpoint"), user);
 	it = NULL;
-	while (rc == 0 && (e = ucl_object_iterate(ucl_object_lookup(now,
-	    "subscription"), &it, true)) != NULL) {
+	while ((e = ucl_object_iterate(now, &it, true)) != NULL) {
 		ep = ucl_str(e, "endpoint");
-		o = cyang_entry(ucl_object_lookup(was, "subscription"),
-		    "endpoint", ep);
+		o = cyang_entry(was, "endpoint", ep);
 		if (o != NULL && cyang_same(o, e))
 			continue;
 		p256dh = ucl_str(e, "p256dh");
@@ -847,7 +860,7 @@ push_yang_set(struct http_request *req, const ucl_object_t *was,
 		added = time(NULL);
 		/* Its keys and when it was made, as they were, unless
 		 * given anew. */
-		if (o != NULL && (k = sub_of(ep, user)) != NULL) {
+		if (o != NULL && (k = sub_of(doc, ep, user)) != NULL) {
 			if (p256dh == NULL)
 				p256dh = ucl_str(k, "p256dh");
 			if (auth == NULL)
@@ -857,29 +870,86 @@ push_yang_set(struct http_request *req, const ucl_object_t *was,
 		if (p256dh == NULL || auth == NULL) {
 			snprintf(why, len, "a subscription is made with its "
 			    "p256dh and auth");
-			rc = 400;
-			break;
+			return (400);
 		}
-		/* sub_add() replaces it: the strings copied first. */
-		{
-			char	*kp = strdup(p256dh), *ka = strdup(auth);
-
-			rc = kp != NULL && ka != NULL ? sub_add(user, ep, kp, ka,
-			    ucl_str(e, "name"), added, why, len) : 500;
-			if (kp != NULL)
-				explicit_bzero(kp, strlen(kp));
-			if (ka != NULL)
-				explicit_bzero(ka, strlen(ka));
-			free(kp);
-			free(ka);
-		}
+		rc = sub_add(doc, user, ep, p256dh, auth, ucl_str(e, "name"),
+		    added, why, len);
+		if (rc != 0)
+			return (rc);
 	}
-	if (rc == 0)
-		rc = push_save(why, len);
-	if (rc != 0) {
-		ucl_object_unref(subs);
-		subs = keep;
-	} else
-		ucl_object_unref(keep);
+	return (0);
+}
+
+int
+push_yang_changes(struct http_request *req, const ucl_object_t *was,
+    const ucl_object_t *now, ucl_object_t **changes, char *why __unused,
+    size_t len __unused)
+{
+	struct principal	 who;
+	const ucl_object_t	*list;
+	ucl_object_t		*o;
+
+	o = ucl_object_typed_new(UCL_OBJECT);
+	web_principal(req, &who);
+	put(o, "user", ucl_object_fromstring(who.name));
+	put(o, "uid", ucl_object_fromstring(who.uid));
+	if ((list = ucl_object_lookup(was, "subscription")) != NULL)
+		put(o, "was", ucl_object_copy(list));
+	if ((list = ucl_object_lookup(now, "subscription")) != NULL)
+		put(o, "now", ucl_object_copy(list));
+	*changes = o;
+	return (0);
+}
+
+/* Forget only the same registration, even when its endpoint was reused. */
+static bool
+push_expire(ucl_object_t *doc, const ucl_object_t *expired)
+{
+	const ucl_object_t	*e, *old;
+	const char		*ep;
+	ucl_object_t		*keep;
+	ucl_object_iter_t	 it = NULL;
+	bool			 changed = false;
+
+	keep = ucl_object_typed_new(UCL_ARRAY);
+	while ((e = ucl_object_iterate(sub_list(doc), &it, true)) != NULL) {
+		ep = ucl_str(e, "endpoint");
+		old = ep != NULL ? cyang_entry(expired, "endpoint", ep) : NULL;
+		if (old != NULL && cyang_same(old, e))
+			changed = true;
+		else
+			ucl_array_append(keep, ucl_object_ref(e));
+	}
+	ucl_object_replace_key(doc, keep, "subscriptions", 0, false);
+	return (changed);
+}
+
+int
+push_save(const ucl_object_t *changes, char *why, size_t len)
+{
+	struct store_lock	 lock;
+	const ucl_object_t	*expired;
+	ucl_object_t		*doc;
+	int			 rc;
+	bool			 save;
+
+	if (!store_lock_take(&lock, PUSH_LOCK)) {
+		snprintf(why, len, "cannot lock %s", PUSH_FILE);
+		return (503);
+	}
+	if ((doc = push_load(true)) == NULL) {
+		store_lock_give(&lock);
+		snprintf(why, len, "cannot read %s", PUSH_FILE);
+		return (500);
+	}
+	expired = ucl_object_lookup(changes, "expired");
+	rc = expired == NULL ? push_edit(&lock, doc, changes, why, len) : 0;
+	save = expired == NULL ? rc == 0 : push_expire(doc, expired);
+	if (save && store_lock_save(&lock, PUSH_FILE, doc) == -1) {
+		snprintf(why, len, "cannot write %s", PUSH_FILE);
+		rc = 500;
+	}
+	ucl_object_unref(doc);
+	store_lock_give(&lock);
 	return (rc);
 }

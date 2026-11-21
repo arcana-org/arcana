@@ -726,8 +726,6 @@ pki_sign_host(const char *csrpem, const char *host, char *err, size_t errlen)
 #define	INSPECT_ROOT_DAYS	3650
 #define	INSPECT_EDGE_DAYS	825
 
-static pthread_mutex_t	inspect_lock = PTHREAD_MUTEX_INITIALIZER;
-
 /* A tenant's name as a directory's: users.c's names, never a path. */
 static bool
 inspect_tenant_ok(const char *t)
@@ -868,11 +866,10 @@ inspect_kept(const char *name, X509 **xp, EVP_PKEY **kp)
 	return (true);
 }
 
-/* The tenant's root and its key, made when there is none; under
- * inspect_lock and the cluster's lock.  0, or -1 with why. */
+/* The tenant's root and its key, made under the store lock. */
 static int
-inspect_root(const char *tenant, X509 **xp, EVP_PKEY **kp, char *err,
-    size_t errlen)
+inspect_root(const struct store_lock *lock, const char *tenant, X509 **xp,
+    EVP_PKEY **kp, char *err, size_t errlen)
 {
 	ucl_object_t	*doc, *roots, *r;
 	const char	*name;
@@ -911,7 +908,7 @@ inspect_root(const char *tenant, X509 **xp, EVP_PKEY **kp, char *err,
 	ucl_object_insert_key(r, ucl_object_fromstring(kpem), "key", 0, false);
 	(void)ucl_object_delete_key(roots, name);
 	ucl_object_insert_key(roots, r, name, 0, true);
-	rc = store_save(INSPECT_DOC, doc);
+	rc = store_lock_save(lock, INSPECT_DOC, doc);
 	explicit_bzero(kpem, strlen(kpem));
 	free(kpem);
 	free(cpem);
@@ -940,6 +937,7 @@ char *
 pki_inspect_issue(const char *tenant, const char *csrpem, const char *host,
     char **rootp, char *err, size_t errlen)
 {
+	struct store_lock lock;
 	X509_REQ	*csr;
 	X509		*root, *cert;
 	EVP_PKEY	*rkey, *key;
@@ -971,11 +969,13 @@ pki_inspect_issue(const char *tenant, const char *csrpem, const char *host,
 	X509_REQ_free(csr);
 	s = NULL;
 	cert = NULL;
-	pthread_mutex_lock(&inspect_lock);
-	(void)cluster_lock(INSPECT_LOCK);
-	rc = inspect_root(tenant, &root, &rkey, err, errlen);
-	cluster_unlock(INSPECT_LOCK);
-	pthread_mutex_unlock(&inspect_lock);
+	if (!store_lock_take(&lock, INSPECT_LOCK)) {
+		snprintf(err, errlen, "could not lock the inspection roots");
+		EVP_PKEY_free(key);
+		return (NULL);
+	}
+	rc = inspect_root(&lock, tenant, &root, &rkey, err, errlen);
+	store_lock_give(&lock);
 	if (rc != 0) {
 		EVP_PKEY_free(key);
 		return (NULL);
@@ -1225,6 +1225,47 @@ enrol_enabled(void)
 	return (cfg.tls_ca_key != NULL);
 }
 
+static int
+enrol_reply(struct http_request *req, ucl_object_t *o, bool added)
+{
+
+	ucl_object_insert_key(o, ucl_object_frombool(added), "added", 0,
+	    false);
+	log_msg(LOG_NOTICE, "enrolled %s (%s)", ucl_str(o, "host"),
+	    ucl_str(o, "name"));
+	return (reply_json(req, 200, o));
+}
+
+static int
+enrol_done(struct http_request *req)
+{
+	ucl_object_t	*o = req->hdlr_extra;
+	bool		 added;
+	int		 status;
+
+	if ((status = servers_enrol_result(req, &added)) == SERVERS_DNS_WAIT)
+		return (WEB_RETRY);
+	req->hdlr_extra = NULL;
+	if (status != 0) {
+		ucl_object_unref(o);
+		return (reply_error(req, status, "enrol", "%s", status == 403 ?
+		    "unknown or expired token" : "the cluster did not say "
+		    "whether the token was spent: try again"));
+	}
+	return (enrol_reply(req, o, added));
+}
+
+void
+api_enrol_free(struct http_request *req)
+{
+
+	servers_dns_free(req);
+	if (req->host_dns != NULL)
+		return;
+	ucl_object_unref(req->hdlr_extra);
+	req->hdlr_extra = NULL;
+}
+
 /*
  * POST /api/enrol {token, csr}: no session; the token is the
  * credential.
@@ -1243,15 +1284,18 @@ api_enrol(struct http_request *req)
 	EVP_PKEY		*cakey, *key;
 	BIO			*b;
 	const char		*token, *pem, *err;
+	const uint8_t		*hash = NULL;
 	char			 why[300], uri[300], *s, *capem;
-	int			 status;
-	bool			 added;
+	int			 status, checked;
+
 #ifdef ARCANA_CLUSTER
 	struct etoken		 ct;
 	struct cluster_enrol	 en;
 	uint8_t			 h[32];
 #endif
 
+	if (req->hdlr_extra != NULL)
+		return (enrol_done(req));
 	csr = NULL;
 	ca = cert = NULL;
 	cakey = key = NULL;
@@ -1271,7 +1315,9 @@ api_enrol(struct http_request *req)
 		free(capem);
 		return (reply_json(req, 200, o));
 	}
-	if ((body = read_json(req)) == NULL)
+	if (!servers_dns_resume(req))
+		return (WEB_RETRY);
+	if ((body = servers_dns_json(req)) == NULL)
 		return (reply_error(req, 400, "bad_request",
 		    "expected a JSON object"));
 	token = ucl_str(body, "token");
@@ -1317,6 +1363,15 @@ api_enrol(struct http_request *req)
 		err = "the key must be EC or Ed25519";
 		goto out;
 	}
+	/* Validate the host before spending the token. The resumed
+	 * request checks the token and the live host list again. */
+	snprintf(uri, sizeof(uri), strchr(t->host, ':') != NULL ?
+	    "tcp://[%s]:%d" : "tcp://%s:%d", t->host, t->port);
+	checked = servers_add_check(req, t->name, uri, NULL);
+	if (checked == SERVERS_DNS_WAIT) {
+		status = SERVERS_DNS_WAIT;
+		goto out;
+	}
 	/* Its certificate with the CAs short of the root; the roots for
 	 * the host to trust (more than one while the CA is changed). */
 	if ((s = sign_with(cfg.tls_ca, cfg.tls_ca_key, pem, t->host, why,
@@ -1329,26 +1384,9 @@ api_enrol(struct http_request *req)
 		goto out;
 	}
 #ifdef ARCANA_CLUSTER
-	/* Spent by a write of the log, the first of two committed winning,
-	 * in time by the leader's clock as that write says it. */
-	if (cluster_on()) {
-		int	rc;
-
-		if ((rc = cluster_enrol_spend(h, &en, why, sizeof(why))) != 1) {
-			status = rc == 0 ? 403 : 503;
-			err = rc == 0 ? "unknown or expired token" : "the cluster "
-			    "did not say whether the token was spent: try again";
-			log_msg(LOG_NOTICE, "enrolment refused: %s", why);
-			goto out;
-		}
-		strlcpy(t->name, en.name, sizeof(t->name));
-		strlcpy(t->host, en.host, sizeof(t->host));
-		t->port = en.port;
-	}
+	if (cluster_on())
+		hash = h;
 #endif
-	/* The token is used up; the host is now a server. */
-	snprintf(uri, sizeof(uri), strchr(t->host, ':') != NULL ?
-	    "tcp://[%s]:%d" : "tcp://%s:%d", t->host, t->port);
 	o = ucl_object_typed_new(UCL_OBJECT);
 	ucl_object_insert_key(o, ucl_object_fromstring(s), "certificate", 0,
 	    false);
@@ -1358,15 +1396,12 @@ api_enrol(struct http_request *req)
 	    false);
 	ucl_object_insert_key(o, ucl_object_fromstring(t->name), "name", 0,
 	    false);
-	added = servers_add(t->name, uri, NULL) == 0;
-	ucl_object_insert_key(o, ucl_object_frombool(added), "added", 0,
-	    false);
-	/* Its access rules told the console's roles once its agent runs. */
-	if (added)
-		hosts_nacm_sync_later(uri);
-	log_msg(LOG_NOTICE, "enrolled %s (%s) as %s", t->host, t->name, uri);
+	status = servers_enrol(req, t->name, uri, checked == 0, hash);
 	memset(t, 0, sizeof(*t));
-	status = 200;
+	if (status == SERVERS_DNS_WAIT)
+		req->hdlr_extra = o;
+	else
+		status = 200;
 out:
 	free(s);
 	free(capem);
@@ -1376,9 +1411,11 @@ out:
 	EVP_PKEY_free(cakey);
 	EVP_PKEY_free(key);
 	ucl_object_unref(body);
+	if (status == SERVERS_DNS_WAIT)
+		return (WEB_RETRY);
 	if (status != 200)
 		return (reply_error(req, status, "enrol", "%s", err));
-	return (reply_json(req, 200, o));
+	return (enrol_reply(req, o, false));
 }
 
 /*
@@ -1402,6 +1439,15 @@ out:
 static void		rm_next(void);
 static pthread_mutex_t	ca_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool		ca_running;
+
+static void
+ca_idle(void)
+{
+
+	pthread_mutex_lock(&ca_lock);
+	ca_running = false;
+	pthread_mutex_unlock(&ca_lock);
+}
 
 static void
 dpath(char *buf, size_t len, const char *name)
@@ -2052,9 +2098,7 @@ out:
 	    true);
 	state_write(st);
 	ucl_object_unref(st);
-	pthread_mutex_lock(&ca_lock);
-	ca_running = false;
-	pthread_mutex_unlock(&ca_lock);
+	ca_idle();
 	return (NULL);
 }
 
@@ -2125,30 +2169,22 @@ finish_run(void *arg)
 	    true);
 	state_write(st);
 	ucl_object_unref(st);
-	pthread_mutex_lock(&ca_lock);
-	ca_running = false;
-	pthread_mutex_unlock(&ca_lock);
+	ca_idle();
 	return (NULL);
 }
 
 /*
- * What there is: the CA now, the next one, the rollout's state.  Whether
- * a change runs is asked first: its thread writes all it changed before
- * it says it no longer runs, so once that is said, what is read after
- * is the end, never what was there before it.
+ * What there is: the CA now, the next one, and the state of its change.
+ * The caller takes the running flag before reading the files.
  */
 static ucl_object_t *
-ca_view(void)
+ca_view(bool running)
 {
 	ucl_object_t	*o, *arr, *st, *nx;
 	X509		*v[CERTS_MAX];
 	char		 path[MAXPATHLEN], *csr;
 	int		 n, i;
-	bool		 running;
 
-	pthread_mutex_lock(&ca_lock);
-	running = ca_running;
-	pthread_mutex_unlock(&ca_lock);
 	o = ucl_object_typed_new(UCL_OBJECT);
 	ucl_object_insert_key(o, ucl_object_frombool(cfg.tls_own), "own", 0,
 	    false);
@@ -2204,36 +2240,33 @@ rm_next(void)
 	(void)rmdir(path);
 }
 
-/*
- * GET arcana-console's ca and ca/state: the CA now, the next one, the
- * change's state.  POST ca/<action>: make, request, import, discard,
- * rollout or finish.
- */
-int
-api_ca(struct http_request *req)
+struct ca_task {
+	struct task	 task;
+	ucl_object_t	*body;
+	ucl_object_t	*view;
+	const char	*error;
+};
+
+/* File work of a CA request. One accepted change owns ca_running. */
+static int
+ca_task_run(struct task *task)
 {
-	ucl_object_t	*body, *o, *st;
+	struct ca_task	*ct = (struct ca_task *)task;
+	ucl_object_t	*body, *st;
 	pthread_t	 tid;
 	const char	*act, *e, *cn, *phase;
 	char		 path[MAXPATHLEN], *csr;
-	bool		 busy, staged;
+	bool		 running, staged, started;
 
-	if (!guard(req, req->method == HTTP_METHOD_POST))
+	if ((body = ct->body) == NULL) {
+		pthread_mutex_lock(&ca_lock);
+		running = ca_running;
+		pthread_mutex_unlock(&ca_lock);
+		ct->view = ca_view(running);
 		return (WEB_OK);
-	if (req->method == HTTP_METHOD_GET)
-		return (reply_json(req, 200, ca_view()));
-	if (!cfg.tls_own)
-		return (reply_error(req, 409, "not_own", "web.conf's tls block "
-		    "names the CA: it is changed there, not here"));
-	/* The action its node; no input, none. */
-	if ((body = read_json(req)) == NULL)
-		body = ucl_object_typed_new(UCL_OBJECT);
-	ucl_object_replace_key(body, ucl_object_fromstring(strrchr(req->path,
-	    '/') + 1), "action", 0, true);
+	}
 	act = ucl_str(body, "action");
-	pthread_mutex_lock(&ca_lock);
-	busy = ca_running;
-	pthread_mutex_unlock(&ca_lock);
+	started = false;
 	st = state_read();
 	phase = ucl_object_lookup(st, "phase") != NULL ? ucl_object_tostring(
 	    ucl_object_lookup(st, "phase")) : "";
@@ -2243,9 +2276,7 @@ api_ca(struct http_request *req)
 	csr = NULL;
 	cn = ucl_str(body, "cn") != NULL && ucl_str(body, "cn")[0] != '\0' ?
 	    ucl_str(body, "cn") : "arcana CA";
-	if (busy)
-		e = "the CA is being changed: wait for it";
-	else if (strlen(cn) > 64)
+	if (strlen(cn) > 64)
 		e = "a name of 64 characters at most";
 	else if (strcmp(act, "make") == 0 || strcmp(act, "request") == 0 ||
 	    strcmp(act, "import") == 0) {
@@ -2285,38 +2316,101 @@ api_ca(struct http_request *req)
 		    "switched") != 0)
 			e = "nothing rolled out to finish";
 		else {
-			pthread_mutex_lock(&ca_lock);
-			ca_running = true;
-			pthread_mutex_unlock(&ca_lock);
 			state_set(st, "error", "");
 			ucl_object_replace_key(st, ucl_object_frombool(true),
 			    "running", 0, true);
 			state_write(st);
+			ct->view = ca_view(true);
 			hosts_need(ROLE_ADMIN);
-			host_refs();
 			if (hosts_thread(&tid, act[0] == 'r' ?
 			    rollout_run : finish_run, ucl_object_toboolean(
 			    ucl_object_lookup(body, "force")) ? (void *)1 :
-			    NULL) != 0) {
-				pthread_mutex_lock(&ca_lock);
-				ca_running = false;
-				pthread_mutex_unlock(&ca_lock);
+			    NULL) != 0)
 				e = "cannot start it";
-			} else
+			else {
+				started = true;
 				(void)pthread_detach(tid);
+			}
 		}
 	} else
 		e = "the action is make, request, import, discard, rollout or "
 		    "finish";
 	ucl_object_unref(st);
-	ucl_object_unref(body);
-	if (e != NULL) {
-		free(csr);
-		return (reply_error(req, 409, "ca", "%s", e));
-	}
-	o = ca_view();
 	free(csr);
-	return (reply_json(req, 200, o));
+	ct->error = e;
+	if (!started) {
+		if (e == NULL)
+			ct->view = ca_view(false);
+		ca_idle();
+	}
+	return (WEB_OK);
+}
+
+/*
+ * GET ca and ca/state; POST ca/<action>. Only the loop deals with
+ * the request and the live host table.
+ */
+int
+api_ca(struct http_request *req)
+{
+	struct ca_task	*ct;
+	const char	*act;
+	bool		 busy, write;
+
+	write = req->method == HTTP_METHOD_POST;
+	if (!guard(req, write))
+		return (WEB_OK);
+	if ((ct = req->hdlr_extra) != NULL) {
+		if (!task_finished(&ct->task)) {
+			http_request_sleep(req);
+			return (WEB_RETRY);
+		}
+		if (ct->error != NULL)
+			return (reply_error(req, 409, "ca", "%s", ct->error));
+		return (reply_json(req, 200, ucl_object_ref(ct->view)));
+	}
+	if (write) {
+		if (!cfg.tls_own)
+			return (reply_error(req, 409, "not_own", "web.conf's tls "
+			    "block names the CA: it is changed there, not here"));
+		pthread_mutex_lock(&ca_lock);
+		busy = ca_running;
+		ca_running = true;
+		pthread_mutex_unlock(&ca_lock);
+		if (busy)
+			return (reply_error(req, 409, "ca", "the CA is being "
+			    "changed: wait for it"));
+	}
+	ct = xcalloc(1, sizeof(*ct));
+	req->hdlr_extra = ct;
+	if (write) {
+		act = strrchr(req->path, '/') + 1;
+		if ((ct->body = read_json(req)) == NULL)
+			ct->body = ucl_object_typed_new(UCL_OBJECT);
+		ucl_object_replace_key(ct->body, ucl_object_fromstring(act),
+		    "action", 0, true);
+		if (strcmp(act, "rollout") == 0 || strcmp(act, "finish") == 0)
+			host_refs();
+	}
+	task_create(&ct->task, ca_task_run);
+	task_bind_request(&ct->task, req);
+	http_request_sleep(req);
+	task_run(&ct->task);
+	return (WEB_RETRY);
+}
+
+void
+api_ca_free(struct http_request *req)
+{
+	struct ca_task *ct = req->hdlr_extra;
+
+	if (ct == NULL || !task_finished(&ct->task))
+		return;
+	task_destroy(&ct->task);
+	ucl_object_unref(ct->body);
+	ucl_object_unref(ct->view);
+	free(ct);
+	req->hdlr_extra = NULL;
 }
 
 /*

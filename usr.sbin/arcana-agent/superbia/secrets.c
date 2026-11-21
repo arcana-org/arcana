@@ -93,6 +93,7 @@ secret_assign(const char *a, size_t *keep)
 #define	NEXT_HIDE	1	/* -k <hidden>, password <hidden> */
 #define	NEXT_EQUALS	2	/* PrivateKey = <hidden>, only past an = */
 #define	NEXT_WEAK	3	/* key <hidden>, if it looks like one */
+#define	NEXT_PASS	4	/* CARP pass accepts a value beginning with -- */
 
 /*
  * A word that says the next one is a secret: NEXT_HIDE where it always
@@ -103,12 +104,14 @@ secret_assign(const char *a, size_t *keep)
 static int
 announces(const char *t, size_t n)
 {
-	static const char *const strong[] = { "password", "passwd", "pass",
+	static const char *const strong[] = { "password", "passwd",
 	    "psk", "authkey", "-k" };
 	static const char *const weak[] = { "secret", "key", "token",
 	    "bearer" };
 	size_t	i, k;
 
+	if (n == 4 && strncasecmp(t, "pass", n) == 0)
+		return (NEXT_PASS);
 	for (i = 0; i < nitems(strong); i++)
 		if (strlen(strong[i]) == n && strncasecmp(t, strong[i], n) == 0)
 			return (NEXT_HIDE);
@@ -147,8 +150,10 @@ looks_secret(const char *t, size_t n)
 bool
 secret_word(const char *a)
 {
+	int	next;
 
-	return (announces(a, strlen(a)) == NEXT_HIDE);
+	next = announces(a, strlen(a));
+	return (next == NEXT_HIDE || next == NEXT_PASS);
 }
 
 /* The quote a token's text closes with, from its opening one; its end
@@ -350,12 +355,16 @@ mask_words(FILE *f, const char *s, size_t n, bool *hid)
 				hide = NEXT_HIDE;
 				continue;
 			}
-		} else if (hide == NEXT_HIDE || hide == NEXT_WEAK) {
-			if (!empty(p, (size_t)(e - p)) && strncmp(p, "--", 2) !=
-			    0 && (hide == NEXT_HIDE || looks_secret(p, (size_t)(e -
-			    p)))) {
+		} else if (hide == NEXT_HIDE || hide == NEXT_WEAK ||
+		    hide == NEXT_PASS) {
+			if (!empty(p, (size_t)(e - p)) && (hide == NEXT_PASS ||
+			    strncmp(p, "--", 2) != 0) && (hide != NEXT_WEAK ||
+			    looks_secret(p, (size_t)(e - p)))) {
+				if (hide == NEXT_PASS)
+					(void)fputs(MASK_MARK, f);
+				else
+					put_hidden(f, p, (size_t)(e - p));
 				hide = NEXT_NONE;
-				put_hidden(f, p, (size_t)(e - p));
 				*hid = true;
 				continue;
 			}

@@ -16,6 +16,7 @@
  */
 
 #include <sys/param.h>
+#include <sys/event.h>
 #include <sys/file.h>
 #include <sys/module.h>
 #include <sys/socket.h>
@@ -538,6 +539,25 @@ ATF_TC_BODY(sweep_own, tc)
 	(void)kill(mine, SIGKILL);
 }
 
+CONSOLE_TC(stop_reaps, "Stopping a test server reaps an already exited child")
+ATF_TC_BODY(stop_reaps, tc)
+{
+	char *argv[] = { __DECONST(char *, "/bin/sh"), __DECONST(char *, "-c"),
+	    __DECONST(char *, "exit 0"), NULL };
+	siginfo_t	 info;
+	char		 line[32];
+	pid_t		 pid, result;
+
+	pid = spawn_server(argv, "server.out");
+	snprintf(line, sizeof(line), "%d\n", (int)pid);
+	put("fakepfkey.pid", line);
+	ATF_REQUIRE(waitid(P_PID, pid, &info, WEXITED | WNOWAIT) == 0);
+	stop();
+	result = waitpid(pid, NULL, WNOHANG);
+	ATF_CHECK_MSG(result == -1 && errno == ECHILD,
+	    "the harness left its exited server unreaped");
+}
+
 /* The console's unix socket: its user's and its group's alone, 0660,
  * unless web.conf says another mode or group. */
 CONSOLE_TC(unix_listen, "The unix listener 0660 by default")
@@ -676,6 +696,182 @@ r1_submit(const char *id, const char *chg, struct resp *r)
 #define	R1_MONITOR	"{\"monitor\":{\"verb\":\"set\",\"args\":["	\
 	"\"name=gre8\",\"interface=gre8\",\"address=192.0.2.8\","	\
 	"\"interval=500\",\"eval=10000\"]}}"
+
+CONSOLE_TC(host_store_atomic, "Failed host writes preserve the published "
+    "registry and its ETag")
+ATF_TC_BODY(host_store_atomic, tc)
+{
+	static const char path[] = CC "hosts/host=0123ac01";
+	struct authn	 a;
+	struct resp	 r;
+	char		 tag[128], after[128];
+	int		 changed, removed;
+
+	if (geteuid() == 0)
+		atf_tc_skip("requires an unprivileged Console to refuse writes");
+	start(tc, 0, NULL);
+	enrol(&a);
+	http("PUT", path, "{\"arcana-console:host\":[{\"id\":\"0123ac01\","
+	    "\"name\":\"before\",\"uri\":\"tcp://192.0.2.51:4310\"}]}", &r);
+	EXPECT(&r, 201);
+	resp_free(&r);
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE(resp_header(&r, "etag", tag, sizeof(tag)) != NULL);
+	resp_free(&r);
+
+	ATF_REQUIRE(chmod("data", 0500) == 0);
+	http("PATCH", path, "{\"arcana-console:host\":[{\"id\":\"0123ac01\","
+	    "\"name\":\"unsaved\"}]}", &r);
+	changed = r.status;
+	resp_free(&r);
+	http("GET", path, NULL, &r);
+	ATF_CHECK(r.body != NULL && strstr(r.body, "\"name\":\"before\"") !=
+	    NULL);
+	ATF_CHECK(resp_header(&r, "etag", after, sizeof(after)) != NULL &&
+	    strcmp(tag, after) == 0);
+	resp_free(&r);
+	http("DELETE", path, NULL, &r);
+	removed = r.status;
+	resp_free(&r);
+	ATF_REQUIRE(chmod("data", 0700) == 0);
+	ATF_CHECK_EQ(changed, 500);
+	ATF_CHECK_EQ(removed, 500);
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK(r.body != NULL && strstr(r.body, "\"name\":\"before\"") !=
+	    NULL);
+	ATF_CHECK(resp_header(&r, "etag", after, sizeof(after)) != NULL &&
+	    strcmp(tag, after) == 0);
+	resp_free(&r);
+}
+
+CONSOLE_TC(host_store_order, "Host edits wait off the loop and preserve "
+    "a newer registry")
+ATF_TC_BODY(host_store_order, tc)
+{
+	static const char file[] = "data/servers.json";
+	static const char path[] = CC "hosts/host=0123ac01";
+	struct ucl_parser	*p;
+	ucl_object_t		*doc;
+	unsigned char		*json;
+	struct authn		 a;
+	struct resp		 r;
+	pid_t			 writer, health;
+	int			 fd, status;
+	bool			 responsive;
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	http("PUT", path, "{\"arcana-console:host\":[{\"id\":\"0123ac01\","
+	    "\"name\":\"before\",\"uri\":\"tcp://192.0.2.51:4310\"}]}", &r);
+	EXPECT(&r, 201);
+	resp_free(&r);
+	ATF_REQUIRE((fd = open("data/servers.lock", O_RDWR | O_CREAT,
+	    0600)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((writer = fork()) != -1);
+	if (writer == 0) {
+		close(fd);
+		put("host-edit.started", "");
+		http("PATCH", path, "{\"arcana-console:host\":[{"
+		    "\"id\":\"0123ac01\",\"name\":\"local edit\"}]}", &r);
+		put("host-edit.replied", "");
+		_exit(r.status == 409 ? 0 : 1);
+	}
+	wait_for("host-edit.started");
+	usleep(200000);
+	ATF_REQUIRE((health = fork()) != -1);
+	if (health == 0) {
+		close(fd);
+		http("GET", "/api/health", NULL, &r);
+		if (r.status != 200)
+			_exit(1);
+		put("host-edit.health", "");
+		_exit(0);
+	}
+	for (int i = 0; i < 100 && access("host-edit.health", F_OK) == -1; i++)
+		usleep(20000);
+	responsive = access("host-edit.health", F_OK) == 0;
+	ATF_CHECK(access("host-edit.replied", F_OK) == -1);
+	p = ucl_parser_new(UCL_PARSER_NO_TIME);
+	ATF_REQUIRE(ucl_parser_add_file(p, file));
+	doc = ucl_parser_get_object(p);
+	ucl_parser_free(p);
+	ucl_object_insert_key(doc, ucl_object_frombool(true), "peer-marker", 0,
+	    true);
+	ATF_REQUIRE((json = ucl_object_emit(doc, UCL_EMIT_JSON_COMPACT)) !=
+	    NULL);
+	put("data/peer-servers.json", (const char *)json);
+	free(json);
+	ucl_object_unref(doc);
+	ATF_REQUIRE(rename("data/peer-servers.json", file) == 0);
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(health, &status, 0) == health);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_CHECK(responsive);
+	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	p = ucl_parser_new(UCL_PARSER_NO_TIME);
+	ATF_REQUIRE(ucl_parser_add_file(p, file));
+	doc = ucl_parser_get_object(p);
+	ucl_parser_free(p);
+	ATF_CHECK(ucl_object_toboolean(ucl_object_lookup(doc, "peer-marker")));
+	ucl_object_unref(doc);
+	http("PATCH", path, "{\"arcana-console:host\":[{"
+	    "\"id\":\"0123ac01\",\"name\":\"retried edit\"}]}", &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+}
+
+CONSOLE_TC(host_dns, "Host alias checks allow other requests while DNS "
+    "waits and use the current host list")
+ATF_TC_BODY(host_dns, tc)
+{
+	struct authn	 a;
+	struct resp	 r;
+	char		 id[16];
+	pid_t		 change, health;
+	int		 i, status;
+	bool		 served;
+
+	ATF_REQUIRE(setenv("FAKE_HOST_DNS", "1", 1) == 0);
+	start(tc, 0, NULL);
+	enrol(&a);
+	host_add("original", "tcp://192.0.2.30:4398", id, sizeof(id));
+	ATF_REQUIRE((change = fork()) != -1);
+	if (change == 0) {
+		http("POST", CC "hosts", "{\"arcana-console:host\":[{"
+		    "\"id\":\"000a00d5\",\"name\":\"alias\","
+		    "\"uri\":\"tcp://hold-dns.invalid:4398\"}]}", &r);
+		_exit(r.status == 409 && strstr(r.body, "registered already")
+		    != NULL ? 0 : 1);
+	}
+	wait_for("dns.started");
+	ATF_REQUIRE((health = fork()) != -1);
+	if (health == 0) {
+		http("GET", "/api/health", NULL, &r);
+		if (r.status != 200)
+			_exit(1);
+		resp_free(&r);
+		host_try("\"name\":\"new\",\"uri\":\"tcp://192.0.2.31:4398\"", id,
+		    sizeof(id), &r);
+		if (r.status != 201)
+			_exit(1);
+		put("dns.health", "");
+		_exit(0);
+	}
+	for (i = 0; i < 100 && access("dns.health", F_OK) == -1; i++)
+		usleep(20000);
+	served = access("dns.health", F_OK) == 0;
+	put("dns.release", "");
+	ATF_REQUIRE(waitpid(health, &status, 0) == health);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(change, &status, 0) == change);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_CHECK_MSG(served, "health or another host write waited for DNS");
+}
 
 CONSOLE_TC(restconf, "RESTCONF's reads: discovery, the root, the fleet "
     "and a host's data by api-path, content, depth, fields and "
@@ -1534,8 +1730,12 @@ ATF_TC_BODY(restconf_write, tc)
 	    "\"rule\":[{\"name\":\"no-if\",\"module-name\":\"*\","
 	    "\"path\":\"/if:interfaces\",\"access-operations\":\"*\","
 	    "\"action\":\"deny\"}]}]}}";
+	static const char *const queries[] = { "with-origin",
+	    "depth=2&with-origin", "with-origin&depth=2",
+	    "fields=enable-nacm;read-default&with-origin" };
 	struct authn	 a;
 	struct resp	 r;
+	const char	*origin;
 	char		 id[16];
 	char		 data[256], cand[256], run[256], path[320];
 
@@ -1548,16 +1748,18 @@ ATF_TC_BODY(restconf_write, tc)
 	    "arcana-fleet:fleet/host=%s", id);
 	snprintf(run, sizeof(run), "/restconf/ds/ietf-datastores:running/"
 	    "arcana-fleet:fleet/host=%s", id);
-	/* with-origin (RFC 8527 section 3.2.2), the operational
-	 * datastore's alone: nacm is running's, intended. */
-	snprintf(path, sizeof(path), "/restconf/ds/ietf-datastores:"
-	    "operational/arcana-fleet:fleet/host=%s/ietf-netconf-acm:nacm"
-	    "?with-origin", id);
-	http("GET", path, NULL, &r);
-	EXPECT(&r, 200);
-	ATF_CHECK_STREQ_MSG("ietf-origin:intended", jstr(&r,
-	    "ietf-netconf-acm:nacm.@.ietf-origin:origin"), "%s", r.body);
-	resp_free(&r);
+	/* with-origin is valueless and independent of the other parameters. */
+	for (size_t i = 0; i < nitems(queries); i++) {
+		snprintf(path, sizeof(path), "/restconf/ds/ietf-datastores:"
+		    "operational/arcana-fleet:fleet/host=%s/ietf-netconf-acm:nacm"
+		    "?%s", id, queries[i]);
+		http("GET", path, NULL, &r);
+		origin = jstr(&r, "ietf-netconf-acm:nacm.@.ietf-origin:origin");
+		ATF_CHECK_MSG(r.status == 200 && origin != NULL && strcmp(origin,
+		    "ietf-origin:intended") == 0, "%s: %d %s", queries[i],
+		    r.status, r.body);
+		resp_free(&r);
+	}
 	snprintf(path, sizeof(path), "%s/ietf-netconf-acm:nacm?with-origin",
 	    run);
 	http("GET", path, NULL, &r);
@@ -3506,6 +3708,106 @@ json_of(const char *s)
 	return (o);
 }
 
+CONSOLE_TC(l3nm_store_order, "L3NM and SD-WAN edits wait off the loop "
+    "and reject an outdated version of the shared datastore")
+ATF_TC_BODY(l3nm_store_order, tc)
+{
+	static const char path[] = L3NM "/vpn-services/vpn-service=4G";
+	static const char mef_path[] = CC "sdwan/document";
+	static const char patch[] = "{\"ietf-l3vpn-ntw:vpn-service\":["
+	    "{\"vpn-id\":\"4G\",\"vpn-name\":\"queued edit\"}]}";
+	static const char peer[] = "{\"version\":2,\"changed\":1796184000,"
+	    "\"ietf-l3vpn-ntw:l3vpn-ntw\":{\"vpn-services\":{\"vpn-service\":["
+	    "{\"vpn-id\":\"4G\",\"vpn-name\":\"peer edit\"}]}}}";
+	struct authn	 a;
+	struct resp	 r;
+	char		 tag[64], next_tag[64], header[96];
+	pid_t		 readers, writers[2];
+	int		 fd, status;
+	bool		 responsive;
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	http("POST", L3NM, l3nm_fig32, &r);
+	EXPECT(&r, 201);
+	ATF_REQUIRE(resp_header(&r, "etag", tag, sizeof(tag)) != NULL);
+	resp_free(&r);
+	snprintf(header, sizeof(header), "If-Match: %s\r\n", tag);
+	ATF_REQUIRE((fd = open("data/l3nm.lock", O_RDWR | O_CREAT,
+	    0600)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((writers[0] = fork()) != -1);
+	if (writers[0] == 0) {
+		close(fd);
+		put("l3nm.started", "");
+		http_with("PATCH", path, header, patch, &r);
+		put("l3nm.replied", "");
+		_exit(r.status == 412 ? 0 : 1);
+	}
+	ATF_REQUIRE((writers[1] = fork()) != -1);
+	if (writers[1] == 0) {
+		close(fd);
+		put("mef.started", "");
+		http_with("PUT", mef_path, "", "{\"arcana-console:document\":{"
+		    "\"version\":1,\"ucs\":[],\"edges\":[],\"swvcs\":[]}}", &r);
+		put("mef.replied", "");
+		_exit(r.status == 409 ? 0 : 1);
+	}
+	wait_for("l3nm.started");
+	wait_for("mef.started");
+	usleep(200000);
+	ATF_REQUIRE((readers = fork()) != -1);
+	if (readers == 0) {
+		close(fd);
+		http("GET", "/restconf/data", NULL, &r);
+		if (r.status != 200)
+			_exit(1);
+		resp_free(&r);
+		http("GET", path, NULL, &r);
+		if (r.status != 200)
+			_exit(1);
+		resp_free(&r);
+		http("GET", mef_path, NULL, &r);
+		if (r.status != 200)
+			_exit(1);
+		put("l3nm.read", "");
+		_exit(0);
+	}
+	for (int i = 0; i < 100 && access("l3nm.read", F_OK) == -1; i++)
+		usleep(20000);
+	responsive = access("l3nm.read", F_OK) == 0;
+	ATF_CHECK_MSG(access("l3nm.replied", F_OK) == -1,
+	    "the L3NM write ignored the lock");
+	ATF_CHECK_MSG(access("mef.replied", F_OK) == -1,
+	    "the SD-WAN write ignored the lock");
+	put("data/peer-l3nm.json", peer);
+	ATF_REQUIRE(rename("data/peer-l3nm.json", "data/l3nm.json") == 0);
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(readers, &status, 0) == readers);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_CHECK_MSG(responsive, "the reads waited for the write lock");
+	for (size_t i = 0; i < nitems(writers); i++) {
+		ATF_REQUIRE(waitpid(writers[i], &status, 0) == writers[i]);
+		ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	}
+	http("GET", L3NM "/vpn-services/vpn-service=4G/vpn-name", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("peer edit", jstr(&r, "ietf-l3vpn-ntw:vpn-name"));
+	ATF_REQUIRE(resp_header(&r, "etag", next_tag, sizeof(next_tag)) !=
+	    NULL);
+	ATF_CHECK(strcmp(tag, next_tag) != 0);
+	resp_free(&r);
+	snprintf(header, sizeof(header), "If-None-Match: %s\r\n", next_tag);
+	http_with("GET", path, header, NULL, &r);
+	EXPECT(&r, 304);
+	resp_free(&r);
+	http_with("PUT", mef_path, "", "{\"arcana-console:document\":{"
+	    "\"version\":-1,\"ucs\":[],\"edges\":[],\"swvcs\":[]}}", &r);
+	EXPECT(&r, 400);
+	resp_free(&r);
+}
+
 CONSOLE_TC(l3nm_sdwan, "the SD-WAN document's example as L3NM and "
     "arcana-l3nm, every field the document has in a node, kept and read "
     "back the same")
@@ -4070,6 +4372,156 @@ ATF_TC_BODY(register_login, tc)
 	ATF_CHECK_MSG(strstr(r.body, "counter") != NULL, "%s", r.body);
 	resp_free(&r);
 	do_login(&a, 2, ORIGIN, RP_ID, NULL, false, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+}
+
+CONSOLE_TC(signin_addresses, "A sign-in address save waits off the loop "
+    "and keeps another user's saved address")
+ATF_TC_BODY(signin_addresses, tc)
+{
+	static const char malformed[] = "{\"peer\":\"unfinished";
+	struct authn		 a;
+	struct resp		 r;
+	struct ucl_parser	*p;
+	ucl_object_t		*doc;
+	const char		*addr;
+	char			 original[INET6_ADDRSTRLEN + 8];
+	pid_t			 login, reader;
+	int			 fd, i, status;
+
+	start(tc, free_port(), NULL);
+	enrol(&a);
+	p = ucl_parser_new(0);
+	ATF_REQUIRE(ucl_parser_add_file(p, "data/signins.json"));
+	doc = ucl_parser_get_object(p);
+	ucl_parser_free(p);
+	addr = ucl_object_tostring(ucl_object_lookup_path(doc, "admin.addr"));
+	ATF_REQUIRE(addr != NULL && strlcpy(original, addr, sizeof(original)) <
+	    sizeof(original));
+	ucl_object_unref(doc);
+	ATF_REQUIRE((fd = open("data/signins.lock", O_RDWR | O_CREAT, 0600)) !=
+	    -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	put("data/signins.json", "{\"admin\":{\"addr\":\"192.0.2.5\",\"at\":1}}");
+	ATF_REQUIRE((login = fork()) != -1);
+	if (login == 0) {
+		close(fd);
+		cookie[0] = '\0';
+		put("signin.start", "");
+		do_login(&a, 1, harness_origin, RP_ID, NULL, false, &r);
+		put("signin.reply", "");
+		_exit(r.status == 200 ? 0 : 1);
+	}
+	wait_for("signin.start");
+	usleep(200000);
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		close(fd);
+		http("GET", "/api/health", NULL, &r);
+		if (r.status == 200)
+			put("signin.health", "");
+		_exit(r.status == 200 ? 0 : 1);
+	}
+	for (i = 0; i < 250 && access("signin.health", F_OK) == -1; i++)
+		usleep(20000);
+	ATF_CHECK_MSG(access("signin.health", F_OK) == 0,
+	    "health waited for the sign-in address");
+	ATF_CHECK_MSG(access("signin.reply", F_OK) == -1,
+	    "sign-in replied before the address save took the lock");
+	put("data/signins.peer", "{\"admin\":{\"addr\":\"192.0.2.5\",\"at\":1},"
+	    "\"peer\":{\"addr\":\"192.0.2.6\",\"at\":2}}");
+	ATF_REQUIRE(rename("data/signins.peer", "data/signins.json") == 0);
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(login, &status, 0) == login);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	p = ucl_parser_new(0);
+	ATF_REQUIRE(ucl_parser_add_file(p, "data/signins.json"));
+	doc = ucl_parser_get_object(p);
+	ucl_parser_free(p);
+	ATF_CHECK_STREQ(original, ucl_object_tostring(ucl_object_lookup_path(
+	    doc, "admin.addr")));
+	ATF_CHECK_STREQ("192.0.2.6", ucl_object_tostring(ucl_object_lookup_path(
+	    doc, "peer.addr")));
+	ucl_object_unref(doc);
+	put("signin.before", malformed);
+	put("data/signins.json", malformed);
+	cookie[0] = '\0';
+	do_login(&a, 2, harness_origin, RP_ID, NULL, false, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	ATF_CHECK(system("cmp -s signin.before data/signins.json") == 0);
+}
+
+CONSOLE_TC(credential_counter_order, "Key sign-in waits off the loop and "
+    "checks the latest saved counter")
+ATF_TC_BODY(credential_counter_order, tc)
+{
+	struct authn		 a;
+	struct resp		 r;
+	struct ucl_parser	*p;
+	ucl_object_t		*doc, *key;
+	unsigned char		*json;
+	pid_t			 login, reader;
+	int			 fd, i, status;
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	ATF_REQUIRE((fd = open("data/credentials.lock", O_RDWR | O_CREAT,
+	    0600)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((login = fork()) != -1);
+	if (login == 0) {
+		close(fd);
+		cookie[0] = '\0';
+		put("credential.start", "");
+		do_login(&a, 1, ORIGIN, RP_ID, NULL, false, &r);
+		put("credential.reply", "");
+		_exit(r.status == 401 && cookie[0] == '\0' ? 0 : 1);
+	}
+	wait_for("credential.start");
+	usleep(200000);
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		close(fd);
+		http("GET", "/api/health", NULL, &r);
+		if (r.status == 200)
+			put("credential.health", "");
+		_exit(r.status == 200 ? 0 : 1);
+	}
+	for (i = 0; i < 250 && access("credential.health", F_OK) == -1; i++)
+		usleep(20000);
+	ATF_CHECK_MSG(access("credential.health", F_OK) == 0,
+	    "health waited for the credential counter");
+	ATF_CHECK_MSG(access("credential.reply", F_OK) == -1,
+	    "sign-in replied before checking the saved counter under the lock");
+	/* A peer has already accepted a newer assertion for this key. */
+	p = ucl_parser_new(0);
+	ATF_REQUIRE(ucl_parser_add_file(p, "data/credentials.json"));
+	doc = ucl_parser_get_object(p);
+	ucl_parser_free(p);
+	key = (ucl_object_t *)(uintptr_t)ucl_object_lookup_path(doc,
+	    "credentials.0");
+	ATF_REQUIRE(key != NULL);
+	ucl_object_replace_key(key, ucl_object_fromint(2), "sign_count", 0,
+	    false);
+	ATF_REQUIRE((json = ucl_object_emit(doc, UCL_EMIT_JSON)) != NULL);
+	put("data/credentials.peer", (const char *)json);
+	ATF_REQUIRE(rename("data/credentials.peer", "data/credentials.json") ==
+	    0);
+	free(json);
+	ucl_object_unref(doc);
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(login, &status, 0) == login);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	cookie[0] = '\0';
+	do_login(&a, 3, ORIGIN, RP_ID, NULL, false, &r);
 	EXPECT(&r, 200);
 	resp_free(&r);
 }
@@ -4834,6 +5286,212 @@ r1_enable(const char *id, const char *v, struct resp *r)
 	http("PATCH", path, body, r);
 }
 
+/* Reads continue during a locked write; two writers cannot use one tag. */
+static void
+plugin_store_while_locked(const char *path, char *tag, size_t taglen)
+{
+	struct resp	 r;
+	char		 hdr[96], body[96], etag[64], marker[32];
+	pid_t		 writers[2], reader;
+	int		 fd, i, status, saved, stale;
+	const char	*level;
+
+	snprintf(hdr, sizeof(hdr), "If-Match: %s\r\n", tag);
+	ATF_REQUIRE((fd = open("data/plugin-store.lock", O_RDWR)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	for (i = 0; i < 2; i++) {
+		ATF_REQUIRE((writers[i] = fork()) != -1);
+		snprintf(marker, sizeof(marker), "plugin.start.%d", i);
+		if (writers[i] == 0) {
+			close(fd);
+			put(marker, "");
+			snprintf(body, sizeof(body), "{\"arcana-console:store\":"
+			    "{\"level\":%d}}", 6 + i);
+			http_with("PUT", path, hdr, body, &r);
+			put("plugin.reply", "");
+			_exit(r.status == 204 ? 0 : r.status == 412 ? 1 : 2);
+		}
+		wait_for(marker);
+	}
+	usleep(200000);
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		close(fd);
+		http("GET", "/api/health", NULL, &r);
+		if (r.status != 200)
+			_exit(1);
+		resp_free(&r);
+		put("plugin.health", "");
+		http("GET", path, NULL, &r);
+		if (r.status == 200 && resp_header(&r, "etag", etag,
+		    sizeof(etag)) != NULL && strcmp(etag, tag) == 0 &&
+		    (level = jstr(&r, "arcana-console:store.level")) != NULL &&
+		    strcmp(level, "4") == 0)
+			put("plugin.read", "");
+		_exit(0);
+	}
+	for (i = 0; i < 250 && access("plugin.read", F_OK) == -1 &&
+	    access("plugin.reply", F_OK) == -1; i++)
+		usleep(20000);
+	ATF_CHECK_MSG(access("plugin.health", F_OK) == 0,
+	    "health waited for the plugin store lock");
+	ATF_CHECK_MSG(access("plugin.read", F_OK) == 0,
+	    "could not read the saved store and its tag during a write");
+	ATF_CHECK(access("plugin.reply", F_OK) == -1);
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	saved = stale = 0;
+	for (i = 0; i < 2; i++) {
+		ATF_REQUIRE(waitpid(writers[i], &status, 0) == writers[i]);
+		ATF_REQUIRE(WIFEXITED(status));
+		saved += WEXITSTATUS(status) == 0;
+		stale += WEXITSTATUS(status) == 1;
+	}
+	ATF_CHECK_EQ(1, saved);
+	ATF_CHECK_EQ(1, stale);
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	level = jstr(&r, "arcana-console:store.level");
+	ATF_CHECK(level != NULL && (strcmp(level, "6") == 0 ||
+	    strcmp(level, "7") == 0));
+	ATF_REQUIRE(resp_header(&r, "etag", etag, sizeof(etag)) != NULL);
+	ATF_CHECK(strcmp(etag, tag) != 0);
+	strlcpy(tag, etag, taglen);
+	resp_free(&r);
+}
+
+/* The operator's pending write is checked when it can take the lock. */
+static void
+plugin_store_role_changed(const char *path, const char *owner)
+{
+	struct resp	 r;
+	char		 op[160];
+	pid_t		 writer;
+	int		 fd, status;
+
+	strlcpy(op, cookie, sizeof(op));
+	ATF_REQUIRE((fd = open("data/plugin-store.lock", O_RDWR)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((writer = fork()) != -1);
+	if (writer == 0) {
+		close(fd);
+		put("plugin.operator", "");
+		http_with("PUT", path, "If-Match: *\r\n", "{\"arcana-console:"
+		    "shared-store\":{\"motd\":\"changed\"}}", &r);
+		_exit(r.status == 403 ? 0 : 1);
+	}
+	wait_for("plugin.operator");
+	usleep(200000);
+	strlcpy(cookie, owner, sizeof(cookie));
+	r1_roles("bob", "viewer");
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "the write succeeded after the operator lost write access");
+	strlcpy(cookie, op, sizeof(cookie));
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("bob", jstr(&r, "arcana-console:shared-store.motd"));
+	resp_free(&r);
+}
+
+/* The account write precedes the cleanup. */
+static void
+plugin_store_wait_user_gone(void)
+{
+	int i;
+
+	for (i = 0; i < 250 && system("grep -q '\"name\": *\"bob\"' "
+	    "data/users.json") == 0; i++)
+		usleep(20000);
+	ATF_REQUIRE_MSG(i < 250, "the account removal was not saved");
+}
+
+/* Account deletion waits for its store cleanup without blocking health. */
+static void
+plugin_store_delete_while_locked(void)
+{
+	static const char path[] = CC "users/user=bob";
+	struct resp	 r;
+	pid_t		 writer, reader;
+	int		 fd, i, status;
+	bool		 responsive;
+
+	ATF_REQUIRE((fd = open("data/plugin-store.lock", O_RDWR)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((writer = fork()) != -1);
+	if (writer == 0) {
+		close(fd);
+		http("DELETE", path, NULL, &r);
+		put("plugin.deleted", "");
+		_exit(r.status == 204 ? 0 : 1);
+	}
+	plugin_store_wait_user_gone();
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		close(fd);
+		http("GET", "/api/health", NULL, &r);
+		if (r.status == 200)
+			put("plugin.deletion-health", "");
+		_exit(r.status == 200 ? 0 : 1);
+	}
+	for (i = 0; i < 250 && access("plugin.deletion-health", F_OK) == -1 &&
+	    access("plugin.deleted", F_OK) == -1; i++)
+		usleep(20000);
+	responsive = access("plugin.deletion-health", F_OK) == 0;
+	ATF_CHECK_MSG(responsive, "health waited for the deleted user's store");
+	ATF_CHECK(access("plugin.deleted", F_OK) == -1);
+	ATF_CHECK(access("data/plugin-store/good.user.bob.json", F_OK) == 0);
+	if (responsive) {
+		http("PUT", path, "{\"arcana-console:user\":[{\"name\":\"bob\","
+		    "\"role\":[\"viewer\"]}]}", &r);
+		EXPECT(&r, 409);
+		resp_free(&r);
+	}
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/* The cleanup still finishes when the deleting client goes away. */
+static void
+plugin_store_delete_after_disconnect(void)
+{
+	static const char path[] = CC "users/user=bob";
+	static const char file[] = "data/plugin-store/good.user.bob.json";
+	struct resp r;
+	int fd, i, s;
+
+	http("PUT", path, "{\"arcana-console:user\":[{\"name\":\"bob\","
+	    "\"role\":[\"viewer\"]}]}", &r);
+	EXPECT(&r, 201);
+	resp_free(&r);
+	put(file, "{\"mine\":true}");
+	ATF_REQUIRE((fd = open("data/plugin-store.lock", O_RDWR)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	s = console_socket();
+	ATF_REQUIRE(dprintf(s, "DELETE %s HTTP/1.1\r\nHost: localhost:8443\r\n"
+	    "X-Arcana: 1\r\nCookie: %s\r\nContent-Length: 0\r\n\r\n", path,
+	    cookie) > 0);
+	plugin_store_wait_user_gone();
+	close(s);
+	ATF_CHECK(access(file, F_OK) == 0);
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	for (i = 0; i < 250 && access(file, F_OK) == 0; i++)
+		usleep(20000);
+	ATF_CHECK_MSG(i < 250, "the disconnected delete left its plugin store");
+	http("GET", "/api/health", NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+}
+
 CONSOLE_TC(console_plugins, "Console plugins: scanned and hashed, served "
     "only as listed, from inside their directory, once a console owner "
     "enabled them; rescanned without a restart")
@@ -5108,6 +5766,7 @@ ATF_TC_BODY(console_plugins, tc)
 	ATF_CHECK(resp_header(&r, "etag", hdr, sizeof(hdr)) != NULL &&
 	    strcmp(hdr, tag) == 0);
 	resp_free(&r);
+	plugin_store_while_locked(STORE, tag, sizeof(tag));
 	/* A JSON object alone, of 16 KB at most. */
 	snprintf(hdr, sizeof(hdr), "If-Match: %s\r\n", tag);
 	http_with("PUT", STORE, hdr, "{\"arcana-console:store\":[1]}", &r);
@@ -5187,6 +5846,7 @@ ATF_TC_BODY(console_plugins, tc)
 	http("GET", SHARED, NULL, &r);
 	ATF_CHECK_STREQ("bob", jstr(&r, "arcana-console:shared-store.motd"));
 	resp_free(&r);
+	plugin_store_role_changed(SHARED, owner);
 	/* A plugin not there: not found. */
 	http("GET", CC "plugins/plugin=nosuch/store", NULL, &r);
 	EXPECT(&r, 404);
@@ -5215,12 +5875,11 @@ ATF_TC_BODY(console_plugins, tc)
 	resp_free(&r);
 	/* A user removed: their store with them, no one else's. */
 	snprintf(cookie, sizeof(cookie), "%s", owner);
-	http("DELETE", CC "users/user=bob", NULL, &r);
-	EXPECT(&r, 204);
-	resp_free(&r);
+	plugin_store_delete_while_locked();
 	ATF_CHECK(access("data/plugin-store/good.user.bob.json", F_OK) == -1);
 	ATF_CHECK(access("data/plugin-store/good.user.admin.json", F_OK) == 0);
 	ATF_CHECK(access("data/plugin-store/good.shared.json", F_OK) == 0);
+	plugin_store_delete_after_disconnect();
 	snprintf(cookie, sizeof(cookie), "%s", owner);
 	http("GET", CC "sdwan/audit", NULL, &r);
 	EXPECT(&r, 200);
@@ -5256,6 +5915,142 @@ cdata_theme(const char *id, const char *tokens)
 	snprintf(json, sizeof(json), "{\"tokens\":{%s}}", tokens);
 	snprintf(path, sizeof(path), "plugins/%s/duo.json", id);
 	put(path, json);
+}
+
+CONSOLE_TC(cplug_enable_order, "Plugin enablement waits off the loop and "
+    "saves a batch with the latest state")
+ATF_TC_BODY(cplug_enable_order, tc)
+{
+	static const char path[] = CC "plugins";
+	static const char state[] = "data/console-plugins.json";
+	static const char lock[] = "data/console-plugins.lock";
+	static const char body[] = "{\"arcana-console:plugins\":{\"plugin\":["
+	    "{\"id\":\"first\",\"enabled\":true},"
+	    "{\"id\":\"second\",\"enabled\":true}]}}";
+	struct authn	 a, b;
+	struct resp	 r;
+	char		 cwd[MAXPATHLEN], before[64], after[64];
+	char		 owner[160], hdr[96];
+	pid_t		 writer;
+	int		 fd, status;
+
+	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
+	ATF_REQUIRE(mkdir("plugins", 0755) == 0);
+	cdata_theme("first", "\"--bg\":\"#000\"");
+	cdata_theme("second", "\"--bg\":\"#000\"");
+	cdata_theme("peer", "\"--bg\":\"#000\"");
+	snprintf(harness_webconf, sizeof(harness_webconf), "plugins_dir = "
+	    "\"%s/plugins\";\n", cwd);
+	start(tc, 0, NULL);
+	enrol(&a);
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE(resp_header(&r, "etag", before, sizeof(before)) != NULL);
+	resp_free(&r);
+	ATF_REQUIRE((fd = open(lock, O_RDWR | O_CREAT, 0600)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((writer = fork()) != -1);
+	if (writer == 0) {
+		close(fd);
+		put("enable.started", "");
+		http("PATCH", path, body, &r);
+		put("enable.replied", "");
+		_exit(r.status == 204 ? 0 : 1);
+	}
+	wait_for("enable.started");
+	usleep(200000);
+	http("GET", "/api/health", NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	ATF_CHECK_MSG(access("enable.replied", F_OK) == -1,
+	    "plugin enablement replied before taking the lock");
+	ATF_CHECK(access(state, F_OK) == -1);
+	put("data/peer-plugins.json", "{\"enabled\":{\"peer\":"
+	    "{\"by\":\"peer-owner\",\"at\":1}}}");
+	ATF_REQUIRE(rename("data/peer-plugins.json", state) == 0);
+	http("GET", "/restconf/data", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("true", cplug_str(&r, "peer", "enabled"));
+	resp_free(&r);
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("true", cplug_str(&r, "first", "enabled"));
+	ATF_CHECK_STREQ("true", cplug_str(&r, "second", "enabled"));
+	ATF_CHECK_STREQ("true", cplug_str(&r, "peer", "enabled"));
+	ATF_REQUIRE(resp_header(&r, "etag", after, sizeof(after)) != NULL);
+	ATF_CHECK(strcmp(before, after) != 0);
+	resp_free(&r);
+
+	/* A peer invalidates the tag while the conditional write waits. */
+	snprintf(hdr, sizeof(hdr), "If-Match: %s\r\n", after);
+	ATF_REQUIRE((fd = open(lock, O_RDWR)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((writer = fork()) != -1);
+	if (writer == 0) {
+		close(fd);
+		put("tag.started", "");
+		http_with("PATCH", CC "plugins/plugin=first", hdr,
+		    "{\"arcana-console:plugin\":[{\"id\":\"first\","
+		    "\"enabled\":false}]}", &r);
+		_exit(r.status == 412 ? 0 : 1);
+	}
+	wait_for("tag.started");
+	usleep(200000);
+	put("data/peer-plugins.json", "{\"enabled\":{\"first\":{},"
+	    "\"second\":{}}}");
+	ATF_REQUIRE(rename("data/peer-plugins.json", state) == 0);
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "plugin enablement accepted a stale tag");
+
+	/* A second owner loses access while their change waits. */
+	snprintf(owner, sizeof(owner), "%s", cookie);
+	ATF_REQUIRE(system("cp data/users.json original-accounts") == 0);
+	cc_user(&b, "delegate", "\"role\":[\"owner\"]", -8);
+	ATF_REQUIRE((fd = open(lock, O_RDWR)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((writer = fork()) != -1);
+	if (writer == 0) {
+		close(fd);
+		put("owner.started", "");
+		r1_enable("first", "false", &r);
+		put("owner.replied", "");
+		_exit(r.status == 403 ? 0 : 1);
+	}
+	wait_for("owner.started");
+	usleep(200000);
+	ATF_CHECK(access("owner.replied", F_OK) == -1);
+	snprintf(cookie, sizeof(cookie), "%s", owner);
+	r1_roles("delegate", "viewer");
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "the former owner could change a plugin");
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("true", cplug_str(&r, "first", "enabled"));
+	ATF_CHECK_STREQ("true", cplug_str(&r, "second", "enabled"));
+	ATF_CHECK_STREQ("false", cplug_str(&r, "peer", "enabled"));
+	resp_free(&r);
+
+	/* The admin owns both versions. Even this harmless enable must wait
+	 * for the ACL to reflect the replacement made by another writer. */
+	ATF_REQUIRE(rename("original-accounts", "data/users.json") == 0);
+	r1_enable("peer", "true", &r);
+	EXPECT(&r, 403);
+	resp_free(&r);
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("false", cplug_str(&r, "peer", "enabled"));
+	resp_free(&r);
 }
 
 CONSOLE_TC(console_plugins_data, "Console plugins of data alone: themes "
@@ -5530,6 +6325,64 @@ ATF_TC_BODY(jails, tc)
 	    strstr(jstr(&r, "arcana-network:output.diff"),
 	    "+\tip4.addr = 10.0.0.10, \"10.0.0.11\";") != NULL, "%s", r.body);
 	resp_free(&r);
+}
+
+CONSOLE_TC(agent_health_probe, "Probing the update binary leaves the "
+    "Console responsive")
+ATF_TC_BODY(agent_health_probe, tc)
+{
+	struct resp	 r;
+	const char	*sha, *version;
+	FILE		*fp;
+	pid_t		 health[2], auth;
+	int		 i, status;
+	size_t		 n;
+
+	harness_newer_agent = true;
+	start(tc, 0, NULL);
+	put("agent-probe", "#!/bin/sh\ncd \"${0%/*}\" || exit 1\n"
+	    "[ \"$1\" = -V ] || exit 1\nprintf x >> probe.calls\n"
+	    ": > probe.started\n"
+	    "for i in $(jot 100); do\n"
+	    "  [ ! -e probe.release ] || break\n  sleep 0.1\ndone\n"
+	    "echo 'arcana-agent 98.1.0'\n");
+	ATF_REQUIRE(chmod("agent-probe", 0755) == 0);
+	ATF_REQUIRE(rename("agent-probe", "newer-agent") == 0);
+	for (n = 0; n < nitems(health); n++) {
+		ATF_REQUIRE((health[n] = fork()) != -1);
+		if (health[n] == 0) {
+			http("GET", "/api/health", NULL, &r);
+			sha = jstr(&r, "agent_build");
+			version = jstr(&r, "agent_version");
+			_exit(r.status == 200 && sha != NULL && strlen(sha) == 64 &&
+			    version != NULL && strcmp(version, "98.1.0") == 0 ?
+			    0 : 1);
+		}
+		if (n == 0)
+			wait_for("probe.started");
+	}
+	ATF_REQUIRE((auth = fork()) != -1);
+	if (auth == 0) {
+		http("GET", "/api/auth/status", NULL, &r);
+		if (r.status == 200)
+			put("auth.replied", "");
+		_exit(r.status == 200 ? 0 : 1);
+	}
+	for (i = 0; i < 100 && access("auth.replied", F_OK) == -1; i++)
+		usleep(20000);
+	put("probe.release", "");
+	ATF_CHECK_MSG(i < 100, "auth status waited for the Agent version probe");
+	for (n = 0; n < nitems(health); n++) {
+		ATF_REQUIRE(waitpid(health[n], &status, 0) == health[n]);
+		ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		    "health did not report the new Agent build and version");
+	}
+	ATF_REQUIRE(waitpid(auth, &status, 0) == auth);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE((fp = fopen("probe.calls", "r")) != NULL);
+	ATF_CHECK_EQ('x', getc(fp));
+	ATF_CHECK_EQ(EOF, getc(fp));
+	fclose(fp);
 }
 
 CONSOLE_TC(agent_update, "The console sends its arcana-agent to a host, "
@@ -5883,7 +6736,7 @@ ATF_TC_BODY(speeder, tc)
 	resp_free(&r);
 	for (i = 0; i < 300 && system("grep -q '^arcana_relay_flags=\"-c "
 	    "-l127.0.0.1:51821 -r192.0.2.1:14350 -k t0psecret -f20:10 --report "
-	    "10\"$' rc.conf") != 0; i++)
+	    "10\"$' root/usr/local/etc/rc.conf.d/arcana_relay") != 0; i++)
 		usleep(100000);
 	ATF_CHECK_MSG(i < 300, "the flags are not written");
 	r1_read(id, "arcana-speeder:speeder/read", NULL, &r);
@@ -5899,7 +6752,9 @@ ATF_TC_BODY(speeder, tc)
 	resp_free(&r);
 	/* Confirmed: not undone after. */
 	sleep(3);
-	ATF_CHECK(system("grep -q '^arcana_relay_flags=\"-c ' rc.conf") == 0);
+	ATF_CHECK(system("grep -q '^arcana_relay_flags=\"-c ' "
+	    "root/usr/local/etc/rc.conf.d/arcana_relay") == 0);
+	ATF_CHECK(system("! grep -q '^arcana_relay_flags=' rc.conf") == 0);
 	snprintf(path, sizeof(path), FLEET "%s/arcana-jobs:jobs", id);
 	http("GET", path, NULL, &r);
 	ATF_CHECK_MSG(strstr(r.body, "t0psecret") == NULL && strstr(r.body,
@@ -6047,15 +6902,138 @@ ATF_TC_BODY(smtpd, tc)
 #undef	OUT
 }
 
+CONSOLE_TC(update_feed, "The release cache follows the current feed and "
+    "an old response cannot replace it")
+ATF_TC_BODY(update_feed, tc)
+{
+	static const char setting[] = "{\"arcana-console:settings\":{"
+	    "\"update-url\":\"https://127.0.0.1:%d/%s\"}}";
+	char *argv[] = { __DECONST(char *, "/bin/sh"), __DECONST(char *, "-c"),
+	    __DECONST(char *, "exec python3 release-feed.py"), NULL };
+	struct authn	 a;
+	struct resp	 r;
+	char		 cwd[MAXPATHLEN], ca[MAXPATHLEN], body[256];
+	const char	*latest;
+	FILE		*fp;
+	pid_t		 server, reader;
+	int		 port, status;
+
+	if (system("command -v python3 >/dev/null && command -v openssl "
+	    ">/dev/null") != 0)
+		atf_tc_skip("requires python3 and openssl");
+	ATF_REQUIRE(system("openssl req -x509 -newkey ec -pkeyopt "
+	    "ec_paramgen_curve:P-256 -nodes -keyout feed.key -out feed.pem "
+	    "-days 2 -subj /CN=release-feed -addext subjectAltName=IP:127.0.0.1 "
+	    ">/dev/null 2>&1") == 0);
+	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
+	snprintf(ca, sizeof(ca), "%s/feed.pem", cwd);
+	ATF_REQUIRE(setenv("SSL_CA_CERT_FILE", ca, 1) == 0);
+	ATF_REQUIRE(setenv("NO_PROXY", "127.0.0.1", 1) == 0);
+	put("release-feed.py", "import json, ssl, time\n"
+	    "from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n"
+	    "from pathlib import Path\n"
+	    "class Feed(BaseHTTPRequestHandler):\n"
+	    "    def do_GET(self):\n"
+	    "        if self.path == '/slow':\n"
+	    "            Path('feed.started').touch()\n"
+	    "            for _ in range(120):\n"
+	    "                if Path('feed.release').exists(): break\n"
+	    "                time.sleep(0.1)\n"
+	    "        tags = {'/slow': 'v98.1.0', '/second': 'v98.2.0', "
+	    "'/third': 'v98.3.0'}\n"
+	    "        if self.path not in tags:\n"
+	    "            self.send_error(404)\n"
+	    "            return\n"
+	    "        data = json.dumps({'tag_name': tags[self.path], "
+	    "'html_url': 'https://example.org' + self.path}).encode()\n"
+	    "        self.send_response(200)\n"
+	    "        self.send_header('Content-Type', 'application/json')\n"
+	    "        self.send_header('Content-Length', str(len(data)))\n"
+	    "        self.end_headers()\n"
+	    "        self.wfile.write(data)\n"
+	    "httpd = ThreadingHTTPServer(('127.0.0.1', 0), Feed)\n"
+	    "context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)\n"
+	    "context.load_cert_chain('feed.pem', 'feed.key')\n"
+	    "httpd.socket = context.wrap_socket(httpd.socket, server_side=True)\n"
+	    "Path('feed.port.new').write_text(str(httpd.server_port))\n"
+	    "Path('feed.port.new').rename('feed.port')\n"
+	    "httpd.serve_forever()\n");
+	server = spawn(argv, "release-feed.out");
+	wait_for("feed.port");
+	ATF_REQUIRE((fp = fopen("feed.port", "r")) != NULL);
+	ATF_REQUIRE(fscanf(fp, "%d", &port) == 1);
+	fclose(fp);
+	start(tc, 0, NULL);
+	enrol(&a);
+	snprintf(body, sizeof(body), setting, port, "slow");
+	http("PATCH", CC "settings", body, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		http("GET", CC "update", NULL, &r);
+		latest = jstr(&r, "arcana-console:update.latest");
+		_exit(r.status == 200 && latest != NULL && strcmp(latest,
+		    "v98.2.0") == 0 ? 0 : 1);
+	}
+	wait_for("feed.started");
+	snprintf(body, sizeof(body), setting, port, "second");
+	http("PATCH", CC "settings", body, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	put("feed.release", "");
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "the waiting reader did not use the new feed");
+	http("GET", CC "update", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_MSG(has(r.body, "v98.2.0"), "%s", r.body);
+	resp_free(&r);
+
+	snprintf(body, sizeof(body), setting, port, "third");
+	http("PATCH", CC "settings", body, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	http("GET", CC "update", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_MSG(has(r.body, "v98.3.0"), "%s", r.body);
+	resp_free(&r);
+
+	snprintf(body, sizeof(body), setting, port, "missing");
+	http("PATCH", CC "settings", body, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	http("GET", CC "update", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_MSG(jstr(&r, "arcana-console:update.error") != NULL &&
+	    jstr(&r, "arcana-console:update.latest") == NULL, "%s", r.body);
+	resp_free(&r);
+	http("PATCH", CC "settings", "{\"arcana-console:settings\":{"
+	    "\"update-check\":false}}", &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	http("GET", CC "update", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("false", jstr(&r, "arcana-console:update.enabled"));
+	ATF_CHECK_MSG(jstr(&r, "arcana-console:update.checked") == NULL,
+	    "%s", r.body);
+	resp_free(&r);
+	(void)kill(server, SIGTERM);
+	(void)waitpid(server, NULL, 0);
+}
+
 CONSOLE_TC(update_notes, "What is new in the repository since the version "
     "running: the commit messages, new until the version's own commit, or "
     "the tags' messages where there are any")
 ATF_TC_BODY(update_notes, tc)
 {
-	struct authn	a;
-	struct resp	r;
+	struct authn	 a;
+	struct resp	 r;
 	FILE		*fp;
-	char		id[16];
+	char		 id[16], path[160];
+	pid_t		 reader, queued, health;
+	int		 i, status;
+	bool		 responsive;
 
 #define	NOTES	CC "update-notes?component="
 #define	NOTES_OF(r)	resp_unwrap((r), "arcana-console:update-notes")
@@ -6076,6 +7054,42 @@ ATF_TC_BODY(update_notes, tc)
 	    "bbbb\037200\037agent 0.9.0, console 0.2.0: two\037\036"
 	    "aaaa\037100\037console 0.1.0: one\037\036");
 	fclose(fp);
+	put("notes.hold", "");
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		http("GET", NOTES "console&from=0.2.0", NULL, &r);
+		_exit(r.status == 200 ? 0 : 1);
+	}
+	wait_for("notes.started");
+	ATF_REQUIRE((queued = fork()) != -1);
+	if (queued == 0) {
+		put("notes.queued", "");
+		http("GET", NOTES "agent&from=0.8.0", NULL, &r);
+		_exit(r.status == 200 ? 0 : 1);
+	}
+	wait_for("notes.queued");
+	ATF_REQUIRE((health = fork()) != -1);
+	if (health == 0) {
+		http("GET", "/api/health", NULL, &r);
+		if (r.status != 200)
+			_exit(1);
+		put("notes.health", "");
+		_exit(0);
+	}
+	for (i = 0; i < 100 && access("notes.health", F_OK) == -1; i++)
+		usleep(20000);
+	responsive = access("notes.health", F_OK) == 0;
+	put("notes.release", "");
+	ATF_REQUIRE(waitpid(health, &status, 0) == health);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_CHECK_MSG(responsive, "release notes held the request loop");
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_REQUIRE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(queued, &status, 0) == queued);
+	ATF_REQUIRE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_CHECK_MSG(system("test $(grep -c ' fetch --filter=blob:none ' "
+	    "git.log) -eq 1") == 0, "the two readers did not share the fetch");
+	ATF_REQUIRE(unlink("notes.hold") == 0);
 	http("GET", NOTES "console&from=0.2.0", NULL, &r);
 	EXPECT(&r, 200);
 	ATF_REQUIRE(NOTES_OF(&r));
@@ -6131,8 +7145,100 @@ ATF_TC_BODY(update_notes, tc)
 	    strstr(r.body, "host key is known") != NULL, "%d %s", r.status,
 	    r.body);
 	resp_free(&r);
+	ATF_REQUIRE(unlink("fetch-fails") == 0);
+	snprintf(path, sizeof(path), CC "hosts/host=%s", id);
+	http("DELETE", path, NULL, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	cc_host("replacement", "jgd.sock", id, sizeof(id));
+	put("tags", "v0.4.0\037400\037Release four\036");
+	http("GET", NOTES "console&from=0.2.0", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE(NOTES_OF(&r));
+	ATF_CHECK_MSG(jstr(&r, "host") != NULL && strcmp(jstr(&r, "host"),
+	    "replacement") == 0, "%s", r.body);
+	ATF_CHECK_STREQ_MSG("v0.4.0", jstr(&r, "notes.0.title"), "%s", r.body);
+	resp_free(&r);
+	http("PATCH", CC "settings", "{\"arcana-console:settings\":{"
+	    "\"agent-ref\":\"other-branch\"}}", &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	put("tags", "v0.5.0\037500\037Release five\036");
+	http("GET", NOTES "console&from=0.2.0", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE(NOTES_OF(&r));
+	ATF_CHECK_STREQ_MSG("v0.5.0", jstr(&r, "notes.0.title"), "%s", r.body);
+	ATF_CHECK(system("grep -q ' fetch .* origin other-branch$' git.log") == 0);
+	resp_free(&r);
 #undef	NOTES
 #undef	NOTES_OF
+}
+
+CONSOLE_TC(agent_build_publish, "An Agent build keeps the previous binary "
+    "and version if its version cannot be saved")
+ATF_TC_BODY(agent_build_publish, tc)
+{
+	static const char sidecar[] = "data/agent/version";
+	struct authn	 a;
+	struct resp	 r;
+	char		 id[16], path[160], sha[65], version[64];
+
+	harness_other_agent = true;
+	strlcpy(harness_webconf, "agent_source = \"https://example.org/arcana.git"
+	    "\";\nagent_ref = \"main\";\n", sizeof(harness_webconf));
+	start(tc, 0, NULL);
+	enrol(&a);
+	cc_host("here", "jgd.sock", id, sizeof(id));
+	snprintf(path, sizeof(path), CC "hosts/host=%s/agent-build", id);
+	ATF_REQUIRE(system("mkdir data/agent && cp other-agent "
+	    "data/agent/arcana-agent && cp data/agent/arcana-agent previous-agent")
+	    == 0);
+	put(sidecar, "0.1.2\n");
+	http("GET", "/api/health", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE_STREQ("0.1.2", jstr(&r, "agent_version"));
+	ATF_REQUIRE(jstr(&r, "agent_build") != NULL);
+	strlcpy(sha, jstr(&r, "agent_build"), sizeof(sha));
+	resp_free(&r);
+
+	ATF_REQUIRE(rename(sidecar, "legacy-version") == 0);
+	ATF_REQUIRE(mkdir(sidecar, 0700) == 0);
+	rc_act(path, "", &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("false", jstr(&r, "ok"));
+	ATF_CHECK_MSG(has(jstr(&r, "error"), "save the program version"),
+	    "%s", r.body);
+	resp_free(&r);
+	ATF_CHECK_EQ(0, system("cmp -s previous-agent data/agent/arcana-agent"));
+	ATF_REQUIRE(rmdir(sidecar) == 0);
+	ATF_REQUIRE(rename("legacy-version", sidecar) == 0);
+	http("GET", "/api/health", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ(sha, jstr(&r, "agent_build"));
+	ATF_CHECK_STREQ("0.1.2", jstr(&r, "agent_version"));
+	resp_free(&r);
+
+	rc_act(path, "", &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE_STREQ("true", jstr(&r, "ok"));
+	ATF_REQUIRE(jstr(&r, "version") != NULL);
+	ATF_REQUIRE(jstr(&r, "sha256") != NULL);
+	ATF_CHECK(strcmp(sha, jstr(&r, "sha256")) != 0);
+	strlcpy(sha, jstr(&r, "sha256"), sizeof(sha));
+	strlcpy(version, jstr(&r, "version"), sizeof(version));
+	resp_free(&r);
+	restart_console();
+	http("GET", "/api/health", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ(sha, jstr(&r, "agent_build"));
+	ATF_CHECK_STREQ(version, jstr(&r, "agent_version"));
+	resp_free(&r);
+	snprintf(path, sizeof(path), CC "hosts/host=%s/agent-update", id);
+	rc_act(path, "", &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("true", jstr(&r, "ok"));
+	resp_free(&r);
+	ATF_CHECK_EQ(0, system("cmp -s installed-agent data/agent/arcana-agent"));
 }
 
 CONSOLE_TC(agent_build, "A host builds arcana-agent from the repository "
@@ -6264,6 +7370,55 @@ ATF_TC_BODY(agent_build, tc)
 	resp_free(&r);
 }
 
+/* Check local revocation while the disk removal and its reply wait. */
+static void
+logout_while_locked(void)
+{
+	struct resp	 r;
+	pid_t		 logout, reader;
+	int		 fd, i, status;
+
+	ATF_REQUIRE((fd = open("data/sessions.lock", O_RDWR | O_CREAT, 0600)) !=
+	    -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((logout = fork()) != -1);
+	if (logout == 0) {
+		close(fd);
+		put("logout.start", "");
+		http("POST", "/api/auth/logout", "{}", &r);
+		put("logout.reply", "");
+		_exit(r.status == 200 ? 0 : 1);
+	}
+	wait_for("logout.start");
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		close(fd);
+		for (int k = 0; k < 250; k++) {
+			http("GET", CC "hosts", NULL, &r);
+			if (r.status == 401) {
+				put("logout.revoked", "");
+				_exit(0);
+			}
+			resp_free(&r);
+			usleep(20000);
+		}
+		_exit(1);
+	}
+	for (i = 0; i < 250 && access("logout.revoked", F_OK) == -1; i++)
+		usleep(20000);
+	ATF_CHECK_MSG(access("logout.revoked", F_OK) == 0,
+	    "the old session stayed active while the logout waited");
+	ATF_CHECK_MSG(access("logout.reply", F_OK) == -1,
+	    "logout replied before removing its session under the lock");
+	ATF_CHECK(system("test -n \"$(ls data/sessions/*.json)\"") == 0);
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(logout, &status, 0) == logout);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 CONSOLE_TC(session_restart, "A login outlives a restart of the console; a "
     "logout does not")
 ATF_TC_BODY(session_restart, tc)
@@ -6297,13 +7452,99 @@ ATF_TC_BODY(session_restart, tc)
 
 	/* Logged out, the session is gone from the file too, and stays
 	 * gone over a restart. */
+	logout_while_locked();
+	ATF_CHECK(system("test -z \"$(ls data/sessions)\"") == 0);
+	restart_console();
+	http("GET", CC "hosts", NULL, &r);
+	EXPECT(&r, 401);
+	resp_free(&r);
+
+	/* A failed removal leaves the session revoked here. The caller
+	 * can retry with the same cookie when the store recovers. */
+	cookie[0] = '\0';
+	do_login(&a, 1, harness_origin, RP_ID, NULL, false, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	ATF_REQUIRE(unlink("data/sessions.lock") == 0);
+	ATF_REQUIRE(mkdir("data/sessions.lock", 0700) == 0);
+	http("POST", "/api/auth/logout", "{}", &r);
+	EXPECT(&r, 503);
+	ATF_CHECK(resp_header(&r, "set-cookie", buf, sizeof(buf)) == NULL);
+	resp_free(&r);
+	http("GET", CC "hosts", NULL, &r);
+	EXPECT(&r, 401);
+	resp_free(&r);
 	strlcpy(buf, cookie, sizeof(buf));
+	cookie[0] = '\0';
+	do_login(&a, 2, harness_origin, RP_ID, NULL, false, &r);
+	EXPECT(&r, 503);
+	ATF_CHECK_STREQ("", cookie);
+	resp_free(&r);
+	strlcpy(cookie, buf, sizeof(cookie));
+	ATF_REQUIRE(rmdir("data/sessions.lock") == 0);
 	http("POST", "/api/auth/logout", "{}", &r);
 	EXPECT(&r, 200);
 	resp_free(&r);
-	strlcpy(cookie, buf, sizeof(cookie));
 	ATF_CHECK(system("test -z \"$(ls data/sessions)\"") == 0);
+}
+
+CONSOLE_TC(session_refresh, "A queued session refresh cannot restore a "
+    "session that was removed before it took the lock")
+ATF_TC_BODY(session_refresh, tc)
+{
+	struct authn		 a;
+	struct resp		 r;
+	struct ucl_parser	*p;
+	ucl_object_t		*doc;
+	DIR			*d;
+	struct dirent		*e;
+	unsigned char		*json;
+	char			 path[MAXPATHLEN], first[128];
+	time_t			 last;
+	int			 fd;
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	strlcpy(first, cookie, sizeof(first));
+	ATF_REQUIRE((d = opendir("data/sessions")) != NULL);
+	while ((e = readdir(d)) != NULL && e->d_type != DT_REG)
+		;
+	ATF_REQUIRE(e != NULL);
+	snprintf(path, sizeof(path), "data/sessions/%s", e->d_name);
+	closedir(d);
+	p = ucl_parser_new(0);
+	ATF_REQUIRE(ucl_parser_add_file(p, path));
+	doc = ucl_parser_get_object(p);
+	ucl_parser_free(p);
+	last = time(NULL) - 120;
+	ucl_object_replace_key(doc, ucl_object_fromint(last), "last", 0, false);
+	ATF_REQUIRE((json = ucl_object_emit(doc, UCL_EMIT_JSON)) != NULL);
+	put(path, (const char *)json);
+	free(json);
+	ucl_object_unref(doc);
 	restart_console();
+	ATF_REQUIRE((fd = open("data/sessions.lock", O_RDWR | O_CREAT, 0600)) !=
+	    -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	http("GET", CC "hosts", NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	p = ucl_parser_new(0);
+	ATF_REQUIRE(ucl_parser_add_file(p, path));
+	doc = ucl_parser_get_object(p);
+	ucl_parser_free(p);
+	ATF_CHECK_EQ(last, ucl_object_toint(ucl_object_lookup(doc, "last")));
+	ucl_object_unref(doc);
+	/* Stand in for a peer removing the session under the store lock. */
+	ATF_REQUIRE(unlink(path) == 0);
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	cookie[0] = '\0';
+	do_login(&a, 1, harness_origin, RP_ID, NULL, false, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	ATF_CHECK(access(path, F_OK) == -1);
+	strlcpy(cookie, first, sizeof(cookie));
 	http("GET", CC "hosts", NULL, &r);
 	EXPECT(&r, 401);
 	resp_free(&r);
@@ -6990,6 +8231,70 @@ ATF_TC_BODY(workflows_every, tc)
 	resp_free(&r);
 }
 
+CONSOLE_TC(workflows_every_replace, "Replacing a full interval workflow "
+    "list leaves room for the new schedule")
+ATF_TC_BODY(workflows_every_replace, tc)
+{
+	static const char path[] = CC "workflows";
+	struct authn	a;
+	struct resp	r;
+	char		 sid[16], *body;
+	FILE		*fp;
+	size_t		 len;
+	time_t		 last;
+	int		 i;
+
+	wf_start(tc, &a, sid, sizeof(sid));
+	ATF_REQUIRE((fp = open_memstream(&body, &len)) != NULL);
+	fputs("{\"arcana-console:workflows\":{\"workflow\":[", fp);
+	for (i = 1; i <= 64; i++)
+		fprintf(fp, "%s{\"id\":\"%08x\",\"name\":\"interval %d\","
+		    "\"host\":[\"%s\"],\"every\":%d,\"step\":[{\"id\":\"s\","
+		    "\"read\":\"hello\"}]}", i == 1 ? "" : ",", (unsigned int)i,
+		    i, sid, i == 64 ? 60 : 3600);
+	fputs("]}}", fp);
+	ATF_REQUIRE(fclose(fp) == 0);
+	http("PUT", path, body, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	free(body);
+
+	last = time(NULL) - 70;
+	ATF_REQUIRE((fp = fopen("data/every.json", "w")) != NULL);
+	fprintf(fp, "{\"00000040\": %lld, \"00000041\": %lld}\n",
+	    (long long)last, (long long)last);
+	ATF_REQUIRE(fclose(fp) == 0);
+	restart_console();
+	for (i = 0; i < 150; i++) {
+		http("GET", CC "runs", NULL, &r);
+		if (has(r.body, "\"interval 64\""))
+			break;
+		resp_free(&r);
+		usleep(100000);
+	}
+	ATF_REQUIRE_MSG(i < 150, "the original interval did not run");
+	resp_free(&r);
+
+	ATF_REQUIRE(asprintf(&body, "{\"arcana-console:workflows\":{"
+	    "\"workflow\":[{\"id\":\"00000041\",\"name\":\"replacement\","
+	    "\"host\":[\"%s\"],\"every\":60,\"step\":[{\"id\":\"s\","
+	    "\"read\":\"hello\"}]}]}}", sid) != -1);
+	http("PUT", path, body, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	free(body);
+	for (i = 0; i < 150; i++) {
+		http("GET", CC "runs", NULL, &r);
+		if (has(r.body, "\"replacement\""))
+			break;
+		resp_free(&r);
+		usleep(100000);
+	}
+	ATF_REQUIRE_MSG(i < 150, "the replacement interval did not run");
+	ATF_CHECK(has(r.body, "\"trigger\":\"every\""));
+	resp_free(&r);
+}
+
 /*
  * The host's sampling and limits (its history's) committed: a sample
  * each step seconds, keep of them, hold seconds over or under before
@@ -7464,6 +8769,60 @@ r2_settings(const char *members, struct resp *r)
 	free(body);
 }
 
+CONSOLE_TC(ldap_starttls_reply, "LDAP rejects an unexpected StartTLS reply")
+ATF_TC_BODY(ldap_starttls_reply, tc)
+{
+	/* A valid BindResponse, an unexpected reply to StartTLS. */
+	static const unsigned char reply[] = {
+		0x30, 0x0c, 0x02, 0x01, 0x01, 0x61, 0x07,
+		0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00
+	};
+	struct sockaddr_in sin = {
+		.sin_len = sizeof(sin), .sin_family = AF_INET,
+		.sin_addr.s_addr = htonl(INADDR_LOOPBACK)
+	};
+	struct authn	 a;
+	struct resp	 r;
+	socklen_t	 len = sizeof(sin);
+	char		 body[384];
+	pid_t		 server;
+	int		 fd, peer, status;
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	ATF_REQUIRE((fd = socket(AF_INET, SOCK_STREAM, 0)) >= 0);
+	ATF_REQUIRE(bind(fd, (struct sockaddr *)&sin, len) == 0);
+	ATF_REQUIRE(listen(fd, 1) == 0);
+	ATF_REQUIRE(getsockname(fd, (struct sockaddr *)&sin, &len) == 0);
+	snprintf(body, sizeof(body), "\"ldap-url\":\"ldap://127.0.0.1:%u\","
+	    "\"ldap-base\":\"dc=lab,dc=test\",\"ldap-bind-dn\":"
+	    "\"cn=reader,dc=lab,dc=test\",\"ldap-bind-password\":"
+	    "\"test-bind-password\"", ntohs(sin.sin_port));
+	r2_settings(body, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+
+	ATF_REQUIRE((server = fork()) >= 0);
+	if (server == 0) {
+		alarm(15);
+		peer = accept(fd, NULL, NULL);
+		if (peer == -1 || read(peer, body, sizeof(body)) <= 0 ||
+		    write(peer, reply, sizeof(reply)) != sizeof(reply))
+			_exit(1);
+		while (read(peer, body, sizeof(body)) > 0)
+			;
+		_exit(0);
+	}
+	close(fd);
+	http("POST", "/api/auth/login/password", "{\"user\":\"directory-user\","
+	    "\"password\":\"test-password\"}", &r);
+	EXPECT(&r, 401);
+	ATF_CHECK_STREQ("StartTLS refused: refused", jstr(&r, "error.message"));
+	resp_free(&r);
+	ATF_REQUIRE(waitpid(server, &status, 0) == server);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 CONSOLE_TC(password, "A password of the console's own: set from a key's "
     "session, said as set but never its hash, kept through an edit; a "
     "sign-in with it limited as a token's under password_full = false; a "
@@ -7696,6 +9055,20 @@ ATF_TC_BODY(password_proof, tc)
 	    "\"bob's long password\"}", &r);
 	EXPECT(&r, 200);
 	resp_free(&r);
+
+	if (geteuid() != 0) {
+		ATF_REQUIRE(chmod("data", 0500) == 0);
+		http("POST", "/api/auth/password", "{\"password\":\"unsaved long "
+		    "password\",\"current\":\"second long password\"}", &r);
+		ATF_REQUIRE(chmod("data", 0700) == 0);
+		EXPECT(&r, 500);
+		resp_free(&r);
+		cookie[0] = '\0';
+		http("POST", "/api/auth/login/password", "{\"user\":\"admin\","
+		    "\"password\":\"second long password\"}", &r);
+		EXPECT(&r, 200);
+		resp_free(&r);
+	}
 }
 
 CONSOLE_TC(ldap, "Sign-in by LDAP over TLS: the user looked up and bound "
@@ -8954,6 +10327,43 @@ ATF_TC_BODY(push, tc)
 #undef	R2_AUTH
 #undef	R2_SEND
 
+/* Hold the registry lock while a fixture starts an HTTP write. */
+static pid_t
+host_lock_probe(const char *marker)
+{
+	struct resp	r;
+	pid_t		guard, probe;
+	int		fd, out, status;
+	bool		responsive;
+
+	ATF_REQUIRE((fd = open("data/servers.lock", O_RDWR | O_CREAT, 0600)) !=
+	    -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((guard = fork()) != -1);
+	if (guard == 0) {
+		usleep(250000);
+		ATF_REQUIRE((probe = fork()) != -1);
+		if (probe == 0) {
+			close(fd);
+			http("GET", "/api/health", NULL, &r);
+			if (r.status == 200 &&
+			    (out = open(marker, O_WRONLY | O_CREAT, 0600)) != -1)
+				close(out);
+			_exit(r.status == 200 ? 0 : 1);
+		}
+		for (int i = 0; i < 100 && access(marker, F_OK) == -1; i++)
+			usleep(20000);
+		responsive = access(marker, F_OK) == 0;
+		(void)flock(fd, LOCK_UN);
+		close(fd);
+		ATF_REQUIRE(waitpid(probe, &status, 0) == probe);
+		_exit(responsive && WIFEXITED(status) && WEXITSTATUS(status) == 0 ?
+		    0 : 1);
+	}
+	close(fd);
+	return (guard);
+}
+
 CONSOLE_TC(local_agent, "The agent beside the console is added by itself, "
     "once, when its socket answers")
 ATF_TC_BODY(local_agent, tc)
@@ -8961,6 +10371,8 @@ ATF_TC_BODY(local_agent, tc)
 	struct authn	a;
 	struct resp	r;
 	char		path[MAXPATHLEN], host[MAXHOSTNAMELEN];
+	pid_t		guard;
+	int		status;
 
 	ATF_REQUIRE(gethostname(host, sizeof(host)) == 0);
 	host[strcspn(host, ".")] = '\0';
@@ -8970,7 +10382,11 @@ ATF_TC_BODY(local_agent, tc)
 
 	/* It runs, and the console may reach it: there it is, by the
 	 * host's name, and it answers. */
+	guard = host_lock_probe("local.health");
 	http("GET", CC "hosts", NULL, &r);
+	ATF_REQUIRE(waitpid(guard, &status, 0) == guard);
+	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "local discovery blocked health while the registry was locked");
 	EXPECT(&r, 200);
 	ATF_CHECK_STREQ("added", jstr(&r, "arcana-console:hosts.local"));
 	ATF_CHECK_STREQ(host, jstr(&r, "arcana-console:hosts.host.0.name"));
@@ -9026,7 +10442,7 @@ ATF_TC_BODY(local_same, tc)
 	harness_local_agent = true;
 	start(tc, 0, NULL);
 	enrol(&a);
-	http("GET", CC "hosts", NULL, &r);
+	http("GET", "/restconf/data", NULL, &r);
 	EXPECT(&r, 200);
 	ATF_CHECK_STREQ("added", jstr(&r, "arcana-console:hosts.local"));
 	ATF_CHECK_STREQ("here", jstr(&r, "arcana-console:hosts.host.0.name"));
@@ -9398,6 +10814,46 @@ ATF_TC_BODY(telegram_workflow, tc)
 	resp_free(&r);
 	ATF_CHECK(system("grep -q 'workflow tell on here.n.nhere said hi' "
 	    "tg.out") == 0);
+	/* The saved run can be read by operators of here, regardless of
+	 * who ran it or whose agent sends the console's notifications. */
+	r2_settings("\"telegram-via\":\"unavailable-sender\",\"mail-to\":"
+	    "\"ops@example.org\"", &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	snprintf(body, sizeof(body), "\"name\":\"tell again\",\"host\":[\"%s\"],"
+	    "\"step\":[{\"id\":\"both\",\"notify\":{\"via\":\"all\",\"text\":\"x\"}},"
+	    "{\"id\":\"tg\",\"notify\":{\"via\":\"telegram\",\"text\":\"x\"}}]", sid);
+	r2_wf_new(body, wid, sizeof(wid));
+	r2_run(wid, NULL, run, sizeof(run));
+	run_wait(run, &r);
+	r2_traces(&r);
+	ATF_CHECK_STREQ("done", jstr(&r, "host.0.step.0.state"));
+	ATF_CHECK_STREQ("Telegram: the configured sender could not deliver "
+	    "the message", jstr(&r, "host.0.step.0.trace.not_sent"));
+	ATF_CHECK_STREQ("failed", jstr(&r, "host.0.step.1.state"));
+	ATF_CHECK_STREQ("Telegram: the configured sender could not deliver "
+	    "the message", jstr(&r, "host.0.step.1.error"));
+	ATF_CHECK(strstr(r.body, "unavailable-sender") == NULL);
+	resp_free(&r);
+	/* A run saved by an older console, both in the list and in its
+	 * trace file. */
+	ATF_REQUIRE(run[0] != '\0' && run[strspn(run, "0123456789")] == '\0');
+	snprintf(body, sizeof(body), "sed -i '' 's/the configured sender could "
+	    "not deliver the message/chat 123, by unavailable-sender: error/g' "
+	    "data/runs.json data/runs/%s.json && grep -q unavailable-sender "
+	    "data/runs.json && grep -q unavailable-sender data/runs/%s.json",
+	    run, run);
+	ATF_REQUIRE(system(body) == 0);
+	http("GET", CC "runs", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK(strstr(r.body, "unavailable-sender") == NULL);
+	resp_free(&r);
+	run_wait(run, &r);
+	r2_traces(&r);
+	ATF_CHECK_STREQ("Telegram: the configured sender could not deliver "
+	    "the message", jstr(&r, "host.0.step.0.trace.not_sent"));
+	ATF_CHECK(strstr(r.body, "unavailable-sender") == NULL);
+	resp_free(&r);
 	tg_end(sink);
 }
 
@@ -9746,27 +11202,130 @@ nc_start(const atf_tc_t *tc, struct authn *a, char *id, size_t len)
 	sleep(3);
 }
 
+static void	r3_act(const char *, const char *, const char *, struct resp *);
+static void	mailed_wait(const char *, int, int);
+
+static void
+nc_clock(time_t now)
+{
+	char	when[32];
+
+	snprintf(when, sizeof(when), "%jd\n", (intmax_t)now);
+	put("cooldown-time.next", when);
+	ATF_REQUIRE(rename("cooldown-time.next", "cooldown-time") == 0);
+}
+
+static time_t
+nc_start_clocked(const atf_tc_t *tc, struct authn *a, char *id, size_t len,
+    uint64_t *last)
+{
+	struct resp	r;
+	time_t		now;
+
+	now = time(NULL);
+	nc_clock(now);
+	ATF_REQUIRE(setenv("FAKETIME_FIXED", "cooldown-time", 1) == 0);
+	nc_start(tc, a, id, len);
+	r3_act(id, "/arcana-events:events/read", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE(jstr(&r, "last") != NULL);
+	*last = (uint64_t)strtoumax(jstr(&r, "last"), NULL, 10);
+	resp_free(&r);
+	return (now);
+}
+
+/* A later event confirms that the mail worker read the batch. */
+static void
+nc_mail_barrier(bool down)
+{
+	const char	*re;
+
+	if (down) {
+		put("ospf.down", "");
+		re = "here: fault, Major: ospf-neighbor";
+	} else {
+		ATF_REQUIRE(unlink("ospf.down") == 0);
+		re = "here: cleared: ospf-neighbor";
+	}
+	mailed_wait(re, 1, 100);
+	ATF_REQUIRE_MSG(mailed(re) == 1, "the mail worker did not report %s",
+	    re);
+}
+
+/* Change the limit and wait for the sampler to report this crossing. */
+static uint64_t
+mem_cross(const char *id, int limit, uint64_t after)
+{
+	const ucl_object_t	*event, *threshold, *value;
+	ucl_object_iter_t	 it;
+	struct resp		 r;
+	char			 input[64], expected[8];
+	uint64_t		 last;
+	int			 i;
+
+	mem_limit(id, limit);
+	snprintf(input, sizeof(input), "\"after\":%ju", (uintmax_t)after);
+	snprintf(expected, sizeof(expected), "%d", limit);
+	for (i = 0; i < 100; i++) {
+		r3_act(id, "/arcana-events:events/read", input, &r);
+		EXPECT(&r, 200);
+		it = NULL;
+		while ((event = ucl_object_iterate(ucl_object_lookup(r.json,
+		    "event"), &it, true)) != NULL) {
+			threshold = ucl_object_lookup(event, "threshold");
+			value = ucl_object_lookup(threshold, "what");
+			if (ucl_object_type(value) != UCL_STRING ||
+			    strcmp(ucl_object_tostring(value), "mem") != 0)
+				continue;
+			value = ucl_object_lookup(threshold, "limit");
+			if (value == NULL || strcmp(ucl_object_tostring_forced(
+			    value), expected) != 0)
+				continue;
+			value = ucl_object_lookup(threshold, "over");
+			if (ucl_object_type(value) != UCL_BOOLEAN ||
+			    ucl_object_toboolean(value) != (limit == 1))
+				continue;
+			value = ucl_object_lookup(event, "number");
+			ATF_REQUIRE(value != NULL);
+			last = (uint64_t)strtoumax(
+			    ucl_object_tostring_forced(value), NULL, 10);
+			resp_free(&r);
+			ATF_REQUIRE(last > after);
+			return (last);
+		}
+		if (i == 99)
+			atf_tc_fail("the sampler did not report the %d%% memory "
+			    "crossing: %.1800s", limit, r.body);
+		resp_free(&r);
+		usleep(100000);
+	}
+	atf_tc_fail("the sampler did not report the %d%% memory crossing",
+	    limit);
+}
+
 CONSOLE_TC(notify_cooldown_held, "Of one thing on one host, the first "
     "change mailed at once, those within the cool-down held and said in "
     "one line at its end")
 ATF_TC_BODY(notify_cooldown_held, tc)
 {
-	struct authn	a;
-	char		id[16];
-	int		i;
+	struct authn	 a;
+	char		 id[16];
+	time_t		 now;
+	uint64_t	 last;
+	int		 i;
 
-	nc_start(tc, &a, id, sizeof(id));
+	now = nc_start_clocked(tc, &a, id, sizeof(id), &last);
 	/* Over, under, over, under within the cool-down: the first
 	 * mailed, the rest held; at its end, one line. */
-	for (i = 0; i < 4; i++) {
-		mem_limit(id, i % 2 == 0 ? 1 : 100);
-		sleep(2);
-	}
+	for (i = 0; i < 4; i++)
+		last = mem_cross(id, i % 2 == 0 ? 1 : 100, last);
+	nc_mail_barrier(true);
 	ATF_CHECK_EQ(1, mailed("here: mem over its limit"));
 	ATF_CHECK_EQ(0, mailed("here: mem back under its limit"));
-	for (i = 0; i < 150 && mailed("mem on here: over/under") < 1; i++)
-		usleep(100000);
-	ATF_CHECK_MSG(mailed("mem on here: over/under 4 times in [0-9]* s, "
+	ATF_CHECK_EQ(0, mailed("mem on here: over/under"));
+	nc_clock(now + 10);
+	mailed_wait("mem on here: over/under", 1, 150);
+	ATF_CHECK_MSG(mailed("mem on here: over/under 4 times in 10 s, "
 	    "now under 95%$") == 1, "no line of what was held");
 }
 
@@ -9774,20 +11333,21 @@ CONSOLE_TC(notify_cooldown_again, "Over and under again within the "
     "cool-down, ending as it was last told: no line at its end")
 ATF_TC_BODY(notify_cooldown_again, tc)
 {
-	struct authn	a;
-	char		id[16];
-	int		i;
+	struct authn	 a;
+	char		 id[16];
+	time_t		 now;
+	uint64_t	 last;
+	int		 i;
 
-	nc_start(tc, &a, id, sizeof(id));
-	/* The first mailed at once; then under and over again. */
-	mem_limit(id, 1);
-	for (i = 0; i < 100 && mailed("here: mem over its limit") < 1; i++)
-		usleep(100000);
+	now = nc_start_clocked(tc, &a, id, sizeof(id), &last);
+	/* The first mailed at once, then under and over again. */
+	for (i = 0; i < 3; i++)
+		last = mem_cross(id, i % 2 == 0 ? 1 : 100, last);
+	nc_mail_barrier(true);
 	ATF_CHECK_EQ(1, mailed("here: mem over its limit"));
-	mem_limit(id, 100);
-	sleep(2);
-	mem_limit(id, 1);
-	sleep(10);
+	nc_clock(now + 10);
+	nc_mail_barrier(false);
+	ATF_CHECK_EQ(1, mailed("here: mem over its limit"));
 	ATF_CHECK_EQ(0, mailed("mem on here: over/under"));
 	ATF_CHECK_EQ(0, mailed("here: mem back under its limit"));
 }
@@ -9940,31 +11500,36 @@ CONSOLE_TC_LONG(notify_cases_cooldown, "A case's own cool-down, shorter "
     "and longer than the one for all, honoured; changed, it holds at once")
 ATF_TC_BODY(notify_cases_cooldown, tc)
 {
-	struct authn	a;
-	char		id[16];
+	struct authn	 a;
+	char		 id[16];
+	time_t		 now;
+	uint64_t	 last;
 
 	/* The one for all ten; the limits' 0: each change mailed. */
-	nc_start(tc, &a, id, sizeof(id));
+	now = nc_start_clocked(tc, &a, id, sizeof(id), &last);
 	r3_settings("\"mail-case\":[{\"type\":\"threshold\",\"cooldown\":0}]",
 	    204);
-	mem_limit(id, 1);
+	last = mem_cross(id, 1, last);
 	mailed_wait("here: mem over its limit", 1, 100);
-	ATF_CHECK_EQ(1, mailed("here: mem over its limit"));
-	mem_limit(id, 100);
+	ATF_REQUIRE_EQ(1, mailed("here: mem over its limit"));
+	last = mem_cross(id, 100, last);
 	mailed_wait("here: mem back under its limit", 1, 60);
-	ATF_CHECK_EQ(1, mailed("here: mem back under its limit"));
+	ATF_REQUIRE_EQ(1, mailed("here: mem back under its limit"));
 	/* None for all now, the limits' eight: the next over mailed, the
 	 * under held and said at its end. */
 	r3_settings("\"notify-cooldown\":0,\"mail-case\":[{\"type\":"
 	    "\"threshold\",\"cooldown\":8}]", 204);
-	mem_limit(id, 1);
-	mailed_wait("here: mem over its limit", 2, 100);
+	last = mem_cross(id, 1, last);
+	(void)mem_cross(id, 100, last);
+	nc_mail_barrier(true);
 	ATF_CHECK_EQ(2, mailed("here: mem over its limit"));
-	mem_limit(id, 100);
-	sleep(3);
+	nc_clock(now + 7);
+	nc_mail_barrier(false);
 	ATF_CHECK_EQ(1, mailed("here: mem back under its limit"));
+	ATF_CHECK_EQ(0, mailed("mem on here: over/under"));
+	nc_clock(now + 8);
 	mailed_wait("mem on here: over/under", 1, 150);
-	ATF_CHECK_MSG(mailed("mem on here: over/under 2 times in [0-9]* s, "
+	ATF_CHECK_MSG(mailed("mem on here: over/under 2 times in 8 s, "
 	    "now under 95%$") == 1, "no line of what was held");
 }
 
@@ -10075,6 +11640,9 @@ ATF_TC_BODY(sampling_switch, tc)
 	struct authn	a;
 	struct resp	r;
 	char		id[16];
+	pid_t		reader;
+	int		fd, status, i;
+	bool		observed;
 
 	start(tc, 0, NULL);
 	enrol(&a);
@@ -10087,6 +11655,38 @@ ATF_TC_BODY(sampling_switch, tc)
 	    "\"hold\":3601}") == 400);
 	ATF_CHECK_EQ(204, r3_history(id, "\"sampling\":{\"step\":5,\"keep\":"
 	    "720,\"enabled\":false}"));
+	ATF_REQUIRE((fd = open("data/servers.lock", O_RDWR)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		close(fd);
+		r3_history_get(id, &r);
+		if (strcmp(jstr(&r, "sampling.enabled"), "false") != 0)
+			_exit(1);
+		put("sampling.read", "");
+		_exit(0);
+	}
+	for (i = 0; i < 100 && access("sampling.read", F_OK) == -1; i++)
+		usleep(20000);
+	observed = access("sampling.read", F_OK) == 0;
+	/* The observation is visible while its save still waits. */
+	if (observed) {
+		http("GET", CC "hosts", NULL, &r);
+		ATF_CHECK_STREQ("false", jstr(&r,
+		    "arcana-console:hosts.host.0.sampled"));
+		resp_free(&r);
+	}
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_CHECK_MSG(observed, "the history read waited for sampling to save");
+	for (i = 0; i < 100; i++) {
+		if (system("grep -q 'sampling_off.*true' data/servers.json") == 0)
+			break;
+		usleep(20000);
+	}
+	ATF_CHECK_MSG(i < 100, "the sampling observation was never saved");
 	r3_history_get(id, &r);
 	ATF_CHECK_STREQ("false", jstr(&r, "sampling.enabled"));
 	ATF_CHECK_STREQ("60", jstr(&r, "sampling.hold"));
@@ -11877,11 +13477,15 @@ CONSOLE_TC(mtls_move, "A host over mutual TLS: SCTP's other addresses "
     "kept, and the agent moved to another address and back")
 ATF_TC_BODY(mtls_move, tc)
 {
-	struct authn	 a;
+	struct authn	 a, viewer;
 	struct resp	 r;
-	char		 sid[16], uri[64];
-	int		 port;
+	char		 sid[16], uri[64], owner[sizeof(cookie)], body[256];
+	char		 path[160];
+	pid_t		 reader;
+	int		 port, status;
 
+	ATF_REQUIRE(setenv("FAKE_HOST_DNS", "1", 1) == 0);
+	ATF_REQUIRE(setenv("FAKE_HOST_MOVE_READ", "1", 1) == 0);
 	mtls_start(tc, &a, &port, sid, sizeof(sid));
 	/*
 	 * SCTP over several paths: the agent's other addresses, checked,
@@ -11926,21 +13530,115 @@ ATF_TC_BODY(mtls_move, tc)
 	ATF_REQUIRE(system("echo 'arcana_agent_listen=\"tcp://127.0.0.1:1 "
 	    "keep\"' >> rc.conf") == 0);
 	{
-		char	moved[64], b2[160], was[64];
+		char	moved[64], b2[160], was[64], other[64], oid[16], *raw;
+		int	destination, fd, i, lockfd, n;
+		bool	listening, settled;
 
 		snprintf(was, sizeof(was), "tcp://127.0.0.1:%d", port);
-		snprintf(moved, sizeof(moved), "tcp://127.0.0.1:%d", free_port());
-		snprintf(b2, sizeof(b2), "\"uri\":\"%s\"", moved);
-		r3_verb(sid, "move", b2, &r);
-		EXPECT(&r, 200);
-		ATF_CHECK_MSG(strcmp(jstr(&r, "ok"), "true") == 0 && strcmp(jstr(
-		    &r, "uri"), moved) == 0 && jstr(&r, "note") == NULL, "%s",
-		    r.body);
+		destination = free_port();
+		snprintf(moved, sizeof(moved), "tcp://127.0.0.1:%d",
+		    destination);
+		snprintf(other, sizeof(other), "tcp://hold-dns.invalid:%d",
+		    destination);
+		host_add("other", other, oid, sizeof(oid));
+		/* The request can leave while DNS checks the new listener.
+		 * Its tentative listener is closed even while DNS waits. */
+		snprintf(b2, sizeof(b2), "{\"arcana-console:input\":{"
+		    "\"uri\":\"%s\"}}", moved);
+		n = asprintf(&raw, "POST " CC "hosts/host=%s/move HTTP/1.1\r\n"
+		    "Host: localhost:8443\r\nX-Arcana: 1\r\nCookie: %s\r\n"
+		    "Content-Type: application/yang-data+json\r\n"
+		    "Content-Length: %zu\r\n\r\n%s", sid, cookie, strlen(b2), b2);
+		ATF_REQUIRE(n > 0);
+		fd = console_socket();
+		ATF_REQUIRE(write(fd, raw, (size_t)n) == n);
+		free(raw);
+		wait_for("dns.started");
+		r3_transport(sid, &r);
+		ATF_CHECK(strstr(r.body, moved) != NULL);
 		resp_free(&r);
+		close(fd);
+		for (i = 0, listening = true; i < 30 && listening; i++) {
+			r3_transport(sid, &r);
+			listening = strstr(r.body, moved) != NULL;
+			resp_free(&r);
+			if (listening)
+				usleep(100000);
+		}
+		put("dns.release", "");
+		ATF_CHECK(!listening);
+		ATF_CHECK_STREQ(was, r3_uri(sid, uri, sizeof(uri)));
+
+		/* Once the registry save has started, leaving the request
+		 * still lets the move persist and close the old listener. */
+		ATF_REQUIRE((lockfd = open("data/servers.lock", O_RDWR)) != -1);
+		ATF_REQUIRE(flock(lockfd, LOCK_EX) == 0);
+		n = asprintf(&raw, "POST " CC "hosts/host=%s/move HTTP/1.1\r\n"
+		    "Host: localhost:8443\r\nX-Arcana: 1\r\nCookie: %s\r\n"
+		    "Content-Type: application/yang-data+json\r\n"
+		    "Content-Length: %zu\r\n\r\n%s", sid, cookie, strlen(b2), b2);
+		ATF_REQUIRE(n > 0);
+		fd = console_socket();
+		ATF_REQUIRE(write(fd, raw, (size_t)n) == n);
+		free(raw);
+		for (i = 0, listening = false; i < 30 && !listening; i++) {
+			r3_transport(sid, &r);
+			listening = strstr(r.body, moved) != NULL;
+			resp_free(&r);
+			if (!listening)
+				usleep(100000);
+		}
+		ATF_CHECK(listening);
+		usleep(200000);
+		ATF_CHECK_STREQ(was, r3_uri(sid, uri, sizeof(uri)));
+		/* The read starts at the old URI and waits before checking
+		 * access, then runs after the registry has moved the host. */
+		put("move-read.hold", "");
+		ATF_REQUIRE((reader = fork()) != -1);
+		if (reader == 0) {
+			const char *result;
+
+			close(fd);
+			close(lockfd);
+			snprintf(b2, sizeof(b2), CC "hosts/host=%s/transport", sid);
+			http("GET", b2, NULL, &r);
+			put("move-read.response", r.body);
+			result = jstr(&r, "arcana-console:transport.uri");
+			_exit(r.status == 200 && result != NULL &&
+			    strcmp(result, moved) == 0 ? 0 : 1);
+		}
+		wait_for("move-read.started");
+		close(fd);
+		ATF_REQUIRE(flock(lockfd, LOCK_UN) == 0);
+		close(lockfd);
+		for (i = 0; i < 40 && strcmp(moved, r3_uri(sid, uri,
+		    sizeof(uri))) != 0; i++)
+			usleep(100000);
+		ATF_CHECK_STREQ(moved, uri);
+		ATF_CHECK(access("move-read.response", F_OK) == -1);
+		put("move-read.release", "");
+		ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+		if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+			show("move-read.response");
+		ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		    "a transport read already in flight did not follow the move");
+		for (i = 0, settled = false; i < 40 && !settled; i++) {
+			r3_transport(sid, &r);
+			settled = strstr(r.body, moved) != NULL &&
+			    strstr(r.body, was) == NULL;
+			resp_free(&r);
+			if (!settled)
+				usleep(100000);
+		}
+		ATF_CHECK_MSG(settled, "a saved move left the old listener");
 		ATF_CHECK_STREQ(moved, r3_uri(sid, uri, sizeof(uri)));
 		r3_transport(sid, &r);
 		ATF_CHECK_MSG(strstr(r.body, moved) != NULL && strstr(r.body,
 		    was) == NULL, "%s", r.body);
+		resp_free(&r);
+		snprintf(b2, sizeof(b2), CC "hosts/host=%s", oid);
+		http("DELETE", b2, NULL, &r);
+		EXPECT(&r, 204);
 		resp_free(&r);
 		/* Not in arcana_agent_listen: added to it. */
 		snprintf(b2, sizeof(b2), "grep -q '^arcana_agent_listen=\"tcp://"
@@ -11983,6 +13681,41 @@ ATF_TC_BODY(mtls_move, tc)
 	r3_read(sid, "/arcana-jails:jails", &r);
 	EXPECT(&r, 200);
 	resp_free(&r);
+
+	/* A read queued by a viewer still needs their grant when it runs. */
+	snprintf(owner, sizeof(owner), "%s", cookie);
+	snprintf(body, sizeof(body), "{\"arcana-console:role\":[{\"name\":"
+	    "\"transport-viewer\",\"console\":\"member\",\"host\":[{\"id\":\"%s\","
+	    "\"role\":\"viewer\"}]}]}", sid);
+	http("PUT", CC "roles/role=transport-viewer", body, &r);
+	EXPECT(&r, 201);
+	resp_free(&r);
+	cc_user(&viewer, "transport-reader", "\"role\":[\"transport-viewer\"]",
+	    -7);
+	ATF_REQUIRE(unlink("move-read.started") == 0);
+	ATF_REQUIRE(unlink("move-read.release") == 0);
+	put("move-read.hold", "");
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		snprintf(path, sizeof(path), CC "hosts/host=%s/transport", sid);
+		http("GET", path, NULL, &r);
+		if (r.status == 403)
+			_exit(0);
+		put("move-read.revoked", r.body);
+		_exit(1);
+	}
+	wait_for("move-read.started");
+	snprintf(cookie, sizeof(cookie), "%s", owner);
+	http("PUT", CC "roles/role=transport-viewer", "{\"arcana-console:role\":[{"
+	    "\"name\":\"transport-viewer\",\"console\":\"member\"}]}", &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	put("move-read.release", "");
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+		show("move-read.revoked");
+	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "a queued transport read used a revoked grant");
 }
 
 /* A file's text, malloc(3)ed. */
@@ -12690,6 +14423,23 @@ ATF_TC_BODY(restconf_actions, tc)
 	/* A viewer: what reads, not what changes. */
 	cc_user(&b, "vic", "\"role\":[\"viewer\"]", -8);
 	rc_expect("POST", data, SYSCTL_READ, NULL, rd, 200, NULL);
+	put("tools/ping", "#!/bin/sh\n"
+	    "echo '64 bytes from 192.0.2.77: icmp_seq=0 ttl=63 time=1.234 ms'\n"
+	    "echo '1 packets transmitted, 1 packets received, 0.0% packet loss'\n");
+	ATF_REQUIRE(chmod("tools/ping", 0755) == 0);
+	snprintf(path, sizeof(path), "%s/arcana-troubleshoot:troubleshoot/ping",
+	    data);
+	rc_act(path, "\"address\":\"192.0.2.77\",\"count\":1", &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("192.0.2.77", jstr(&r, "reply.0.from"));
+	resp_free(&r);
+	put("jroot/etc/resolv.conf", "nameserver 192.0.2.54\n");
+	snprintf(path, sizeof(path), "%s/arcana-troubleshoot:troubleshoot/"
+	    "resolvers", data);
+	rc_act(path, "\"jail\":\"gw\"", &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("192.0.2.54", jstr(&r, "nameserver.0"));
+	resp_free(&r);
 	rc_expect("POST", data, JAIL_START, NULL, "{}", 403, NULL);
 	rc_expect("POST", data, "/arcana-jobs:submit", NULL, "{}", 403, NULL);
 	/* arcana-system's read, of its files: an operator's. */
@@ -12822,13 +14572,15 @@ tok_safe_job(const char *data, const char *tok, int secs, char *id,
  * waiting.
  */
 CONSOLE_TC(token_safe_jobs, "Safe jobs of a write token: confirmed, "
-    "undone by the timer, and undone when its maker is gone")
+    "confirmed by a workflow, undone by the timer, and undone when "
+    "its maker is gone")
 ATF_TC_BODY(token_safe_jobs, tc)
 {
 	struct authn	 o;
 	struct resp	 r;
 	char		 data[256], cand[256], path[512], owner[160];
 	char		 wtok[96], otok[96], id[16];
+	char		 body[512], wid[16], run[32];
 
 	rc_lab(tc, data, cand, sizeof(cand));
 	snprintf(owner, sizeof(owner), "%s", cookie);
@@ -12847,6 +14599,29 @@ ATF_TC_BODY(token_safe_jobs, tc)
 	    strrchr(data, '=') + 1);
 	rc_act(path, NULL, &r);
 	ATF_CHECK_MSG(r.status == 200, "%d %s", r.status, r.body);
+	resp_free(&r);
+	/* The workflow polls and confirms the job as the token's maker. */
+	snprintf(body, sizeof(body), "\"name\":\"safe route\",\"host\":"
+	    "[\"%s\"],\"step\":[{\"id\":\"route\",\"job\":{\"kind\":\"route\","
+	    "\"field\":[{\"name\":\"destination\",\"text\":\"10.10.0.0/16\"},"
+	    "{\"name\":\"gateway\",\"text\":\"10.0.0.1\"}]}}]",
+	    strrchr(data, '=') + 1);
+	r2_wf_new(body, wid, sizeof(wid));
+	snprintf(path, sizeof(path), CC "workflows/workflow=%s/run", wid);
+	http_bearer("POST", path, otok, "{\"arcana-console:input\":{}}", &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE_MSG(jstr(&r, "arcana-console:output.run") != NULL, "%s",
+	    r.body);
+	strlcpy(run, jstr(&r, "arcana-console:output.run"), sizeof(run));
+	resp_free(&r);
+	run_wait(run, &r);
+	r2_traces(&r);
+	ATF_CHECK_STREQ("done", jstr(&r, "state"));
+	ATF_CHECK_STREQ("done", jstr(&r, "host.0.step.0.state"));
+	ATF_CHECK_STREQ("olga", jstr(&r, "host.0.step.0.trace.job.user"));
+	ATF_CHECK_MSG(strstr(r.body, "confirmed: it stays") != NULL, "%s",
+	    r.body);
+	ATF_CHECK_STREQ("true", jstr(&r, "host.0.step.0.trace.job.ok"));
 	resp_free(&r);
 	/* Confirmed by the token: kept. */
 	tok_safe_job(data, wtok, 30, id, sizeof(id));
@@ -13459,6 +15234,125 @@ ATF_TC_BODY(sapnet_attach, tc)
 	resp_free(&r);
 }
 
+/* Hold an import at its key until the test gives it the fixture PEM. */
+static int
+ca_hold_key(void)
+{
+	int	fd, i;
+
+	for (i = 0; i < 250; i++) {
+		fd = open("data/ca-next/request.key",
+		    O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+		if (fd >= 0)
+			return (fd);
+		ATF_REQUIRE(errno == ENXIO);
+		usleep(20000);
+	}
+	atf_tc_fail("CA import did not open the staged key");
+}
+
+static void
+ca_release_key(int fd)
+{
+	char	*key;
+	size_t	 len;
+
+	key = slurp_file("data/ca.key");
+	len = strlen(key);
+	ATF_REQUIRE(write(fd, key, len) == (ssize_t)len);
+	explicit_bzero(key, len);
+	free(key);
+	close(fd);
+}
+
+CONSOLE_TC(ca_responsive, "CA import lets other requests through, "
+    "refuses concurrent changes, and completes after a disconnect")
+ATF_TC_BODY(ca_responsive, tc)
+{
+	struct authn	 a;
+	struct resp	 r;
+	char		*cert, *quoted, *body;
+	pid_t		 change, probe;
+	int		 fd, i, status;
+	bool		 served;
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	cert = slurp_file("data/ca.pem");
+	quoted = json_quote_test(cert);
+	ATF_REQUIRE(asprintf(&body, "\"cert\":%s", quoted) != -1);
+	free(quoted);
+	free(cert);
+	ATF_REQUIRE(mkdir("data/ca-next", 0700) == 0);
+	ATF_REQUIRE(mkfifo("data/ca-next/request.key", 0600) == 0);
+	ATF_REQUIRE((change = fork()) != -1);
+	if (change == 0) {
+		const char *phase;
+
+		ca_step("import", body, &r);
+		phase = jstr(&r, "state.phase");
+		_exit(r.status == 200 && phase != NULL &&
+		    strcmp(phase, "staged") == 0 ? 0 : 1);
+	}
+	fd = ca_hold_key();
+	ATF_REQUIRE((probe = fork()) != -1);
+	if (probe == 0) {
+		close(fd);
+		http("GET", "/api/health", NULL, &r);
+		if (r.status != 200)
+			_exit(1);
+		resp_free(&r);
+		http("GET", CC "ca/state", NULL, &r);
+		if (r.status != 200 || jstr(&r,
+		    "arcana-console:state.state.running") == NULL ||
+		    strcmp(jstr(&r, "arcana-console:state.state.running"),
+		    "true") != 0)
+			_exit(1);
+		resp_free(&r);
+		ca_step("discard", NULL, &r);
+		if (r.status != 409 || strstr(r.body, "wait for it") == NULL)
+			_exit(1);
+		put("ca.probe", "");
+		_exit(0);
+	}
+	for (i = 0; i < 250 && access("ca.probe", F_OK) == -1; i++)
+		usleep(20000);
+	served = access("ca.probe", F_OK) == 0;
+	ca_release_key(fd);
+	ATF_REQUIRE(waitpid(probe, &status, 0) == probe);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(change, &status, 0) == change);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_CHECK_MSG(served, "health, CA status or the busy refusal "
+	    "waited for the staged key");
+	ca_wait(&r);
+	ATF_CHECK_STREQ("staged", jstr(&r, "state.phase"));
+	resp_free(&r);
+
+	ca_step("discard", NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	ATF_REQUIRE(mkdir("data/ca-next", 0700) == 0);
+	ATF_REQUIRE(mkfifo("data/ca-next/request.key", 0600) == 0);
+	ATF_REQUIRE((change = fork()) != -1);
+	if (change == 0) {
+		ca_step("import", body, &r);
+		_exit(1);
+	}
+	free(body);
+	fd = ca_hold_key();
+	ATF_REQUIRE(kill(change, SIGTERM) == 0);
+	ATF_REQUIRE(waitpid(change, &status, 0) == change);
+	ATF_CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
+	ca_release_key(fd);
+	ca_wait(&r);
+	ATF_CHECK_STREQ("staged", jstr(&r, "state.phase"));
+	resp_free(&r);
+	ca_step("discard", NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+}
+
 CONSOLE_TC(enrol, "The console's own CA, a host's certificate renewed, the CA changed for another and for an intermediate across the hosts, and a host joining with "
     "arcana-enrol(8)")
 ATF_TC_BODY(enrol, tc)
@@ -13467,7 +15361,7 @@ ATF_TC_BODY(enrol, tc)
 	struct resp	 r;
 	char		 url[64], body[1024], tok[256], listen[64], path[128];
 	char		 tool[MAXPATHLEN], jgd[MAXPATHLEN], *argv[20], id[16];
-	char		 gone[16], pin[80], bad[256];
+	char		 gone[16], other[16], pin[80], bad[256];
 	FILE		*fp;
 	pid_t		 pid;
 	int		 port, jport, i;
@@ -13616,8 +15510,10 @@ ATF_TC_BODY(enrol, tc)
 	ATF_CHECK(system("grep -q 'not a fingerprint the token carries' "
 	    "run.out") == 0);
 	ATF_CHECK(access("host/ca.pem", F_OK) != 0);
-	/* None of that sent the token: it enrols, with an -f that agrees
-	 * with it. */
+	/* A different host at the same port makes enrolment resolve both
+	 * addresses before spending the token. */
+	host_add("other", "tcp://192.0.2.30:4310", other, sizeof(other));
+	/* None of the failed clients sent the token. */
 	i = 0;
 	argv[i++] = tool;
 	argv[i++] = (char *)(uintptr_t)"-i";
@@ -13650,6 +15546,10 @@ ATF_TC_BODY(enrol, tc)
 	argv[i] = NULL;
 	ATF_CHECK(!run_prog(argv));
 
+	snprintf(path, sizeof(path), CC "hosts/host=%s", other);
+	http("DELETE", path, NULL, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
 	/* It is a server now, and a arcana-agent with the certificate
 	 * answers the console over mutual TLS. */
 	http("GET", CC "hosts", NULL, &r);
@@ -14123,7 +16023,7 @@ ATF_TC_BODY(l3nm_vn, tc)
 	    "DELETE" };
 	struct authn	 a;
 	struct resp	 r;
-	char		 etag[64], etag2[64];
+	char		 etag[64], etag2[64], header[96];
 
 	start(tc, 0, NULL);
 	enrol(&a);
@@ -14209,6 +16109,10 @@ ATF_TC_BODY(l3nm_vn, tc)
 	    "vn.0.vn-member.3.id"));
 	ATF_CHECK_MSG(resp_header(&r, "etag", etag2, sizeof(etag2)) != NULL &&
 	    strcmp(etag, etag2) != 0, "%s", r.head);
+	resp_free(&r);
+	snprintf(header, sizeof(header), "If-None-Match: %s\r\n", etag2);
+	http_with("GET", VN_VN, header, NULL, &r);
+	EXPECT(&r, 304);
 	resp_free(&r);
 	/* Its accesses spokes, the service down: no member, the VN down. */
 	http("PATCH", L3NM "/vpn-services/vpn-service=acme", "{\"ietf-l3vpn-"
@@ -14854,6 +16758,80 @@ ATF_TC_BODY(sdwan_notices, tc)
 	resp_free(&r);
 }
 
+CONSOLE_TC(sdwan_notice_reads, "SD-WAN notices wait off the request loop "
+    "and check access again before replying")
+ATF_TC_BODY(sdwan_notice_reads, tc)
+{
+	static const char *const files[] = { "data/sdwan-sen.jsonl",
+	    "data/sdwan-san.jsonl" };
+	static const char *const paths[] = { CC "sdwan/sen?q=KEEP",
+	    CC "sdwan/san" };
+	struct authn	 a;
+	struct resp	 r;
+	FILE		*fp;
+	pid_t		 reader, other;
+	int		 fd, i, status;
+	bool		 responsive;
+
+	ATF_REQUIRE(setenv("FAKE_SDWAN_NOTICE_READ", "1", 1) == 0);
+	start(tc, 0, NULL);
+	enrol(&a);
+	ATF_REQUIRE((fp = fopen(files[0], "w")) != NULL);
+	for (i = 0; i < 503; i++)
+		ATF_REQUIRE(fprintf(fp, "{\"id\":\"keep-%d\"}\n", i) > 0);
+	ATF_REQUIRE(fputs("{\"id\":\"other\"}\n", fp) >= 0);
+	ATF_REQUIRE(fclose(fp) == 0);
+	put(files[1], "{\"id\":\"admin-notice\"}\n");
+
+	for (size_t n = 0; n < nitems(files); n++) {
+		ATF_REQUIRE((fd = open(files[n], O_RDWR)) != -1);
+		ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+		ATF_REQUIRE((reader = fork()) != -1);
+		if (reader == 0) {
+			const char *first, *last;
+
+			close(fd);
+			http("GET", paths[n], NULL, &r);
+			if (n == 1)
+				_exit(r.status == 401 ? 0 : 1);
+			if (r.status != 200 || !resp_unwrap(&r, "arcana-console:sen"))
+				_exit(1);
+			first = jstr(&r, "notices.0.id");
+			last = jstr(&r, "notices.499.id");
+			_exit(ucl_object_toint(ucl_object_lookup(r.json, "count")) ==
+			    504 && ucl_array_size(ucl_object_lookup(r.json,
+			    "notices")) == 500 && first != NULL && last != NULL &&
+			    strcmp(first, "keep-502") == 0 && strcmp(last, "keep-3") ==
+			    0 ? 0 : 1);
+		}
+		wait_for("notice-read.started");
+		ATF_REQUIRE((other = fork()) != -1);
+		if (other == 0) {
+			close(fd);
+			http(n == 0 ? "GET" : "POST", n == 0 ? "/api/health" :
+			    "/api/auth/logout", NULL, &r);
+			if (r.status != 200)
+				_exit(1);
+			put("notice-read.other", "");
+			_exit(0);
+		}
+		for (i = 0; i < 100 && access("notice-read.other", F_OK) == -1;
+		    i++)
+			usleep(20000);
+		responsive = access("notice-read.other", F_OK) == 0;
+		ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+		close(fd);
+		ATF_REQUIRE(waitpid(other, &status, 0) == other);
+		ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+		ATF_CHECK_MSG(responsive, "%s stalled the request loop", paths[n]);
+		ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+		ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		    "unexpected notice response from %s", paths[n]);
+		ATF_REQUIRE(unlink("notice-read.started") == 0);
+		ATF_REQUIRE(unlink("notice-read.other") == 0);
+	}
+}
+
 /*
  * A vnet jail's own rules logged (agent 0.347.0, the record of the
  * jail's routing socket): the event's jail in its Security Event
@@ -14865,7 +16843,7 @@ CONSOLE_TC(sdwan_sen_jail, "SD-WAN: a SEN and a record entry of a vnet "
     "jail's own rules say the jail; the record picked by it")
 ATF_TC_BODY(sdwan_sen_jail, tc)
 {
-	struct authn	a;
+	struct authn	a, operator;
 	struct resp	r;
 	char		sa[16], sb[16];
 	char		doc[12288], t1[12288];
@@ -14936,6 +16914,65 @@ ATF_TC_BODY(sdwan_sen_jail, tc)
 	    "10.1.0.9,198.51.100.7,epair0b,\"security svc1 g-mbsf unencrypted\","
 	    "\"gw\"\n") != NULL, "%s", r.body);
 	resp_free(&r);
+	/* A fleet operator without access to either edge sees no records. */
+	http("PUT", CC "roles/role=record-op", "{\"arcana-console:role\":[{"
+	    "\"name\":\"record-op\",\"console\":\"operator\"}]}", &r);
+	EXPECT(&r, 201);
+	resp_free(&r);
+	cc_user(&operator, "reader", "\"role\":[\"record-op\"]", -7);
+	r3_sdwan("record?jail=gw", &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_MSG(strstr(r.body, "\"record\":[]") != NULL, "%s", r.body);
+	resp_free(&r);
+}
+
+/* Nine jail rulesets below the file limit, together above the frame limit. */
+static void
+drift_large_firewall(void)
+{
+	char	 cwd[MAXPATHLEN], dir[32], path[64], line[1000];
+	FILE	*jails, *rules;
+	int	 i;
+
+	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
+	memset(line, 'x', sizeof(line));
+	line[0] = '#';
+	line[sizeof(line) - 1] = '\n';
+	ATF_REQUIRE((rules = fopen("drift.rules", "w")) != NULL);
+	for (i = 0; i < 1024; i++)
+		ATF_REQUIRE(fwrite(line, 1, sizeof(line), rules) == sizeof(line));
+	ATF_REQUIRE(fclose(rules) == 0);
+	ATF_REQUIRE((jails = fopen("drift.jails", "w")) != NULL);
+	for (i = 0; i < 9; i++) {
+		snprintf(dir, sizeof(dir), "drift-jail%d", i);
+		ATF_REQUIRE(mkdir(dir, 0700) == 0);
+		snprintf(path, sizeof(path), "%s/ipfw.rules", dir);
+		ATF_REQUIRE(link("drift.rules", path) == 0);
+		ATF_REQUIRE(fprintf(jails, "%s %d new %s/%s\n", dir, i + 10,
+		    cwd, dir) > 0);
+	}
+	ATF_REQUIRE(fclose(jails) == 0);
+	ATF_REQUIRE(rename("drift.jails", "jails") == 0);
+}
+
+static bool
+drift_has_interface_origin(const struct resp *r)
+{
+	const ucl_object_t	*d, *e;
+	const char		*kind, *origin;
+	ucl_object_iter_t	 it = NULL;
+
+	d = ucl_object_lookup(r->json, "drift");
+	while ((e = ucl_object_iterate(d, &it, true)) != NULL) {
+		kind = ucl_object_tostring(ucl_object_lookup(e, "kind"));
+		origin = ucl_object_tostring(ucl_object_lookup(e, "origin"));
+		if (kind != NULL && strcmp(kind, "extra") == 0 &&
+		    origin != NULL && strcmp(origin, "system") == 0 &&
+		    has(ucl_object_tostring(ucl_object_lookup(e, "path")),
+		    "/ietf-interfaces:interfaces"))
+			return (true);
+	}
+	return (false);
 }
 
 /*
@@ -14945,30 +16982,42 @@ ATF_TC_BODY(sdwan_sen_jail, tc)
  * cut of the state (the sysctl values past the agent's most) is not
  * said beside them, being none of the configuration.
  */
-CONSOLE_TC(drift_nodes, "a host's drift asked node by node: its rows, no "
-    "warning of the state's cut")
+CONSOLE_TC(drift_nodes, "A host's drift compares nodes individually and "
+    "reports a node that exceeds the frame limit")
 ATF_TC_BODY(drift_nodes, tc)
 {
 	struct authn		 a;
 	struct resp		 r;
 	const ucl_object_t	*d, *e;
+	const char		*kind, *where, *why;
 	ucl_object_iter_t	 it;
 	char			 id[16], path[128];
-	int			 n;
+	pid_t			 reader;
+	int			 n, large, status;
+	bool			 ok, later;
 
 	start(tc, 0, NULL);
 	enrol(&a);
 	r3_host("lab", "jgd.sock", id, sizeof(id));
 	snprintf(path, sizeof(path), CC "hosts/host=%s/drift", id);
+	/* Start both reads before any drift request has resolved the origin. */
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		http("GET", path, NULL, &r);
+		ok = r.status == 200 && resp_unwrap(&r, "arcana-console:drift") &&
+		    drift_has_interface_origin(&r);
+		resp_free(&r);
+		_exit(ok ? 0 : 1);
+	}
 	http("GET", path, NULL, &r);
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "the other drift response did not report the interface origin");
 	EXPECT(&r, 200);
 	ATF_REQUIRE(resp_unwrap(&r, "arcana-console:drift"));
 	ATF_CHECK_MSG(jstr(&r, "ok") != NULL && strcmp(jstr(&r, "ok"),
 	    "true") == 0 && jstr(&r, "error") == NULL, "%.600s", r.body);
-	/* Rows of more than one top-level node: each asked. */
-	ATF_CHECK_MSG(strstr(r.body, "\"kind\":\"extra\"") != NULL &&
-	    strstr(r.body, "\"path\":\"/ietf-interfaces:interfaces") != NULL,
-	    "%.900s", r.body);
+	ATF_CHECK_MSG(drift_has_interface_origin(&r), "%.900s", r.body);
 	n = 0;
 	it = NULL;
 	d = ucl_object_lookup(r.json, "drift");
@@ -14985,6 +17034,34 @@ ATF_TC_BODY(drift_nodes, tc)
 	ATF_CHECK_MSG(strstr(r.body, "list-cut") == NULL, "%.600s",
 	    strstr(r.body, "warnings") != NULL ? strstr(r.body, "warnings") :
 	    r.body);
+	resp_free(&r);
+
+	drift_large_firewall();
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE(resp_unwrap(&r, "arcana-console:drift"));
+	ATF_CHECK_STREQ("true", jstr(&r, "ok"));
+	ATF_CHECK(jstr(&r, "error") == NULL);
+	ATF_CHECK_MSG(drift_has_interface_origin(&r), "the interface drift "
+	    "or its origin was lost");
+	large = 0;
+	later = false;
+	it = NULL;
+	d = ucl_object_lookup(r.json, "drift");
+	while ((e = ucl_object_iterate(d, &it, true)) != NULL) {
+		kind = ucl_object_tostring(ucl_object_lookup(e, "kind"));
+		where = ucl_object_tostring(ucl_object_lookup(e, "path"));
+		if (kind != NULL && strcmp(kind, "too-large") == 0) {
+			large++;
+			why = ucl_object_tostring(ucl_object_lookup(e, "error"));
+			ATF_CHECK_STREQ("/arcana-firewall:firewall", where);
+			ATF_CHECK(has(why, "larger than a message from the host"));
+		} else if (large > 0 && kind != NULL && where != NULL &&
+		    where[0] == '/')
+			later = true;
+	}
+	ATF_CHECK_EQ(1, large);
+	ATF_CHECK_MSG(later, "the oversized reply stopped the comparison");
 	resp_free(&r);
 }
 
@@ -15168,6 +17245,15 @@ ATF_TC_BODY(sdwan_sfp, tc)
 	start(tc, 0, NULL);
 	enrol(&a);
 	r3_ab(sa, sb, sizeof(sa));
+	http("PUT", CC "sdwan/lists", "{\"arcana-console:lists\":{\"feeds\":["
+	    "{\"name\":\"deny\",\"text\":\"named.example\\n\"},"
+	    "{\"name\":\"isolate\",\"text\":\"quarantine.example\\n\"}]}}", &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	http("POST", CC "sdwan/fetch-lists", "{\"arcana-console:input\":{}}",
+	    &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
 	snprintf(doc, sizeof(doc), "%s", sdwan_good);
 	static const char *const edits[][2] = {
 		{ "{\"id\":\"g-urlf\",\"function\":\"urlf\",\"block\":["
@@ -15190,11 +17276,13 @@ ATF_TC_BODY(sdwan_sfp, tc)
 		    "\"2001:db8::53@8853#dns.example\"]},"
 		    "{\"id\":\"g-urlf\",\"function\":\"urlf\",\"block\":["
 		    "\"bad.example\",\"*.worse.example/ads/*\"],\"allow\":["
-		    "\"bad.example/ok\"],\"no-match\":\"block\"" },
+		    "\"bad.example/ok\"],\"lists\":{\"block\":[\"deny\"],"
+		    "\"quarantine\":[\"isolate\"]},\"no-match\":\"block\"" },
 		{ "\"g-urlf\",\"g-mdr\"]", "\"g-urlf\",\"g-mdr\",\"g-mbsf\","
 		    "\"g-pdns\"]" },
 		{ "\"block\":[\"ads.example\"]", "\"block\":[\"ads.example\","
-		    "\"cdn.*.example\"],\"quarantine\":[\"*.track.*\"]" },
+		    "\"cdn.*.example\"],\"quarantine\":[\"*.track.*\"],"
+		    "\"notify\":[\"quarantine\"]" },
 		{ "{\"name\":\"rest\",\"prefixes\":\"Default\"}",
 		    "{\"name\":\"rest\",\"prefixes\":\"Default\",\"policies\":[{"
 		    "\"app\":\"web\",\"policy\":\"fast\"}]}" },
@@ -15233,6 +17321,9 @@ ATF_TC_BODY(sdwan_sfp, tc)
 	 * it; each with its URLF, MBSF and MD+R as the service has them;
 	 * where it is reached, the resolver and c-icap here. */
 	ATF_REQUIRE_MSG((c = plan_spec(&r, "proxy")) != NULL, "%s", r.body);
+	ATF_CHECK_MSG(strstr(r.body, "\"z0-block\":\".named.example\\n"
+	    "# arcana quarantine\\n.quarantine.example\\n\"") != NULL, "%s",
+	    r.body);
 	ATF_CHECK_MSG(strstr(r.body, "\"mode\":\"inspect\",\"host\":\"a\"") !=
 	    NULL && strstr(c, "\"flavor\":\"sdwan\",\"service\":\"acme\","
 	    "\"fib\":1,\"listen\":[{\"end_point\":\"hq\",\"address\":"
@@ -15240,13 +17331,17 @@ ATF_TC_BODY(sdwan_sfp, tc)
 	    "\"resolver\":true,\"icap\":true,") != NULL, "%s", c);
 	/* The DNF's names with a * inside (R71) are the zone's Squid's. */
 	ATF_CHECK_MSG(strstr(c, "{\"name\":\"z0\",\"dnf\":[\"cdn.*.example\","
-	    "\"*.track.*\"],\"dnf_id\":\"g-dnf\",\"prefixes\":") != NULL, "%s",
+	    "\"*.track.*\"],\"dnf_id\":\"g-dnf\",\"dnf_report\":{"
+	    "\"quarantine\":[\"*.track.*\"],\"notify\":[\"quarantine\"]},"
+	    "\"prefixes\":") != NULL, "%s",
 	    c);
 	ATF_CHECK_MSG(strstr(c, "\"zones\":[{\"name\":\"z0\",\"dnf\":[\"cdn.*."
-	    "example\",\"*.track.*\"],\"dnf_id\":\"g-dnf\",\"prefixes\":"
+	    "example\",\"*.track.*\"],\"dnf_id\":\"g-dnf\",\"dnf_report\":{"
+	    "\"quarantine\":[\"*.track.*\"],\"notify\":[\"quarantine\"]},\"prefixes\":"
 	    "[\"10.1.0.0/16\",\"10.30.0.2/32\",\"10.30.0.64/32\"],") != NULL &&
 	    strstr(c, "{\"name\":\"z1\",\"dnf\":[\"cdn.*.example\",\"*.track.*\"],"
-	    "\"dnf_id\":\"g-dnf\",\"default\":true,\"urlf\"") != NULL &&
+	    "\"dnf_id\":\"g-dnf\",\"dnf_report\":{\"quarantine\":[\"*.track.*\"],"
+	    "\"notify\":[\"quarantine\"]},\"default\":true,\"urlf\"") != NULL &&
 	    strstr(c, "\"name\":\"z0\"") < strstr(c, "\"name\":\"z1\""), "%s",
 	    c);
 	ATF_CHECK_MSG(strstr(c, "\"urlf\":{\"no-match\":\"block\",\"block\":["
@@ -15275,7 +17370,8 @@ ATF_TC_BODY(sdwan_sfp, tc)
 	    "\"ok.tracker.example\",\"encryption\":[\"unencrypted\",\"dot\"]}],"
 	    "\"id\":\"g-pdns\"}")
 	    != NULL && strstr(c, "\"dnf\":{\"no-match\":"
-	    "\"allow\",\"block\":[\"ads.example\",\"cdn.*.example\"],"
+	    "\"allow\",\"notify\":[\"quarantine\"],"
+	    "\"block\":[\"ads.example\",\"cdn.*.example\"],"
 	    "\"quarantine\":[\"*.track.*\"],\"allow\":[\"ok.ads.example\"],"
 	    "\"id\":\"g-dnf\"}") !=
 	    NULL, "%s", c);
@@ -15687,6 +17783,10 @@ ATF_TC_BODY(sdwan_uswe_rekey, tc)
 	rc_act(CC "sdwan/rekey", "\"tunnel\":\"acme/a-inet-b-inet\"", &r);
 	EXPECT(&r, 200);
 	resp_free(&r);
+	rc_act(CC "sdwan/rekey", "\"tunnel\":\"acme/a-inet-b-inet\"", &r);
+	ATF_CHECK_MSG(r.status == 409 && strstr(r.body, "key rotation") != NULL,
+	    "%d %s", r.status, r.body);
+	resp_free(&r);
 	http("POST", CC "sdwan/apply", accepting(false), &r);
 	ATF_CHECK_MSG(r.status == 409 && strstr(r.body, "key rotation") != NULL,
 	    "%d %s", r.status, r.body);
@@ -15943,13 +18043,17 @@ ATF_TC_BODY(sdwan_jail, tc)
 {
 	struct authn	a;
 	struct resp	r;
+	FILE		*fp;
 	char		sa[16], sj[40];
 	char		doc[4096], t1[4096];
+	int		i;
 
 	need_fibs(2);
+	snprintf(harness_webconf, sizeof(harness_webconf), "mail_tick = 1;\n");
 	start(tc, 0, NULL);
 	enrol(&a);
 	r3_host("a", "jgd.sock", sa, sizeof(sa));
+	r3_settings("\"mail-sen\":\"soc@example.org\"", 204);
 	snprintf(sj, sizeof(sj), "%s/gw", sa);
 	snprintf(doc, sizeof(doc), "%s", sdwan_jail_doc);
 	while (swap_in(doc, "@A", sa, t1, sizeof(t1)))
@@ -16218,6 +18322,25 @@ ATF_TC_BODY(sdwan_jail, tc)
 	    NULL || strstr(r.body, "\"name\":\"uswe.ipsec101@gw.in\"") !=
 	    NULL, "%s", r.body);
 	ATF_CHECK(strstr(r.body, "\"arcana-ikeless:jail\":\"gw\"") != NULL);
+	resp_free(&r);
+	/* A daemon event from the jail names its jail and UNI in the SEN. */
+	fp = fopen("jroot/var/log/arcana-sdwan-dns-sw1-gw.log", "a");
+	ATF_REQUIRE(fp != NULL);
+	ATF_REQUIRE(fputs("[1792000020] unbound[1:0] info: ads.example. "
+	    "always_nxdomain 10.2.0.9@5353 jail-report.ads.example. A IN\n",
+	    fp) >= 0);
+	ATF_REQUIRE(fclose(fp) == 0);
+	for (i = 0; i < 300; i++) {
+		r3_sdwan("sen?q=jail-report", &r);
+		if (r.status == 200 && jstr(&r, "notices.0.id") != NULL)
+			break;
+		resp_free(&r);
+		usleep(100000);
+	}
+	ATF_REQUIRE_MSG(i < 300, "no notice for the jailed resolver's block");
+	ATF_CHECK_STREQ("gw", jstr(&r, "notices.0.jail"));
+	ATF_CHECK_STREQ("uni-br", jstr(&r, "notices.0.uni"));
+	ATF_CHECK_STREQ("a", jstr(&r, "notices.0.edge"));
 	resp_free(&r);
 }
 
@@ -18784,6 +20907,169 @@ sdwan_apply_done(void)
 	resp_free(&r);
 }
 
+CONSOLE_TC_LONG(sdwan_apply_state_responsive, "SD-WAN state reads and "
+    "the Console loop keep serving while an apply save waits")
+ATF_TC_BODY(sdwan_apply_state_responsive, tc)
+{
+	struct authn	 a;
+	struct resp	 r;
+	char		 sa[16], sb[16], doc[8192], lifn[32], laddr[64];
+	const char	*input;
+	pid_t		 writer, reader;
+	int		 status;
+	bool		 responsive;
+
+	need_fibs(2);
+	ATF_REQUIRE(setenv("FAKE_SDWAN_STATE_SAVE", "1", 1) == 0);
+	sdwan_apply_start(tc, &a, sa, sb, sizeof(sa), doc, sizeof(doc), lifn,
+	    sizeof(lifn), laddr, sizeof(laddr));
+	input = accepting(false);
+	put("state-save.hold", "");
+	ATF_REQUIRE((writer = fork()) != -1);
+	if (writer == 0) {
+		http("POST", CC "sdwan/apply", input, &r);
+		put("state-save.replied", "");
+		_exit(r.status == 200 ? 0 : 1);
+	}
+	wait_for("state-save.started");
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		http("GET", "/api/health", NULL, &r);
+		if (r.status != 200)
+			_exit(1);
+		resp_free(&r);
+		r4_read("apply-state", &r);
+		if (r.status != 200 || !ucl_object_toboolean(ucl_object_lookup(
+		    r.json, "applying")) ||
+		    jstr(&r, "apply.state") != NULL)
+			_exit(2);
+		resp_free(&r);
+		http("POST", CC "sdwan/apply", input, &r);
+		if (r.status != 409 || !has(r.body, "an apply is running"))
+			_exit(3);
+		put("state-save.checked", "");
+		_exit(0);
+	}
+	for (int i = 0; i < 200 && access("state-save.checked", F_OK) == -1;
+	    i++)
+		usleep(20000);
+	responsive = access("state-save.checked", F_OK) == 0;
+	ATF_CHECK(access("state-save.replied", F_OK) == -1);
+	put("state-save.release", "");
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "state reader or competing apply failed (%d)", status);
+	ATF_CHECK_MSG(responsive, "requests waited for the apply-state save");
+	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+	ATF_REQUIRE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	sdwan_wait(&r);
+	ATF_CHECK_STREQ("done", jstr(&r, "apply.state"));
+	resp_free(&r);
+}
+
+CONSOLE_TC_LONG(sdwan_reads_responsive, "SD-WAN and VN reads wait for "
+    "an Agent while Console health responds")
+ATF_TC_BODY(sdwan_reads_responsive, tc)
+{
+	static const struct {
+		const char	*path, *input, *field;
+		bool		 record;
+	} reads[] = {
+		{ CC "sdwan/plan", NULL, NULL, false },
+		{ CC "sdwan/ledger", NULL, NULL, false },
+		{ CC "sdwan/alt-marking", NULL,
+		    "arcana-console:alt-marking.links", false },
+		{ CC "sdwan/record?swvc=acme&jail=-", NULL,
+		    "arcana-console:record.record", true },
+		{ CC "sdwan/identities", NULL,
+		    "arcana-console:identities.identities.0.name", false },
+		{ VN_VN, NULL, "ietf-vn:virtual-network.vn.0.id", false },
+		{ "/restconf/operations/ietf-vn:vn-compute",
+		    "{\"ietf-vn:input\":{\"vn-member-list\":[]}}",
+		    "ietf-vn:output.vn-member-list", false },
+		{ "/restconf/data", NULL, "ietf-vn:virtual-network.vn.0.id",
+		    false },
+	};
+	struct authn	 a;
+	struct resp	 r;
+	char		 sa[16], sb[16], doc[8192], draft[8192];
+	pid_t		 planner, health;
+	int		 status;
+	bool		 responsive, root;
+
+	ATF_REQUIRE(setenv("FAKE_SDWAN_PLAN_READ", "1", 1) == 0);
+	ATF_REQUIRE(setenv("FAKE_SDWAN_RECORD_READ", "1", 1) == 0);
+	start(tc, 0, NULL);
+	enrol(&a);
+	r4_hosts(sa, sb, sizeof(sa));
+	ATF_REQUIRE(swap_in(sdwan_good, "\"id\":\"a-inet\",\"ucs\":\"inet\","
+	    "\"interface\":\"vtnet0\"", "\"id\":\"a-inet\",\"ucs\":\"inet\","
+	    "\"interface\":\"lo0\",\"addressing\":\"dhcp\"", doc, sizeof(doc)));
+	while (swap_in(doc, "@A", sa, draft, sizeof(draft)))
+		snprintf(doc, sizeof(doc), "%s", draft);
+	while (swap_in(doc, "@B", sb, draft, sizeof(draft)))
+		snprintf(doc, sizeof(doc), "%s", draft);
+	r4_keep(doc, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	for (size_t n = 0; n < nitems(reads); n++) {
+		root = strcmp(reads[n].path, "/restconf/data") == 0;
+		put(reads[n].record ? "record-read.hold" : "plan-read.hold", "");
+		ATF_REQUIRE((planner = fork()) != -1);
+		if (planner == 0) {
+			http(reads[n].input != NULL ? "POST" : "GET", reads[n].path,
+			    reads[n].input, &r);
+			put("plan-read.replied", "");
+			if (reads[n].field == NULL)
+				_exit(r.status == 409 && has(r.body, "has no address") ?
+				    0 : 1);
+			if (root && ucl_object_lookup_path(r.json,
+			    "ietf-l3vpn-ntw:l3vpn-ntw.vpn-services.vpn-service.0"
+			    ".vpn-id") == NULL)
+				_exit(2);
+			_exit(r.status == 200 && ucl_object_lookup_path(r.json,
+			    reads[n].field) != NULL ? 0 : 1);
+		}
+		wait_for("plan-read.started");
+		ATF_REQUIRE((health = fork()) != -1);
+		if (health == 0) {
+			http("GET", "/api/health", NULL, &r);
+			if (r.status != 200)
+				_exit(1);
+			put("plan-read.health", "");
+			_exit(0);
+		}
+		for (int i = 0; i < 200 && access("plan-read.health", F_OK) ==
+		    -1; i++)
+			usleep(20000);
+		responsive = access("plan-read.health", F_OK) == 0;
+		/* The root reply still uses the service it started from. */
+		if (responsive && root) {
+			http("DELETE", L3NM "/vpn-services/vpn-service=acme",
+			    NULL, &r);
+			ATF_CHECK_MSG(r.status == 204, "%d %s", r.status,
+			    r.body);
+			resp_free(&r);
+		}
+		ATF_CHECK(access("plan-read.replied", F_OK) == -1);
+		put("plan-read.release", "");
+		ATF_REQUIRE(waitpid(health, &status, 0) == health);
+		ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+		ATF_REQUIRE(waitpid(planner, &status, 0) == planner);
+		ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		    "%s returned an unexpected result", reads[n].path);
+		ATF_CHECK_MSG(responsive, "%s's Agent read blocked health",
+		    reads[n].path);
+		ATF_REQUIRE(unlink("plan-read.started") == 0);
+		ATF_REQUIRE(unlink("plan-read.replied") == 0);
+		ATF_REQUIRE(unlink("plan-read.health") == 0);
+		ATF_REQUIRE(unlink("plan-read.release") == 0);
+	}
+	http("GET", VN_VN, NULL, &r);
+	EXPECT(&r, 404);
+	resp_free(&r);
+}
+
 CONSOLE_TC_LONG(sdwan_apply_fresh, "SD-WAN applied, then made all again "
     "(fresh): the tunnels kept in rc.conf made again, the agents alive; "
     "a change of both edges applied to one alone (edges), the other's "
@@ -19508,7 +21794,7 @@ ATF_TC_BODY(sdwan_apply, tc)
 	 * R24, Table 3): Arcana's own function, the service, the source,
 	 * the action, its ID; mailed to the SEN recipients. */
 	for (i = 0; i < 300; i++) {
-		r4_read("sen", &r);
+		r4_read("sen?q=Intrusion%20detection", &r);
 		if (r.status == 200 && ucl_object_toint(ucl_object_lookup(r.json,
 		    "count")) > 0)
 			break;
@@ -19528,8 +21814,8 @@ ATF_TC_BODY(sdwan_apply, tc)
 	    "LOCAL telnet (severity 2): 10.0.0.9:4444 to 10.0.0.1:23 TCP on "
 	    "lo0 at ") != NULL, "%s", r.body);
 	resp_free(&r);
-	for (i = 0; i < 100 && system("grep -q 'Security Event Notification' "
-	    "mail.out") != 0; i++)
+	for (i = 0; i < 100 && system("grep -q 'Security Function: "
+	    "Intrusion detection' mail.out 2>/dev/null") != 0; i++)
 		usleep(100000);
 	ATF_CHECK_MSG(system("grep -q 'Security Function: Intrusion detection' "
 	    "mail.out && grep -q '^Subject: Arcana: .*Security Event "
@@ -19666,6 +21952,142 @@ ATF_TC_BODY(sdwan_apply, tc)
 	resp_free(&r);
 }
 
+CONSOLE_TC(sdwan_identity_store_order, "SD-WAN identity writes wait off "
+    "the loop, keep concurrent edits and recheck access")
+ATF_TC_BODY(sdwan_identity_store_order, tc)
+{
+	static const char *const actions[] = { "issue-identity",
+	    "revoke-identity" };
+	static const char *const inputs[] = {
+	    "\"swvc\":\"acme\",\"end-point\":\"road\",\"name\":\"bob\","
+	    "\"zone\":\"office\"",
+	    "\"swvc\":\"acme\",\"end-point\":\"road\",\"name\":\"alice\""
+	};
+	struct authn	 a, delegate;
+	struct resp	 r;
+	char		 sa[16], sb[16], doc[8192], path[192], marker[64], owner[160];
+	pid_t		 writers[nitems(actions)], reader;
+	int		 fd, status;
+	bool		 responsive;
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	r3_ab(sa, sb, sizeof(sa));
+	sdwan_good_at(sa, sb, doc, sizeof(doc));
+	r3_keep(doc);
+	ATF_REQUIRE((fd = open("data/l3nm.lock", O_RDWR)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	for (size_t i = 0; i < nitems(actions); i++) {
+		snprintf(marker, sizeof(marker), "%s.started", actions[i]);
+		ATF_REQUIRE((writers[i] = fork()) != -1);
+		if (writers[i] == 0) {
+			close(fd);
+			put(marker, "");
+			snprintf(path, sizeof(path), CC "sdwan/%s", actions[i]);
+			rc_act(path, inputs[i], &r);
+			snprintf(marker, sizeof(marker), "%s.replied", actions[i]);
+			put(marker, "");
+			_exit(r.status == 200 ? 0 : 1);
+		}
+		wait_for(marker);
+	}
+	usleep(200000);
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		close(fd);
+		http("GET", "/api/health", NULL, &r);
+		if (r.status != 200)
+			_exit(1);
+		put("identity.health", "");
+		_exit(0);
+	}
+	for (int i = 0; i < 100 && access("identity.health", F_OK) == -1; i++)
+		usleep(20000);
+	responsive = access("identity.health", F_OK) == 0;
+	for (size_t i = 0; i < nitems(actions); i++) {
+		snprintf(marker, sizeof(marker), "%s.replied", actions[i]);
+		ATF_CHECK(access(marker, F_OK) == -1);
+	}
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_CHECK_MSG(responsive, "the write lock blocked the request loop");
+	for (size_t i = 0; i < nitems(actions); i++) {
+		ATF_REQUIRE(waitpid(writers[i], &status, 0) == writers[i]);
+		ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		    "%s failed", actions[i]);
+	}
+	r3_doc(&r);
+	ATF_CHECK_STREQ("3", jstr(&r, "version"));
+	ATF_CHECK(has(r.body, "\"name\":\"bob\""));
+	ATF_CHECK(!has(r.body, "\"name\":\"alice\""));
+	ATF_CHECK(!has(r.body, "PrivateKey"));
+	resp_free(&r);
+
+	/* A queued issue must recheck the role before saving or returning a
+	 * key. Changing the role uses a different store and can finish now. */
+	strlcpy(owner, cookie, sizeof(owner));
+	r1_role("identity-operator", "operator", "operator");
+	cc_user(&delegate, "delegate", "\"role\":[\"identity-operator\"]", -7);
+	ATF_REQUIRE((fd = open("data/l3nm.lock", O_RDWR)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((writers[0] = fork()) != -1);
+	if (writers[0] == 0) {
+		close(fd);
+		put("declined-issue.started", "");
+		rc_act(CC "sdwan/issue-identity", "\"swvc\":\"acme\",\"end-point\":"
+		    "\"road\",\"name\":\"declined\",\"zone\":\"office\"", &r);
+		_exit(r.status == 403 && !has(r.body, "PrivateKey") ? 0 : 1);
+	}
+	wait_for("declined-issue.started");
+	usleep(200000);
+	strlcpy(cookie, owner, sizeof(cookie));
+	r1_role("identity-operator", "member", "viewer");
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(writers[0], &status, 0) == writers[0]);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	r3_doc(&r);
+	ATF_CHECK_STREQ("3", jstr(&r, "version"));
+	ATF_CHECK(!has(r.body, "\"name\":\"declined\""));
+	resp_free(&r);
+
+	/* A refused save keeps the previous version and returns no key. */
+	ATF_REQUIRE(chmod("data", 0500) == 0);
+	rc_act(CC "sdwan/issue-identity", "\"swvc\":\"acme\",\"end-point\":"
+	    "\"road\",\"name\":\"unsaved\",\"zone\":\"office\"", &r);
+	ATF_REQUIRE(chmod("data", 0700) == 0);
+	ATF_CHECK_EQ(409, r.status);
+	ATF_CHECK(!has(r.body, "PrivateKey"));
+	resp_free(&r);
+	r3_doc(&r);
+	ATF_CHECK_STREQ("3", jstr(&r, "version"));
+	ATF_CHECK(!has(r.body, "\"name\":\"unsaved\""));
+	resp_free(&r);
+}
+
+CONSOLE_TC(sdwan_fixture_logs, "Delayed SD-WAN fixture logs cannot recreate "
+    "removed output directories")
+ATF_TC_BODY(sdwan_fixture_logs, tc)
+{
+	int i;
+
+	start(tc, 0, NULL);
+	ATF_REQUIRE(mkdir("discarded", 0700) == 0);
+	ATF_REQUIRE(mkdir("retained", 0700) == 0);
+	put("discarded.conf", "access_log discarded/access.log arcana\n");
+	put("retained.conf", "access_log retained/access.log arcana\n");
+	ATF_REQUIRE(system("tools/squid -f discarded.conf && "
+	    "tools/squid -f retained.conf && rm -r discarded") == 0);
+	for (i = 0; i < 100 && system("grep -q TCP_DENIED retained/access.log "
+	    "2>/dev/null") != 0; i++)
+		usleep(100000);
+	ATF_REQUIRE_MSG(i < 100, "the retained fixture log did not arrive");
+	ATF_CHECK_MSG(access("discarded", F_OK) == -1,
+	    "a delayed fixture recreated its output directory");
+}
+
 CONSOLE_TC_LONG(sdwan_apply_identities, "SD-WAN's remote identities: issued, "
     "listed, in a group, revoked; the audit trail")
 ATF_TC_BODY(sdwan_apply_identities, tc)
@@ -19695,7 +22117,9 @@ ATF_TC_BODY(sdwan_apply_identities, tc)
 	    "\nEndpoint = 192.0.2.1:51820\n") != NULL && strstr(jstr(&r,
 	    "config"), "AllowedIPs = 10.1.0.0/24, 10.1.8.0/22, 10.30.0.0/24, "
 	    "2001:db8:1::/64\n") != NULL, "%s", r.body);
-	ATF_CHECK_STREQ("true", jstr(&r, "applied"));
+	ATF_CHECK_MSG(jstr(&r, "applied") != NULL &&
+	    strcmp(jstr(&r, "applied"), "true") == 0, "identity apply: %s",
+	    jstr(&r, "why") != NULL ? jstr(&r, "why") : "no reason given");
 	ATF_CHECK(strlen(jstr(&r, "public_key")) == 44);
 	resp_free(&r);
 	sdwan_wait(&r);
@@ -19821,6 +22245,7 @@ ATF_TC_BODY(sdwan_apply_steer, tc)
 	size_t		i;
 
 	need_fibs(2);
+	ATF_REQUIRE(setenv("FAKE_SDWAN_PIN_SAVE", "1", 1) == 0);
 	sdwan_apply_start(tc, &a, sa, sb, sizeof(sa), doc, sizeof(doc), lifn,
 	    sizeof(lifn), laddr, sizeof(laddr));
 	sdwan_apply_done();
@@ -19851,6 +22276,9 @@ ATF_TC_BODY(sdwan_apply_steer, tc)
 	 */
 	{
 		char	tbl[64], pfx[64], c1[96], pin[400];
+		pid_t	writer, reader;
+		int	fd, status;
+		bool	responsive;
 
 		snprintf(body, sizeof(body), FLEET "%s/arcana-steer:steering/"
 		    "state", sb);
@@ -19880,9 +22308,46 @@ ATF_TC_BODY(sdwan_apply_steer, tc)
 		resp_free(&r);
 		snprintf(pin, sizeof(pin), "\"edge\":\"%s\",\"table\":\"%s\","
 		    "\"prefix\":\"%s\",\"candidate\":\"%s\"", sb, tbl, pfx, c1);
-		rc_act(CC "sdwan/pin", pin, &r);
-		EXPECT(&r, 200);
-		resp_free(&r);
+		ATF_REQUIRE((fd = open("data/sdwan-pins.lock", O_RDWR | O_CREAT,
+		    0600)) != -1);
+		ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+		put("pin-save.hold", "");
+		ATF_REQUIRE((writer = fork()) != -1);
+		if (writer == 0) {
+			close(fd);
+			put("pin-save.requested", "");
+			rc_act(CC "sdwan/pin", pin, &r);
+			put("pin-save.replied", "");
+			_exit(r.status == 200 ? 0 : 1);
+		}
+		wait_for("pin-save.requested");
+		for (i = 0; i < 50 && access("pin-save.started", F_OK) == -1;
+		    i++)
+			usleep(20000);
+		ATF_CHECK_MSG(access("pin-save.started", F_OK) == -1,
+		    "the pin reached the Agent while the writer lock was held");
+		ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+		close(fd);
+		wait_for("pin-save.started");
+		ATF_REQUIRE((reader = fork()) != -1);
+		if (reader == 0) {
+			http("GET", "/api/health", NULL, &r);
+			if (r.status != 200)
+				_exit(1);
+			put("pin-save.checked", "");
+			_exit(0);
+		}
+		for (i = 0; i < 100 && access("pin-save.checked", F_OK) == -1;
+		    i++)
+			usleep(20000);
+		responsive = access("pin-save.checked", F_OK) == 0;
+		ATF_CHECK(access("pin-save.replied", F_OK) == -1);
+		put("pin-save.release", "");
+		ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+		ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+		ATF_CHECK_MSG(responsive, "the pin save blocked the Console loop");
+		ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+		ATF_REQUIRE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 		rc_get(body, &r);
 		EXPECT(&r, 200);
 		ATF_CHECK_STREQ("override", jstr(&r, ST "reason"));
@@ -21409,7 +23874,9 @@ ATF_TC_BODY(sdwan_apply_security, tc)
 	 * jail's beneath ./jroot, its program the stand-in's); running
 	 * keeps its jail, the state says it. */
 	{
+		const char *edge;
 		FILE	*fp;
+		int	 i;
 
 		ATF_REQUIRE(rename("fake-jexec", "fake-jexec.was") == 0);
 		ATF_REQUIRE((fp = fopen("fake-jexec", "w")) != NULL);
@@ -21455,6 +23922,29 @@ ATF_TC_BODY(sdwan_apply_security, tc)
 		ATF_CHECK_MSG(strstr(r.body, "\"name\":\"sec-jl\"") != NULL &&
 		    strstr(r.body, "\"jail\":\"gw\"}") != NULL, "%s", r.body);
 		resp_free(&r);
+		fp = fopen("jroot/var/db/arcana-security/sdwan-ids-sec-jl.d/"
+		    "eve.json", "a");
+		ATF_REQUIRE(fp != NULL);
+		ATF_REQUIRE(fputs("{\"event_type\":\"alert\","
+		    "\"in_iface\":\"lo0\",\"src_ip\":\"192.0.2.9\",\"alert\":{"
+		    "\"signature_id\":1000010,\"rev\":1,\"action\":\"allowed\","
+		    "\"signature\":\"jail-suricata-report\"}}\n", fp) >= 0);
+		ATF_REQUIRE(fclose(fp) == 0);
+		for (i = 0; i < 300; i++) {
+			r3_sdwan("sen?q=jail-suricata-report", &r);
+			if (r.status == 200 && jstr(&r, "notices.0.id") != NULL)
+				break;
+			resp_free(&r);
+			usleep(100000);
+		}
+		ATF_REQUIRE_MSG(i < 300, "no SEN for the jailed Suricata alert");
+		ATF_CHECK_STREQ("gw", jstr(&r, "notices.0.jail"));
+		/* The fixture registers two names for the same Agent. */
+		edge = jstr(&r, "notices.0.edge");
+		ATF_CHECK_MSG(edge != NULL && (strcmp(edge, "a") == 0 ||
+		    strcmp(edge, "b") == 0), "%s", r.body);
+		ATF_CHECK_STREQ("192.0.2.9", jstr(&r, "notices.0.source"));
+		resp_free(&r);
 		r4_sec(sa, "a", "{\"what\":\"ids\",\"instances\":[]}", &r);
 		R4_SAVED(&r);
 		resp_free(&r);
@@ -21474,12 +23964,31 @@ ATF_TC_BODY(sdwan_apply_security, tc)
 	ATF_CHECK(access("sdwan-proxy-sw1.conf", F_OK) == 0);
 }
 
+static ucl_object_t *
+sdwan_applied_document(void)
+{
+	struct ucl_parser *p;
+	ucl_object_t	  *state, *doc;
+
+	p = ucl_parser_new(UCL_PARSER_NO_IMPLICIT_ARRAYS |
+	    UCL_PARSER_DISABLE_MACRO);
+	ATF_REQUIRE(ucl_parser_add_file(p, "data/sdwan-state.json"));
+	state = ucl_parser_get_object(p);
+	ucl_parser_free(p);
+	ATF_REQUIRE(state != NULL && ucl_object_lookup(state, "applied_l3nm")
+	    != NULL);
+	doc = ucl_object_copy(ucl_object_lookup(state, "applied_l3nm"));
+	ucl_object_unref(state);
+	return (doc);
+}
+
 CONSOLE_TC_LONG(sdwan_apply_rollback, "SD-WAN's apply rolled back when a step "
     "fails after others were made")
 ATF_TC_BODY(sdwan_apply_rollback, tc)
 {
 	struct authn	a;
 	struct resp	r;
+	ucl_object_t	*before, *after;
 	char		sa[16], sb[16];
 	char		doc[8192], t1[8192], lifn[32], laddr[64];
 
@@ -21487,6 +23996,7 @@ ATF_TC_BODY(sdwan_apply_rollback, tc)
 	sdwan_apply_start(tc, &a, sa, sb, sizeof(sa), doc, sizeof(doc), lifn,
 	    sizeof(lifn), laddr, sizeof(laddr));
 	sdwan_apply_done();
+	before = sdwan_applied_document();
 	/* Kept with the MPLS tunnel a geneve one, as sdwan_apply_plan's
 	 * last, as sdwan_apply's rollback had it. */
 	ATF_REQUIRE(swap_in(doc, "\"kind\":\"gif\"", "\"kind\":\"geneve\"", t1,
@@ -21534,6 +24044,11 @@ ATF_TC_BODY(sdwan_apply_rollback, tc)
 	    "-ge 2 && grep -q '^gre100 create' ifconfig.log") == 0,
 	    "the tunnel was not made and taken away again");
 	resp_free(&r);
+	after = sdwan_applied_document();
+	ATF_CHECK_MSG(ucl_object_compare(before, after) == 0,
+	    "the failed apply replaced the last applied document");
+	ucl_object_unref(before);
+	ucl_object_unref(after);
 }
 
 static const char *const cl_nodes[] = { "na", "nb", "nc" };
@@ -21587,9 +24102,10 @@ cl_until(const char *cwd, int i, const char *path, const char *want)
 /* What a case adds to each node's web.conf ("enrol_ttl = 5;"). */
 static const char	*cl_conf = "";
 
-/* Node i started in its directory under cwd, of the three. */
+/* Node i started in its directory under cwd, with optional saved data. */
 static void
-cl_node(const atf_tc_t *tc, const char *cwd, int i)
+cl_node_prepared(const atf_tc_t *tc, const char *cwd, int i,
+    void (*prepare)(void))
 {
 	char	nodes[1024];
 	int	k, n;
@@ -21609,9 +24125,20 @@ cl_node(const atf_tc_t *tc, const char *cwd, int i)
 	snprintf(harness_webconf, sizeof(harness_webconf), "cluster { self = "
 	    "\"%s\"; listen = \"unix:%s/%s/cl.sock\"; %s }\n%s\n", cl_nodes[i],
 	    cwd, cl_nodes[i], nodes, cl_conf);
+	if (getenv("FAKE_CLUSTER_SETUP_SAVE") != NULL)
+		put("setup-save.hold", "");
+	if (prepare != NULL)
+		prepare();
 	start(tc, 0, NULL);
 	harness_webconf[0] = '\0';
 	ATF_REQUIRE(chdir(cwd) == 0);
+}
+
+static void
+cl_node(const atf_tc_t *tc, const char *cwd, int i)
+{
+
+	cl_node_prepared(tc, cwd, i, NULL);
 }
 
 /* The first n consoles started, not set up; the seed leads, and has the
@@ -21651,6 +24178,63 @@ cl_start(const atf_tc_t *tc, const char *cwd, struct authn *a)
 	ATF_CHECK(cl_until(cwd, 2, CC "hosts", "\"arcana-console:hosts\""));
 }
 
+/* Two replicas start runs; the leader changes them while they wait. */
+static void
+cl_runs(const char *cwd, const char *sid)
+{
+	struct resp	 r;
+	char		 wid[16], first[32], second[32], body[256], path[128];
+	pid_t		 pid;
+	FILE		*fp;
+	int		 status;
+
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	snprintf(body, sizeof(body), "\"name\":\"cluster approval\",\"host\":"
+	    "[\"%s\"],\"step\":[{\"id\":\"ok\",\"approval\":{\"text\":\"go?\"}}]",
+	    sid);
+	r2_wf_new(body, wid, sizeof(wid));
+	ATF_REQUIRE(chdir(cwd) == 0);
+	snprintf(path, sizeof(path), CC "workflows/workflow=%s", wid);
+	ATF_REQUIRE(cl_until(cwd, 1, path, "\"cluster approval\""));
+	ATF_REQUIRE(cl_until(cwd, 2, path, "\"cluster approval\""));
+	ATF_REQUIRE((pid = fork()) != -1);
+	if (pid == 0) {
+		ATF_REQUIRE(chdir(cl_nodes[2]) == 0);
+		r2_run(wid, NULL, second, sizeof(second));
+		ATF_REQUIRE(chdir(cwd) == 0);
+		put("second-run", second);
+		_exit(0);
+	}
+	ATF_REQUIRE(chdir(cl_nodes[1]) == 0);
+	r2_run(wid, NULL, first, sizeof(first));
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_REQUIRE(waitpid(pid, &status, 0) == pid);
+	ATF_REQUIRE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE((fp = fopen("second-run", "r")) != NULL);
+	ATF_REQUIRE(fgets(second, sizeof(second), fp) != NULL);
+	fclose(fp);
+	ATF_CHECK(strcmp(first, second) != 0);
+
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	step_wait(first, 0, "waiting", &r);
+	resp_free(&r);
+	step_wait(second, 0, "waiting", &r);
+	resp_free(&r);
+	snprintf(path, sizeof(path), CC "runs/run=%s/approve", first);
+	rc_act(path, "\"step\":\"ok\"", &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	snprintf(path, sizeof(path), CC "runs/run=%s/stop", second);
+	rc_act(path, NULL, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	ATF_REQUIRE(chdir(cwd) == 0);
+	snprintf(path, sizeof(path), CC "runs/run=%s", first);
+	ATF_CHECK(cl_until(cwd, 2, path, "\"state\":\"done\""));
+	snprintf(path, sizeof(path), CC "runs/run=%s", second);
+	ATF_CHECK(cl_until(cwd, 1, path, "\"state\":\"cancelled\""));
+}
+
 /*
  * Three consoles of a cluster, each in its own directory, joined by unix
  * sockets: the seed leads, a change made on any is every one's, a
@@ -21661,10 +24245,14 @@ CLUSTER_TC(cluster, "Three consoles of a cluster: the seed leads, a change "
     "loses nothing")
 ATF_TC_BODY(cluster, tc)
 {
+	static const char l3path[] = L3NM "/vpn-services/vpn-service=4G";
+	static const char l3patch[] = "{\"ietf-l3vpn-ntw:vpn-service\":[{"
+	    "\"vpn-id\":\"4G\",\"vpn-name\":\"shared service\"}]}";
 	struct authn	a;
 	struct resp	r;
 	char		cwd[MAXPATHLEN], key[64], far[16];
-	char		path[128], body[256];
+	char		path[128], body[256], tag[64], hdr[96];
+	char		from[16], to[16], uri[MAXPATHLEN + 16];
 	pid_t		pid;
 	int		i, k, st;
 
@@ -21678,6 +24266,39 @@ ATF_TC_BODY(cluster, tc)
 	for (i = 0; i < 3; i++)
 		ATF_CHECK_MSG(cl_until(cwd, i, CC "hosts", "\"far\""),
 		    "%s", cl_nodes[i]);
+
+	/* A tag returned by a follower names the same saved version on every
+	 * node. Both writes need the lock, even when forwarded. */
+	ATF_REQUIRE(chdir(cl_nodes[1]) == 0);
+	http("POST", L3NM, l3nm_fig32, &r);
+	EXPECT(&r, 201);
+	ATF_REQUIRE(resp_header(&r, "etag", tag, sizeof(tag)) != NULL);
+	resp_free(&r);
+	snprintf(hdr, sizeof(hdr), "If-Match: %s\r\n", tag);
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	http_with("PATCH", l3path, hdr, l3patch, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_REQUIRE(chdir(cl_nodes[2]) == 0);
+	http_with("PATCH", l3path, hdr, l3patch, &r);
+	EXPECT(&r, 412);
+	resp_free(&r);
+	ATF_REQUIRE(chdir(cwd) == 0);
+	for (i = 0; i < 3; i++)
+		ATF_CHECK(cl_until(cwd, i, l3path, "\"shared service\""));
+
+	ATF_REQUIRE(chdir(cl_nodes[1]) == 0);
+	http("PUT", CC "sdwan/lists", "{\"arcana-console:lists\":{\"feeds\":["
+	    "{\"name\":\"shared-list\",\"text\":\"first.example\\nsecond.example\"}]}}",
+	    &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	ATF_REQUIRE(chdir(cwd) == 0);
+	for (i = 0; i < 3; i++)
+		ATF_CHECK(cl_until(cwd, i, CC "sdwan/lists", "\"count\":2"));
+
 	/* A store read, changed and written again on two nodes at the same
 	 * time, ten times over: each reads what the other wrote before it
 	 * (the cluster's lock, and the writes committed before it waited
@@ -21714,6 +24335,255 @@ ATF_TC_BODY(cluster, tc)
 		ATF_CHECK_MSG(strstr(r.body, key) != NULL, "em%d's label "
 		    "written over: %.400s", k, r.body);
 	}
+	resp_free(&r);
+	ATF_REQUIRE(chdir(cwd) == 0);
+
+	/* API token creation also merges changes from different nodes. */
+	ATF_REQUIRE((pid = fork()) != -1);
+	if (pid == 0) {
+		ATF_REQUIRE(chdir(cl_nodes[2]) == 0);
+		http("POST", CC "tokens/create", "{\"arcana-console:input\":{"
+		    "\"name\":\"issued-on-nc\"}}", &r);
+		_exit(r.status == 200 ? 0 : 1);
+	}
+	ATF_REQUIRE(chdir(cl_nodes[1]) == 0);
+	http("POST", CC "tokens/create", "{\"arcana-console:input\":{"
+	    "\"name\":\"issued-on-nb\"}}", &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_REQUIRE(waitpid(pid, &st, 0) == pid);
+	ATF_CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+	ATF_CHECK(cl_until(cwd, 0, CC "tokens", "issued-on-nb"));
+	ATF_CHECK(cl_until(cwd, 0, CC "tokens", "issued-on-nc"));
+
+	/* A follower starts a relay between two registered local agents. */
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	cc_host("sender", "jgd.sock", from, sizeof(from));
+	snprintf(uri, sizeof(uri), "unix:%s/%s/./jgd.sock", cwd, cl_nodes[0]);
+	host_add("receiver", uri, to, sizeof(to));
+	put("zsend.data", "cluster stream\n");
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_REQUIRE(cl_until(cwd, 1, CC "hosts", "\"receiver\""));
+	ATF_REQUIRE(chdir(cl_nodes[1]) == 0);
+	snprintf(body, sizeof(body), "\"from\":\"%s\",\"snapshot\":\"tank/a@1\","
+	    "\"to\":\"%s\",\"dataset\":\"tank/cluster-copy\"", from, to);
+	rc_act(CC "transfers/start", body, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE(jstr(&r, "id") != NULL);
+	snprintf(path, sizeof(path), CC "transfers/transfer=%s", jstr(&r,
+	    "id"));
+	resp_free(&r);
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_CHECK(cl_until(cwd, 0, path, "\"state\":\"done\""));
+	ATF_CHECK(cl_until(cwd, 2, path, "\"state\":\"done\""));
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	ATF_CHECK_EQ(0, system("cmp -s zsend.data zrecv.data"));
+	ATF_REQUIRE(chdir(cwd) == 0);
+	cl_runs(cwd, from);
+}
+
+CLUSTER_TC(cluster_plugin_accounts, "A change of accounts before proposal "
+    "invalidates local and forwarded plugin writes")
+ATF_TC_BODY(cluster_plugin_accounts, tc)
+{
+	struct authn	 a;
+	struct resp	 r;
+	char		 cwd[MAXPATHLEN], conf[MAXPATHLEN + 32];
+	char		 path[128], body[192];
+	pid_t		 writer;
+	int		 status;
+
+	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
+	ATF_REQUIRE(mkdir("plugins", 0755) == 0);
+	cdata_theme("test-theme", "\"--bg\":\"#000\"");
+	snprintf(conf, sizeof(conf), "plugins_dir = \"%s/plugins\";", cwd);
+	cl_conf = conf;
+	ATF_REQUIRE(setenv("FAKE_CLUSTER_PLUGIN_SAVE", "1", 1) == 0);
+	cl_start(tc, cwd, &a);
+	cl_conf = "";
+	ATF_REQUIRE(unsetenv("FAKE_CLUSTER_PLUGIN_SAVE") == 0);
+
+	for (int i = 0; i < 2; i++) {
+		ATF_REQUIRE(chdir(cl_nodes[i]) == 0);
+		put("plugin-save.hold", "");
+		ATF_REQUIRE((writer = fork()) != -1);
+		if (writer == 0) {
+			r1_enable("test-theme", "true", &r);
+			_exit(r.status >= 400 && r.status < 600 ? 0 : 1);
+		}
+		wait_for("plugin-save.started");
+		ATF_REQUIRE(chdir(cwd) == 0);
+		ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+		/* An unassigned group changes the document without changing
+		 * the owner's role on either node. */
+		snprintf(path, sizeof(path), CC "groups/group=unused%d", i);
+		snprintf(body, sizeof(body), "{\"arcana-console:group\":[{"
+		    "\"name\":\"unused%d\",\"role\":[\"viewer\"]}]}", i);
+		http("PUT", path, body, &r);
+		EXPECT(&r, 201);
+		resp_free(&r);
+		ATF_REQUIRE(chdir(cwd) == 0);
+		ATF_REQUIRE(chdir(cl_nodes[i]) == 0);
+		put("plugin-save.release", "");
+		ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+		ATF_REQUIRE_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		    "node %d accepted the stale write", i);
+		ATF_REQUIRE(chdir(cwd) == 0);
+		ATF_REQUIRE(cl_until(cwd, 1, path, "unused"));
+	}
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	http("GET", CC "plugins", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("false", cplug_str(&r, "test-theme", "enabled"));
+	resp_free(&r);
+	r1_enable("test-theme", "true", &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	ATF_REQUIRE(chdir(cwd) == 0);
+}
+
+CLUSTER_TC(cluster_account_reload, "A peer account reload preserves deleted "
+    "defaults, updates its ETag, and does not wait for Raft on the loop")
+ATF_TC_BODY(cluster_account_reload, tc)
+{
+	struct authn	 a, b;
+	struct resp	 r;
+	char		 cwd[MAXPATHLEN], before[128], after[128];
+	pid_t		 writer, health, reader;
+	int		 status, i;
+	bool		 responsive;
+
+	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
+	ATF_REQUIRE(setenv("FAKE_CLUSTER_ACCOUNT_SAVE", "1", 1) == 0);
+	cl_start(tc, cwd, &a);
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	cc_user(&b, "delegate", "\"role\":[\"owner\"]", -8);
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_REQUIRE(cl_until(cwd, 1, CC "users/user=delegate",
+	    "\"name\":\"delegate\""));
+	ATF_REQUIRE(chdir(cl_nodes[1]) == 0);
+	http("GET", CC "users", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE(resp_header(&r, "etag", before, sizeof(before)) != NULL);
+	resp_free(&r);
+	put("account-save.hold", "");
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_REQUIRE((writer = fork()) != -1);
+	if (writer == 0) {
+		if (chdir(cl_nodes[0]) != 0)
+			_exit(1);
+		http("DELETE", CC "users/user=admin", NULL, &r);
+		if (r.status != 204)
+			_exit(2);
+		resp_free(&r);
+		http("DELETE", CC "roles/role=viewer", NULL, &r);
+		_exit(r.status == 204 ? 0 : 3);
+	}
+
+	ATF_REQUIRE(chdir(cl_nodes[1]) == 0);
+	wait_for("account-save.started");
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		put("account-save.status", "");
+		http("GET", CC "cluster", NULL, &r);
+		_exit(r.status == 200 ? 0 : 1);
+	}
+	wait_for("account-save.status");
+	/* Let the 500 ms reload timer fire while the write is still held. */
+	usleep(750000);
+	ATF_REQUIRE((health = fork()) != -1);
+	if (health == 0) {
+		cookie[0] = '\0';
+		http("GET", "/api/health", NULL, &r);
+		if (r.status != 200)
+			_exit(1);
+		put("account-save.health", "");
+		_exit(0);
+	}
+	for (i = 0; i < 100 && access("account-save.health", F_OK) == -1; i++)
+		usleep(20000);
+	responsive = access("account-save.health", F_OK) == 0;
+	put("account-save.release", "");
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(health, &status, 0) == health);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_CHECK_MSG(responsive, "the follower's health waited for fsync");
+	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+	ATF_REQUIRE_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "the leader's account edits failed, child status %d", status);
+
+	status = 0;
+	for (i = 0; i < 50 && status != 404; i++) {
+		http("GET", CC "roles/role=viewer", NULL, &r);
+		status = r.status;
+		resp_free(&r);
+		if (status != 404)
+			usleep(100000);
+	}
+	ATF_CHECK_EQ(status, 404);
+	http("GET", CC "users/user=admin", NULL, &r);
+	ATF_CHECK_EQ(r.status, 404);
+	resp_free(&r);
+	http("GET", CC "users", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE(resp_header(&r, "etag", after, sizeof(after)) != NULL);
+	ATF_CHECK(strcmp(before, after) != 0);
+	resp_free(&r);
+	ATF_REQUIRE(chdir(cwd) == 0);
+}
+
+CLUSTER_TC(cluster_session_activity, "Another session's replication "
+    "does not discard a session's recent activity")
+ATF_TC_BODY(cluster_session_activity, tc)
+{
+	struct authn		 a;
+	struct resp		 r;
+	struct ucl_parser	*p;
+	ucl_object_t		*doc;
+	unsigned char		 hash[32], *json;
+	unsigned int		 n;
+	char			 cwd[MAXPATHLEN], first[128], hex[65], path[128];
+	int			 i;
+
+	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
+	cl_start(tc, cwd, &a);
+	strlcpy(first, cookie, sizeof(first));
+	ATF_REQUIRE(strncmp(first, "arc_session=", 12) == 0);
+	ATF_REQUIRE(EVP_Digest(first + 12, strlen(first + 12), hash, &n,
+	    EVP_sha256(), NULL) == 1 && n == sizeof(hash));
+	for (i = 0; i < (int)sizeof(hash); i++)
+		snprintf(hex + 2 * i, 3, "%02x", hash[i]);
+	snprintf(path, sizeof(path), "data/sessions/%s.json", hex);
+
+	/* On na the first session has recent activity in memory. Stand in
+	 * for its saved timestamp lagging that activity past the idle limit. */
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	p = ucl_parser_new(0);
+	ATF_REQUIRE(ucl_parser_add_file(p, path));
+	doc = ucl_parser_get_object(p);
+	ucl_parser_free(p);
+	ucl_object_replace_key(doc, ucl_object_fromint(time(NULL) - 3600),
+	    "last", 0, false);
+	ATF_REQUIRE((json = ucl_object_emit(doc, UCL_EMIT_JSON)) != NULL);
+	put("data/session.slow", (const char *)json);
+	ATF_REQUIRE(rename("data/session.slow", path) == 0);
+	free(json);
+	ucl_object_unref(doc);
+	ATF_REQUIRE(chdir(cwd) == 0);
+
+	ATF_REQUIRE(chdir(cl_nodes[1]) == 0);
+	cookie[0] = '\0';
+	do_login(&a, 1, harness_origin, RP_ID, NULL, false, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_REQUIRE(cl_until(cwd, 0, CC "hosts", "\"arcana-console:hosts\""));
+	strlcpy(cookie, first, sizeof(cookie));
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	http("GET", CC "hosts", NULL, &r);
+	EXPECT(&r, 200);
 	resp_free(&r);
 	ATF_REQUIRE(chdir(cwd) == 0);
 }
@@ -21783,6 +24653,303 @@ cl_pid(const char *cwd, int i, const char *file)
 	return ((pid_t)pid);
 }
 
+CLUSTER_TC(cluster_apply_io, "A replica with a failed store write "
+    "yields leadership and catches up after the path is repaired")
+ATF_TC_BODY(cluster_apply_io, tc)
+{
+	struct authn	a;
+	struct resp	r;
+	char		cwd[MAXPATHLEN], path[128], next[128], body[256], far[16];
+
+	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
+	ATF_REQUIRE(setenv("FAKE_CLUSTER_LABEL_SAVE", "1", 1) == 0);
+	cl_start(tc, cwd, &a);
+	ATF_REQUIRE(unsetenv("FAKE_CLUSTER_LABEL_SAVE") == 0);
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	host_new("\"name\":\"far\",\"uri\":\"tcp://192.0.2.9:4310\"", far,
+	    sizeof(far));
+	snprintf(path, sizeof(path), CC "labels/label=%s,em0", far);
+	snprintf(body, sizeof(body), "{\"arcana-console:label\":[{"
+	    "\"host\":\"%s\",\"interface\":\"em0\",\"text\":\"after repair\"}]}",
+	    far);
+	/* Leave the old document readable. Fail the replicated write. */
+	put("label-save.fail", "");
+	http("PUT", path, body, &r);
+	ATF_CHECK_MSG(r.status == 500 && strstr(r.body, "could not be written")
+	    != NULL, "%d %s", r.status, r.body);
+	resp_free(&r);
+	http("GET", CC "cluster", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_MSG(strstr(r.body, "\"role\":\"leader\"") == NULL &&
+	    strcasestr(r.head, "warning: 110") != NULL, "%s %s", r.head,
+	    r.body);
+	resp_free(&r);
+	http("PUT", path, body, &r);
+	ATF_CHECK_MSG(r.status == 503, "%d %s", r.status, r.body);
+	resp_free(&r);
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_CHECK(cl_until(cwd, 1, path, "after repair"));
+	ATF_CHECK(cl_until(cwd, 2, path, "after repair"));
+	/* A later write can commit on the healthy replicas, but it waits
+	 * on the replica which still has the blocked label write. */
+	ATF_REQUIRE(chdir(cl_nodes[1]) == 0);
+	snprintf(next, sizeof(next), CC "labels/label=%s,em1", far);
+	snprintf(body, sizeof(body), "{\"arcana-console:label\":[{"
+	    "\"host\":\"%s\",\"interface\":\"em1\",\"text\":\"queued label\"}]}",
+	    far);
+	http("PUT", next, body, &r);
+	EXPECT(&r, 201);
+	resp_free(&r);
+	host_new("\"name\":\"queued-behind-label\","
+	    "\"uri\":\"tcp://192.0.2.10:4310\"", far, sizeof(far));
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	http("GET", CC "hosts", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_MSG(strstr(r.body, "queued-behind-label") == NULL &&
+	    strcasestr(r.head, "warning: 110") != NULL, "%s %s", r.head,
+	    r.body);
+	resp_free(&r);
+	ATF_REQUIRE(unlink("label-save.fail") == 0);
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_REQUIRE(cl_until(cwd, 0, path, "after repair"));
+	ATF_REQUIRE(cl_until(cwd, 0, next, "queued label"));
+	ATF_REQUIRE(cl_until(cwd, 0, CC "hosts", "queued-behind-label"));
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	http("GET", CC "cluster", NULL, &r);
+	ATF_CHECK(strcasestr(r.head, "warning: 110") == NULL);
+	resp_free(&r);
+	ATF_REQUIRE(chdir(cwd) == 0);
+}
+
+CLUSTER_TC(cluster_snapshot_io, "Snapshot I/O failures keep a replica "
+    "from serving partial state, even after a restart")
+ATF_TC_BODY(cluster_snapshot_io, tc)
+{
+	struct authn	a;
+	struct resp	r;
+	char		cwd[MAXPATHLEN], path[128], body[256], far[16];
+	char		session[sizeof(cookie)];
+	int		i;
+
+	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
+	cl_boot(tc, cwd, 2);
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	enrol(&a);
+	host_new("\"name\":\"far\",\"uri\":\"tcp://192.0.2.9:4310\"", far,
+	    sizeof(far));
+	snprintf(path, sizeof(path), CC "labels/label=%s,em0", far);
+	snprintf(body, sizeof(body), "{\"arcana-console:label\":[{"
+	    "\"host\":\"%s\",\"interface\":\"em0\",\"text\":\"complete snapshot\"}]}",
+	    far);
+	http("PUT", path, body, &r);
+	EXPECT(&r, 201);
+	resp_free(&r);
+	ATF_REQUIRE(chmod("data/labels.json", 0000) == 0);
+	ATF_REQUIRE(chdir(cwd) == 0);
+	strlcpy(session, cookie, sizeof(session));
+	cl_node(tc, cwd, 2);
+	strlcpy(cookie, session, sizeof(session));
+	for (i = 0; i < 150; i++) {
+		if (system("grep -q 'cannot collect a snapshot' na/console.out "
+		    "|| grep -q 'the documents of .* taken' nc/console.out") == 0)
+			break;
+		usleep(100000);
+	}
+	ATF_REQUIRE(i < 150);
+	ATF_CHECK(system("grep -q 'the documents of .* taken' nc/console.out")
+	    != 0);
+	ATF_REQUIRE(mkdir("nc/data/labels.json", 0700) == 0);
+	ATF_REQUIRE(chmod("na/data/labels.json", 0600) == 0);
+	for (i = 0; i < 150; i++) {
+		if (access("nc/data/cluster/installing", F_OK) == 0)
+			break;
+		usleep(100000);
+	}
+	ATF_REQUIRE(i < 150);
+	ATF_REQUIRE(chdir(cl_nodes[2]) == 0);
+	http("GET", "/api/auth/status", NULL, &r);
+	ATF_CHECK_MSG(r.status == 503, "%d %s", r.status, r.body);
+	resp_free(&r);
+	console_stop();
+	console_start();
+	http("GET", "/api/auth/status", NULL, &r);
+	ATF_CHECK_MSG(r.status == 503, "%d %s", r.status, r.body);
+	resp_free(&r);
+	/* The staged copy is enough even with both senders offline. */
+	ATF_REQUIRE(chdir(cwd) == 0);
+	for (i = 0; i < 2; i++) {
+		ATF_REQUIRE(chdir(cl_nodes[i]) == 0);
+		console_stop();
+		ATF_REQUIRE(chdir(cwd) == 0);
+	}
+	ATF_REQUIRE(chdir(cl_nodes[2]) == 0);
+	ATF_REQUIRE(rmdir("data/labels.json") == 0);
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_REQUIRE(cl_until(cwd, 2, path, "complete snapshot"));
+	ATF_CHECK(access("nc/data/cluster/installing", F_OK) == -1);
+}
+
+/* Start the late replica with a live session and a stale host registry. */
+static void
+snapshot_reload_prepare(void)
+{
+
+	ATF_REQUIRE(mkdir("data", 0700) == 0);
+	ATF_REQUIRE(system("cp ../na/data/credentials.json data/ && "
+	    "cp -R ../na/data/sessions data/") == 0);
+	put("data/servers.json", "{\"servers\":[{\"id\":\"0123ac01\","
+	    "\"name\":\"before-snapshot\",\"uri\":\"tcp://192.0.2.39:4310\"}]}");
+	put("snapshot-stage.hold", "");
+}
+
+/* This follower has an account document the seed has never written. */
+static void
+snapshot_old_accounts(void)
+{
+
+	snapshot_reload_prepare();
+	put("data/users.json", "{\"users\":[{\"name\":\"old-user\","
+	    "\"roles\":[\"viewer\"]}]}");
+}
+
+CLUSTER_TC(cluster_snapshot_reload, "A replica waits for its snapshot's "
+    "host registry before serving requests")
+ATF_TC_BODY(cluster_snapshot_reload, tc)
+{
+	struct authn	 a;
+	struct resp	 r;
+	char		 cwd[MAXPATHLEN], sid[16], session[sizeof(cookie)];
+	pid_t		 writer;
+	int		 i, status;
+
+	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
+	cl_boot(tc, cwd, 2);
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	enrol(&a);
+	host_new("\"name\":\"from-snapshot\",\"uri\":\"tcp://192.0.2.40:4310\"",
+	    sid, sizeof(sid));
+	strlcpy(session, cookie, sizeof(session));
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_REQUIRE(setenv("FAKE_CLUSTER_SNAPSHOT_RELOAD", "servers.json.",
+	    1) == 0);
+	cl_node_prepared(tc, cwd, 2, snapshot_reload_prepare);
+	strlcpy(cookie, session, sizeof(cookie));
+	ATF_REQUIRE(chdir(cl_nodes[2]) == 0);
+	wait_for("snapshot-stage.started");
+	http("GET", CC "hosts", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE_MSG(has(r.body, "before-snapshot"), "%s", r.body);
+	resp_free(&r);
+
+	put("snapshot-host.hold", "");
+	ATF_REQUIRE((writer = fork()) != -1);
+	if (writer == 0) {
+		http("PATCH", CC "hosts/host=0123ac01", "{\"arcana-console:host\":["
+		    "{\"id\":\"0123ac01\",\"name\":\"stale-write\"}]}", &r);
+		_exit(r.status == 409 || r.status == 412 || r.status == 503 ? 0 : 1);
+	}
+	wait_for("snapshot-host.started");
+	put("snapshot-stage.release", "");
+	for (i = 0; i < 100; i++) {
+		if (access("data/cluster/installing", F_OK) == -1 &&
+		    system("grep -q from-snapshot data/servers.json && "
+		    "grep -q 'the documents of .* taken' console.out") == 0)
+			break;
+		usleep(50000);
+	}
+	ATF_REQUIRE_MSG(i < 100, "the follower did not install the snapshot");
+	/* Give the reload timer a turn while the local writer still waits. */
+	usleep(750000);
+	http("GET", CC "hosts", NULL, &r);
+	ATF_CHECK_MSG(r.status == 503 && has(r.body, "installing a cluster "
+	    "snapshot"), "%d %s", r.status, r.body);
+	resp_free(&r);
+	/* Fail the first cache reload after the writer releases its turn. */
+	ATF_REQUIRE(rename("data/servers.json", "registry.saved") == 0);
+	ATF_REQUIRE(mkdir("data/servers.json", 0700) == 0);
+	put("snapshot-host.release", "");
+	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	usleep(1000000);
+	http("GET", CC "hosts", NULL, &r);
+	ATF_CHECK_EQ_MSG(r.status, 503, "%s", r.body);
+	resp_free(&r);
+	ATF_REQUIRE(rmdir("data/servers.json") == 0);
+	ATF_REQUIRE(rename("registry.saved", "data/servers.json") == 0);
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_REQUIRE(cl_until(cwd, 2, CC "hosts", "from-snapshot"));
+	ATF_REQUIRE(chdir(cl_nodes[2]) == 0);
+	http("GET", CC "hosts", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK(!has(r.body, "before-snapshot") && !has(r.body, "stale-write"));
+	resp_free(&r);
+	ATF_REQUIRE(chdir(cwd) == 0);
+}
+
+CLUSTER_TC(cluster_snapshot_empty_hosts, "A snapshot without a host "
+    "registry clears the replica's old hosts")
+ATF_TC_BODY(cluster_snapshot_empty_hosts, tc)
+{
+	struct authn	 a;
+	struct resp	 r;
+	char		 cwd[MAXPATHLEN], sid[16], session[sizeof(cookie)];
+	int		 i;
+
+	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
+	cl_boot(tc, cwd, 2);
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	enrol(&a);
+	ATF_REQUIRE(access("data/servers.json", F_OK) == -1 && errno == ENOENT);
+	ATF_REQUIRE(access("data/users.json", F_OK) == -1 && errno == ENOENT);
+	strlcpy(session, cookie, sizeof(session));
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_REQUIRE(setenv("FAKE_CLUSTER_SNAPSHOT_RELOAD", "credentials.json.",
+	    1) == 0);
+	cl_node_prepared(tc, cwd, 2, snapshot_old_accounts);
+	strlcpy(cookie, session, sizeof(cookie));
+	ATF_REQUIRE(chdir(cl_nodes[2]) == 0);
+	wait_for("snapshot-stage.started");
+	http("GET", CC "hosts", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE_MSG(has(r.body, "before-snapshot"), "%s", r.body);
+	resp_free(&r);
+	http("GET", CC "users/user=old-user", NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+
+	put("snapshot-stage.release", "");
+	for (i = 0; i < 100; i++) {
+		if (access("data/servers.json", F_OK) == -1 &&
+		    system("grep -q 'the documents of .* taken' console.out") == 0)
+			break;
+		usleep(50000);
+	}
+	ATF_REQUIRE_MSG(i < 100, "the snapshot did not remove the registry");
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_REQUIRE(cl_until(cwd, 2, CC "hosts", "\"arcana-console:hosts\""));
+	ATF_REQUIRE(chdir(cl_nodes[2]) == 0);
+	http("GET", CC "hosts", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_MSG(!has(r.body, "before-snapshot"), "%s", r.body);
+	resp_free(&r);
+	http("GET", CC "hosts/host=0123ac01", NULL, &r);
+	ATF_CHECK_EQ_MSG(r.status, 404, "%s", r.body);
+	resp_free(&r);
+	http("GET", CC "users/user=old-user", NULL, &r);
+	ATF_CHECK_EQ_MSG(r.status, 404, "%s", r.body);
+	resp_free(&r);
+	http("GET", CC "users/user=admin", NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	ATF_CHECK(access("data/users.json", F_OK) == -1 && errno == ENOENT);
+	/* The next edit uses the absent document as its base. */
+	host_new("\"name\":\"after-empty-snapshot\","
+	    "\"uri\":\"tcp://192.0.2.41:4310\"", sid, sizeof(sid));
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_CHECK(cl_until(cwd, 0, CC "hosts", "after-empty-snapshot"));
+}
+
 /*
  * A follower's change the leader committed, which the follower has not
  * written in its time: accepted all the same, and until the follower has
@@ -21833,6 +25000,34 @@ ATF_TC_BODY(cluster_behind, tc)
 	ATF_REQUIRE(chdir(cwd) == 0);
 	ATF_CHECK(cl_until(cwd, 0, CC "hosts", "\"late\""));
 	ATF_CHECK(cl_until(cwd, 2, CC "hosts", "\"late\""));
+	/* The detached follower has its own accepted host edit, but a
+	 * change to the saved accounts still invalidates its access view. */
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	http("PUT", CC "users/user=observer", "{\"arcana-console:user\":[{"
+	    "\"name\":\"observer\",\"role\":[\"viewer\"]}]}", &r);
+	EXPECT(&r, 201);
+	resp_free(&r);
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_REQUIRE(chdir(cl_nodes[1]) == 0);
+	host_try("\"name\":\"stale-access\",\"uri\":\"tcp://192.0.2.14:4310\"",
+	    sid, sizeof(sid), &r);
+	ATF_CHECK_MSG(r.status == 409 && strstr(r.body, "access changed") !=
+	    NULL, "%d %s", r.status, r.body);
+	resp_free(&r);
+	ATF_REQUIRE(chdir(cwd) == 0);
+	/* Now the leader changes the registry while nb is still detached.
+	 * Its next edit must check what the leader actually saved. */
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	host_new("\"name\":\"newer\",\"uri\":\"tcp://192.0.2.12:4310\"",
+	    sid, sizeof(sid));
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_REQUIRE(chdir(cl_nodes[1]) == 0);
+	host_try("\"name\":\"stale\",\"uri\":\"tcp://192.0.2.13:4310\"",
+	    sid, sizeof(sid), &r);
+	ATF_CHECK_MSG(r.status == 409 && strstr(r.body, "registry changed") !=
+	    NULL, "%d %s", r.status, r.body);
+	resp_free(&r);
+	ATF_REQUIRE(chdir(cwd) == 0);
 	/* Reached again: it writes it, and says nothing more. */
 	ATF_REQUIRE(rename(away, sock) == 0);
 	ATF_REQUIRE(chdir(cl_nodes[1]) == 0);
@@ -21845,6 +25040,15 @@ ATF_TC_BODY(cluster_behind, tc)
 	}
 	ATF_CHECK_MSG(k < 150 && r.head != NULL && strcasestr(r.head,
 	    "warning:") == NULL, "%s %s", r.head, r.body);
+	resp_free(&r);
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_CHECK(cl_until(cwd, 1, CC "hosts", "\"newer\""));
+	ATF_REQUIRE(chdir(cl_nodes[1]) == 0);
+	http("GET", CC "hosts", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK(strstr(r.body, "\"newer\"") != NULL);
+	ATF_CHECK(strstr(r.body, "\"stale\"") == NULL);
+	ATF_CHECK(strstr(r.body, "\"stale-access\"") == NULL);
 	resp_free(&r);
 	ATF_REQUIRE(chdir(cwd) == 0);
 }
@@ -21934,6 +25138,240 @@ ATF_TC_BODY(cluster_apply_lock, tc)
 	ATF_REQUIRE(chdir(cwd) == 0);
 	free(acc_a);
 	free(acc_b);
+}
+
+CLUSTER_TC_T(cluster_apply_blocking_lease, "An apply renews its lease "
+    "while one agent request is blocked", "240")
+ATF_TC_BODY(cluster_apply_blocking_lease, tc)
+{
+	struct authn	 a;
+	struct resp	 r;
+	char		 cwd[MAXPATHLEN], sa[16], sb[16], doc[8192];
+	int		 i;
+
+	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
+	cl_start(tc, cwd, &a);
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	r3_ab(sa, sb, sizeof(sa));
+	uswe_doc(sa, sb, doc, sizeof(doc));
+	r3_keep(doc);
+
+	/* A synchronous sysctl in an agent commit holds its reply. */
+	ATF_REQUIRE(rename("fake-sysctl", "fake-sysctl.original") == 0);
+	put("fake-sysctl", "#!/bin/sh\n"
+	    "case \"$1\" in net.inet.ip.forwarding=1|net.fibs=*)\n"
+	    ": > lease.waiting\n"
+	    "for i in $(seq 1 155); do [ ! -f lease.release ] || break; "
+	    "sleep 1; done ;;\nesac\nexec ./fake-sysctl.original \"$@\"\n");
+	ATF_REQUIRE(chmod("fake-sysctl", 0755) == 0);
+	usleep(2500000);
+	http("POST", CC "sdwan/apply", accepting(false), &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	wait_for("lease.waiting");
+	/* Keep the request blocked past the original two-minute grant. */
+	sleep(120);
+	for (i = 0; i < 25; i++) {
+		if (system("grep -aohE 'na/apply/[0-9a-f]{8}' "
+		    "data/cluster/log* | sort | uniq -c | "
+		    "awk '$1 > 2 {renewed = 1} END {exit !renewed}'") == 0)
+			break;
+		sleep(1);
+	}
+	put("lease.release", "");
+	ATF_REQUIRE_MSG(i < 25, "expected two renewals during the host call");
+	sdwan_wait(&r);
+	ATF_CHECK_STREQ("done", jstr(&r, "apply.state"));
+	resp_free(&r);
+	ATF_REQUIRE(chdir(cwd) == 0);
+}
+
+CLUSTER_TC_T(cluster_rekey_lock, "A rotation waits off the loop and "
+    "reserves the tunnel across the cluster", "180")
+ATF_TC_BODY(cluster_rekey_lock, tc)
+{
+	static const char tunnel[] = "\"tunnel\":\"acme/a-inet-b-inet\"";
+	struct authn	a, delegate;
+	struct resp	r;
+	char		cwd[MAXPATHLEN], sa[16], sb[16], doc[8192];
+	char		owner[sizeof(cookie)];
+	pid_t		agent, writer, reader;
+	int		status;
+	bool		responsive;
+
+	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
+	ATF_REQUIRE(setenv("FAKE_SDWAN_LEASE", "1", 1) == 0);
+	cl_start(tc, cwd, &a);
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	r3_ab(sa, sb, sizeof(sa));
+	uswe_doc(sa, sb, doc, sizeof(doc));
+	r3_keep(doc);
+	usleep(2500000);
+	http("POST", CC "sdwan/apply", accepting(false), &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	sdwan_wait(&r);
+	ATF_REQUIRE_STREQ_MSG("done", jstr(&r, "apply.state"), "%s", r.body);
+	resp_free(&r);
+
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_REQUIRE(cl_until(cwd, 1, CC "sdwan/apply-state", "\"state\":\"done\""));
+	agent = cl_pid(cwd, 0, "arcana-agent.pid");
+	/* A follower starts the rotation. Its jobs go to the first node's
+	 * agent, which waits until both consoles have answered the requests. */
+	ATF_REQUIRE(chdir(cl_nodes[1]) == 0);
+	ATF_REQUIRE(killpg(agent, SIGSTOP) == 0);
+	put("state-lease.hold", "");
+	ATF_REQUIRE((writer = fork()) != -1);
+	if (writer == 0) {
+		rc_act(CC "sdwan/rekey", tunnel, &r);
+		put("state-lease.replied", "");
+		_exit(r.status == 200 ? 0 : 1);
+	}
+	wait_for("state-lease.started");
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		r3_sdwan("rekeys", &r);
+		if (r.status != 200 || jstr(&r, "rekeying") == NULL ||
+		    strcmp(jstr(&r, "rekeying"), "false") != 0)
+			_exit(1);
+		resp_free(&r);
+		http("GET", "/api/health", NULL, &r);
+		if (r.status != 200)
+			_exit(2);
+		put("state-lease.checked", "");
+		_exit(0);
+	}
+	for (int i = 0; i < 100 && access("state-lease.checked", F_OK) == -1;
+	    i++)
+		usleep(20000);
+	responsive = access("state-lease.checked", F_OK) == 0;
+	ATF_CHECK(access("state-lease.replied", F_OK) == -1);
+	put("state-lease.release", "");
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_CHECK_MSG(responsive, "requests waited for the rotation's lease");
+	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+	ATF_REQUIRE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	rc_act(CC "sdwan/rekey", tunnel, &r);
+	ATF_REQUIRE(killpg(agent, SIGCONT) == 0);
+	ATF_CHECK_MSG(r.status == 409 && strstr(r.body, "another node of the "
+	    "cluster") != NULL, "%d %s", r.status, r.body);
+	resp_free(&r);
+
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_CHECK(cl_until(cwd, 0, CC "sdwan/rekeys", "\"state\":\"done\""));
+	ATF_CHECK(cl_until(cwd, 1, CC "sdwan/rekeys", "\"state\":\"done\""));
+
+	/* Revoke host operation access while an authorized request waits. */
+	ATF_REQUIRE(chdir(cl_nodes[1]) == 0);
+	strlcpy(owner, cookie, sizeof(owner));
+	r1_role("rotator", "operator", "operator");
+	cc_user(&delegate, "delegate", "\"role\":[\"rotator\"]", -7);
+	ATF_REQUIRE(unlink("state-lease.started") == 0);
+	ATF_REQUIRE(unlink("state-lease.release") == 0);
+	put("state-lease.hold", "");
+	ATF_REQUIRE((writer = fork()) != -1);
+	if (writer == 0) {
+		rc_act(CC "sdwan/rekey", tunnel, &r);
+		_exit(r.status == 403 ? 0 : 1);
+	}
+	wait_for("state-lease.started");
+	strlcpy(cookie, owner, sizeof(cookie));
+	r1_role("rotator", "operator", "viewer");
+	put("state-lease.release", "");
+	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "the queued rotation kept its revoked host access");
+	r3_sdwan("rekeys", &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("false", jstr(&r, "rekeying"));
+	ATF_CHECK_STREQ("done", jstr(&r, "rekeys.acme/a-inet-b-inet.state"));
+	resp_free(&r);
+	ATF_REQUIRE(chdir(cwd) == 0);
+}
+
+CLUSTER_TC_T(cluster_snapshot_lease, "A restarted replica preserves a "
+    "rotation's lease across a snapshot and an election", "180")
+ATF_TC_BODY(cluster_snapshot_lease, tc)
+{
+	static const char tunnel[] = "\"tunnel\":\"acme/a-inet-b-inet\"";
+	struct authn	a;
+	struct resp	r;
+	char		cwd[MAXPATHLEN], sa[16], sb[16], doc[8192], sid[16];
+	char		sock[MAXPATHLEN], away[MAXPATHLEN];
+	char		session[sizeof(cookie)];
+	pid_t		agent, follower;
+	bool		caught_up;
+
+	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
+	cl_boot(tc, cwd, 2);
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	enrol(&a);
+	r3_ab(sa, sb, sizeof(sa));
+	uswe_doc(sa, sb, doc, sizeof(doc));
+	r3_keep(doc);
+	usleep(2500000);
+	http("POST", CC "sdwan/apply", accepting(false), &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	sdwan_wait(&r);
+	ATF_REQUIRE_STREQ_MSG("done", jstr(&r, "apply.state"), "%s", r.body);
+	resp_free(&r);
+
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_REQUIRE(cl_until(cwd, 1, CC "sdwan/apply-state", "\"state\":\"done\""));
+	agent = cl_pid(cwd, 0, "arcana-agent.pid");
+	follower = cl_pid(cwd, 1, "console.pid");
+	ATF_REQUIRE(chdir(cl_nodes[1]) == 0);
+	ATF_REQUIRE(killpg(agent, SIGSTOP) == 0);
+	rc_act(CC "sdwan/rekey", tunnel, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_REQUIRE(cl_until(cwd, 0, CC "sdwan/rekeys", "\"state\":\"running\""));
+	strlcpy(session, cookie, sizeof(session));
+	cl_node(tc, cwd, 2);
+	strlcpy(cookie, session, sizeof(session));
+	ATF_REQUIRE(cl_until(cwd, 2, CC "sdwan/rekeys", "\"state\":\"running\""));
+	ATF_REQUIRE(system("grep -q 'the documents of n.* taken' "
+	    "nc/console.out") == 0);
+	ATF_REQUIRE(chdir(cl_nodes[2]) == 0);
+	console_stop();
+	console_start();
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_REQUIRE(cl_until(cwd, 2, CC "cluster", "\"leader\":\"na\""));
+
+	/* Give nc the newest log, so it can win the next election. Close
+	 * na's connection to nb first so it cannot queue the write while
+	 * nb is stopped. */
+	snprintf(sock, sizeof(sock), "%s/%s/cl.sock", cwd, cl_nodes[1]);
+	snprintf(away, sizeof(away), "%s/%s/cl.sock.away", cwd, cl_nodes[1]);
+	ATF_REQUIRE(rename(sock, away) == 0);
+	ATF_REQUIRE(killpg(follower, SIGSTOP) == 0);
+	sleep(7);	/* cluster requests time out after five seconds */
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	host_new("\"name\":\"after-snapshot\",\"uri\":\"tcp://192.0.2.10:4310\"",
+	    sid, sizeof(sid));
+	ATF_REQUIRE(chdir(cwd) == 0);
+	caught_up = cl_until(cwd, 2, CC "hosts", "\"after-snapshot\"");
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	console_stop();
+	ATF_REQUIRE(rename(away, sock) == 0);
+	ATF_REQUIRE(killpg(follower, SIGCONT) == 0);
+	ATF_REQUIRE(caught_up);
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_REQUIRE(cl_until(cwd, 2, CC "cluster", "\"role\":\"leader\""));
+	ATF_REQUIRE(chdir(cl_nodes[2]) == 0);
+	rc_act(CC "sdwan/rekey", tunnel, &r);
+	ATF_REQUIRE(killpg(agent, SIGCONT) == 0);
+	ATF_CHECK_MSG(r.status == 409 && strstr(r.body, "another node of the "
+	    "cluster") != NULL, "%d %s", r.status, r.body);
+	resp_free(&r);
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_CHECK(cl_until(cwd, 2, CC "sdwan/rekeys", "\"state\":\"done\""));
 }
 
 /* How many times needle is in rel of node i's directory; -1, no file. */
@@ -22087,7 +25525,9 @@ ATF_TC_BODY(cluster_setup_token, tc)
 {
 	struct resp	 r;
 	char		 cwd[MAXPATHLEN], body[256], path[MAXPATHLEN], *tok;
-	int		 i;
+	pid_t		 health;
+	int		 i, status;
+	bool		 responsive;
 
 	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
 	/* nb alone: no leader, none had; no token, and it says why. */
@@ -22103,8 +25543,29 @@ ATF_TC_BODY(cluster_setup_token, tc)
 	ATF_CHECK(access("data/setup-token", F_OK) == -1);
 	ATF_REQUIRE(chdir(cwd) == 0);
 	/* The seed and nc: the seed leads, and makes it. */
+	ATF_REQUIRE(setenv("FAKE_CLUSTER_SETUP_SAVE", "1", 1) == 0);
 	cl_node(tc, cwd, 0);
+	ATF_REQUIRE(unsetenv("FAKE_CLUSTER_SETUP_SAVE") == 0);
 	cl_node(tc, cwd, 2);
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	wait_for("setup-save.started");
+	ATF_REQUIRE((health = fork()) != -1);
+	if (health == 0) {
+		http("GET", "/api/health", NULL, &r);
+		if (r.status != 200)
+			_exit(1);
+		put("setup-save.health", "");
+		_exit(0);
+	}
+	for (i = 0; i < 100 && access("setup-save.health", F_OK) == -1; i++)
+		usleep(20000);
+	responsive = access("setup-save.health", F_OK) == 0;
+	ATF_CHECK(access("data/setup-token", F_OK) == -1);
+	put("setup-save.release", "");
+	ATF_REQUIRE(waitpid(health, &status, 0) == health);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_CHECK_MSG(responsive, "health waited for the setup token file");
+	ATF_REQUIRE(chdir(cwd) == 0);
 	snprintf(path, sizeof(path), "%s/data/setup-token", cl_nodes[0]);
 	wait_for(path);
 	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
@@ -22199,7 +25660,7 @@ ATF_TC_BODY(cluster_setup_race, tc)
 		    id64) == 1, "%s has not the one owner's key alone",
 		    cl_nodes[i]);
 		ATF_CHECK_MSG(cl_count(i, "data/users.json",
-		    "\"password\":\"$2b$") <= 0, "%s has an owner by password "
+		    "\"$2b$") <= 0, "%s has an owner by password "
 		    "too", cl_nodes[i]);
 	}
 	/* Spent: the leader's file gone, and the token sets up nothing. */
@@ -22273,10 +25734,10 @@ ATF_TC_BODY(cluster_setup_race_password, tc)
 		    "data/credentials.json", "\"public_key\"", 1), "%s: no key",
 		    cl_nodes[i]);
 		ATF_CHECK_MSG(pws == 0 || cl_count_until(i, "data/users.json",
-		    "\"password\":\"$2b$", 1), "%s: no password", cl_nodes[i]);
+		    "\"$2b$", 1), "%s: no password", cl_nodes[i]);
 		ATF_CHECK_MSG(cl_count(i, "data/credentials.json",
 		    "\"public_key\"") <= keys && cl_count(i, "data/users.json",
-		    "\"password\":\"$2b$") <= pws, "%s has two owners",
+		    "\"$2b$") <= pws, "%s has two owners",
 		    cl_nodes[i]);
 	}
 	free(tok);
@@ -22366,7 +25827,9 @@ ATF_TC_BODY(cluster_tokens_restart, tc)
 {
 	struct authn	 a;
 	char		 cwd[MAXPATHLEN], t1[256], t2[256], said[512];
-	int		 st;
+	char		 path[64];
+	FILE		*fp;
+	int		 st, slot;
 
 	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
 	/* na and nb, a majority of the three. */
@@ -22381,9 +25844,25 @@ ATF_TC_BODY(cluster_tokens_restart, tc)
 	cl_settle(cwd, 0, 2);
 	ATF_REQUIRE(chdir(cl_nodes[1]) == 0);
 	console_stop();
+	/* Simulate a crash partway through writing the next log record. */
+	ATF_REQUIRE((fp = fopen("data/cluster/state", "r")) != NULL);
+	slot = -1;
+	(void)fscanf(fp, "%*ju %*63s %*ju %*ju %d", &slot);
+	(void)fclose(fp);
+	if (slot == -1)
+		strlcpy(path, "data/cluster/log", sizeof(path));
+	else
+		snprintf(path, sizeof(path), "data/cluster/log.%d", slot);
+	ATF_REQUIRE((fp = fopen(path, "ab")) != NULL);
+	ATF_REQUIRE(fwrite("end", 1, 3, fp) == 3);
+	ATF_REQUIRE(fclose(fp) == 0);
 	console_start();
 	ATF_REQUIRE(chdir(cwd) == 0);
 	ATF_CHECK(cl_until(cwd, 1, CC "cluster", "\"leader\":\"n"));
+	ATF_REQUIRE(chdir(cl_nodes[1]) == 0);
+	ATF_CHECK(system("grep -q 'trimmed an incomplete log append' "
+	    "console.out") == 0);
+	ATF_REQUIRE(chdir(cwd) == 0);
 	st = cl_enrol(cwd, 1, t1, said, sizeof(said));
 	ATF_CHECK_MSG(st == 200, "made on na, on nb restarted: %d %s", st,
 	    said);
@@ -22566,7 +26045,7 @@ ATF_TC_WITH_CLEANUP(restconf_paths_tls);
 ATF_TC_HEAD(restconf_paths_tls, tc)
 {
 	atf_tc_set_md_var(tc, "descr", "RESTCONF paths over HTTP/2 and "
-	    "HTTP/1.1: a key's percent-encoded /, depth, a whole host");
+	    "HTTP/1.1: percent-encoded keys and query values, and a whole host");
 	atf_tc_set_md_var(tc, "require.progs", "curl openssl");
 	atf_tc_set_md_var(tc, "timeout", "60");
 }
@@ -22574,6 +26053,14 @@ ATF_TC_BODY(restconf_paths_tls, tc)
 {
 	static const char *const vers[] = { "--http2", "--http1.1" };
 	static const char *const want[] = { "2", "1.1" };
+	static const struct {
+		const char	*value;
+		int		 status;
+	} depths[] = {
+		{ "1%3D2", 400 }, { "0", 400 }, { "65536", 400 },
+		{ "4294967297", 400 }, { "18446744073709551617", 400 },
+		{ "65535", 200 }, { "00001", 200 }, { "unbounded", 200 },
+	};
 	char	cwd[MAXPATHLEN], cmd[MAXPATHLEN * 2];
 	int	port, i;
 
@@ -22611,7 +26098,47 @@ ATF_TC_BODY(restconf_paths_tls, tc)
 		(void)system("cat servers.out; echo; tail -5 console.out");
 		atf_tc_fail("no session or no host");
 	}
+	put("data/sdwan-sen.jsonl", "{\"id\":\"equals\",\"details\":\"case=a&b\"}\n"
+	    "{\"id\":\"percent\",\"details\":\"case%3Da&b\"}\n"
+	    "{\"id\":\"prefix\",\"details\":\"case\"}\n");
 	for (i = 0; i < 2; i++) {
+		static const struct {
+			const char	*query, *id;
+		} cases[] = {
+			{ "case=a%26b", "equals" },
+			{ "case%3Da%26b", "equals" },
+			{ "case%253Da%26b", "percent" },
+		};
+
+		for (size_t j = 0; j < nitems(cases); j++) {
+			snprintf(cmd, sizeof(cmd), "curl -sk %s -b jar -o "
+			    "query.out -w '%%{http_version} %%{http_code}' "
+			    "'https://127.0.0.1:%d" CC "sdwan/sen?q=%s' | "
+			    "grep -qx '%s 200' && grep -q '\"id\":\"%s\"' "
+			    "query.out && test $(grep -o '\"id\":' query.out "
+			    "| wc -l) -eq 1", vers[i], port, cases[j].query,
+			    want[i], cases[j].id);
+			ATF_CHECK_MSG(system(cmd) == 0, "%s: q=%s did not find "
+			    "just %s", vers[i], cases[j].query, cases[j].id);
+		}
+		for (size_t j = 0; j < nitems(depths); j++) {
+			snprintf(cmd, sizeof(cmd), "curl -sk %s -b jar -o query.out -w "
+			    "'%%{http_version} %%{http_code}' 'https://127.0.0.1:%d"
+			    FLEET R4_PATHS_ID "/arcana-storage:storage/dataset="
+			    "tank%%2Fvault?depth=%s' | grep -qx '%s %d'", vers[i],
+			    port, depths[j].value, want[i], depths[j].status);
+			ATF_CHECK_MSG(system(cmd) == 0, "%s: depth=%s, expected "
+			    "HTTP %d", vers[i], depths[j].value, depths[j].status);
+		}
+		snprintf(cmd, sizeof(cmd), "curl -sk %s -b jar -o query.out -w "
+		    "'%%{http_version} %%{http_code}' 'https://127.0.0.1:%d"
+		    "/restconf/ds/ietf-datastores:operational/arcana-fleet:fleet/"
+		    "host=" R4_PATHS_ID "/ietf-netconf-acm:nacm?depth=2&with-origin' "
+		    "| grep -qx '%s 200' && grep -q "
+		    "'\"ietf-origin:origin\":\"ietf-origin:intended\"' query.out",
+		    vers[i], port, want[i]);
+		ATF_CHECK_MSG(system(cmd) == 0, "%s: with-origin was lost "
+		    "after depth", vers[i]);
 		/* The entry by its encoded key, its leaf. */
 		snprintf(cmd, sizeof(cmd), "curl -sk %s -b jar -o key.out -w "
 		    "'%%{http_version} %%{http_code}' 'https://127.0.0.1:%d"
@@ -23104,7 +26631,16 @@ ATF_TC_BODY(notif_token, tc)
 	    r.body);
 	resp_free(&r);
 	/* A new token: the one before is refused. */
-	r4_sub_token(id, &r);
+	{
+		pid_t	guard;
+		int	status;
+
+		guard = host_lock_probe("rotation.health");
+		r4_sub_token(id, &r);
+		ATF_REQUIRE(waitpid(guard, &status, 0) == guard);
+		ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		    "token rotation blocked health while the registry was locked");
+	}
 	EXPECT(&r, 200);
 	ATF_REQUIRE(jstr(&r, NOTIF_TOKEN_PATH) != NULL);
 	snprintf(token2, sizeof(token2), "%s", jstr(&r, NOTIF_TOKEN_PATH));
@@ -24615,6 +28151,49 @@ feed_ask(const char *id, const char *verb)
 	return (st);
 }
 
+/* A local action waits for feeds.lock while the Console answers health. */
+static void
+feed_ask_while_locked(const char *id)
+{
+	struct resp	 r;
+	pid_t		 action, reader;
+	int		 fd, i, status;
+
+	ATF_REQUIRE((fd = open("data/feeds.lock", O_RDWR | O_CREAT, 0600)) !=
+	    -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((action = fork()) != -1);
+	if (action == 0) {
+		close(fd);
+		put("feed_action.start", "");
+		status = feed_ask(id, "fetch");
+		put("feed_action.reply", "");
+		_exit(status == 204 ? 0 : 1);
+	}
+	wait_for("feed_action.start");
+	usleep(200000);
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		close(fd);
+		http("GET", "/api/health", NULL, &r);
+		if (r.status == 200)
+			put("feed_action.health", "");
+		_exit(r.status == 200 ? 0 : 1);
+	}
+	for (i = 0; i < 250 && access("feed_action.health", F_OK) == -1; i++)
+		usleep(20000);
+	ATF_CHECK_MSG(access("feed_action.health", F_OK) == 0,
+	    "health waited for a feed action");
+	ATF_CHECK_MSG(access("feed_action.reply", F_OK) == -1,
+	    "the feed action replied before taking the lock");
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(action, &status, 0) == action);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 /* The feed's dropped entries below base in r: is entry there with a
  * reason or detail that has why? */
 static bool
@@ -24834,7 +28413,7 @@ ATF_TC_BODY(feeds, tc)
 {
 	struct authn	a;
 	struct resp	r;
-	char		body[1024], sa[16], sn[16], sg[16], k[96];
+	char		body[1024], sa[16], sn[16], sg[16], k[96], token[80];
 	int		port, i;
 
 	port = feeds_start(tc, &a, sa, sn, sg, sizeof(sa));
@@ -24868,6 +28447,37 @@ ATF_TC_BODY(feeds, tc)
 	    "arcana-console:threat-feeds.preset.2.bogons"));
 	ATF_CHECK(jstr(&r, "arcana-console:threat-feeds.feed.0.id") == NULL);
 	resp_free(&r);
+	/* A duplicate table in one edit refuses the whole document. */
+	http("PATCH", CC "threat-feeds", "{\"arcana-console:threat-feeds\":{"
+	    "\"feed\":[{\"id\":\"batch-a\",\"preset\":\"dshield\","
+	    "\"table\":\"feed_batch\"},{\"id\":\"batch-b\",\"preset\":\"dshield\","
+	    "\"table\":\"feed_batch\"}]}}", &r);
+	ATF_CHECK_MSG(r.status == 400 && strstr(r.body, "fills table") !=
+	    NULL, "%d %s", r.status, r.body);
+	resp_free(&r);
+	http("GET", CC "threat-feeds", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK(jstr(&r, "arcana-console:threat-feeds.feed.0.id") == NULL);
+	resp_free(&r);
+	/* A write token's maker may still queue actions and use presets. */
+	http("POST", CC "tokens/create", "{\"arcana-console:input\":{"
+	    "\"name\":\"feed writer\",\"kind\":\"write\"}}", &r);
+	EXPECT(&r, 200);
+	snprintf(token, sizeof(token), "%s", jstr(&r,
+	    "arcana-console:output.token"));
+	resp_free(&r);
+	http_bearer("PUT", CF "batch-token", token,
+	    "{\"arcana-console:feed\":[{\"id\":\"batch-token\","
+	    "\"preset\":\"dshield\"}]}", &r);
+	EXPECT(&r, 201);
+	resp_free(&r);
+	http_bearer("POST", CF "batch-token/fetch", token, NULL, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	http_bearer("DELETE", CF "batch-token", token, NULL, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	explicit_bzero(token, sizeof(token));
 	/* What is no feed: refused. */
 	feed_put("x", "\"url\":\"ftp://example.org/x\"", &r);
 	EXPECT(&r, 400);
@@ -24897,7 +28507,7 @@ ATF_TC_BODY(feeds, tc)
 	    "feeds/feed_spamhaus_drop_v4") == 0);
 	/* Fetched again: If-Modified-Since, a 304, nothing sent again. */
 	ATF_REQUIRE(system(": > ipfw.log") == 0);
-	ATF_CHECK_EQ(204, feed_ask("spamhaus-drop-v4", "fetch"));
+	feed_ask_while_locked("spamhaus-drop-v4");
 	for (i = 0; i < 300 && system("grep -q 'drop_v4.json 304' "
 	    "feedsrv.log") != 0; i++)
 		usleep(100000);
@@ -24988,6 +28598,70 @@ ATF_TC_BODY(feeds_local, tc)
 	ATF_CHECK(access("feeds/feed_spamhaus_drop_v4", F_OK) == 0);
 }
 
+CONSOLE_TC(feeds_rename, "A threat-feed table rename keeps the old table "
+    "until the new one loads and retries a failed retirement")
+ATF_TC_BODY(feeds_rename, tc)
+{
+	static const char original[] = "feeds/feed_rename";
+	static const char replacement[] = "feeds/feed_renamed";
+	static const char fmt[] = "\"url\":\"http://127.0.0.1:%d/local.txt\","
+	    "\"enabled\":true,\"host\":[\"%s\"],\"table\":\"%s\"";
+	struct authn	 a;
+	struct resp	 r;
+	char		 body[256], sa[16], sn[16], sg[16], key[96];
+	char		*kept, *contents;
+	int		 port, i;
+
+	port = feeds_start(tc, &a, sa, sn, sg, sizeof(sa));
+	feeds_allow();
+	snprintf(body, sizeof(body), fmt, port, sa, "feed_rename");
+	snprintf(key, sizeof(key), "delivered=%s/count", sa);
+	feeds_put("rename", body, key, "2", &r);
+	resp_free(&r);
+	kept = slurp_file(original);
+
+	/* The replacement name belongs to a table the Agent must keep. */
+	put("tables.extra", "--- table(feed_renamed), set(0) ---\n"
+	    " kindex: 2, type: addr\n items: 2\n");
+	snprintf(body, sizeof(body), fmt, port, sa, "feed_renamed");
+	snprintf(key, sizeof(key), "delivered=%s/error", sa);
+	feeds_put("rename", body, key, NULL, &r);
+	ATF_CHECK_MSG(has(feed_str(&r, key), "is the host's own"), "%s",
+	    r.body);
+	ATF_CHECK_STREQ("feed_renamed", jstr(&r, "table"));
+	snprintf(key, sizeof(key), "delivered=%s/table", sa);
+	ATF_CHECK_STREQ("feed_rename", feed_str(&r, key));
+	resp_free(&r);
+	ATF_CHECK(access(replacement, F_OK) == -1);
+	if (access(original, F_OK) == 0) {
+		contents = slurp_file(original);
+		ATF_CHECK_STREQ(kept, contents);
+		free(contents);
+	} else
+		ATF_CHECK_MSG(false, "a failed rename removed the old table");
+	free(kept);
+
+	/* Load the replacement, but refuse to destroy or flush the old one. */
+	put("tables.extra", "--- table(feed_rename), set(0) ---\n"
+	    " kindex: 2, type: addr\n items: 2\n");
+	put("feed-drop.fail", "");
+	ATF_CHECK_EQ(204, feed_ask("rename", "fetch"));
+	feed_wait("rename", key, "feed_renamed", &r);
+	resp_free(&r);
+	ATF_CHECK(access(replacement, F_OK) == 0);
+	ATF_CHECK(access(original, F_OK) == 0);
+	ATF_CHECK_EQ(0, system("grep -q ' table feed_rename flush$' "
+	    "ipfw.log"));
+
+	ATF_REQUIRE(unlink("feed-drop.fail") == 0);
+	ATF_CHECK_EQ(204, feed_ask("rename", "fetch"));
+	for (i = 0; i < 300 && access(original, F_OK) == 0; i++)
+		usleep(100000);
+	ATF_CHECK_MSG(access(original, F_OK) == -1,
+	    "the Console did not retry retiring the old table");
+	ATF_CHECK(access(replacement, F_OK) == 0);
+}
+
 CONSOLE_TC(feeds_alarm, "Threat feeds: a source gone, an alarm after three "
     "failures in a row, the hosts' table as it was; back, cleared")
 ATF_TC_BODY(feeds_alarm, tc)
@@ -25066,6 +28740,87 @@ ATF_TC_BODY(feeds_redirect, tc)
 	/* A feed on host gone, which fails there: the owner sees it, by
 	 * its name and error, in what was sent and in a preview. */
 	feeds_seen(port, sg, &r);
+	resp_free(&r);
+}
+
+CONSOLE_TC(sdwan_list_fetch_order, "A slow list fetch stays off the loop "
+    "and cannot replace a newer list definition")
+ATF_TC_BODY(sdwan_list_fetch_order, tc)
+{
+	static const char unchanged[] = "{\"name\":\"other\",\"url\":"
+	    "\"http://127.0.0.1:%d/case/other-list.txt\"}";
+	struct authn	 a;
+	struct resp	 r;
+	char		 body[512], replacement[512], other[128];
+	pid_t		 fetch, edit;
+	int		 port, status;
+	bool		 responsive;
+
+	port = feeds_server(tc);
+	start(tc, 0, NULL);
+	enrol(&a);
+	feeds_allow();
+	ATF_REQUIRE(mkdir("feedsrv", 0700) == 0);
+	put("feedsrv/held-list.txt", "old.example\n");
+	put("feedsrv/other-list.txt", "unchanged.example\n");
+	snprintf(other, sizeof(other), unchanged, port);
+	snprintf(body, sizeof(body), "{\"arcana-console:lists\":{\"feeds\":["
+	    "{\"name\":\"held\",\"url\":\"http://127.0.0.1:%d/case/held-list.txt"
+	    "\"},%s]}}", port, other);
+	snprintf(replacement, sizeof(replacement), "{\"arcana-console:lists\":{"
+	    "\"feeds\":[{\"name\":\"held\",\"text\":"
+	    "\"new.example\\nother.example\\n\"},%s]}}", other);
+	http("PUT", CC "sdwan/lists", body, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	ATF_REQUIRE((fetch = fork()) != -1);
+	if (fetch == 0) {
+		rc_act(CC "sdwan/fetch-lists", NULL, &r);
+		put("list-fetch.replied", "");
+		_exit(r.status == 200 ? 0 : 1);
+	}
+	wait_for("list-fetch.started");
+	ATF_REQUIRE((edit = fork()) != -1);
+	if (edit == 0) {
+		http("GET", "/api/health", NULL, &r);
+		if (r.status != 200)
+			_exit(1);
+		resp_free(&r);
+		http("PUT", CC "sdwan/lists", replacement, &r);
+		if (r.status != 204)
+			_exit(2);
+		put("list-fetch.edited", "");
+		_exit(0);
+	}
+	for (int i = 0; i < 100 && access("list-fetch.edited", F_OK) == -1; i++)
+		usleep(20000);
+	responsive = access("list-fetch.edited", F_OK) == 0;
+	ATF_CHECK(access("list-fetch.replied", F_OK) == -1);
+	put("list-fetch.release", "");
+	ATF_REQUIRE(waitpid(edit, &status, 0) == edit);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(fetch, &status, 0) == fetch);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_CHECK_MSG(responsive, "a manual list fetch blocked the edit");
+	r4_read("lists", &r);
+	EXPECT(&r, 200);
+	ATF_CHECK(jstr(&r, "feeds.0.url") == NULL);
+	ATF_CHECK_STREQ("new.example", jstr(&r, "feeds.0.entries.0"));
+	ATF_CHECK_STREQ("2", jstr(&r, "lists.held.count"));
+	ATF_CHECK_STREQ("1", jstr(&r, "lists.other.count"));
+	resp_free(&r);
+
+	/* A failed save leaves the definition and both records as they were. */
+	ATF_REQUIRE(chmod("data", 0500) == 0);
+	http("PUT", CC "sdwan/lists", body, &r);
+	ATF_REQUIRE(chmod("data", 0700) == 0);
+	EXPECT(&r, 500);
+	resp_free(&r);
+	r4_read("lists", &r);
+	EXPECT(&r, 200);
+	ATF_CHECK(jstr(&r, "feeds.0.url") == NULL);
+	ATF_CHECK_STREQ("2", jstr(&r, "lists.held.count"));
+	ATF_CHECK_STREQ("1", jstr(&r, "lists.other.count"));
 	resp_free(&r);
 }
 
@@ -25314,6 +29069,298 @@ shrink_list(int n)
 	fclose(fp);
 }
 
+CONSOLE_TC(feeds_save_failure, "A failed feed save keeps the previous "
+    "entries on disk and on the Agent until a successful retry")
+ATF_TC_BODY(feeds_save_failure, tc)
+{
+	static const char saved[] = "data/feeds/save-failure.json";
+	static const char delivered[] = "feeds/feed_save_failure";
+	struct authn	 a;
+	struct resp	 r;
+	char		 body[256], sa[16], key[96], tried[48], fetched[48];
+	char		*old, *kept, *text;
+	const char	*when;
+	int		 port, i;
+
+	ATF_REQUIRE(setenv("FAKE_FEED_SAVE", "1", 1) == 0);
+	port = feeds_server(tc);
+	start(tc, 0, NULL);
+	enrol(&a);
+	cc_host("a", "jgd.sock", sa, sizeof(sa));
+	feeds_allow();
+	shrink_list(3);
+	snprintf(body, sizeof(body), "\"url\":\"http://127.0.0.1:%d/case/"
+	    "shrink.txt\",\"format\":\"plain\",\"enabled\":true,\"host\":[\"%s\"]",
+	    port, sa);
+	snprintf(key, sizeof(key), "delivered=%s/count", sa);
+	feeds_put("save-failure", body, key, "3", &r);
+	ATF_REQUIRE((when = jstr(&r, "tried-at")) != NULL);
+	strlcpy(tried, when, sizeof(tried));
+	ATF_REQUIRE((when = jstr(&r, "fetched-at")) != NULL);
+	strlcpy(fetched, when, sizeof(fetched));
+	resp_free(&r);
+	old = slurp_file(saved);
+	kept = slurp_file(delivered);
+	put("feed-save.fail", "");
+	shrink_list(5);
+	/* The state timestamps have one-second resolution. */
+	sleep(1);
+	ATF_CHECK_EQ(204, feed_ask("save-failure", "fetch"));
+	for (i = 0; i < 300; i++) {
+		feed_get("save-failure", &r);
+		when = jstr(&r, "tried-at");
+		if (when != NULL && strcmp(when, tried) != 0)
+			break;
+		resp_free(&r);
+		usleep(100000);
+	}
+	ATF_REQUIRE_MSG(i < 300, "the failed fetch did not finish");
+	ATF_CHECK_MSG(has(jstr(&r, "error"), "cannot save"), "%s", r.body);
+	ATF_CHECK_STREQ("1", jstr(&r, "failures"));
+	ATF_CHECK_STREQ("3", jstr(&r, "count"));
+	ATF_CHECK_STREQ("3", feed_str(&r, key));
+	ATF_CHECK_STREQ(fetched, jstr(&r, "fetched-at"));
+	resp_free(&r);
+	ATF_CHECK_EQ(204, feed_ask("save-failure", "fetch"));
+	feed_wait("save-failure", "failures", "2", &r);
+	resp_free(&r);
+	text = slurp_file(saved);
+	ATF_CHECK_STREQ(old, text);
+	free(text);
+	text = slurp_file(delivered);
+	ATF_CHECK_STREQ(kept, text);
+	free(text);
+	ATF_REQUIRE(unlink("feed-save.fail") == 0);
+	ATF_CHECK_EQ(204, feed_ask("save-failure", "fetch"));
+	feed_wait("save-failure", key, "5", &r);
+	ATF_CHECK(jstr(&r, "error") == NULL);
+	ATF_CHECK_STREQ("0", jstr(&r, "failures"));
+	ATF_CHECK_STREQ("5", jstr(&r, "count"));
+	resp_free(&r);
+	text = slurp_file(saved);
+	ATF_CHECK(has(text, "1.0.8.0/24"));
+	free(text);
+	text = slurp_file(delivered);
+	ATF_CHECK(has(text, "1.0.8.0/24"));
+	free(text);
+	free(old);
+	free(kept);
+}
+
+CONSOLE_TC(feeds_signins_unreadable, "An unreadable sign-in address list "
+    "blocks a feed refresh until the saved addresses can be read")
+ATF_TC_BODY(feeds_signins_unreadable, tc)
+{
+	static const char saved[] = "data/feeds/protected.json";
+	static const char delivered[] = "feeds/feed_protected";
+	struct authn	a;
+	struct resp	r;
+	char		body[256], sid[16], key[96], tried[48];
+	char		*old, *kept, *text;
+	const char	*when;
+	int		port, i;
+
+	port = feeds_server(tc);
+	start(tc, 0, NULL);
+	enrol(&a);
+	cc_host("a", "jgd.sock", sid, sizeof(sid));
+	feeds_allow();
+	shrink_list(3);
+	snprintf(body, sizeof(body), "\"url\":\"http://127.0.0.1:%d/case/"
+	    "shrink.txt\",\"format\":\"plain\",\"enabled\":true,\"host\":[\"%s\"]",
+	    port, sid);
+	snprintf(key, sizeof(key), "delivered=%s/count", sid);
+	feeds_put("protected", body, key, "3", &r);
+	ATF_REQUIRE((when = jstr(&r, "tried-at")) != NULL);
+	strlcpy(tried, when, sizeof(tried));
+	resp_free(&r);
+	old = slurp_file(saved);
+	kept = slurp_file(delivered);
+	put("data/signins.json", "[]");
+	shrink_list(5);
+	sleep(1);
+	ATF_REQUIRE_EQ(204, feed_ask("protected", "fetch"));
+	for (i = 0; i < 300; i++) {
+		feed_get("protected", &r);
+		when = jstr(&r, "tried-at");
+		if (when != NULL && strcmp(when, tried) != 0)
+			break;
+		resp_free(&r);
+		usleep(100000);
+	}
+	ATF_REQUIRE_MSG(i < 300, "feed refresh did not finish");
+	ATF_CHECK_STREQ("3", feed_str(&r, key));
+	ATF_CHECK_MSG(has(jstr(&r, "error"), "sign-in addresses"), "%s", r.body);
+	resp_free(&r);
+	text = slurp_file(saved);
+	ATF_CHECK_STREQ(old, text);
+	free(text);
+	text = slurp_file(delivered);
+	ATF_CHECK_STREQ(kept, text);
+	free(text);
+	free(old);
+	free(kept);
+	put("data/signins.json", "{}");
+	ATF_REQUIRE_EQ(204, feed_ask("protected", "fetch"));
+	feed_wait("protected", key, "5", &r);
+	ATF_CHECK(jstr(&r, "error") == NULL);
+	resp_free(&r);
+}
+
+CONSOLE_TC(feeds_source_order, "Changing a threat-feed source discards "
+    "the old response and fetches the new source in full")
+ATF_TC_BODY(feeds_source_order, tc)
+{
+	static const char saved[] = "data/feeds/source-order.json";
+	static const char delivered[] = "feeds/feed_source_order";
+	static const char fmt[] = "\"url\":\"http://127.0.0.1:%d/%s\","
+	    "\"format\":\"plain\",\"enabled\":true,\"host\":[\"%s\"]";
+	struct authn	 a;
+	struct resp	 r;
+	char		 body[256], sa[16], key[96];
+	char		*old, *kept, *text;
+	int		 port;
+
+	port = feeds_server(tc);
+	start(tc, 0, NULL);
+	enrol(&a);
+	cc_host("a", "jgd.sock", sa, sizeof(sa));
+	feeds_allow();
+	shrink_list(3);
+	snprintf(body, sizeof(body), fmt, port, "case/shrink.txt", sa);
+	snprintf(key, sizeof(key), "delivered=%s/count", sa);
+	feeds_put("source-order", body, key, "3", &r);
+	resp_free(&r);
+	old = slurp_file(saved);
+	kept = slurp_file(delivered);
+	put("feedsrv/held-list.txt", "1.0.20.0/24\n1.0.22.0/24\n1.0.24.0/24\n"
+	    "1.0.26.0/24\n1.0.28.0/24\n");
+	put("feedsrv/current-feed.txt", "1.0.40.0/24\n1.0.42.0/24\n"
+	    "1.0.44.0/24\n1.0.46.0/24\n1.0.48.0/24\n1.0.50.0/24\n");
+	snprintf(body, sizeof(body), fmt, port, "case/held-list.txt", sa);
+	feed_keep("source-order", body);
+	wait_for("list-fetch.started");
+	snprintf(body, sizeof(body), fmt, port, "current-feed.txt", sa);
+	feed_keep("source-order", body);
+	put("list-fetch.release", "");
+	wait_for("current-feed.started");
+	feed_get("source-order", &r);
+	ATF_CHECK_STREQ("3", jstr(&r, "count"));
+	ATF_CHECK_STREQ("3", feed_str(&r, key));
+	resp_free(&r);
+	text = slurp_file(saved);
+	ATF_CHECK_STREQ(old, text);
+	free(text);
+	text = slurp_file(delivered);
+	ATF_CHECK_STREQ(kept, text);
+	free(text);
+	put("current-feed.release", "");
+	feed_wait("source-order", key, "6", &r);
+	ATF_CHECK_STREQ("6", jstr(&r, "count"));
+	resp_free(&r);
+	text = slurp_file(saved);
+	ATF_CHECK(has(text, "1.0.50.0/24"));
+	free(text);
+	text = slurp_file(delivered);
+	ATF_CHECK(has(text, "1.0.50.0/24"));
+	free(text);
+	free(old);
+	free(kept);
+}
+
+CONSOLE_TC(feeds_recreate, "A feed recreated during an unrelated fetch "
+    "keeps its saved entries and Agent table until its next refresh")
+ATF_TC_BODY(feeds_recreate, tc)
+{
+	static const char saved[] = "data/feeds/recreated.json";
+	static const char archive[] = "data/feeds/archived.json";
+	static const char delivered[] = "feeds/feed_recreated";
+	static const char fmt[] = "\"url\":\"http://127.0.0.1:%d/%s\","
+	    "\"format\":\"plain\",\"enabled\":true,\"host\":[\"%s\"]";
+	static const char archive_fmt[] = "\"url\":\"http://127.0.0.1:%d/%s\","
+	    "\"format\":\"plain\",\"enabled\":true";
+	struct authn	 a;
+	struct resp	 r;
+	char		 body[512], sa[16], key[96];
+	char		*old, *kept, *archived, *text;
+	int		 port, i;
+
+	port = feeds_server(tc);
+	start(tc, 0, NULL);
+	enrol(&a);
+	cc_host("a", "jgd.sock", sa, sizeof(sa));
+	feeds_allow();
+	shrink_list(3);
+	snprintf(body, sizeof(body), fmt, port, "case/shrink.txt", sa);
+	snprintf(key, sizeof(key), "delivered=%s/count", sa);
+	feeds_put("recreated", body, key, "3", &r);
+	resp_free(&r);
+	snprintf(body, sizeof(body), archive_fmt, port, "case/shrink.txt");
+	feeds_put("archived", body, "count", "3", &r);
+	ATF_CHECK(feed_str(&r, key) == NULL);
+	resp_free(&r);
+	old = slurp_file(saved);
+	archived = slurp_file(archive);
+	kept = slurp_file(delivered);
+	put("feedsrv/held-list.txt", "1.0.20.0/24\n");
+	put("feedsrv/current-feed.txt", "1.0.40.0/24\n1.0.42.0/24\n"
+	    "1.0.44.0/24\n1.0.46.0/24\n");
+	/* One save removes both feeds and queues the slow fetch. */
+	snprintf(body, sizeof(body), "{\"arcana-console:threat-feeds\":{"
+	    "\"feed\":[{\"id\":\"slow\",\"url\":\"http://127.0.0.1:%d/case/"
+	    "held-list.txt\",\"format\":\"plain\",\"enabled\":true}]}}", port);
+	http("PUT", CC "threat-feeds", body, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	wait_for("list-fetch.started");
+	http("GET", CF "recreated", NULL, &r);
+	EXPECT(&r, 404);
+	resp_free(&r);
+	snprintf(body, sizeof(body), fmt, port, "current-feed.txt", sa);
+	feed_keep("recreated", body);
+	snprintf(body, sizeof(body), archive_fmt, port, "current-feed.txt");
+	feed_keep("archived", body);
+	put("list-fetch.release", "");
+	wait_for("current-feed.started");
+	if (access(saved, F_OK) == 0) {
+		text = slurp_file(saved);
+		ATF_CHECK_STREQ(old, text);
+		free(text);
+	} else
+		ATF_CHECK_MSG(false, "cleanup removed the recreated feed's entries");
+	if (access(delivered, F_OK) == 0) {
+		text = slurp_file(delivered);
+		ATF_CHECK_STREQ(kept, text);
+		free(text);
+	} else
+		ATF_CHECK_MSG(false, "cleanup removed the recreated feed's table");
+	if (access(archive, F_OK) == 0) {
+		text = slurp_file(archive);
+		ATF_CHECK_STREQ(archived, text);
+		free(text);
+	} else
+		ATF_CHECK_MSG(false, "cleanup removed entries for a feed without hosts");
+	put("current-feed.release", "");
+	feed_wait("recreated", key, "4", &r);
+	resp_free(&r);
+	feed_wait("archived", "count", "4", &r);
+	resp_free(&r);
+	/* A deletion that stands still removes both copies. */
+	http("DELETE", CF "recreated", NULL, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	for (i = 0; i < 300 && (access(saved, F_OK) == 0 ||
+	    access(delivered, F_OK) == 0); i++)
+		usleep(100000);
+	ATF_CHECK_MSG(access(saved, F_OK) == -1,
+	    "cleanup left the deleted feed's entries");
+	ATF_CHECK_MSG(access(delivered, F_OK) == -1,
+	    "cleanup left the deleted feed's table");
+	free(old);
+	free(kept);
+	free(archived);
+}
+
 CONSOLE_TC(feeds_shrink, "Threat feeds: a list of fewer than half the "
     "entries delivered last held back, both counts said, the last kept on "
     "the hosts and fetched whole again; taken anyway by an owner, refused "
@@ -25421,6 +29468,60 @@ cc_member(struct authn *b)
 	resp_free(&r);
 }
 
+/* A waiting edit leaves health responsive and merges the locked file. */
+static void
+settings_write_while_locked(void)
+{
+	struct resp	 r;
+	pid_t		 writer, reader;
+	int		 fd, i, status;
+	bool		 waiting;
+
+	ATF_REQUIRE((fd = open("data/settings.lock", O_RDWR | O_CREAT,
+	    0600)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((writer = fork()) != -1);
+	if (writer == 0) {
+		close(fd);
+		put("settings.start", "");
+		http("PUT", CC "settings/rp-name", "{\"arcana-console:rp-name\":"
+		    "\"Lab\"}", &r);
+		put("settings.reply", "");
+		_exit(r.status == 204 ? 0 : 1);
+	}
+	wait_for("settings.start");
+	usleep(200000);
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		close(fd);
+		http("GET", "/api/health", NULL, &r);
+		if (r.status == 200)
+			put("settings.health", "");
+		_exit(r.status == 200 ? 0 : 1);
+	}
+	for (i = 0; i < 250 && access("settings.health", F_OK) == -1; i++)
+		usleep(20000);
+	waiting = access("settings.reply", F_OK) == -1;
+	ATF_CHECK_MSG(access("settings.health", F_OK) == 0,
+	    "health waited for the settings write");
+	ATF_CHECK_MSG(waiting, "the settings edit replied before taking the lock");
+	if (waiting) {
+		put("data/settings.peer", "{\"agent_ref\":\"peer-branch\"}");
+		ATF_REQUIRE(rename("data/settings.peer", "data/settings.json")
+		    == 0);
+	}
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	http("GET", "/api/health", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("peer-branch", jstr(&r, "agent_ref"));
+	resp_free(&r);
+}
+
 CONSOLE_TC(cyang_settings, "arcana-console's settings: GET and PUT, each "
     "one's source, a secret never read, entity-tags, a member refused")
 ATF_TC_BODY(cyang_settings, tc)
@@ -25462,13 +29563,11 @@ ATF_TC_BODY(cyang_settings, tc)
 	resp_free(&r);
 	/* Changed, set here over web.conf's; a bad value refused, nothing
 	 * kept. */
-	http("PUT", CC "settings/rp-name", "{\"arcana-console:rp-name\":"
-	    "\"Lab\"}", &r);
-	EXPECT(&r, 204);
+	settings_write_while_locked();
+	http("GET", CC "settings", NULL, &r);
+	EXPECT(&r, 200);
 	ATF_REQUIRE(resp_header(&r, "etag", e2, sizeof(e2)) != NULL);
 	ATF_CHECK(strcmp(e1, e2) != 0);
-	resp_free(&r);
-	http("GET", CC "settings", NULL, &r);
 	ATF_CHECK_STREQ("Lab", jstr(&r, "arcana-console:settings.rp-name"));
 	ATF_CHECK_STREQ("true", jstr(&r,
 	    "arcana-console:settings.source.0.overridden"));
@@ -25559,6 +29658,173 @@ ATF_TC_BODY(cyang_settings, tc)
 	resp_free(&r);
 }
 
+CONSOLE_TC(config_store_unreadable, "Configuration edits preserve a store "
+    "that cannot be read as the expected document")
+ATF_TC_BODY(config_store_unreadable, tc)
+{
+	static const struct {
+		const char	*file, *contents, *method, *path, *body;
+	} edits[] = {
+		{ "data/settings.json", "{\"agent_ref\":\"incomplete",
+		    "PUT", CC "settings/rp-name",
+		    "{\"arcana-console:rp-name\":\"Lab\"}" },
+		{ "data/prefix-lists.json", "[]", "POST", CC "prefix-lists",
+		    "{\"arcana-console:prefix-list\":[{\"name\":\"branches\","
+		    "\"prefix\":[\"192.0.2.0/24\"]}]}" },
+		{ "data/templates.json", "{\"templates\":[]}", "POST",
+		    CC "templates", "{\"arcana-console:template\":[{"
+		    "\"name\":\"core\",\"file\":[{\"path\":\"/etc/motd\","
+		    "\"mode\":\"0644\",\"owner\":\"root\",\"group\":\"wheel\","
+		    "\"text\":\"example\\n\"}]}]}" },
+	};
+	struct authn	a;
+	struct resp	r;
+	struct stat	sb;
+	char		cmd[128], sid[16], body[240];
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	for (size_t i = 0; i < nitems(edits); i++) {
+		put("unreadable.before", edits[i].contents);
+		put(edits[i].file, edits[i].contents);
+		http(edits[i].method, edits[i].path, edits[i].body, &r);
+		ATF_CHECK_MSG(r.status == 500, "%s was accepted: %d %s",
+		    edits[i].file, r.status, r.body);
+		ATF_CHECK(strstr(r.body, "cannot read the saved") != NULL);
+		resp_free(&r);
+		snprintf(cmd, sizeof(cmd), "cmp -s unreadable.before %s",
+		    edits[i].file);
+		ATF_CHECK_MSG(system(cmd) == 0, "%s changed", edits[i].file);
+		ATF_REQUIRE(unlink(edits[i].file) == 0);
+	}
+	/* A dangling link is still an existing store. */
+	cc_host("a", "jgd.sock", sid, sizeof(sid));
+	ATF_REQUIRE(symlink("unavailable-labels.json", "data/labels.json") == 0);
+	snprintf(body, sizeof(body), "{\"arcana-console:label\":[{\"host\":"
+	    "\"%s\",\"interface\":\"vtnet0\",\"text\":\"uplink\"}]}", sid);
+	http("POST", CC "labels", body, &r);
+	ATF_CHECK_MSG(r.status == 500, "the dangling labels store was "
+	    "accepted: %d %s", r.status, r.body);
+	resp_free(&r);
+	ATF_REQUIRE(lstat("data/labels.json", &sb) == 0);
+	ATF_CHECK(S_ISLNK(sb.st_mode));
+	/* A special file at the settings path must not block a request. */
+	ATF_REQUIRE(mkfifo("data/settings.json", 0600) == 0);
+	http("PUT", CC "settings/rp-name", "{\"arcana-console:rp-name\":"
+	    "\"Lab\"}", &r);
+	EXPECT(&r, 500);
+	resp_free(&r);
+	ATF_REQUIRE(lstat("data/settings.json", &sb) == 0);
+	ATF_CHECK(S_ISFIFO(sb.st_mode));
+}
+
+CONSOLE_TC(token_store_order, "Token writes merge under the store lock and "
+    "usage cannot bring back a removed token")
+ATF_TC_BODY(token_store_order, tc)
+{
+	static const char peer[] = "{\"tokens\":[{\"hash\":\""
+	    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	    "\",\"name\":\"peer-issued\",\"created\":1,\"last\":0,\"write\":false}]}";
+	struct authn	 a;
+	struct resp	 r;
+	struct stat	 before, after;
+	struct ucl_parser *parser;
+	ucl_object_t	*doc;
+	char		 token[80];
+	const char	*issued;
+	pid_t		 writer, reader;
+	int		 fd, i, status, channel[2];
+	ssize_t		 n;
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	ATF_REQUIRE((fd = open("data/tokens.lock", O_RDWR | O_CREAT, 0600)) !=
+	    -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE(pipe(channel) == 0);
+	ATF_REQUIRE((writer = fork()) != -1);
+	if (writer == 0) {
+		close(fd);
+		close(channel[0]);
+		put("token.start", "");
+		http("POST", CC "tokens/create", "{\"arcana-console:input\":{"
+		    "\"name\":\"local-issued\"}}", &r);
+		issued = jstr(&r, "arcana-console:output.token");
+		put("token.reply", "");
+		_exit(r.status == 200 && issued != NULL && strlen(issued) ==
+		    69 && write(channel[1], issued, 69) == 69 ? 0 : 1);
+	}
+	close(channel[1]);
+	wait_for("token.start");
+	usleep(200000);
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		close(fd);
+		http("GET", "/api/health", NULL, &r);
+		if (r.status == 200)
+			put("token.health", "");
+		_exit(r.status == 200 ? 0 : 1);
+	}
+	for (i = 0; i < 250 && access("token.health", F_OK) == -1; i++)
+		usleep(20000);
+	ATF_CHECK_MSG(access("token.health", F_OK) == 0,
+	    "health waited for token creation");
+	ATF_CHECK_MSG(access("token.reply", F_OK) == -1,
+	    "token creation replied before taking the lock");
+	put("data/token.peer", peer);
+	ATF_REQUIRE(rename("data/token.peer", "data/tokens.json") == 0);
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+	ATF_REQUIRE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE((n = read(channel[0], token, sizeof(token) - 1)) == 69);
+	token[n] = '\0';
+	close(channel[0]);
+	http("GET", CC "tokens", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK(strstr(r.body, "peer-issued") != NULL);
+	ATF_CHECK(strstr(r.body, "local-issued") != NULL);
+	resp_free(&r);
+	http_bearer("GET", CC "hosts", token, NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	http("GET", CC "tokens", NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	parser = ucl_parser_new(0);
+	ATF_REQUIRE(ucl_parser_add_file(parser, "data/tokens.json"));
+	doc = ucl_parser_get_object(parser);
+	ucl_parser_free(parser);
+	ATF_CHECK(ucl_object_toint(ucl_object_lookup_path(doc, "tokens.1.last"))
+	    > 0);
+	ucl_object_unref(doc);
+	/* Keep the next usage save waiting, then stand in for a peer's
+	 * removal of the token while that peer holds the lock. */
+	restart_console();
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE(stat("data/tokens.json", &before) == 0);
+	http_bearer("GET", CC "hosts", token, NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	ATF_REQUIRE(stat("data/tokens.json", &after) == 0);
+	ATF_CHECK(before.st_mtim.tv_sec == after.st_mtim.tv_sec &&
+	    before.st_mtim.tv_nsec == after.st_mtim.tv_nsec);
+	put("data/token.peer", peer);
+	ATF_REQUIRE(rename("data/token.peer", "data/tokens.json") == 0);
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	http("GET", CC "tokens", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK(strstr(r.body, "peer-issued") != NULL);
+	ATF_CHECK(strstr(r.body, "local-issued") == NULL);
+	resp_free(&r);
+	http_bearer("GET", CC "hosts", token, NULL, &r);
+	EXPECT(&r, 401);
+	resp_free(&r);
+	explicit_bzero(token, sizeof(token));
+}
+
 CONSOLE_TC(cyang_tokens, "arcana-console's tokens: made by an action, "
     "the value said once and in no GET, removed by DELETE, a token's own "
     "reach held")
@@ -25566,10 +29832,20 @@ ATF_TC_BODY(cyang_tokens, tc)
 {
 	struct authn	a;
 	struct resp	r;
+	struct stat	sb;
 	char		token[80], wtoken[80], id[20], path[128];
 
 	start(tc, 0, NULL);
 	enrol(&a);
+	ATF_REQUIRE(symlink("unavailable-tokens.json", "data/tokens.json") == 0);
+	http("POST", CC "tokens/create", "{\"arcana-console:input\":{"
+	    "\"name\":\"unavailable\"}}", &r);
+	ATF_CHECK_MSG(r.status == 500, "token creation returned %d", r.status);
+	ATF_CHECK(jstr(&r, "arcana-console:output.token") == NULL);
+	resp_free(&r);
+	ATF_REQUIRE(lstat("data/tokens.json", &sb) == 0);
+	ATF_CHECK(S_ISLNK(sb.st_mode));
+	ATF_REQUIRE(unlink("data/tokens.json") == 0);
 	http("POST", CC "tokens/create", "{\"arcana-console:input\":{"
 	    "\"name\":\"planner\"}}", &r);
 	EXPECT(&r, 200);
@@ -25647,6 +29923,211 @@ ATF_TC_BODY(cyang_tokens, tc)
 	resp_free(&r);
 	http_bearer("GET", CC "hosts", token, NULL, &r);
 	EXPECT(&r, 401);
+	resp_free(&r);
+}
+
+CONSOLE_TC(account_store_atomic, "A refused account batch leaves the "
+    "saved document and the users' keys intact")
+ATF_TC_BODY(account_store_atomic, tc)
+{
+	static const char file[] = "data/users.json";
+	struct authn	 a, b;
+	struct stat	 before, after;
+	struct resp	 r;
+	int		 fd;
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	ATF_REQUIRE((fd = open(file, O_RDONLY)) != -1);
+	ATF_REQUIRE(fstat(fd, &before) == 0);
+	http("PATCH", CC "users", "{\"arcana-console:users\":{\"user\":["
+	    "{\"name\":\"first\",\"role\":[\"viewer\"]},{\"name\":\"invalid\"}"
+	    "]}}", &r);
+	EXPECT(&r, 400);
+	resp_free(&r);
+	ATF_REQUIRE(stat(file, &after) == 0);
+	ATF_CHECK_EQ(before.st_ino, after.st_ino);
+	close(fd);
+	http("GET", CC "users/user=first", NULL, &r);
+	EXPECT(&r, 404);
+	resp_free(&r);
+
+	/* Removing every user would remove the first owner's key before
+	 * refusing to remove the second and last owner. */
+	cc_user(&b, "delegate", "\"role\":[\"owner\"]", -8);
+	http("DELETE", CC "users", NULL, &r);
+	EXPECT(&r, 409);
+	resp_free(&r);
+	cookie[0] = '\0';
+	do_login(&a, 1, ORIGIN, RP_ID, NULL, false, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+}
+
+CONSOLE_TC(account_restart, "Restart preserves deleted default accounts "
+    "and roles")
+ATF_TC_BODY(account_restart, tc)
+{
+	struct authn	 a, b;
+	struct resp	 r;
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	cc_user(&b, "delegate", "\"role\":[\"owner\"]", -8);
+	http("DELETE", CC "users/user=admin", NULL, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	http("DELETE", CC "roles/role=viewer", NULL, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	console_stop();
+	console_start();
+	http("GET", CC "users/user=admin", NULL, &r);
+	ATF_CHECK_EQ(r.status, 404);
+	resp_free(&r);
+	http("GET", CC "roles/role=viewer", NULL, &r);
+	ATF_CHECK_EQ(r.status, 404);
+	resp_free(&r);
+	http("GET", CC "users/user=delegate", NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+}
+
+CONSOLE_TC(account_store_order, "Account edits wait off the request loop "
+    "and preserve a newer account document")
+ATF_TC_BODY(account_store_order, tc)
+{
+	static const char file[] = "data/users.json";
+	static const char lock[] = "data/users.lock";
+	static const char patch[] = "{\"arcana-console:users\":{\"user\":["
+	    "{\"name\":\"a-user\",\"role\":[\"viewer\"]}]}}";
+	struct ucl_parser	*p;
+	ucl_object_t		*doc;
+	unsigned char		*json;
+	struct authn		 a;
+	struct resp		 r;
+	pid_t			 writer;
+	int			 fd, status;
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	ATF_REQUIRE((fd = open(lock, O_RDWR | O_CREAT, 0600)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((writer = fork()) != -1);
+	if (writer == 0) {
+		close(fd);
+		put("account.started", "");
+		http("PATCH", CC "users", patch, &r);
+		put("account.replied", "");
+		_exit(r.status == 409 ? 0 : 1);
+	}
+	wait_for("account.started");
+	usleep(200000);
+	http("GET", "/api/health", NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	ATF_CHECK_MSG(access("account.replied", F_OK) == -1,
+	    "the edit replied while the account store was locked");
+
+	/* A cooperating writer changed the stored document since preparation. */
+	p = ucl_parser_new(UCL_PARSER_NO_TIME);
+	ATF_REQUIRE(ucl_parser_add_file(p, file));
+	doc = ucl_parser_get_object(p);
+	ucl_parser_free(p);
+	ucl_object_insert_key(doc, ucl_object_frombool(true), "peer-marker", 0,
+	    true);
+	ATF_REQUIRE((json = ucl_object_emit(doc, UCL_EMIT_JSON_COMPACT)) !=
+	    NULL);
+	put("data/peer-users.json", (const char *)json);
+	free(json);
+	ucl_object_unref(doc);
+	ATF_REQUIRE(rename("data/peer-users.json", file) == 0);
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+	ATF_REQUIRE_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "the edit did not return a conflict after the peer write");
+	p = ucl_parser_new(UCL_PARSER_NO_TIME);
+	ATF_REQUIRE(ucl_parser_add_file(p, file));
+	doc = ucl_parser_get_object(p);
+	ucl_parser_free(p);
+	ATF_CHECK(ucl_object_toboolean(ucl_object_lookup(doc, "peer-marker")));
+	ATF_CHECK_EQ(ucl_array_size(ucl_object_lookup(doc, "users")), 1);
+	ucl_object_unref(doc);
+}
+
+CONSOLE_TC(auth_store_order, "Password and invitation saves wait for a "
+    "pending account edit while the request loop still answers")
+ATF_TC_BODY(auth_store_order, tc)
+{
+	struct authn	 a, b;
+	struct resp	 r;
+	char		 invite[96];
+	pid_t		 edit, password, registration;
+	int		 fd, status;
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	http("PUT", CC "users/user=alice", "{\"arcana-console:user\":["
+	    "{\"name\":\"alice\",\"role\":[\"viewer\"]}]}", &r);
+	EXPECT(&r, 201);
+	resp_free(&r);
+	http("POST", CC "users/user=alice/invite", NULL, &r);
+	EXPECT(&r, 200);
+	strlcpy(invite, jstr(&r, "arcana-console:output.token"),
+	    sizeof(invite));
+	resp_free(&r);
+	ATF_REQUIRE((fd = open("data/users.lock", O_RDWR)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((edit = fork()) != -1);
+	if (edit == 0) {
+		close(fd);
+		put("edit.started", "");
+		http("PUT", CC "groups/group=ops", "{\"arcana-console:group\":["
+		    "{\"name\":\"ops\",\"role\":[\"operator\"]}]}", &r);
+		_exit(r.status == 201 ? 0 : 1);
+	}
+	wait_for("edit.started");
+	usleep(200000);
+	ATF_REQUIRE((password = fork()) != -1);
+	if (password == 0) {
+		close(fd);
+		put("password.started", "");
+		http("POST", "/api/auth/password", "{\"user\":\"alice\","
+		    "\"password\":\"a temporary password\"}", &r);
+		put("password.replied", "");
+		_exit(r.status == 200 ? 0 : 1);
+	}
+	wait_for("password.started");
+	ATF_REQUIRE((registration = fork()) != -1);
+	if (registration == 0) {
+		close(fd);
+		cookie[0] = '\0';
+		authn_new(&b, -8);
+		put("registration.started", "");
+		do_register(&b, invite, &r);
+		put("registration.replied", "");
+		_exit(r.status == 200 ? 0 : 1);
+	}
+	wait_for("registration.started");
+	usleep(750000);
+	http("GET", "/api/health", NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	ATF_CHECK(access("password.replied", F_OK) == -1);
+	ATF_CHECK(access("registration.replied", F_OK) == -1);
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(edit, &status, 0) == edit);
+	ATF_REQUIRE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(password, &status, 0) == password);
+	ATF_REQUIRE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(registration, &status, 0) == registration);
+	ATF_REQUIRE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	cookie[0] = '\0';
+	http("POST", "/api/auth/login/password", "{\"user\":\"alice\","
+	    "\"password\":\"a temporary password\"}", &r);
+	EXPECT(&r, 200);
 	resp_free(&r);
 }
 
@@ -25817,6 +30298,201 @@ ATF_TC_BODY(cyang_enrolment, tc)
 	resp_free(&r);
 	http("PUT", CC "enrolment", "{\"arcana-console:enrolment\":{}}", &r);
 	EXPECT(&r, 405);
+	resp_free(&r);
+}
+
+CONSOLE_TC(workflow_store_order, "A workflow batch waits off the loop, "
+    "merges with the saved workflows and leaves a rejected batch untouched")
+ATF_TC_BODY(workflow_store_order, tc)
+{
+	static const char path[] = CC "workflows";
+	static const char state[] = "data/workflows.json";
+	static const char lock[] = "data/workflow-store.lock";
+	static const char batch[] = "{\"arcana-console:workflows\":{\"workflow\":["
+	    "{\"id\":\"000000a1\",\"name\":\"first\","
+	    "\"step\":[{\"id\":\"r\",\"read\":\"hello\"}]},"
+	    "{\"id\":\"000000a2\",\"name\":\"second\","
+	    "\"step\":[{\"id\":\"r\",\"read\":\"hello\"}]}]}}";
+	struct authn	 a;
+	struct stat	 before, after;
+	struct resp	 r;
+	pid_t		 writer;
+	int		 fd, status;
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	ATF_REQUIRE((fd = open(lock, O_RDWR | O_CREAT, 0600)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((writer = fork()) != -1);
+	if (writer == 0) {
+		close(fd);
+		put("workflow-write.started", "");
+		http("PATCH", path, batch, &r);
+		put("workflow-write.replied", "");
+		_exit(r.status == 204 ? 0 : 1);
+	}
+	wait_for("workflow-write.started");
+	usleep(200000);
+	/* Namespace routing keeps the generic RESTCONF OPTIONS response. */
+	http("OPTIONS", path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK(strcasestr(r.head, "accept-patch:") != NULL);
+	resp_free(&r);
+	http("GET", "/api/health", NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	ATF_CHECK_MSG(access("workflow-write.replied", F_OK) == -1,
+	    "workflow edit replied before taking the lock");
+	ATF_CHECK(access(state, F_OK) == -1);
+	put("data/peer-workflows.json", "{\"workflows\":[{\"id\":\"000000a3\","
+	    "\"name\":\"peer\",\"steps\":[{\"id\":\"r\",\"read\":\"hello\"}]}]}");
+	ATF_REQUIRE(rename("data/peer-workflows.json", state) == 0);
+	http("GET", "/restconf/data", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("peer", jstr(&r, "arcana-console:workflows.workflow.0."
+	    "name"));
+	resp_free(&r);
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK(has(r.body, "\"name\":\"first\""));
+	ATF_CHECK(has(r.body, "\"name\":\"second\""));
+	ATF_CHECK(has(r.body, "\"name\":\"peer\""));
+	resp_free(&r);
+	http("PATCH", path, batch, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+
+	/* Keep the old inode open to detect any save, even a rollback. */
+	ATF_REQUIRE((fd = open(state, O_RDONLY)) != -1);
+	ATF_REQUIRE(fstat(fd, &before) == 0);
+	http("PATCH", path, "{\"arcana-console:workflows\":{\"workflow\":["
+	    "{\"id\":\"000000a1\",\"name\":\"renamed\"},"
+	    "{\"id\":\"000000a2\",\"step\":[{\"id\":\"r\","
+	    "\"job\":{\"kind\":\"nosuch\"}}]}]}}", &r);
+	EXPECT(&r, 400);
+	ATF_CHECK(has(r.body, "jobs.yaml"));
+	resp_free(&r);
+	ATF_REQUIRE(stat(state, &after) == 0);
+	ATF_CHECK_EQ(before.st_ino, after.st_ino);
+	close(fd);
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK(has(r.body, "\"name\":\"first\""));
+	ATF_CHECK(!has(r.body, "\"name\":\"renamed\""));
+	resp_free(&r);
+
+	/* A peer changes the same definition before the queued edit saves. */
+	ATF_REQUIRE((fd = open(lock, O_RDWR)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((writer = fork()) != -1);
+	if (writer == 0) {
+		close(fd);
+		put("workflow-conflict.started", "");
+		http("PATCH", CC "workflows/workflow=000000a1",
+		    "{\"arcana-console:workflow\":[{\"id\":\"000000a1\","
+		    "\"name\":\"local edit\"}]}", &r);
+		_exit(r.status == 409 ? 0 : 1);
+	}
+	wait_for("workflow-conflict.started");
+	usleep(200000);
+	put("data/peer-workflows.json", "{\"workflows\":[{\"id\":\"000000a1\","
+	    "\"name\":\"peer edit\",\"steps\":[{\"id\":\"r\",\"read\":"
+	    "\"hello\"}]}]}");
+	ATF_REQUIRE(rename("data/peer-workflows.json", state) == 0);
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "a queued edit overwrote the peer's workflow");
+	http("GET", CC "workflows/workflow=000000a1", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("peer edit", jstr(&r,
+	    "arcana-console:workflow.0.name"));
+	resp_free(&r);
+}
+
+CONSOLE_TC(run_store_order, "Run actions wait off the loop and keep traces "
+    "when clearing the history fails")
+ATF_TC_BODY(run_store_order, tc)
+{
+	static const char lock[] = "data/runs.lock";
+	static const char state[] = "data/runs.json";
+	static const char trace[] = "data/runs/78.json";
+	struct authn	 a;
+	struct resp	 r;
+	char		 sid[16], wid[16], body[1300], path[128];
+	pid_t		 child;
+	int		 fd, status;
+
+	wf_start(tc, &a, sid, sizeof(sid));
+	snprintf(body, sizeof(body), "\"name\":\"read-only test\",\"host\":"
+	    "[\"%s\"],\"step\":[{\"id\":\"r\",\"read\":\"hello\"}]", sid);
+	r2_wf_new(body, wid, sizeof(wid));
+	snprintf(body, sizeof(body), "{\"runs\":[{\"id\":77,\"workflow\":"
+	    "\"%s\",\"name\":\"waiting\",\"state\":\"running\",\"hosts\":["
+	    "{\"id\":\"%s\",\"steps\":[{\"id\":\"ok\",\"state\":\"waiting\"}]}]},"
+	    "{\"id\":78,\"workflow\":\"%s\",\"name\":\"history\","
+	    "\"state\":\"done\"}]}", wid, sid, wid);
+	put(state, body);
+	put("data/runs/77.json", "{\"id\":77,\"name\":\"waiting\","
+	    "\"state\":\"running\"}");
+	put(trace, "{\"id\":78,\"name\":\"history\",\"state\":\"done\"}");
+	ATF_REQUIRE((fd = open(lock, O_RDWR | O_CREAT, 0600)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((child = fork()) != -1);
+	if (child == 0) {
+		close(fd);
+		put("approval.started", "");
+		rc_act(CC "runs/run=77/approve", "\"step\":\"ok\"", &r);
+		put("approval.replied", "");
+		_exit(r.status == 204 ? 0 : 1);
+	}
+	wait_for("approval.started");
+	usleep(200000);
+	http("GET", "/api/health", NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	ATF_CHECK_MSG(access("approval.replied", F_OK) == -1,
+	    "approval answered before taking the store lock");
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(child, &status, 0) == child);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	http("GET", CC "runs/run=77", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("ok", jstr(&r, "arcana-console:run.0.approved.0.step"));
+	resp_free(&r);
+
+	if (geteuid() != 0) {
+		/* The index cannot be replaced while its trace directory
+		 * is still writable. Restore permissions before checking. */
+		ATF_REQUIRE(chmod("data", 0500) == 0);
+		rc_act(CC "runs/clear", NULL, &r);
+		ATF_REQUIRE(chmod("data", 0700) == 0);
+		ATF_CHECK_EQ(500, r.status);
+		resp_free(&r);
+		ATF_CHECK(access(trace, F_OK) == 0);
+	}
+	ATF_REQUIRE(rename(state, "data/kept-runs.json") == 0);
+	ATF_REQUIRE(mkdir(state, 0700) == 0);
+	snprintf(path, sizeof(path), CC "workflows/workflow=%s/run", wid);
+	rc_act(path, NULL, &r);
+	ATF_CHECK_EQ(500, r.status);
+	resp_free(&r);
+	ATF_REQUIRE(rmdir(state) == 0);
+	ATF_REQUIRE(rename("data/kept-runs.json", state) == 0);
+	rc_act(CC "runs/clear", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("1", jstr(&r, "cleared"));
+	resp_free(&r);
+	ATF_CHECK(access(trace, F_OK) == -1);
+	http("GET", CC "runs/run=77", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("running", jstr(&r, "arcana-console:run.0.state"));
 	resp_free(&r);
 }
 
@@ -26101,6 +30777,98 @@ ATF_TC_BODY(cyang_templates, tc)
 	resp_free(&r);
 }
 
+CONSOLE_TC(cyang_template_batch, "Template batches are saved together "
+    "while unrelated requests continue")
+ATF_TC_BODY(cyang_template_batch, tc)
+{
+	static const char file[] = "{\"path\":\"/etc/motd\",\"mode\":\"0644\","
+	    "\"owner\":\"root\",\"group\":\"wheel\",\"text\":\"test\"}";
+	struct authn	 a;
+	struct resp	 r;
+	char		 body[1024];
+	FILE		*fp;
+	pid_t		 writer, reader;
+	int		 fd, i, status;
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	ATF_REQUIRE((fp = fopen("data/templates.json", "w")) != NULL);
+	fputs("{\"templates\":{", fp);
+	for (i = 0; i < 199; i++)
+		fprintf(fp, "%s\"seed-%d\":{\"files\":[%s]}", i == 0 ? "" : ",",
+		    i, file);
+	fputs("}}\n", fp);
+	ATF_REQUIRE(fclose(fp) == 0);
+	snprintf(body, sizeof(body), "{\"arcana-console:templates\":{"
+	    "\"template\":[{\"name\":\"new-a\",\"file\":[%s]},"
+	    "{\"name\":\"new-b\",\"file\":[%s]}]}}", file, file);
+	ATF_REQUIRE((fd = open("data/templates.lock", O_RDWR | O_CREAT,
+	    0600)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((writer = fork()) != -1);
+	if (writer == 0) {
+		close(fd);
+		put("tmpl.start", "");
+		http("PATCH", CC "templates", body, &r);
+		put("tmpl.reply", "");
+		ATF_REQUIRE_MSG(r.status == 400 && strstr(r.body, "at most") !=
+		    NULL, "%d %s", r.status, r.body);
+		_exit(0);
+	}
+	wait_for("tmpl.start");
+	usleep(200000);
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		close(fd);
+		http("GET", "/api/health", NULL, &r);
+		if (r.status != 200)
+			_exit(1);
+		put("tmpl.health", "");
+		_exit(0);
+	}
+	for (i = 0; i < 250 && access("tmpl.health", F_OK) == -1 &&
+	    access("tmpl.reply", F_OK) == -1; i++)
+		usleep(20000);
+	ATF_CHECK_MSG(access("tmpl.health", F_OK) == 0,
+	    "health waited for the template lock");
+	ATF_CHECK(access("tmpl.reply", F_OK) == -1);
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+	ATF_REQUIRE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	http("GET", CC "templates/template=new-a", NULL, &r);
+	ATF_CHECK_MSG(r.status == 404, "first edit of a refused batch: %s",
+	    r.body);
+	resp_free(&r);
+	http("GET", CC "templates/template=new-b", NULL, &r);
+	EXPECT(&r, 404);
+	resp_free(&r);
+	/* The final count fits when the same patch also deletes one. */
+	snprintf(body, sizeof(body), "{\"ietf-yang-patch:yang-patch\":{"
+	    "\"patch-id\":\"replace\",\"edit\":["
+	    "{\"edit-id\":\"a\",\"operation\":\"create\",\"target\":"
+	    "\"/template=new-a\",\"value\":{\"template\":[{\"name\":\"new-a\","
+	    "\"file\":[%s]}]}},{\"edit-id\":\"b\",\"operation\":\"create\","
+	    "\"target\":\"/template=new-b\",\"value\":{\"template\":[{"
+	    "\"name\":\"new-b\",\"file\":[%s]}]}},{\"edit-id\":\"d\","
+	    "\"operation\":\"delete\",\"target\":\"/template=seed-0\"}]}}",
+	    file, file);
+	http_with("PATCH", CC "templates", YANG_PATCH, body, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	http("GET", CC "templates/template=seed-0", NULL, &r);
+	EXPECT(&r, 404);
+	resp_free(&r);
+	http("GET", CC "templates/template=new-a", NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	http("GET", CC "templates/template=new-b", NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+}
+
 CONSOLE_TC(cyang_labels, "arcana-console's labels: set, changed and taken "
     "away, a bad one refused, a host's set by whom may change it")
 ATF_TC_BODY(cyang_labels, tc)
@@ -26178,12 +30946,97 @@ ATF_TC_BODY(cyang_labels, tc)
 	resp_free(&r);
 }
 
+/* A held document lock must not keep the console from answering. */
+static void
+pfxlists_while_locked(const char *etag)
+{
+	static const char path[] = CC "prefix-lists/prefix-list=branches";
+	struct resp	 r;
+	char		 hdr[96], tag[64];
+	pid_t		 writer, reader, stale;
+	int		 fd, i, status;
+	bool		 responsive;
+
+	snprintf(hdr, sizeof(hdr), "If-Match: %s\r\n", etag);
+	ATF_REQUIRE((fd = open("data/prefix-lists.lock", O_RDWR)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((writer = fork()) != -1);
+	if (writer == 0) {
+		close(fd);
+		put("pfx.start", "");
+		http_with("PUT", path, hdr, "{\"arcana-console:prefix-list\":[{"
+		    "\"name\":\"branches\",\"prefix\":[\"198.51.100.0/24\"]}]}", &r);
+		put("pfx.reply", "");
+		_exit(r.status == 204 ? 0 : 1);
+	}
+	wait_for("pfx.start");
+	usleep(200000);
+	/* Leaving the page releases its queued read before the next reader. */
+	http_abandon(path);
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		close(fd);
+		http("GET", "/api/health", NULL, &r);
+		if (r.status != 200)
+			_exit(1);
+		resp_free(&r);
+		put("pfx.health", "");
+		http("GET", path, NULL, &r);
+		put("pfx.read", "");
+		if (r.status != 200 || strstr(r.body, "198.51.100.0/24") ==
+		    NULL || resp_header(&r, "etag", tag, sizeof(tag)) == NULL ||
+		    strcmp(etag, tag) == 0)
+			_exit(1);
+		_exit(0);
+	}
+	for (i = 0; i < 250 && access("pfx.health", F_OK) == -1 &&
+	    access("pfx.reply", F_OK) == -1; i++)
+		usleep(20000);
+	responsive = access("pfx.health", F_OK) == 0;
+	ATF_CHECK_MSG(responsive, "health waited for the prefix-list write");
+	ATF_CHECK(access("pfx.reply", F_OK) == -1);
+	stale = -1;
+	if (responsive) {
+		ATF_REQUIRE((stale = fork()) != -1);
+		if (stale == 0) {
+			close(fd);
+			put("pfx.stale-start", "");
+			http_with("PUT", path, hdr, "{\"arcana-console:prefix-list\":[{"
+			    "\"name\":\"branches\",\"prefix\":[\"203.0.113.0/24\"]}]}",
+			    &r);
+			put("pfx.stale-reply", "");
+			_exit(r.status == 412 ? 0 : 1);
+		}
+		wait_for("pfx.stale-start");
+		usleep(200000);
+		ATF_CHECK(access("pfx.read", F_OK) == -1);
+		ATF_CHECK(access("pfx.stale-reply", F_OK) == -1);
+	}
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	if (stale != -1) {
+		ATF_REQUIRE(waitpid(stale, &status, 0) == stale);
+		ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		    "the second write did not refuse the stale ETag");
+	}
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("198.51.100.0/24", jstr(&r,
+	    "arcana-console:prefix-list.0.prefix.0"));
+	resp_free(&r);
+}
+
 CONSOLE_TC(cyang_pfxlists, "arcana-console's prefix lists: kept and taken "
     "away, a prefix with host bits refused; members read them")
 ATF_TC_BODY(cyang_pfxlists, tc)
 {
 	struct authn	a, b;
 	struct resp	r;
+	char		etag[64];
 
 	start(tc, 0, NULL);
 	enrol(&a);
@@ -26226,6 +31079,26 @@ ATF_TC_BODY(cyang_pfxlists, tc)
 	ATF_CHECK_STREQ("the branches", jstr(&r,
 	    "arcana-console:prefix-list.0.description"));
 	resp_free(&r);
+	/* A directory in place of the lock makes acquiring it fail. */
+	ATF_REQUIRE(rename("data/prefix-lists.lock", "data/prefix-lists.saved")
+	    == 0);
+	ATF_REQUIRE(mkdir("data/prefix-lists.lock", 0700) == 0);
+	http("PUT", CC "prefix-lists/prefix-list=branches", "{\"arcana-"
+	    "console:prefix-list\":[{\"name\":\"branches\",\"prefix\":["
+	    "\"203.0.113.0/24\"]}]}", &r);
+	ATF_CHECK_MSG(r.status == 503 && strstr(r.body, "could not lock") !=
+	    NULL, "%d %s", r.status, r.body);
+	resp_free(&r);
+	ATF_REQUIRE(rmdir("data/prefix-lists.lock") == 0);
+	ATF_REQUIRE(rename("data/prefix-lists.saved", "data/prefix-lists.lock")
+	    == 0);
+	http("GET", CC "prefix-lists/prefix-list=branches", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("192.0.2.0/24", jstr(&r,
+	    "arcana-console:prefix-list.0.prefix.0"));
+	ATF_REQUIRE(resp_header(&r, "etag", etag, sizeof(etag)) != NULL);
+	resp_free(&r);
+	pfxlists_while_locked(etag);
 	/* A member reads them and changes none. */
 	cc_member(&b);
 	http("GET", CC "prefix-lists", NULL, &r);
@@ -26248,6 +31121,111 @@ ATF_TC_BODY(cyang_pfxlists, tc)
 	ATF_CHECK_STREQ("branches", jstr(&r,
 	    "arcana-console:prefix-lists.prefix-list.0.name"));
 	resp_free(&r);
+}
+
+CONSOLE_TC(transfer_store_order, "Transfer starts and stops wait off the "
+    "loop, and a failed start leaves both hosts alone")
+ATF_TC_BODY(transfer_store_order, tc)
+{
+	static const char lock[] = "data/transfers.lock";
+	static const char state[] = "data/transfers.json";
+	struct authn	 a;
+	struct resp	 r;
+	char		 cwd[MAXPATHLEN], from[16], to[16], body[1200];
+	FILE		*peer;
+	pid_t		 child;
+	int		 fd, i, status;
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
+	cc_host("a", "jgd.sock", from, sizeof(from));
+	snprintf(body, sizeof(body), "unix:%s/./jgd.sock", cwd);
+	host_add("b", body, to, sizeof(to));
+	put("zsend.data", "test stream\n");
+	snprintf(body, sizeof(body), "\"from\":\"%s\",\"snapshot\":\"tank/a@1\","
+	    "\"to\":\"%s\",\"dataset\":\"tank/copy\"", from, to);
+	ATF_REQUIRE((fd = open(lock, O_RDWR | O_CREAT, 0600)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((child = fork()) != -1);
+	if (child == 0) {
+		close(fd);
+		put("transfer-start.started", "");
+		rc_act(CC "transfers/start", body, &r);
+		put("transfer-start.replied", "");
+		_exit(r.status == 200 && jstr(&r, "id") != NULL ? 0 : 1);
+	}
+	wait_for("transfer-start.started");
+	usleep(200000);
+	http("GET", "/api/health", NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	ATF_CHECK(access("transfer-start.replied", F_OK) == -1);
+	ATF_CHECK(access("zrecv.data", F_OK) == -1);
+	ATF_REQUIRE((peer = fopen("data/peer-transfers.json", "w")) != NULL);
+	fprintf(peer, "{\"transfers\":[{\"id\":77,\"from\":"
+	    "\"%s\",\"snapshot\":\"tank/peer@1\",\"to\":\"%s\","
+	    "\"dataset\":\"tank/peer\",\"state\":\"running\",\"bytes\":0}",
+	    from, to);
+	for (i = 100; i < 131; i++)
+		fprintf(peer, ",{\"id\":%d,\"from\":\"%s\",\"to\":\"%s\","
+		    "\"state\":\"failed\"}", i, from, to);
+	fprintf(peer, "]}\n");
+	ATF_REQUIRE(fclose(peer) == 0);
+	ATF_REQUIRE(rename("data/peer-transfers.json", state) == 0);
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	ATF_REQUIRE(waitpid(child, &status, 0) == child);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	for (i = 0; i < 60; i++) {
+		http("GET", CC "transfers", NULL, &r);
+		if (has(r.body, "\"state\":\"done\""))
+			break;
+		resp_free(&r);
+		usleep(50000);
+	}
+	ATF_CHECK_MSG(i < 60, "the saved transfer did not finish");
+	if (i < 60) {
+		ATF_CHECK(has(r.body, "\"dataset\":\"tank/peer\""));
+		resp_free(&r);
+	}
+
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((child = fork()) != -1);
+	if (child == 0) {
+		close(fd);
+		put("transfer-stop.started", "");
+		rc_act(CC "transfers/transfer=77/stop", NULL, &r);
+		put("transfer-stop.replied", "");
+		_exit(r.status == 204 ? 0 : 1);
+	}
+	wait_for("transfer-stop.started");
+	usleep(200000);
+	http("GET", "/api/health", NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	ATF_CHECK(access("transfer-stop.replied", F_OK) == -1);
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(child, &status, 0) == child);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	http("GET", CC "transfers/transfer=77/cancel", NULL, &r);
+	ATF_CHECK_STREQ("true", jstr(&r, "arcana-console:cancel"));
+	resp_free(&r);
+	http("GET", CC "transfers/transfer=100", NULL, &r);
+	EXPECT(&r, 404);
+	resp_free(&r);
+
+	ATF_REQUIRE(rename(state, "data/kept-transfers.json") == 0);
+	ATF_REQUIRE(mkdir(state, 0700) == 0);
+	snprintf(body, sizeof(body), "\"from\":\"%s\",\"snapshot\":\"tank/a@1\","
+	    "\"to\":\"%s\",\"dataset\":\"tank/refused\"", from, to);
+	rc_act(CC "transfers/start", body, &r);
+	ATF_CHECK_EQ(500, r.status);
+	resp_free(&r);
+	usleep(200000);
+	ATF_CHECK(system("grep -q ' tank/refused$' storage.log") != 0);
+	ATF_REQUIRE(rmdir(state) == 0);
+	ATF_REQUIRE(rename("data/kept-transfers.json", state) == 0);
 }
 
 CONSOLE_TC(cyang_transfers, "arcana-console's transfers: read, "
@@ -26431,6 +31409,59 @@ ATF_TC_BODY(authz_scope, tc)
 	resp_free(&r);
 }
 
+/* While a peer owns push.lock, a local subscription waits off the loop. */
+static void
+push_write_while_locked(const char *body, const char *key, const char *auth)
+{
+	struct resp	 r;
+	char		 peer[512];
+	pid_t		 writer, reader;
+	int		 fd, i, status;
+	bool		 waiting;
+
+	ATF_REQUIRE((fd = open("data/push.lock", O_RDWR | O_CREAT, 0600)) !=
+	    -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((writer = fork()) != -1);
+	if (writer == 0) {
+		close(fd);
+		put("push.start", "");
+		http("POST", CC "push", body, &r);
+		put("push.reply", "");
+		_exit(r.status == 201 ? 0 : 1);
+	}
+	wait_for("push.start");
+	usleep(200000);
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		close(fd);
+		http("GET", "/api/health", NULL, &r);
+		if (r.status == 200)
+			put("push.health", "");
+		_exit(r.status == 200 ? 0 : 1);
+	}
+	for (i = 0; i < 250 && access("push.health", F_OK) == -1; i++)
+		usleep(20000);
+	waiting = access("push.reply", F_OK) == -1;
+	ATF_CHECK_MSG(access("push.health", F_OK) == 0,
+	    "health waited for the push write");
+	ATF_CHECK_MSG(waiting, "the push write replied before taking the lock");
+	if (waiting) {
+		snprintf(peer, sizeof(peer), "{\"subscriptions\":[{\"endpoint\":"
+		    "\"https://localhost/peer\",\"p256dh\":\"%s\","
+		    "\"auth\":\"%s\",\"user\":\"peer\"}]}", key, auth);
+		put("data/push.peer", peer);
+		ATF_REQUIRE(rename("data/push.peer", "data/push.json") == 0);
+	}
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_CHECK(system("grep -q 'localhost/peer' data/push.json") == 0);
+}
+
 CONSOLE_TC(cyang_push, "arcana-console's push: each user's own "
     "subscriptions, their keys never read and kept when left out, a "
     "message sent to the user's own devices alone")
@@ -26442,7 +31473,7 @@ ATF_TC_BODY(cyang_push, tc)
 	static const char auth[] = "BTBZMqHH6r4Tts7J_aSIgg";
 	struct authn	a, b;
 	struct resp	r;
-	char		body[1024], token[80], *doc;
+	char		body[1024], token[80], *doc, *saved;
 
 	start(tc, 0, NULL);
 	enrol(&a);
@@ -26450,13 +31481,23 @@ ATF_TC_BODY(cyang_push, tc)
 	EXPECT(&r, 200);
 	ATF_CHECK_EQ(87, strlen(jstr(&r, "arcana-console:push.public-key")));
 	resp_free(&r);
+	/* A damaged document must survive a registration attempt. */
+	snprintf(body, sizeof(body), "{\"arcana-console:subscription\":[{"
+	    "\"endpoint\":\"https://localhost/damaged\","
+	    "\"p256dh\":\"%s\",\"auth\":\"%s\"}]}", key, auth);
+	put("data/push.json", "{\"subscriptions\":{}}");
+	http("POST", CC "push", body, &r);
+	ATF_CHECK_MSG(r.status == 500, "%d %s", r.status, r.body);
+	resp_free(&r);
+	saved = slurp_file("data/push.json");
+	ATF_CHECK_STREQ("{\"subscriptions\":{}}", saved);
+	free(saved);
+	ATF_REQUIRE(unlink("data/push.json") == 0);
 	/* Made: two devices, one without its keys refused. */
 	snprintf(body, sizeof(body), "{\"arcana-console:subscription\":[{"
 	    "\"endpoint\":\"https://localhost/a\",\"name\":\"Phone\","
 	    "\"p256dh\":\"%s\",\"auth\":\"%s\"}]}", key, auth);
-	http("POST", CC "push", body, &r);
-	EXPECT(&r, 201);
-	resp_free(&r);
+	push_write_while_locked(body, key, auth);
 	snprintf(body, sizeof(body), "{\"arcana-console:subscription\":[{"
 	    "\"endpoint\":\"https://localhost/b\",\"name\":\"Laptop\","
 	    "\"p256dh\":\"%s\",\"auth\":\"%s\"}]}", key, auth);
@@ -26582,6 +31623,9 @@ ATF_TC_BODY(cyang_settings_actions, tc)
 {
 	struct authn	a, b;
 	struct resp	r;
+	pid_t		mail, probe;
+	int		status;
+	bool		responsive;
 
 	start(tc, 0, NULL);
 	enrol(&a);
@@ -26600,6 +31644,55 @@ ATF_TC_BODY(cyang_settings_actions, tc)
 	    "arcana-console:output.to"));
 	resp_free(&r);
 	ATF_CHECK(system("grep -qx 'To: ops@example.org' mail.out") == 0);
+	/* Hold the mailer after it receives the message. */
+	put("tools/sendmail", "#!/bin/sh\n"
+	    "cat > mail-test.message\n"
+	    "if [ -f mail-test.fail ]; then echo 'mailer refused' >&2; exit 1; fi\n"
+	    ": > mail-test.started\n"
+	    "i=0\n"
+	    "while [ ! -f mail-test.release ] && [ $i -lt 300 ]; do\n"
+	    "\tsleep 0.05\n\ti=$((i + 1))\ndone\n"
+	    "test -f mail-test.release\n");
+	ATF_REQUIRE((mail = fork()) != -1);
+	if (mail == 0) {
+		http("POST", CC "settings/mail-test", NULL, &r);
+		put("mail-test.replied", "");
+		_exit(r.status == 200 && jstr(&r, "arcana-console:output.to") !=
+		    NULL && strcmp(jstr(&r, "arcana-console:output.to"),
+		    "ops@example.org") == 0 ? 0 : 1);
+	}
+	wait_for("mail-test.started");
+	ATF_REQUIRE((probe = fork()) != -1);
+	if (probe == 0) {
+		http("GET", "/api/health", NULL, &r);
+		if (r.status != 200)
+			_exit(1);
+		resp_free(&r);
+		http("PATCH", CC "settings", "{\"arcana-console:settings\":{"
+		    "\"mail-to\":\"later@example.org\"}}", &r);
+		if (r.status != 204)
+			_exit(1);
+		put("mail-test.responsive", "");
+		_exit(0);
+	}
+	for (int i = 0; i < 100 && access("mail-test.responsive", F_OK) == -1;
+	    i++)
+		usleep(20000);
+	responsive = access("mail-test.responsive", F_OK) == 0;
+	ATF_CHECK(access("mail-test.replied", F_OK) == -1);
+	put("mail-test.release", "");
+	ATF_REQUIRE(waitpid(probe, &status, 0) == probe);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(mail, &status, 0) == mail);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_CHECK_MSG(responsive, "requests waited for the mailer");
+	ATF_CHECK(system("grep -qx 'To: ops@example.org' mail-test.message") ==
+	    0);
+	put("mail-test.fail", "");
+	http("POST", CC "settings/mail-test", NULL, &r);
+	EXPECT(&r, 502);
+	ATF_CHECK(strstr(r.body, "mailer refused") != NULL);
+	resp_free(&r);
 	cc_member(&b);
 	http("POST", CC "settings/mail-test", NULL, &r);
 	EXPECT(&r, 403);
@@ -26607,6 +31700,74 @@ ATF_TC_BODY(cyang_settings_actions, tc)
 }
 
 #define	CFL	"arcana-console:feed.0.last-fetch"
+
+CONSOLE_TC(feeds_store_unreadable, "Threat-feed edits and actions need "
+    "readable definitions, state and pending requests")
+ATF_TC_BODY(feeds_store_unreadable, tc)
+{
+	static const char create[] = "{\"arcana-console:feed\":[{\"id\":"
+	    "\"spamhaus-drop-v4\",\"preset\":\"spamhaus-drop-v4\"}]}";
+	static const char pending[] = "{\"spamhaus-drop-v4\":\"fetch\"}";
+	static const struct {
+		const char	*path, *contents;
+	} stores[] = {
+		{ "data/feeds.json", "{\"feeds\":{}}" },
+		{ "data/feeds-state.json", "[]" },
+		{ "data/feeds-asks.json", "{\"kept\":\"unclosed" },
+	};
+	struct authn	a;
+	struct resp	r;
+	char		*saved;
+	int		 tries;
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	for (size_t i = 0; i < nitems(stores); i++) {
+		put(stores[i].path, stores[i].contents);
+		http("POST", CC "threat-feeds", create, &r);
+		ATF_CHECK_MSG(r.status == 500, "%s: %d %s", stores[i].path,
+		    r.status, r.body);
+		resp_free(&r);
+		saved = slurp_file(stores[i].path);
+		ATF_CHECK_STREQ(stores[i].contents, saved);
+		free(saved);
+		ATF_REQUIRE(unlink(stores[i].path) == 0);
+		if (i != 0) {
+			ATF_CHECK_ERRNO(ENOENT,
+			    access("data/feeds.json", F_OK) == -1);
+			(void)unlink("data/feeds.json");
+		}
+	}
+	http("POST", CC "threat-feeds", create, &r);
+	EXPECT(&r, 201);
+	resp_free(&r);
+	put("data/feeds-asks.json", "[]");
+	ATF_CHECK_EQ(500, feed_ask("spamhaus-drop-v4", "preview"));
+	saved = slurp_file("data/feeds-asks.json");
+	ATF_CHECK_STREQ("[]", saved);
+	free(saved);
+	/* A worker tick cannot consume requests without the saved state. */
+	put("data/feeds-state.json", "[]");
+	put("data/feeds-asks.json", pending);
+	sleep(5);
+	saved = slurp_file("data/feeds-asks.json");
+	ATF_CHECK_STREQ(pending, saved);
+	free(saved);
+	saved = slurp_file("data/feeds-state.json");
+	ATF_CHECK_STREQ("[]", saved);
+	free(saved);
+	put("data/feeds-state.json", "{}");
+	for (tries = 0; tries < 100; tries++) {
+		saved = slurp_file("data/feeds-asks.json");
+		if (strcmp(saved, "{}") == 0)
+			break;
+		free(saved);
+		usleep(100000);
+	}
+	ATF_REQUIRE_MSG(tries < 100, "the repaired state did not unblock the "
+	    "queue");
+	free(saved);
+}
 
 CONSOLE_TC_LONG(cyang_feeds, "arcana-console's threat feeds: kept, "
     "fetched and previewed, every protection held: an "
@@ -27222,6 +32383,136 @@ cc_doc_input(const char *doc)
 	return (s);
 }
 
+/* Close the fixture client after the worker has opened the held lock. */
+static void
+policy_client_close(const char *method, const char *path, const char *body)
+{
+	const struct timespec	 limit = { .tv_sec = 5 };
+	struct kevent		 event;
+	struct resp		 r;
+	int			 fd, kq, s;
+
+	ATF_REQUIRE((fd = open("data/l3nm.lock", O_RDWR | O_CREAT, 0600)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((kq = kqueue()) != -1);
+	EV_SET(&event, fd, EVFILT_VNODE, EV_ADD | EV_ONESHOT, NOTE_OPEN, 0, NULL);
+	ATF_REQUIRE(kevent(kq, &event, 1, NULL, 0, NULL) == 0);
+	s = console_socket();
+	ATF_REQUIRE(dprintf(s, "%s %s HTTP/1.1\r\nHost: localhost:8443\r\n"
+	    "X-Arcana: 1\r\nCookie: %s\r\nContent-Type: application/yang-data+json"
+	    "\r\nContent-Length: %zu\r\n\r\n%s", method, path, cookie, strlen(body),
+	    body) > 0);
+	ATF_REQUIRE(kevent(kq, NULL, 0, &event, 1, &limit) == 1);
+	ATF_REQUIRE((event.fflags & NOTE_OPEN) != 0);
+	close(s);
+	http("GET", "/api/health", NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	close(kq);
+	close(fd);
+}
+
+CONSOLE_TC(policy_save_audit, "A completed policy edit keeps its actor and "
+    "audit event after the client closes")
+ATF_TC_BODY(policy_save_audit, tc)
+{
+	static const char document[] = "{\"arcana-console:document\":{"
+	    "\"version\":1,\"ucs\":[],\"edges\":[],\"swvcs\":[]}}";
+	struct authn	 a;
+	struct resp	 r;
+	const char	*count, *actor, *expected;
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	for (int i = 0; i < 2; i++) {
+		if (i == 0)
+			policy_client_close("POST", L3NM, l3nm_fig32);
+		else
+			policy_client_close("PUT", CC "sdwan/document", document);
+		expected = i == 0 ? "1" : "2";
+		for (int j = 0; ; j++) {
+			cc_doc(CC "sdwan/audit?q=policies-changed", "audit", &r);
+			count = jstr(&r, "count");
+			if (count != NULL && strcmp(count, expected) == 0)
+				break;
+			ATF_REQUIRE_MSG(j < 100, "expected %s policy events: %s",
+			    expected, r.body);
+			resp_free(&r);
+			usleep(20000);
+		}
+		ATF_CHECK_STREQ("policies-changed", jstr(&r, "events.0.event"));
+		actor = jstr(&r, "events.0.who");
+		ATF_CHECK(actor != NULL && strncmp(actor, "user admin ", 11) == 0);
+		ATF_CHECK_STREQ(i == 0 ? "POST " L3NM : "version 2 kept",
+		    jstr(&r, "events.0.why"));
+		resp_free(&r);
+		cc_doc(CC "sdwan/document", "document", &r);
+		ATF_CHECK_STREQ(expected, jstr(&r, "version"));
+		resp_free(&r);
+	}
+}
+
+/* Hold the audit append while the document's response and a reader wait. */
+static void
+audit_put_while_locked(const char *body)
+{
+	struct resp	 r;
+	pid_t		 writer, reader;
+	int		 fd, status, i;
+	bool		 responsive;
+
+	fd = open("data/sdwan-audit.jsonl", O_WRONLY | O_CREAT | O_CLOEXEC,
+	    0600);
+	ATF_REQUIRE(fd != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((writer = fork()) != -1);
+	if (writer == 0) {
+		close(fd);
+		http("PUT", CC "sdwan/document", body, &r);
+		if (r.status != 204)
+			_exit(1);
+		put("audit.reply", "");
+		_exit(0);
+	}
+	wait_for("data/l3nm.json");
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		const char *count, *intact;
+
+		close(fd);
+		http("GET", "/api/health", NULL, &r);
+		if (r.status != 200)
+			_exit(1);
+		resp_free(&r);
+		put("audit.health", "");
+		put("audit.read-started", "");
+		cc_doc(CC "sdwan/audit", "audit", &r);
+		count = jstr(&r, "count");
+		intact = jstr(&r, "intact");
+		if (count == NULL || strcmp(count, "1") != 0 ||
+		    intact == NULL || strcmp(intact, "true") != 0)
+			_exit(1);
+		put("audit.read", "");
+		_exit(0);
+	}
+	for (i = 0; i < 250 && access("audit.health", F_OK) == -1; i++)
+		usleep(20000);
+	responsive = access("audit.health", F_OK) == 0;
+	if (responsive) {
+		wait_for("audit.read-started");
+		usleep(200000);
+	}
+	ATF_CHECK(access("audit.reply", F_OK) == -1);
+	ATF_CHECK(access("audit.read", F_OK) == -1);
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_CHECK_MSG(responsive, "health waited for the audit append");
+}
+
 CONSOLE_TC_LONG(cyang_sdwan, "arcana-console's sdwan: the document, plan, "
     "ledger, apply, steering, rekeys, lists, identities and records at "
     "their RESTCONF paths, the plan's refusals held, a member refused")
@@ -27266,9 +32557,7 @@ ATF_TC_BODY(cyang_sdwan, tc)
 	free(in);
 	/* Kept, as version 1; again from version 0, too old. */
 	snprintf(body, sizeof(body), "{\"arcana-console:document\":%s}", doc);
-	http("PUT", CC "sdwan/document", body, &r);
-	EXPECT(&r, 204);
-	resp_free(&r);
+	audit_put_while_locked(body);
 	cc_doc(CC "sdwan/document", "document", &r);
 	ATF_CHECK_STREQ("1", jstr(&r, "version"));
 	resp_free(&r);
@@ -27351,6 +32640,28 @@ ATF_TC_BODY(cyang_sdwan, tc)
 	EXPECT(&r, 200);
 	ATF_CHECK_STREQ("true", jstr(&r,
 	    "arcana-console:output.result.fetched"));
+	resp_free(&r);
+	/* A missing key does not make a new chain for an existing trail. */
+	ATF_REQUIRE(rename("data/sdwan-audit.key", "audit-key.saved") == 0);
+	cc_doc(CC "sdwan/audit", "audit", &r);
+	ATF_CHECK_STREQ("false", jstr(&r, "intact"));
+	ATF_CHECK_EQ(UCL_NULL, ucl_object_type(ucl_object_lookup(r.json,
+	    "broken_at")));
+	ATF_CHECK_STREQ("1", jstr(&r, "count"));
+	ATF_CHECK_STREQ("policies-changed", jstr(&r, "events.0.event"));
+	resp_free(&r);
+	ATF_CHECK(access("data/sdwan-audit.key", F_OK) == -1);
+	ATF_REQUIRE(swap_in(doc, "\"version\":0", "\"version\":1", t1,
+	    sizeof(t1)));
+	snprintf(body, sizeof(body), "{\"arcana-console:document\":%s}", t1);
+	http("PUT", CC "sdwan/document", body, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	ATF_CHECK(access("data/sdwan-audit.key", F_OK) == -1);
+	ATF_REQUIRE(rename("audit-key.saved", "data/sdwan-audit.key") == 0);
+	cc_doc(CC "sdwan/audit", "audit", &r);
+	ATF_CHECK_STREQ("true", jstr(&r, "intact"));
+	ATF_CHECK_STREQ("1", jstr(&r, "count"));
 	resp_free(&r);
 	/* A member: none of it. */
 	cc_member(&b);
@@ -27563,9 +32874,10 @@ CONSOLE_TC(cyang_plugins, "arcana-console's plugins: listed, enabled by "
     "by operators and owners, If-Match held")
 ATF_TC_BODY(cyang_plugins, tc)
 {
+	static const char file[] = "data/plugin-store/good.user.admin.json";
 	struct authn	a, b;
 	struct resp	r;
-	char		cwd[MAXPATHLEN], tag[64], hdr[128];
+	char		cwd[MAXPATHLEN], tag[64], hdr[128], *saved;
 
 	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
 	ATF_REQUIRE(mkdir("plugins", 0755) == 0);
@@ -27608,6 +32920,19 @@ ATF_TC_BODY(cyang_plugins, tc)
 	http("GET", CC "plugins/plugin=good/store", NULL, &r);
 	EXPECT(&r, 404);
 	resp_free(&r);
+	ATF_REQUIRE(mkdir("data/plugin-store", 0700) == 0);
+	put(file, "[]");
+	http("GET", CC "plugins/plugin=good/store", NULL, &r);
+	ATF_CHECK_MSG(r.status == 500, "%d %s", r.status, r.body);
+	resp_free(&r);
+	http("PUT", CC "plugins/plugin=good/store",
+	    "{\"arcana-console:store\":{\"level\":9}}", &r);
+	ATF_CHECK_MSG(r.status == 500, "%d %s", r.status, r.body);
+	resp_free(&r);
+	saved = slurp_file(file);
+	ATF_CHECK_STREQ("[]", saved);
+	free(saved);
+	ATF_REQUIRE(unlink(file) == 0);
 	http("PUT", CC "plugins/plugin=good/store",
 	    "{\"arcana-console:store\":{\"level\":3}}", &r);
 	EXPECT(&r, 204);
@@ -28245,9 +33570,14 @@ ATF_TC_BODY(signin_throttle, tc)
 {
 	struct authn	a;
 	struct resp	r;
-	char		name[96];
+	char		name[96], when[32];
+	time_t		now;
 	int		i;
 
+	now = time(NULL);
+	snprintf(when, sizeof(when), "%jd\n", (intmax_t)now);
+	put("signin-time", when);
+	ATF_REQUIRE(setenv("FAKETIME_FIXED", "signin-time", 1) == 0);
 	start(tc, 0, NULL);
 	enrol(&a);
 	http("PUT", CC "users/user=bob", "{\"arcana-console:user\":[{"
@@ -28286,6 +33616,15 @@ ATF_TC_BODY(signin_throttle, tc)
 	http("POST", "/api/auth/login/password", "{\"user\":\"bob\","
 	    "\"password\":\"bob's own long password\"}", &r);
 	ATF_CHECK_MSG(r.status == 429, "%d %s", r.status, r.body);
+	resp_free(&r);
+
+	/* The address can sign in again in the next minute. */
+	snprintf(when, sizeof(when), "%jd\n", (intmax_t)(now + 60));
+	put("signin-time.next", when);
+	ATF_REQUIRE(rename("signin-time.next", "signin-time") == 0);
+	http("POST", "/api/auth/login/password", "{\"user\":\"bob\","
+	    "\"password\":\"bob's own long password\"}", &r);
+	ATF_CHECK_MSG(r.status == 200, "%d %s", r.status, r.body);
 	resp_free(&r);
 }
 
@@ -28429,6 +33768,110 @@ ATF_TC_BODY(key_removed, tc)
 	resp_free(&r);
 	snprintf(cookie, sizeof(cookie), "%s", owner);
 	http("GET", CC "users", NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+}
+
+CONSOLE_TC(credential_cleanup, "An account name waits for its old keys "
+    "to be removed")
+ATF_TC_BODY(credential_cleanup, tc)
+{
+	const char path[] = CC "users/user=bob";
+	struct authn	 a, b;
+	struct resp	 r;
+	char		 owner[160];
+	pid_t		 removal;
+	int		 fd, i, status;
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	strlcpy(owner, cookie, sizeof(owner));
+	cc_user(&b, "bob", "\"role\":[\"viewer\"]", -8);
+	strlcpy(cookie, owner, sizeof(cookie));
+	ATF_REQUIRE((fd = open("data/credentials.lock", O_RDWR | O_CREAT,
+	    0600)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE((removal = fork()) != -1);
+	if (removal == 0) {
+		close(fd);
+		http("DELETE", path, NULL, &r);
+		put("cleanup.reply", "");
+		_exit(r.status == 204 ? 0 : 1);
+	}
+	for (i = 0; i < 250; i++) {
+		http("GET", path, NULL, &r);
+		status = r.status;
+		resp_free(&r);
+		if (status == 404)
+			break;
+		usleep(20000);
+	}
+	ATF_CHECK_EQ(404, status);
+	ATF_CHECK(access("cleanup.reply", F_OK) == -1);
+	http("PUT", path, "{\"arcana-console:user\":[{\"name\":\"bob\","
+	    "\"role\":[\"viewer\"]}]}", &r);
+	ATF_CHECK_EQ(409, r.status);
+	ATF_CHECK(strstr(r.body, "former keys") != NULL);
+	resp_free(&r);
+	ATF_REQUIRE(flock(fd, LOCK_UN) == 0);
+	close(fd);
+	ATF_REQUIRE(waitpid(removal, &status, 0) == removal);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	http("PUT", path, "{\"arcana-console:user\":[{\"name\":\"bob\","
+	    "\"role\":[\"viewer\"]}]}", &r);
+	EXPECT(&r, 201);
+	resp_free(&r);
+	cookie[0] = '\0';
+	do_login(&b, 1, ORIGIN, RP_ID, NULL, false, &r);
+	EXPECT(&r, 401);
+	resp_free(&r);
+}
+
+CONSOLE_TC(credential_store_failure, "Failed key writes leave live keys "
+    "and sessions intact and issue no new sign-in cookie")
+ATF_TC_BODY(credential_store_failure, tc)
+{
+	struct authn	 a, b;
+	struct resp	 r;
+	char		 owner[160], spare[160], path[200], *id;
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	strlcpy(owner, cookie, sizeof(owner));
+	authn_new(&b, -8);
+	do_register(&b, NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	strlcpy(spare, cookie, sizeof(spare));
+	id = b64url(b.id, sizeof(b.id));
+	snprintf(path, sizeof(path), CC "credentials/credential=%s", id);
+	free(id);
+
+	ATF_REQUIRE(rename("data/credentials.json", "data/credentials.saved")
+	    == 0);
+	ATF_REQUIRE(mkdir("data/credentials.json", 0700) == 0);
+	strlcpy(cookie, owner, sizeof(cookie));
+	http("DELETE", path, NULL, &r);
+	EXPECT(&r, 500);
+	resp_free(&r);
+	strlcpy(cookie, spare, sizeof(cookie));
+	http("GET", CC "hosts", NULL, &r);
+	ATF_CHECK_EQ(200, r.status);
+	resp_free(&r);
+	cookie[0] = '\0';
+	do_login(&a, 1, ORIGIN, RP_ID, NULL, false, &r);
+	ATF_CHECK_EQ(503, r.status);
+	ATF_CHECK(cookie[0] == '\0');
+	resp_free(&r);
+	strlcpy(cookie, owner, sizeof(cookie));
+	pw_by_key(&a, 2, "\"password\":\"credential-failure-fixture\"", &r);
+	ATF_CHECK_EQ(503, r.status);
+	resp_free(&r);
+	ATF_REQUIRE(rmdir("data/credentials.json") == 0);
+	ATF_REQUIRE(rename("data/credentials.saved", "data/credentials.json")
+	    == 0);
+	cookie[0] = '\0';
+	do_login(&a, 1, ORIGIN, RP_ID, NULL, false, &r);
 	EXPECT(&r, 200);
 	resp_free(&r);
 }
@@ -28731,6 +34174,7 @@ CONSOLE_TC(authz_tenant_token, "A tenant's user's tokens are held to the "
 ATF_TC_BODY(authz_tenant_token, tc)
 {
 	static const char *const fleet[] = { CC "sdwan/document",
+	    CC "sdwan/record", CC "sdwan/alt-marking",
 	    "/restconf/data/ietf-l3vpn-ntw:l3vpn-ntw",
 	    "/restconf/data/ietf-vn:virtual-network",
 	    "/restconf/data/ietf-vn:access-point", CC "prefix-lists" };
@@ -30070,6 +35514,10 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, sdwan_apply_fresh);
 	ATF_TP_ADD_TC(tp, troubleshoot_hang);
 	ATF_TP_ADD_TC(tp, sdwan_apply_identities);
+	ATF_TP_ADD_TC(tp, sdwan_fixture_logs);
+	ATF_TP_ADD_TC(tp, sdwan_apply_state_responsive);
+	ATF_TP_ADD_TC(tp, sdwan_reads_responsive);
+	ATF_TP_ADD_TC(tp, sdwan_identity_store_order);
 	ATF_TP_ADD_TC(tp, notify_cooldown_again);
 	ATF_TP_ADD_TC(tp, sdwan_apply_security);
 	ATF_TP_ADD_TC(tp, sdwan_uswe_rekey);
@@ -30077,6 +35525,11 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, notify_cooldown_held);
 	ATF_TP_ADD_TC(tp, feeds_operator);
 	ATF_TP_ADD_TC(tp, feeds_shrink);
+	ATF_TP_ADD_TC(tp, feeds_save_failure);
+	ATF_TP_ADD_TC(tp, feeds_signins_unreadable);
+	ATF_TP_ADD_TC(tp, feeds_source_order);
+	ATF_TP_ADD_TC(tp, feeds_recreate);
+	ATF_TP_ADD_TC(tp, feeds_rename);
 	ATF_TP_ADD_TC(tp, mtls_sctp);
 	ATF_TP_ADD_TC(tp, sdwan_apply_change);
 	ATF_TP_ADD_TC(tp, sdwan_apply_stamp_half);
@@ -30088,8 +35541,10 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, feeds_alarm);
 	ATF_TP_ADD_TC(tp, feeds_redirect);
 	ATF_TP_ADD_TC(tp, sdwan_list_urls);
+	ATF_TP_ADD_TC(tp, sdwan_list_fetch_order);
 	ATF_TP_ADD_TC(tp, notify_cooldown_mute);
 	ATF_TP_ADD_TC(tp, workflows_every);
+	ATF_TP_ADD_TC(tp, workflows_every_replace);
 	ATF_TP_ADD_TC(tp, fleet_stream_rejoin);
 	ATF_TP_ADD_TC(tp, workflows_events);
 	ATF_TP_ADD_TC(tp, notify_cooldown_sessions);
@@ -30098,6 +35553,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, notify_cases_unknown);
 	ATF_TP_ADD_TC(tp, notify_cases_must);
 	ATF_TP_ADD_TC(tp, cluster);
+	ATF_TP_ADD_TC(tp, cluster_account_reload);
+	ATF_TP_ADD_TC(tp, cluster_plugin_accounts);
 	ATF_TP_ADD_TC(tp, mtls);
 	ATF_TP_ADD_TC(tp, mtls_move);
 	ATF_TP_ADD_TC(tp, fleet_stream_removed);
@@ -30119,8 +35576,16 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, telegram);
 	ATF_TP_ADD_TC(tp, telegram_workflow);
 	ATF_TP_ADD_TC(tp, cluster_catchup);
+	ATF_TP_ADD_TC(tp, cluster_session_activity);
+	ATF_TP_ADD_TC(tp, cluster_apply_io);
+	ATF_TP_ADD_TC(tp, cluster_snapshot_io);
+	ATF_TP_ADD_TC(tp, cluster_snapshot_reload);
+	ATF_TP_ADD_TC(tp, cluster_snapshot_empty_hosts);
 	ATF_TP_ADD_TC(tp, cluster_behind);
 	ATF_TP_ADD_TC(tp, cluster_apply_lock);
+	ATF_TP_ADD_TC(tp, cluster_apply_blocking_lease);
+	ATF_TP_ADD_TC(tp, cluster_rekey_lock);
+	ATF_TP_ADD_TC(tp, cluster_snapshot_lease);
 	ATF_TP_ADD_TC(tp, cluster_setup_token);
 	ATF_TP_ADD_TC(tp, cluster_setup_race);
 	ATF_TP_ADD_TC(tp, cluster_setup_race_password);
@@ -30136,12 +35601,15 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, watch_events);
 
 	ATF_TP_ADD_TC(tp, sweep_own);
+	ATF_TP_ADD_TC(tp, stop_reaps);
 	ATF_TP_ADD_TC(tp, unauthenticated);
 	ATF_TP_ADD_TC(tp, unix_listen);
 	ATF_TP_ADD_TC(tp, unix_listen_set);
 	ATF_TP_ADD_TC(tp, setup_token);
 	ATF_TP_ADD_TC(tp, setup_password);
 	ATF_TP_ADD_TC(tp, register_login);
+	ATF_TP_ADD_TC(tp, credential_counter_order);
+	ATF_TP_ADD_TC(tp, signin_addresses);
 	ATF_TP_ADD_TC(tp, login_refused);
 	ATF_TP_ADD_TC(tp, android);
 	ATF_TP_ADD_TC(tp, android_none);
@@ -30151,8 +35619,12 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, csrf);
 	ATF_TP_ADD_TC(tp, console_plugins);
 	ATF_TP_ADD_TC(tp, console_plugins_data);
+	ATF_TP_ADD_TC(tp, cplug_enable_order);
 	ATF_TP_ADD_TC(tp, jails);
 	ATF_TP_ADD_TC(tp, restconf);
+	ATF_TP_ADD_TC(tp, host_dns);
+	ATF_TP_ADD_TC(tp, host_store_atomic);
+	ATF_TP_ADD_TC(tp, host_store_order);
 	ATF_TP_ADD_TC(tp, restconf_write);
 	ATF_TP_ADD_TC(tp, restconf_ra);
 	ATF_TP_ADD_TC(tp, restconf_boot);
@@ -30180,6 +35652,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, restconf_tag_bad_element);
 	ATF_TP_ADD_TC(tp, restconf_tag_malformed_message);
 	ATF_TP_ADD_TC(tp, l3nm);
+	ATF_TP_ADD_TC(tp, l3nm_store_order);
+	ATF_TP_ADD_TC(tp, policy_save_audit);
 	ATF_TP_ADD_TC(tp, l3nm_sdwan);
 	ATF_TP_ADD_TC(tp, l3nm_mef);
 	ATF_TP_ADD_TC(tp, l3nm_vn);
@@ -30187,17 +35661,28 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, l3nm_vn_compute);
 	ATF_TP_ADD_TC(tp, l3nm_vn_compute_asks);
 	ATF_TP_ADD_TC(tp, cyang_settings);
+	ATF_TP_ADD_TC(tp, config_store_unreadable);
 	ATF_TP_ADD_TC(tp, cyang_tokens);
+	ATF_TP_ADD_TC(tp, token_store_order);
 	ATF_TP_ADD_TC(tp, cyang_users);
+	ATF_TP_ADD_TC(tp, account_store_atomic);
+	ATF_TP_ADD_TC(tp, account_restart);
+	ATF_TP_ADD_TC(tp, account_store_order);
+	ATF_TP_ADD_TC(tp, auth_store_order);
 	ATF_TP_ADD_TC(tp, cyang_enrolment);
 	ATF_TP_ADD_TC(tp, cyang_workflows);
+	ATF_TP_ADD_TC(tp, workflow_store_order);
+	ATF_TP_ADD_TC(tp, run_store_order);
 	ATF_TP_ADD_TC(tp, cyang_templates);
+	ATF_TP_ADD_TC(tp, cyang_template_batch);
 	ATF_TP_ADD_TC(tp, cyang_labels);
 	ATF_TP_ADD_TC(tp, cyang_pfxlists);
 	ATF_TP_ADD_TC(tp, cyang_transfers);
+	ATF_TP_ADD_TC(tp, transfer_store_order);
 	ATF_TP_ADD_TC(tp, authz_scope);
 	ATF_TP_ADD_TC(tp, cyang_push);
 	ATF_TP_ADD_TC(tp, cyang_settings_actions);
+	ATF_TP_ADD_TC(tp, feeds_store_unreadable);
 	ATF_TP_ADD_TC(tp, cyang_feeds);
 	ATF_TP_ADD_TC(tp, nacm_user);
 	ATF_TP_ADD_TC(tp, nacm_sync);
@@ -30211,8 +35696,11 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, restconf_keyed_get);
 	ATF_TP_ADD_TC(tp, services);
 	ATF_TP_ADD_TC(tp, agent_update);
+	ATF_TP_ADD_TC(tp, agent_health_probe);
 	ATF_TP_ADD_TC(tp, agent_build);
+	ATF_TP_ADD_TC(tp, agent_build_publish);
 	ATF_TP_ADD_TC(tp, update_notes);
+	ATF_TP_ADD_TC(tp, update_feed);
 	ATF_TP_ADD_TC(tp, smtpd);
 	ATF_TP_ADD_TC(tp, speeder);
 	ATF_TP_ADD_TC(tp, monitors);
@@ -30233,6 +35721,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, password);
 	ATF_TP_ADD_TC(tp, password_proof);
 	ATF_TP_ADD_TC(tp, ldap);
+	ATF_TP_ADD_TC(tp, ldap_starttls_reply);
 	ATF_TP_ADD_TC(tp, workflow_approval);
 	ATF_TP_ADD_TC(tp, sdwan);
 	ATF_TP_ADD_TC(tp, sdwan_mesh);
@@ -30247,6 +35736,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, sdwan_neigh);
 	ATF_TP_ADD_TC(tp, sdwan_lists);
 	ATF_TP_ADD_TC(tp, sdwan_notices);
+	ATF_TP_ADD_TC(tp, sdwan_notice_reads);
 	ATF_TP_ADD_TC(tp, sdwan_sen_jail);
 	ATF_TP_ADD_TC(tp, drift_nodes);
 	ATF_TP_ADD_TC(tp, sdwan_sfp);
@@ -30259,6 +35749,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, load);
 	ATF_TP_ADD_TC(tp, churn);
 	ATF_TP_ADD_TC(tp, session_restart);
+	ATF_TP_ADD_TC(tp, session_refresh);
 	ATF_TP_ADD_TC(tp, unreachable);
 	ATF_TP_ADD_TC(tp, agent_update_bridge);
 	ATF_TP_ADD_TC(tp, restconf_revisions);
@@ -30270,6 +35761,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, restconf_jobs_safe_wait);
 	ATF_TP_ADD_TC(tp, sapnet);
 	ATF_TP_ADD_TC(tp, sapnet_attach);
+	ATF_TP_ADD_TC(tp, ca_responsive);
 	ATF_TP_ADD_TC(tp, enrol);
 	ATF_TP_ADD_TC(tp, console_role);
 	ATF_TP_ADD_TC(tp, tls_ec);
@@ -30297,6 +35789,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, signin_throttle);
 	ATF_TP_ADD_TC(tp, register_ceremonies);
 	ATF_TP_ADD_TC(tp, key_removed);
+	ATF_TP_ADD_TC(tp, credential_cleanup);
+	ATF_TP_ADD_TC(tp, credential_store_failure);
 	ATF_TP_ADD_TC(tp, ldap_names);
 	ATF_TP_ADD_TC(tp, authz_sdwan_deep);
 	ATF_TP_ADD_TC(tp, authz_tenant_owner);

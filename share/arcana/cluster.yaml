@@ -129,6 +129,21 @@ attribute-sets:
         doc: |
           The lock's fencing token: the sequence of the write that gave
           it to its holder, kept while the holder renews it.
+      - name: leases
+        type: bytes
+        doc: |
+          The live leases at last-seq, in the last snapshot part. JSON
+          carries seq, the sender's monotonic clock in milliseconds, and
+          locks, each with slot, name, holder, token and remaining milliseconds.
+          A receiver starts the remaining interval on its own clock.
+        checks:
+          max-len: 65536
+      - name: account-state
+        type: bytes
+        doc: SHA-256 of the saved account document checked by the writer.
+        checks:
+          min-len: 32
+          max-len: 32
 
 operations:
   - name: vote
@@ -193,7 +208,8 @@ operations:
     doc: |
       The leader of term, to a follower too far behind for the writes it
       keeps: every document as it is up to last-seq of last-term, in
-      parts, first to last; the follower's own taken away for them.
+      parts, first to last; the follower's own taken away for them. The
+      last part carries the live leases, including an empty set.
     do:
       request:
         attributes:
@@ -204,6 +220,7 @@ operations:
           - first
           - last
           - doc
+          - leases
         required:
           - node
           - term
@@ -220,12 +237,26 @@ operations:
     auth: true
     doc: |
       A follower, to the leader: a document as it is now to be, written
-      by the leader once a majority holds it; the version it took.
+      by the leader once a majority holds it; the version it took. If
+      lock, holder and token are supplied, the leader proposes the
+      write only while that holder's lease and token are still valid.
+      A write authorized against saved accounts prefixes the lock with
+      a reserved marker and carries account-state. The leader checks
+      this state before appending the write. An older leader refuses
+      the reserved lock because it has not granted a lease for it.
+      A reserved host-registry replacement carries its expected document
+      and access state. The leader checks those before proposing the
+      replacement of servers.json. A peer sending servers.json directly
+      must first upgrade to the conditional replacement.
     do:
       request:
         attributes:
           - node
           - doc
+          - lock
+          - holder
+          - token
+          - account-state
         required:
           - node
           - doc

@@ -98,8 +98,15 @@ The security policies are MEF 138's Security Function Policies. Done
   by the zone's Squid at the TLS name and refused by the request's
   host (the zone's HTTP and TLS are forwarded to it as a URLF's are).
   An Allow with one is refused: unbound would still answer it, and
-  Squid cannot let through what unbound blocks. `*.name` stays
-  unbound's.
+  Squid cannot let through what unbound blocks. A Squid denial reports
+  the matching Block or Quarantine list when that policy enables its
+  notification. `*.name` stays unbound's.
+- URLF: the Agent uses the named Squid ACL files from the applied
+  instance to attribute a denial to its matching domain. The Console
+  marks the start of the Quarantine entries in the combined deny file
+  with a Squid comment. This lets the watcher honor the policy's Block
+  and Quarantine notification selections. A file with no such marker
+  reports its matches as Block.
 - PDNS: CNAME and NS entries (R104) by a response policy zone of each
   zone's (unbound's RPZ, tagged with the zone's prefixes): a CNAME's
   value the name an alias leads to (a QNAME trigger, applied to each

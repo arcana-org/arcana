@@ -422,11 +422,11 @@ module: arcana-jobs
     |  |     |  +--:(cron)
     |  |     |  |  +---w cron!
     |  |     |  |     +---w verb           enumeration
-    |  |     |  |     +---w text           string
     |  |     |  |     +---w jail?          string
     |  |     |  |     +---w user?          string
     |  |     |  |     +---w description?   string
     |  |     |  |     +---w args*          string
+    |  |     |  |     +---w text?          string
     |  |     |  +--:(crash)
     |  |     |  |  +---w crash!
     |  |     |  |     +---w verb    enumeration
@@ -813,11 +813,11 @@ module: arcana-jobs
        |  |  |  +--:(cron)
        |  |  |  |  +---w cron!
        |  |  |  |     +---w verb           enumeration
-       |  |  |  |     +---w text           string
        |  |  |  |     +---w jail?          string
        |  |  |  |     +---w user?          string
        |  |  |  |     +---w description?   string
        |  |  |  |     +---w args*          string
+       |  |  |  |     +---w text?          string
        |  |  |  +--:(crash)
        |  |  |  |  +---w crash!
        |  |  |  |     +---w verb    enumeration

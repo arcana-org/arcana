@@ -129,6 +129,23 @@ wait_for()
 	done
 }
 
+# Read the job without -w, which would confirm it.
+safe_pending()
+{
+	atf_check -o save:queued "$JGC" -q -s -c "$SOCK" "$@"
+	safe_job=$(awk '$1 ~ /^[0-9]+$/ {print $1; exit}' queued)
+	[ -n "$safe_job" ] || atf_fail "no queued safe job"
+	wait_for "'$JGC' -c '$SOCK' job '$safe_job' | grep -q 'unconfirmed'"
+	atf_check -o match:'unconfirmed' "$JGC" -c "$SOCK" job "$safe_job"
+}
+
+safe_expired()
+{
+	wait_for "'$JGC' -c '$SOCK' job '$safe_job' | grep -q 'not confirmed within 6 s: undone'"
+	atf_check -s exit:1 -o match:'not confirmed within 6 s: undone' \
+	    "$@" "$JGC" -c "$SOCK" job "$safe_job"
+}
+
 atf_test_case lifecycle cleanup
 lifecycle_head()
 {
@@ -239,7 +256,7 @@ jail_allow_live_body()
 		[ -n "$P2" ] || atf_skip "this jail has none of allow.sysvipc, allow.mlock, allow.chflags to give its own"
 	fi
 	atf_check -o ignore jail -c name="$AJ" path=/ persist allow.raw_sockets=0
-	atf_check -o match:'jailparam_set\(3\)' -o match:'JAIL_UPDATE, 2 parameters' "$JGC" -t -c "$SOCK" allow "$AJ" allow.raw_sockets=1 $P2=1
+	atf_check -o match:'jailparam_set\(3\)' -o match:"JAIL_UPDATE, allow.raw_sockets=1 $P2=1" "$JGC" -t -c "$SOCK" allow "$AJ" allow.raw_sockets=1 $P2=1
 	atf_check -o match:'^(1|true)$' jls -j "$AJ" allow.raw_sockets
 	atf_check -o match:'^(1|true)$' jls -j "$AJ" $P2
 	# Safe mode: set to 0 and not confirmed, back to 1.
@@ -3415,14 +3432,27 @@ jail_make_cleanup()
 	true
 }
 
+carp_check_key()
+{
+	local saved
+
+	saved=$("$JGD" --scope-helper "$1" carp-get "$2" 7) ||
+	    atf_fail "could not read the CARP VHID"
+	[ "$(printf '%s\n' "$saved" | sed -n '2p')" = "$3" ] ||
+	    atf_fail "the live CARP key differs"
+}
+
 atf_test_case carp cleanup
 carp_head()
 {
-	atf_set "descr" "carp(4) between two vnet jails on one epair: a vhid made with its key by netlink, MASTER and BACKUP as their skews say, one told to step back, changed, and gone with its address; the key in no trace"
+	atf_set "descr" "CARP between two vnet jails, with safe-mode rollback" \
+	    "restoring the VHID's key, skew and removed address"
 	atf_set "require.user" "root"
 }
 carp_body()
 {
+	local ep jid safe_job
+
 	kldstat -q -m carp || atf_skip "carp(4) is not loaded"
 	if jls -j arcw_c1 >/dev/null 2>&1 || jls -j arcw_c2 >/dev/null 2>&1; then
 		atf_skip "a jail arcw_c1 or arcw_c2 is there already"
@@ -3434,6 +3464,8 @@ carp_body()
 	atf_check -o ignore jail -c name=arcw_c2 vnet persist path=/ vnet.interface="${ep%a}b"
 	atf_check jexec arcw_c1 ifconfig "${ep%a}a" inet 192.0.2.2/24 up
 	atf_check jexec arcw_c2 ifconfig "${ep%a}b" inet 192.0.2.3/24 up
+	mkdir -p root/etc root/var/run
+	DAEMON_ARGS="--root $(pwd)/root -J ipfw.rules --archive $(pwd)/archive -w 6"
 	start_daemon
 	# Not kept (-p): these jails' rc.conf would be the host's.
 	echo 'the-lab-key' > stdin.in
@@ -3459,6 +3491,30 @@ carp_body()
 	atf_check -o match:'"advbase":1,"advskew":50' "$JGC" -c "$SOCK" -j arcw_c2 net interfaces
 	atf_check -s exit:1 -o match:'version is set when it is made' \
 	    "$JGC" -c "$SOCK" -j arcw_c2 carp set "${ep%a}b" vhid=7 version=3
+
+	# An unconfirmed change restores the real key and skew.
+	jid=$(jls -j arcw_c1 jid) || atf_fail "no source jail"
+	carp_check_key "$jid" "${ep%a}a" the-lab-key
+	printf 'temporary-lab-key\n' > stdin.in
+	safe_pending < stdin.in -j arcw_c1 carp set "${ep%a}a" vhid=7 \
+	    advskew=40 key
+	atf_check -o match:'"advbase":1,"advskew":40' \
+	    "$JGC" -c "$SOCK" -j arcw_c1 net interfaces
+	carp_check_key "$jid" "${ep%a}a" temporary-lab-key
+	safe_expired -o not-match:'(the|temporary)-lab-key'
+	atf_check -o match:'"advbase":1,"advskew":0' \
+	    "$JGC" -c "$SOCK" -j arcw_c1 net interfaces
+	carp_check_key "$jid" "${ep%a}a" the-lab-key
+
+	# The removed address stays absent while the job awaits confirmation.
+	safe_pending -j arcw_c1 carp remove "${ep%a}a" 192.0.2.1 vhid=7
+	atf_check -o not-match:'"address":"192\.0\.2\.1"' \
+	    "$JGC" -c "$SOCK" -j arcw_c1 net interfaces
+	safe_expired -o not-match:'(the|temporary)-lab-key'
+	atf_check -o match:'"address":"192.0.2.1","broadcast":"192.0.2.255","family":"inet","prefixlen":24,"vhid":7' \
+	    "$JGC" -c "$SOCK" -j arcw_c1 net interfaces
+	carp_check_key "$jid" "${ep%a}a" the-lab-key
+
 	# Gone with its address.
 	atf_check -o match:'done' "$JGC" -c "$SOCK" -j arcw_c1 carp remove "${ep%a}a" 192.0.2.1 vhid=7
 	atf_check -o not-match:'"vhid":7' "$JGC" -c "$SOCK" -j arcw_c1 net interfaces
@@ -6143,6 +6199,232 @@ route_fib_cleanup()
 	cleanup
 }
 
+# The epair joins only the two test vnets. The source can reach the peer
+# only through its FIB 1, so a ping proves both jail and FIB selection.
+PING_A=arc-tpinga
+PING_B=arc-tpingb
+PING_SRC=192.0.2.1
+PING_DST=192.0.2.2
+
+atf_test_case ping_fib cleanup
+ping_fib_head()
+{
+	atf_set "descr" "Arcana ping reaches a vnet peer using the jail's FIB 1"
+	atf_set "require.user" "root"
+}
+ping_fib_body()
+{
+	local ep j
+
+	for j in "$PING_A" "$PING_B"; do
+		if jls -j "$j" >/dev/null 2>&1; then
+			atf_skip "a jail named $j already exists"
+		fi
+	done
+	mkdir -p root/etc root/var/run
+	DAEMON_ARGS="--root $(pwd)/root -J $(pwd)/ipfw.rules"
+	start_daemon
+	for j in "$PING_A" "$PING_B"; do
+		atf_check -o ignore jail -c name="$j" vnet persist path=/ \
+		    host.hostname="$j"
+		touch "$j.made"
+	done
+	ep=$(epair_create) || atf_fail "no epair"
+	echo "$ep" > ping.epair
+	atf_check ifconfig "$ep" vnet "$PING_A"
+	atf_check ifconfig "${ep%a}b" vnet "$PING_B"
+	atf_check -o ignore jexec "$PING_A" sysctl net.fibs=2
+	atf_check -o ignore jexec "$PING_A" sysctl net.add_addr_allfibs=0
+	atf_check jexec "$PING_A" ifconfig "$ep" fib 1
+	atf_check jexec "$PING_A" ifconfig "$ep" inet "$PING_SRC/30" up
+	atf_check jexec "$PING_B" ifconfig "${ep%a}b" inet "$PING_DST/30" up
+	atf_check -o match:"interface: $ep" \
+	    jexec "$PING_A" route -n get -fib 1 "$PING_DST"
+	atf_check -s not-exit:0 -o ignore -e ignore \
+	    jexec "$PING_A" route -n get -fib 0 "$PING_DST"
+	atf_check -s exit:1 -o ignore -e match:'(unreachable|No route to host)' \
+	    "$JGC" -c "$SOCK" -j "$PING_A" ping -c 1 -F 0 "$PING_DST"
+	atf_check -o match:'"transmitted": ?1' -o match:'"received": ?1' \
+	    -o match:'"from": ?"192\.0\.2\.2"' \
+	    "$JGC" -c "$SOCK" -j "$PING_A" ping -c 1 -F 1 "$PING_DST"
+}
+ping_fib_cleanup()
+{
+	local ep j
+
+	[ -f daemon.pid ] && kill "$(cat daemon.pid)" 2>/dev/null
+	if [ -f ping.epair ]; then
+		ep=$(cat ping.epair)
+		jexec "$PING_A" ifconfig "$ep" inet "$PING_SRC" -alias 2>/dev/null
+		jexec "$PING_B" ifconfig "${ep%a}b" inet "$PING_DST" -alias 2>/dev/null
+		ifconfig "$ep" -vnet "$PING_A" 2>/dev/null
+		ifconfig "${ep%a}b" -vnet "$PING_B" 2>/dev/null
+		ifconfig "$ep" destroy 2>/dev/null
+	fi
+	for j in "$PING_A" "$PING_B"; do
+		[ -f "$j.made" ] && jail -r "$j" >/dev/null 2>&1
+	done
+	true
+}
+
+CRON_JAIL=arc-tcron
+
+atf_test_case cron_run_jail cleanup
+cron_run_jail_head()
+{
+	atf_set "descr" "Run a cron entry in a real jail with its user's credentials"
+	atf_set "require.user" "root"
+	atf_set "require.progs" "jail pwd_mkdb /rescue/sh /rescue/id /rescue/hostname"
+}
+cron_run_jail_body()
+{
+	local d
+
+	if jls -d -j "$CRON_JAIL" >/dev/null 2>&1; then
+		atf_skip "a jail named $CRON_JAIL already exists"
+	fi
+	d=$(pwd)
+	mkdir -p jail/bin jail/etc jail/home/cronfixture root/etc root/var/run
+	cp /rescue/sh jail/bin/sh
+	ln jail/bin/sh jail/bin/id
+	ln jail/bin/sh jail/bin/hostname
+	cat > jail/etc/master.passwd <<'EOF'
+root:*:0:0::0:0:Root:/root:/bin/sh
+cronfixture:*:42420:42421::0:0:Cron fixture:/home/cronfixture:/bin/sh
+EOF
+	cat > jail/etc/group <<'EOF'
+wheel:*:0:root
+cronfixture:*:42421:
+cron-readers:*:42422:cronfixture
+EOF
+	printf 'passwd: files\ngroup: files\n' > jail/etc/nsswitch.conf
+	atf_check pwd_mkdb -p -d jail/etc jail/etc/master.passwd
+	atf_check chown 42420:42421 jail/home/cronfixture
+	atf_check chmod 0700 jail/home/cronfixture
+	printf 'jail-only group file\n' > jail/cron-proof
+	atf_check chgrp 42422 jail/cron-proof
+	atf_check chmod 0640 jail/cron-proof
+	cat > jail/check-cron <<'EOF'
+set -eu
+IFS= read -r token < /cron-proof
+IFS= read -r input
+printf '%s\n' "$(/bin/id -u):$(/bin/id -g)" "$(/bin/hostname)" "$(pwd)" \
+    "$HOME" "$USER:$LOGNAME" "$GREETING" "$token" "$input" > observed
+EOF
+	cat > jail/etc/crontab <<'EOF'
+SHELL=/bin/sh
+GREETING=hello from the jail
+0 1 * * * cronfixture /bin/sh /check-cron%cron input
+EOF
+	atf_check -o ignore jail -c name="$CRON_JAIL" path="$d/jail" \
+	    host.hostname=cron-fixture.test ip4=disable ip6=disable persist
+	touch cron.jail
+	DAEMON_ARGS="--root $d/root -J $d/ipfw.rules --archive $d/archive"
+	start_daemon
+	atf_check -o match:'not run: a dry run' \
+	    "$JGC" -n -j "$CRON_JAIL" -c "$SOCK" cron run /etc/crontab 3
+	atf_check test ! -e jail/home/cronfixture/observed
+	atf_check -o match:'done +cron run: /etc/crontab, line 3' \
+	    "$JGC" -j "$CRON_JAIL" -c "$SOCK" cron run /etc/crontab 3
+	cat > expected <<'EOF'
+42420:42421
+cron-fixture.test
+/home/cronfixture
+/home/cronfixture
+cronfixture:cronfixture
+hello from the jail
+jail-only group file
+cron input
+EOF
+	atf_check cmp expected jail/home/cronfixture/observed
+	atf_check -o inline:'42420:42421\n' stat -f '%u:%g' \
+	    jail/home/cronfixture/observed
+}
+cron_run_jail_cleanup()
+{
+	[ -f daemon.pid ] && kill "$(cat daemon.pid)" 2>/dev/null
+	[ -f cron.jail ] && jail -r "$CRON_JAIL" >/dev/null 2>&1
+	true
+}
+
+FW_SAFE_JAIL=arc-tfwsafe
+
+atf_test_case safe_ipfw_table_jail cleanup
+safe_ipfw_table_jail_head()
+{
+	atf_set "descr" "Safe ipfw table changes in a vnet jail, undone or kept"
+	atf_set "require.user" "root"
+	atf_set "require.progs" "jail jexec /rescue/ipfw"
+}
+safe_ipfw_table_jail_body()
+{
+	local d safe_job
+
+	if jls -d -j "$FW_SAFE_JAIL" >/dev/null 2>&1; then
+		atf_skip "a jail named $FW_SAFE_JAIL already exists"
+	fi
+	d=$(pwd)
+	mkdir -p jail/sbin root/etc root/var/run
+	cp /rescue/ipfw jail/sbin/ipfw
+	atf_check -o ignore jail -c name="$FW_SAFE_JAIL" path="$d/jail" \
+	    host.hostname="$FW_SAFE_JAIL" vnet persist
+	touch fw-safe.jail
+	jexec "$FW_SAFE_JAIL" /sbin/ipfw list >/dev/null 2>&1 ||
+	    atf_skip "ipfw is unavailable in the test vnet"
+	printf '# host fixture\n' > ipfw.rules
+	cat > was <<'EOF'
+table arc_safe create type addr valtype tag
+table arc_safe add 192.0.2.7/32 42
+EOF
+	cp was jail/ipfw.rules
+	atf_check -o ignore jexec "$FW_SAFE_JAIL" /sbin/ipfw table arc_safe \
+	    create type addr valtype tag
+	atf_check -o ignore jexec "$FW_SAFE_JAIL" /sbin/ipfw table arc_safe \
+	    add 192.0.2.7/32 42
+	DAEMON_ARGS="--root $d/root -J ipfw.rules --archive $d/archive -w 6"
+	start_daemon
+
+	# A removed key returns with its original value.
+	safe_pending -p -j "$FW_SAFE_JAIL" ipfw table arc_safe delete 192.0.2.7
+	atf_check -o not-match:'192\.0\.2\.7' jexec "$FW_SAFE_JAIL" /sbin/ipfw \
+	    table arc_safe list
+	atf_check -o not-match:'192\.0\.2\.7' cat jail/ipfw.rules
+	safe_expired
+	atf_check cmp was jail/ipfw.rules
+	atf_check -o match:'^192\.0\.2\.7/32 42$' jexec "$FW_SAFE_JAIL" /sbin/ipfw \
+	    table arc_safe list
+
+	# An added key and an added table each disappear on expiry.
+	safe_pending -p -j "$FW_SAFE_JAIL" ipfw table arc_safe add 192.0.2.9 7
+	atf_check -o match:'^192\.0\.2\.9/32 7$' jexec "$FW_SAFE_JAIL" /sbin/ipfw \
+	    table arc_safe list
+	atf_check -o match:'^table arc_safe add 192\.0\.2\.9 7$' cat jail/ipfw.rules
+	safe_expired
+	atf_check cmp was jail/ipfw.rules
+	atf_check -o not-match:'192\.0\.2\.9' jexec "$FW_SAFE_JAIL" /sbin/ipfw \
+	    table arc_safe list
+	safe_pending -p -j "$FW_SAFE_JAIL" ipfw table arc_safe_new create type addr
+	atf_check -o ignore jexec "$FW_SAFE_JAIL" /sbin/ipfw table arc_safe_new info
+	atf_check -o match:'^table arc_safe_new create type addr$' cat jail/ipfw.rules
+	safe_expired
+	atf_check cmp was jail/ipfw.rules
+	atf_check -s not-exit:0 -o ignore -e ignore \
+	    jexec "$FW_SAFE_JAIL" /sbin/ipfw table arc_safe_new info
+
+	atf_check -o match:'confirmed: it stays' "$JGC" -s -p -j "$FW_SAFE_JAIL" \
+	    -c "$SOCK" ipfw table arc_safe add 192.0.2.9 7
+	atf_check -o match:'^192\.0\.2\.9/32 7$' jexec "$FW_SAFE_JAIL" /sbin/ipfw \
+	    table arc_safe list
+	atf_check -o match:'^table arc_safe add 192\.0\.2\.9 7$' cat jail/ipfw.rules
+	atf_check -o inline:'# host fixture\n' cat ipfw.rules
+}
+safe_ipfw_table_jail_cleanup()
+{
+	[ -f daemon.pid ] && kill "$(cat daemon.pid)" 2>/dev/null
+	[ -f fw-safe.jail ] && jail -r "$FW_SAFE_JAIL" >/dev/null 2>&1
+	true
+}
+
 # Two vnet jails, an underlay and two more epairs between them: a
 # geneve tunnel each side made by the agent, traffic through it; and a
 # bridge each side over the two epairs, a loop the spanning tree breaks.
@@ -7372,6 +7654,9 @@ atf_init_test_cases()
 	atf_add_test_case commit_route
 	atf_add_test_case l2_vnet
 	atf_add_test_case route_fib
+	atf_add_test_case ping_fib
+	atf_add_test_case cron_run_jail
+	atf_add_test_case safe_ipfw_table_jail
 	atf_add_test_case devd_watch
 	atf_add_test_case yang_tunnel
 	atf_add_test_case yang_jail_actions

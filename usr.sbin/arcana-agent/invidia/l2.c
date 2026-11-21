@@ -820,15 +820,57 @@ l2_title(const struct arc_job_spec *sp)
 	return (t);
 }
 
+static int
+l2_rc_read(struct work *w, const char *name, struct l2_change *change,
+    const char **value, const char **errp)
+{
+
+	if (change == NULL) {
+		*value = rc_get(w, name);
+		return (0);
+	}
+	if (rc_read(w, name, value, errp) != 0)
+		return (-1);
+	if (!rc_value_ok(*value)) {
+		*errp = wfmt(w, "%s cannot be put back through sysrc", name);
+		return (-1);
+	}
+	return (0);
+}
+
+static int
+l2_rc_set(struct work *w, const char *name, const char *op, const char *value,
+    const char *before, struct l2_change *change, const char **errp)
+{
+	struct arc_variable	*saved;
+	const char		*ignored;
+
+	if (change != NULL) {
+		if (strcmp(op, "=") == 0 && before != NULL &&
+		    strcmp(before, value) == 0)
+			return (0);
+		if (change->nsaved == nitems(change->saved)) {
+			*errp = "too many bridge or tunnel boot settings";
+			return (-1);
+		}
+	}
+	if (rc_set(w, name, op, value, change != NULL ? errp : &ignored) != 0)
+		return (change != NULL ? -1 : 0);
+	if (change != NULL && !w->dry) {
+		saved = &change->saved[change->nsaved++];
+		saved->key = (char *)(uintptr_t)name;
+		saved->value = (char *)(uintptr_t)before;
+	}
+	return (0);
+}
+
 /*
- * Kept for the next boot: the words in rc.conf's ifconfig_<name>, in
- * place of those that set the same thing before.  Two settings are the
- * same when they are the same word, less a - before it, of the same
- * member when the word takes one.
+ * Keep the interface's words in place of those that set the same
+ * thing, including the same member when a word takes one.
  */
-static void
+static int
 keep(struct work *w, const char *ifname, const char **add, int nadd,
-    bool create)
+    bool create, struct l2_change *change, const char **errp)
 {
 	static const struct {
 		const char	*word;
@@ -848,20 +890,24 @@ keep(struct work *w, const char *ifname, const char **add, int nadd,
 		{ "geneveportrange", 2, false }, { "static", 2, false },
 		{ "deladdr", 1, false }, { "flush", 0, false },
 	};
-	const char	*cur, *var, *e, *base, *out[256], *tok[256];
+	const char	*cur, *var, *base, *out[256], *tok[256];
 	char		*copy, *p, *t;
+	size_t		 len;
 	size_t		 k;
 	int		 ntok, nout, i, j, args;
 	bool		 member, drop;
 
 	var = wfmt(w, "ifconfig_%s", rc_ifname(w, ifname));
-	cur = rc_get(w, var);
+	if (l2_rc_read(w, var, change, &cur, errp) != 0)
+		return (-1);
 	copy = wstrdup(w, cur != NULL ? cur : "");
 	ntok = 0;
 	p = copy;
 	while (ntok < 250 && (t = strsep(&p, " \t")) != NULL)
 		if (*t != '\0')
 			tok[ntok++] = t;
+	if (change != NULL && p != NULL)
+		goto too_long;
 	nout = 0;
 	for (i = 0; i < ntok; i += 1 + args) {
 		/* How many words belong to this one, and whose it is. */
@@ -945,123 +991,301 @@ keep(struct work *w, const char *ifname, const char **add, int nadd,
 				out[nout++] = add[j + i];
 		j += 1 + args;
 	}
+	if (change != NULL && (j < nadd || nout == 250))
+		goto too_long;
 	t = wcalloc(w, 4096, 1);
 	for (i = 0; i < nout; i++) {
 		if (i > 0)
 			strlcat(t, " ", 4096);
-		strlcat(t, out[i], 4096);
+		len = strlcat(t, out[i], 4096);
+		if (change != NULL && len >= 4096)
+			goto too_long;
 	}
-	e = NULL;
-	(void)rc_set(w, var, "=", t, &e);
-	if (create)
-		(void)rc_set(w, "cloned_interfaces", "+=", ifname, &e);
+	if (l2_rc_set(w, var, "=", t, cur, change, errp) != 0)
+		return (-1);
+	if (!create)
+		return (0);
+	if (l2_rc_read(w, "cloned_interfaces", change, &cur, errp) != 0)
+		return (-1);
+	return (l2_rc_set(w, "cloned_interfaces", "+=", ifname, cur, change,
+	    errp));
+
+too_long:
+	*errp = wfmt(w, "%s has too many words or is too long to update", var);
+	return (-1);
 }
 
-/* Do the job: ifconfig with the words, and kept when asked. */
-int
-do_l2_job(struct work *w, const struct arc_job_spec *sp, const char **errp)
+static int
+l2_ifconfig(struct work *w, const char *name, const char *const out[], int n,
+    bool create, struct execres *res, const char **errp)
+{
+	char	*argv[L2_WORDS + 4];
+	int	 i, k;
+
+	k = 0;
+	argv[k++] = (char *)(uintptr_t)opts.ifconfig_bin;
+	argv[k++] = (char *)(uintptr_t)name;
+	if (create)
+		argv[k++] = (char *)(uintptr_t)"create";
+	for (i = 0; i < n; i++)
+		argv[k++] = (char *)(uintptr_t)out[i];
+	argv[k] = NULL;
+	if (run_exec(w, argv, res) == 0)
+		return (0);
+	*errp = scope_missing(w, res, "ifconfig", NULL);
+	/* RSTP's hello time is fixed. */
+	if (*errp == NULL && res->err != NULL && strstr(res->err,
+	    "BRDGSHT") != NULL && strstr(res->err, "not permitted") != NULL)
+		*errp = "the hello time is set in the legacy STP alone: "
+		    "set proto stp first (RSTP's is 2 seconds)";
+	if (*errp == NULL)
+		*errp = wtext(w, exec_error(w, res, "ifconfig"));
+	return (-1);
+}
+
+/* The mode belongs to create, and the rest can be applied afterwards. */
+static const char *
+geneve_take_mode(const char **out, int *n)
+{
+	const char	*mode;
+	int		 i, k;
+
+	mode = NULL;
+	for (i = k = 0; i < *n; i++) {
+		if (strcmp(out[i], "genevemode") == 0 && i + 1 < *n)
+			mode = out[++i];
+		else
+			out[k++] = out[i];
+	}
+	*n = k;
+	return (mode);
+}
+
+static int
+geneve_make(struct work *w, const char **name, const char *mode,
+    struct l2_change *change, const char **errp)
 {
 	struct execres	 res;
-	const char	*out[L2_WORDS], *e;
-	char		*argv[L2_WORDS + 4];
-	int		 n, i, k;
-	bool		 create;
+	const char	*args[] = { "genevemode", mode };
+	const char	*made;
 
+	if (l2_ifconfig(w, *name, args, mode != NULL ? nitems(args) : 0,
+	    true, &res, errp) != 0)
+		return (-1);
+	if (w->dry)
+		return (0);
+	if (strcmp(*name, "geneve") == 0) {
+		made = wstrndup(w, res.out, strcspn(res.out, "\n"));
+		if (!ifname_ok(made) || strncmp(made, "geneve", 6) != 0 ||
+		    made[6] == '\0' || made[6 +
+		    strspn(made + 6, "0123456789")] != '\0') {
+			*errp = "ifconfig did not identify the Geneve tunnel";
+			return (-1);
+		}
+		*name = made;
+	}
+	change->created = *name;
+	return (0);
+}
+
+/* A flag set to its current value needs no live command or inverse. */
+static int
+bridge_change_needed(struct work *w, const struct arc_job_spec *sp,
+    bool *needed, const char **errp)
+{
+	struct execres	 res;
+	ucl_object_t	*flags;
+	const char	*flag, *member, *value, *end;
+	char		*argv[3], *text, *line, *v[L2_WORDS];
+	int		 n;
+	bool		 enabled;
+
+	*needed = true;
+	if (strcmp(sp->verb, "vlanfilter") == 0) {
+		flag = "vlanfilter";
+		member = NULL;
+		enabled = strcmp(sp->names.v[0], "on") == 0;
+	} else if (strcmp(sp->verb, "flag") == 0) {
+		member = sp->names.v[0];
+		enabled = sp->names.v[1][0] != '-';
+		flag = sp->names.v[1] + (enabled ? 0 : 1);
+		/* Span ports are added and deleted as ports. */
+		if (strcmp(flag, "span") == 0)
+			return (0);
+		if (strcmp(flag, "learn") == 0)
+			flag = "learning";
+	} else
+		return (0);
+
+	argv[0] = (char *)(uintptr_t)opts.ifconfig_bin;
+	argv[1] = (char *)(uintptr_t)sp->interface;
+	argv[2] = NULL;
+	if (run_read(w, argv, &res) == 0 && res.out != NULL && !res.truncated) {
+		text = wstrdup(w, res.out);
+		while ((line = strsep(&text, "\n")) != NULL) {
+			n = words(line, v, nitems(v));
+			if (member == NULL && n >= 2 &&
+			    strcmp(v[0], "bridge") == 0)
+				value = v[1];
+			else if (member != NULL && n >= 3 &&
+			    strcmp(v[0], "member:") == 0 &&
+			    strcmp(v[1], member) == 0)
+				value = v[2];
+			else
+				continue;
+			if (strncmp(value, "flags=", 6) != 0 ||
+			    (end = strchr(value, '<')) == NULL ||
+			    strchr(end + 1, '>') == NULL)
+				break;
+			flags = flags_of(w, value);
+			*needed = has_flag(flags, flag) != enabled;
+			ucl_object_unref(flags);
+			return (0);
+		}
+	}
+	*errp = wfmt(w, "could not read the current %s flag of %s", flag,
+	    member != NULL ? member : sp->interface);
+	return (-1);
+}
+
+/* Do the job and record the stages a safe job can take back. */
+int
+do_l2_job(struct work *w, const struct arc_job_spec *sp,
+    struct l2_change *change, const char **errp)
+{
+	struct execres	 res;
+	const char	*out[L2_WORDS], *name, *member, *mode, *e, *var, *cur;
+	char		*copy, *p, *t;
+	int		 n, rc;
+	bool		 create, live_needed, member_up, up;
+
+	if (change != NULL)
+		memset(change, 0, sizeof(*change));
 	e = sp->kind == ARC_JOB_KIND_BRIDGE ? bridge_words(sp, out, &n) :
 	    geneve_words(w, sp, out, &n);
 	if (e != NULL) {
 		*errp = e;
 		return (-1);
 	}
+	name = sp->interface;
 	create = sp->kind == ARC_JOB_KIND_GENEVE && strcmp(sp->verb,
 	    "create") == 0;
-	/*
-	 * A geneve made is up at once, then and at boot (ifconfig_<if>
-	 * comes before its aliases): one first started by an address
-	 * given to it is left not running when it is the first of its
-	 * network, and only down and up again starts it.
-	 */
-	if (create && n < L2_WORDS)
-		out[n++] = "up";
-	k = 0;
-	argv[k++] = (char *)(uintptr_t)opts.ifconfig_bin;
-	argv[k++] = (char *)(uintptr_t)sp->interface;
-	if (create)
-		argv[k++] = (char *)(uintptr_t)"create";
-	for (i = 0; i < n; i++)
-		argv[k++] = (char *)(uintptr_t)out[i];
-	argv[k] = NULL;
-	if (run_exec(w, scope_argv(w, argv), &res) != 0) {
-		*errp = scope_missing(w, &res, "ifconfig", NULL);
-		/* bridgestp: RSTP's hello time is fixed, only STP's is set. */
-		if (*errp == NULL && res.err != NULL && strstr(res.err,
-		    "BRDGSHT") != NULL && strstr(res.err, "not permitted") !=
-		    NULL)
-			*errp = "the hello time is set in the legacy STP alone: "
-			    "set proto stp first (RSTP's is 2 seconds)";
-		if (*errp == NULL)
-			*errp = wtext(w, exec_error(w, &res, "ifconfig"));
+	live_needed = true;
+	if (change != NULL && sp->kind == ARC_JOB_KIND_BRIDGE &&
+	    bridge_change_needed(w, sp, &live_needed, errp) != 0)
+		return (-1);
+	member = sp->kind == ARC_JOB_KIND_BRIDGE && strcmp(sp->verb, "addm") ==
+	    0 ? sp->names.v[0] : NULL;
+	member_up = false;
+	if (change != NULL && member != NULL && !if_is_up(w, member,
+	    &member_up)) {
+		*errp = wfmt(w, "could not read whether bridge member %s is up",
+		    member);
 		return (-1);
 	}
-	/* A member taken in is brought up: a bridge passes nothing to
-	 * one that is down. */
-	if (sp->kind == ARC_JOB_KIND_BRIDGE && strcmp(sp->verb, "addm") ==
-	    0) {
-		argv[1] = (char *)(uintptr_t)sp->names.v[0];
-		argv[2] = (char *)(uintptr_t)"up";
-		argv[3] = NULL;
-		(void)run_exec(w, scope_argv(w, argv), &res);
+	/* A new tunnel must be up before its addresses are applied. */
+	if (create && n < L2_WORDS)
+		out[n++] = "up";
+	mode = NULL;
+	if (create && change != NULL) {
+		mode = geneve_take_mode(out, &n);
+		if (geneve_make(w, &name, mode, change, errp) != 0)
+			return (-1);
+	}
+	if (live_needed) {
+		if (l2_ifconfig(w, name, out, n, create && change == NULL, &res,
+		    errp) != 0)
+			return (-1);
+		if (change != NULL && !create && !w->dry)
+			change->bridge_live = true;
+	}
+	if (member != NULL && !member_up) {
+		static const char *const raise[] = { "up" };
+
+		rc = l2_ifconfig(w, member, raise, nitems(raise), false, &res,
+		    change != NULL ? errp : &e);
+		if (change != NULL) {
+			change->member_raised = !w->dry && (rc == 0 ||
+			    !if_is_up(w, member, &up) || up);
+			if (rc != 0)
+				return (-1);
+		}
 	}
 	if (!sp->persist)
 		return (0);
-	/* And at boot: a member no ifconfig_<if> brings up stays down. */
-	if (sp->kind == ARC_JOB_KIND_BRIDGE && strcmp(sp->verb, "addm") ==
-	    0) {
-		const char	*var, *cur;
-		char		*copy, *p, *t;
-		bool		 up = false;
-
-		var = wfmt(w, "ifconfig_%s", rc_ifname(w, sp->names.v[0]));
-		cur = rc_get(w, var);
+	if (member != NULL) {
+		var = wfmt(w, "ifconfig_%s", rc_ifname(w, member));
+		if (l2_rc_read(w, var, change, &cur, errp) != 0)
+			return (-1);
 		copy = wstrdup(w, cur != NULL ? cur : "");
-		for (p = copy; !up && (t = strsep(&p, " \t")) != NULL; )
-			up = strcmp(t, "up") == 0;
-		e = NULL;
-		if (!up)
-			(void)rc_set(w, var, "=", cur != NULL ? wfmt(w, "%s up",
-			    cur) : "up", &e);
+		for (p = copy; (t = strsep(&p, " \t")) != NULL; )
+			if (strcmp(t, "up") == 0)
+				break;
+		if (t == NULL && l2_rc_set(w, var, "=", cur != NULL &&
+		    cur[0] != '\0' ? wfmt(w, "%s up", cur) : "up", cur, change,
+		    errp) != 0)
+			return (-1);
 	}
-	/* The mode is a geneve's own from its making: create_args, which
-	 * rc(8) makes it with; ifconfig refuses it after. */
-	for (i = k = 0; i < n; i++) {
-		if (create && strcmp(out[i], "genevemode") == 0 && i + 1 < n) {
-			e = NULL;
-			(void)rc_set(w, wfmt(w, "create_args_%s", rc_ifname(w,
-			    sp->interface)), "=", wfmt(w, "genevemode %s",
-			    out[i + 1]), &e);
-			i++;
-			continue;
-		}
-		out[k++] = out[i];
+	if (create && change == NULL)
+		mode = geneve_take_mode(out, &n);
+	if (mode != NULL) {
+		var = wfmt(w, "create_args_%s", rc_ifname(w, name));
+		if (l2_rc_read(w, var, change, &cur, errp) != 0 ||
+		    l2_rc_set(w, var, "=", wfmt(w, "genevemode %s", mode), cur,
+		    change, errp) != 0)
+			return (-1);
 	}
-	keep(w, sp->interface, out, k, create);
-	return (0);
+	return (keep(w, name, out, n, create, change, errp));
 }
 
-/* A geneve made in safe mode and not confirmed: destroyed again. */
 int
-l2_destroy(struct work *w, const char *ifname, const char **errp)
+l2_undo_live(struct work *w, const struct arc_job_spec *sp,
+    const struct l2_change *change, const char **errp)
 {
-	struct execres	 res;
-	char		*argv[4];
+	struct execres		 res;
+	struct arc_job_spec	 back;
+	const char		*nv[2], *out[L2_WORDS], *e;
+	int			 n, rc;
 
-	argv[0] = (char *)(uintptr_t)opts.ifconfig_bin;
-	argv[1] = (char *)(uintptr_t)ifname;
-	argv[2] = (char *)(uintptr_t)"destroy";
-	argv[3] = NULL;
-	if (run_exec(w, scope_argv(w, argv), &res) != 0) {
-		*errp = wtext(w, exec_error(w, &res, "ifconfig"));
-		return (-1);
+	if (change->created != NULL) {
+		static const char *const destroy[] = { "destroy" };
+
+		return (l2_ifconfig(w, change->created, destroy, nitems(destroy),
+		    false, &res, errp));
 	}
-	return (0);
+	rc = 0;
+	if (change->bridge_live) {
+		back = *sp;
+		back.names.v = nv;
+		nv[0] = sp->names.n > 0 ? sp->names.v[0] : NULL;
+		nv[1] = sp->names.n > 1 ? sp->names.v[1] : NULL;
+		if (strcmp(sp->verb, "addm") == 0)
+			back.verb = "deletem";
+		else if (strcmp(sp->verb, "deletem") == 0)
+			back.verb = "addm";
+		else if (strcmp(sp->verb, "vlanfilter") == 0)
+			nv[0] = sp->names.v[0][1] == 'n' ? "off" : "on";
+		else if (strcmp(sp->verb, "flag") == 0)
+			nv[1] = sp->names.v[1][0] == '-' ? sp->names.v[1] + 1 :
+			    wfmt(w, "-%s", sp->names.v[1]);
+		else if (strcmp(sp->verb, "static") == 0) {
+			back.verb = "deladdr";
+			nv[0] = sp->names.v[1];
+			back.names.n = 1;
+		}
+		e = bridge_words(&back, out, &n);
+		if (e != NULL) {
+			*errp = e;
+			rc = -1;
+		} else
+			rc = l2_ifconfig(w, sp->interface, out, n, false, &res,
+			    errp);
+	}
+	if (change->member_raised && do_if_state(w, sp->names.v[0], false,
+	    &e) != 0) {
+		if (rc == 0)
+			*errp = e;
+		rc = -1;
+	}
+	return (rc);
 }

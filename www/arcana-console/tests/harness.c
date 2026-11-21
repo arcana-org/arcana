@@ -510,6 +510,7 @@ start(const atf_tc_t *tc, int port, const char *webroot)
 	/* A test may have put something there to start from. */
 	ATF_REQUIRE(mkdir("data", 0700) == 0 || errno == EEXIST);
 	ATF_REQUIRE(mkdir("www", 0755) == 0);
+	ATF_REQUIRE(mkdir("ifstate", 0700) == 0);
 	put("www/index.html", "<!doctype html><title>t</title>\n");
 	harness_port = port;
 	if (harness_origin_tls && harness_tls_port != 0)
@@ -586,9 +587,17 @@ start(const atf_tc_t *tc, int port, const char *webroot)
 	    "\"epair1b\",\"up\":true,\"flags\":[\"UP\"],\"link\":\"up\",\"mtu\":"
 	    "1500,\"ibytes\":1,\"obytes\":2,\"addresses\":[{\"family\":\"inet\","
 	    "\"address\":\"10.99.0.2\",\"prefixlen\":24}]}],\"time\":1000}' ;;\n"
-	    "exists) [ \"$4\" = epair1b ] && echo 1 || echo 0 ;;\n"
-	    "up) echo 1 ;;\ncurrent) printf '1500\\t' ;;\n"
+	    "exists) if [ \"$4\" = epair1b ] || [ -f ifstate/\"$2.$4.present\" ]; "
+	    "then echo 1; else echo 0; fi ;;\n"
+	    "up) echo 1 ;;\n"
+	    "current) f=ifstate/$2.$4; "
+	    "printf '%s\\t%s\\t%s\\t%s\\n' "
+	    "\"$(cat \"$f.mtu\" 2>/dev/null || echo 1500)\" "
+	    "\"$(cat \"$f.fib\" 2>/dev/null || echo 0)\" "
+	    "\"$(cat \"$f.tunnelfib\" 2>/dev/null || echo -1)\" "
+	    "\"$(cat \"$f.description\" 2>/dev/null)\" ;;\n"
 	    "prefix) [ \"$5\" = 10.99.0.2 ] && echo 10.99.0.2/24 ;;\n"
+	    "carp-address) exit 3 ;;\n"
 	    /* A jail's rc.d scripts, each enabled by its rc.conf, as the
 	     * helper attached to it reads them. */
 	    "rc-scripts) r=$(awk -v j=\"$2\" '$2 == j { print $4 }' jails); "
@@ -805,6 +814,9 @@ start(const atf_tc_t *tc, int port, const char *webroot)
 	    "exit 0; }\n"
 	    /* The log clone: made bare, fetched, read from ./log and ./tags. */
 	    "[ \"$1\" = -C ] && [ \"$3\" = config ] && exit 0\n"
+	    "[ \"$1\" = -C ] && [ \"$3\" = fetch ] && [ -f notes.hold ] && { "
+	    ": > notes.started; for i in $(seq 1 120); do [ -f notes.release ] "
+	    "&& break; sleep 0.1; done; }\n"
 	    "[ \"$1\" = -C ] && [ \"$3\" = fetch ] && { [ -f fetch-fails ] && "
 	    "{ echo 'No ED25519 host key is known for git.example.org and you "
 	    "have requested strict checking.' >&2; exit 128; }; exit 0; }\n"
@@ -847,7 +859,15 @@ start(const atf_tc_t *tc, int port, const char *webroot)
 	    "[ \"$2\" = addr ] && { printf '\\t02:00:00:00:00:01 Vlan10 "
 	    "epair0a 1193 flags=0<>\\n'; exit 0; }\n"
 	    "echo \"$*\" >> ifconfig.log\n"
-	    "[ \"$2\" = create ] && echo \"$1\"\nexit 0\n");
+	    "[ \"$2\" = create ] && echo \"$1\"\n"
+	    "j=; if [ \"$1\" = -j ]; then j=$2.; shift 2; fi\n"
+	    "f=ifstate/$j$1\n"
+	    "case \"$2\" in\n"
+	    "create) echo 1 > \"$f.present\" ;;\n"
+	    "destroy) rm -f \"$f\".* ;;\n"
+	    "mtu|fib|tunnelfib|description) printf '%s\\n' \"$3\" > \"$f.$2\" ;;\n"
+	    "-description) rm -f \"$f.description\" ;;\n"
+	    "esac\nexit 0\n");
 	/* What ifconfig -a says: a bridge with its spanning tree and
 	 * VLANs, a member with an address, and two geneve tunnels. */
 	put("ifconfig.out",
@@ -917,6 +937,9 @@ start(const atf_tc_t *tc, int port, const char *webroot)
 	    "'table all info') printf -- '--- table(T46), set(0) ---\\n "
 	    "kindex: 1, type: addr\\n'; [ -f tables.extra ] && cat "
 	    "tables.extra ;;\n"
+	    "*' table feed_rename destroy'|*' table feed_rename flush') "
+	    "[ ! -f feed-drop.fail ] || { echo 'ipfw: drop failed' >&2; "
+	    "exit 1; } ;;\n"
 	    "'table T46 list') printf -- '--- table(T46), set(0) ---\\n"
 	    "10.0.0.0/8 0\\n192.0.2.0/24 0\\n' ;;\n"
 	    /* dummynet, as a FreeBSD 16 lab printed it. */
@@ -1052,9 +1075,10 @@ start(const atf_tc_t *tc, int port, const char *webroot)
 	 * a while after it starts. */
 	put("fake-local-unbound", "#!/bin/sh\necho \"unbound $*\" >> "
 	    "unbound.log\nl=$(sed -n 's/^.logfile: \"\\(.*\\)\"$/\\1/p' "
-	    "\"$2\")\n[ -n \"$l\" ] && (sleep 5; echo '[1792000000] unbound[1:0] "
+	    "\"$2\")\nreport() { (sleep 5; echo '[1792000000] unbound[1:0] "
 	    "info: ads.example. always_nxdomain 10.1.0.9@5353 www.ads.example. "
-	    "A IN' >> \"$l\") > /dev/null 2>&1 &\nexit 0\n");
+	    "A IN') & }\n"
+	    "[ -n \"$l\" ] && (report 2>/dev/null >> \"$l\")\nexit 0\n");
 	ATF_REQUIRE(chmod("fake-local-unbound", 0755) == 0);
 	put("fake-local-unbound-checkconf", "#!/bin/sh\necho \"checkconf $*\" >> "
 	    "unbound.log\nexit 0\n");
@@ -1172,11 +1196,12 @@ start(const atf_tc_t *tc, int port, const char *webroot)
 	put("tools/squid", "#!/bin/sh\necho \"squid $*\" >> squid.log\n"
 	    "[ \"$2\" = parse ] && { grep -q BROKEN \"$4\" && exit 1; exit 0; }\n"
 	    "[ \"$1\" = -f ] && echo $$ > \"$(dirname \"$2\")/sdwan-proxy-sw1.pid\"\n"
-	    /* Started: a URLF's Block refused, as its access log says. */
+	    /* Open the output before the delay. Teardown can unlink it. */
 	    "a=$(sed -n 's/^access_log \\(.*\\) arcana$/\\1/p' \"$2\")\n"
-	    "[ \"$1\" = -f ] && [ -n \"$a\" ] && (sleep 5; mkdir -p \"$(dirname "
-	    "\"$a\")\"; echo '1792000010.000 10.1.0.9 TCP_DENIED/403 GET "
-	    "http://bad.example/x - -' >> \"$a\") > /dev/null 2>&1 &\n"
+	    "report() { (sleep 5; echo '1792000010.000 10.1.0.9 TCP_DENIED/403 "
+	    "GET http://bad.example/x - -') & }\n"
+	    "[ \"$1\" = -f ] && [ -n \"$a\" ] && mkdir -p \"$(dirname \"$a\")\" && "
+	    "(report 2>/dev/null >> \"$a\")\n"
 	    "exit 0\n");
 	put("tools/security_file_certgen", "#!/bin/sh\necho \"certgen $*\" >> "
 	    "squid.log\nmkdir -p \"$3\"\n");
@@ -1188,11 +1213,12 @@ start(const atf_tc_t *tc, int port, const char *webroot)
 	    "p=$(sed -n 's/^PidFile //p' \"$2\")\n"
 	    /* A hash of an MD+R Block found, as virus_scan says. */
 	    "l=$(sed -n 's/^ServerLog //p' \"$2\")\n"
-	    "[ -n \"$l\" ] && (sleep 5; mkdir -p \"$(dirname \"$l\")\"; echo "
+	    "report() { (sleep 5; echo "
 	    "'Wed Nov 18 10:00:00 2026, 1/2, VIRUS DETECTED: "
 	    "Arcana.acme.g-mdr.block.UNOFFICIAL , http client ip: 10.1.0.9, "
-	    "http user: -, http url: http://files.example/x.exe ' >> \"$l\") "
-	    "> /dev/null 2>&1 &\n"
+	    "http user: -, http url: http://files.example/x.exe ') & }\n"
+	    "[ -n \"$l\" ] && mkdir -p \"$(dirname \"$l\")\" && "
+	    "(report 2>/dev/null >> \"$l\")\n"
 	    "\"$0\" --hold \"$p\" > /dev/null 2>&1 &\nexit 0\n");
 	/* suricata, a plugin: checked, it takes all; run, it stays a while
 	 * with its pid file where it is told. */
@@ -1299,13 +1325,13 @@ start(const atf_tc_t *tc, int port, const char *webroot)
 	    "[ -n \"$d\" ] && { mkdir -p \"$d\"; echo 'Notice: threads: "
 	    "Engine started.' >> \"$d/suricata.log\"; }\n"
 	    /* An alert in its eve.json, a second after it starts. */
-	    "[ -n \"$d\" ] && (sleep 1; mkdir -p \"$d\"; echo '{\"timestamp\":"
+	    "report() { (sleep 1; echo '{\"timestamp\":"
 	    "\"2026-10-19T10:00:00.000000+0000\",\"event_type\":\"alert\","
 	    "\"src_ip\":\"10.0.0.9\",\"src_port\":4444,\"dest_ip\":"
 	    "\"10.0.0.1\",\"dest_port\":23,\"proto\":\"TCP\",\"in_iface\":"
 	    "\"lo0\",\"alert\":{\"action\":\"allowed\",\"signature_id\":"
 	    "1000009,\"rev\":1,\"signature\":\"LOCAL telnet\",\"category\":"
-	    "\"\",\"severity\":2}}' >> \"$d/eve.json\"; "
+	    "\"\",\"severity\":2}}'; "
 	    /* and two stats records, ten seconds apart. */
 	    "echo '{\"timestamp\":\"2026-10-19T10:00:00.000000+0000\","
 	    "\"event_type\":\"stats\",\"stats\":{\"uptime\":10,\"capture\":"
@@ -1313,15 +1339,15 @@ start(const atf_tc_t *tc, int port, const char *webroot)
 	    "\"pkts\":995,\"bytes\":600000,\"invalid\":2},\"detect\":{"
 	    "\"alert\":1},\"tcp\":{\"sessions\":40,\"memuse\":1000},"
 	    "\"flow\":{\"total\":60,\"memuse\":4000},\"app_layer\":{\"flow\":"
-	    "{\"http\":7,\"tls\":11}}}}' >> \"$d/eve.json\"; "
+	    "{\"http\":7,\"tls\":11}}}}'; "
 	    "echo '{\"timestamp\":\"2026-10-19T10:00:10.000000+0000\","
 	    "\"event_type\":\"stats\",\"stats\":{\"uptime\":20,\"capture\":"
 	    "{\"kernel_packets\":3000,\"kernel_drops\":5},\"decoder\":{"
 	    "\"pkts\":2995,\"bytes\":1800000,\"invalid\":2},\"detect\":{"
 	    "\"alert\":2},\"tcp\":{\"sessions\":90,\"memuse\":1000},"
 	    "\"flow\":{\"total\":130,\"memuse\":4000},\"app_layer\":{\"flow\":"
-	    "{\"http\":9,\"tls\":20,\"dns_udp\":4}}}}' >> \"$d/eve.json\") "
-	    "> /dev/null 2>&1 &\n"
+	    "{\"http\":9,\"tls\":20,\"dns_udp\":4}}}}') & }\n"
+	    "[ -n \"$d\" ] && (report 2>/dev/null >> \"$d/eve.json\")\n"
 	    "exit 0\n");
 	/* suricata-update: a ruleset of three rules where -o says, one
 	 * disabled as it ships; the sids of --disable-conf commented out
@@ -1930,6 +1956,7 @@ start(const atf_tc_t *tc, int port, const char *webroot)
 	 * the kernel's defaults the plans are made for, on a host set
 	 * otherwise. */
 	ATF_REQUIRE(setenv("FAKEIFS", FAKE_IFS, 1) == 0);
+	ATF_REQUIRE(setenv("FAKEIFSTATE", "ifstate", 1) == 0);
 	/* Cores where the test puts them (kern.corefile), and the kernel's
 	 * messages its file, once a test writes one. */
 	snprintf(agent_fsys, sizeof(agent_fsys), "%s kern.corefile=%s/cores/"
@@ -1955,6 +1982,7 @@ start(const atf_tc_t *tc, int port, const char *webroot)
 	ATF_REQUIRE(unsetenv("LD_PRELOAD") == 0);
 	ATF_REQUIRE(unsetenv("FAKEJAIL") == 0);
 	ATF_REQUIRE(unsetenv("FAKEIFS") == 0);
+	ATF_REQUIRE(unsetenv("FAKEIFSTATE") == 0);
 	ATF_REQUIRE(unsetenv("FAKESYSCTL") == 0);
 	ATF_REQUIRE(unsetenv("FAKEMSGBUF") == 0);
 	ATF_REQUIRE((fp = fopen("arcana-agent.pid", "w")) != NULL);
@@ -1968,7 +1996,19 @@ start(const atf_tc_t *tc, int port, const char *webroot)
 	argv[2] = (char *)(uintptr_t)"web.conf";
 	argv[3] = NULL;
 	snprintf(console_path, sizeof(console_path), "%s", console);
+	if (getenv("FAKE_HOST_DNS") != NULL ||
+	    getenv("FAKE_SDWAN_STATE_SAVE") != NULL ||
+	    getenv("FAKE_SDWAN_LEASE") != NULL || getenv("FAKE_FEED_SAVE") != NULL ||
+	    getenv("FAKE_CLUSTER_SETUP_SAVE") != NULL ||
+	    getenv("FAKE_CLUSTER_ACCOUNT_SAVE") != NULL ||
+	    getenv("FAKE_CLUSTER_PLUGIN_SAVE") != NULL ||
+	    getenv("FAKE_CLUSTER_LABEL_SAVE") != NULL ||
+	    getenv("FAKE_CLUSTER_SNAPSHOT_RELOAD") != NULL ||
+	    getenv("FAKE_SDWAN_NOTICE_READ") != NULL ||
+	    getenv("FAKETIME_FIXED") != NULL)
+		ATF_REQUIRE(setenv("LD_PRELOAD", fjl, 1) == 0);
 	pid = spawn_server(argv, "console.out");
+	ATF_REQUIRE(unsetenv("LD_PRELOAD") == 0);
 	ATF_REQUIRE((fp = fopen("console.pid", "w")) != NULL);
 	fprintf(fp, "%d\n", (int)pid);
 	fclose(fp);
@@ -2026,6 +2066,7 @@ agent_restart(void)
 	(void)unlink("jgd.sock");
 	ATF_REQUIRE(setenv("FAKEJAIL", agent_fjf, 1) == 0);
 	ATF_REQUIRE(setenv("FAKEIFS", FAKE_IFS, 1) == 0);
+	ATF_REQUIRE(setenv("FAKEIFSTATE", "ifstate", 1) == 0);
 	ATF_REQUIRE(setenv("FAKESYSCTL", agent_fsys, 1) == 0);
 	ATF_REQUIRE(setenv("FAKEMSGBUF", agent_msgbuf, 1) == 0);
 	ATF_REQUIRE(setenv("LD_PRELOAD", agent_fjl, 1) == 0);
@@ -2037,6 +2078,7 @@ agent_restart(void)
 	ATF_REQUIRE(unsetenv("LD_PRELOAD") == 0);
 	ATF_REQUIRE(unsetenv("FAKEJAIL") == 0);
 	ATF_REQUIRE(unsetenv("FAKEIFS") == 0);
+	ATF_REQUIRE(unsetenv("FAKEIFSTATE") == 0);
 	ATF_REQUIRE(unsetenv("FAKESYSCTL") == 0);
 	ATF_REQUIRE(unsetenv("FAKEMSGBUF") == 0);
 	ATF_REQUIRE((fp = fopen("arcana-agent.pid", "w")) != NULL);
@@ -2092,22 +2134,32 @@ http_abandon(const char *path)
 	close(s);
 }
 
-/* SIGTERM the process in pidfile and wait up to 5 s for it to finish. */
+/* SIGTERM the process in pidfile and reap it if it is our child. */
 static void
 terminate(const char *pidfile)
 {
-	FILE	*fp;
-	int	 i, pid;
+	struct kinfo_proc	 kp;
+	FILE			*fp;
+	int			 i, pid;
 
 	if ((fp = fopen(pidfile, "r")) == NULL)
 		return;
-	if (fscanf(fp, "%d", &pid) == 1 && pid > 0) {
-		if (kill(pid, SIGTERM) == 0)
-			for (i = 0; i < 100 && kill(pid, 0) == 0; i++)
-				usleep(50000);
-		unrecord(pid);
-	}
+	if (fscanf(fp, "%d", &pid) != 1)
+		pid = 0;
 	fclose(fp);
+	if (pid <= 0 || (kill(pid, SIGTERM) == -1 && errno != ESRCH))
+		return;
+	/* A zombie still answers kill(pid, 0). Leave the record on timeout. */
+	for (i = 0; i < 100; i++) {
+		if (!started_at(pid, &kp) || kp.ki_stat == SZOMB)
+			break;
+		usleep(50000);
+	}
+	if (i == 100)
+		return;
+	(void)waitpid(pid, NULL, WNOHANG);
+	unrecord(pid);
+	(void)unlink(pidfile);
 }
 
 /*
@@ -2981,6 +3033,19 @@ feeds_server(const atf_tc_t *tc)
 			snprintf(path, sizeof(path), "feedsrv/%s", p + 6);
 		else
 			snprintf(path, sizeof(path), "%s%s", dir, p);
+		if (strcmp(p, "/case/held-list.txt") == 0) {
+			put("list-fetch.started", "");
+			for (int i = 0; i < 500 &&
+			    access("list-fetch.release", F_OK) == -1; i++)
+				usleep(20000);
+		}
+		if (strcmp(p, "/current-feed.txt") == 0) {
+			snprintf(path, sizeof(path), "feedsrv/current-feed.txt");
+			put("current-feed.started", "");
+			for (int i = 0; i < 500 &&
+			    access("current-feed.release", F_OK) == -1; i++)
+				usleep(20000);
+		}
 		body = NULL;
 		len = 0;
 		if (strstr(p, "..") == NULL && (fp = fopen(path, "r")) != NULL) {

@@ -416,7 +416,9 @@ sen_event(const char *edge_id, const char *edge_name, const ucl_object_t *e)
 	char			 id[37], when[40], iss[MAXHOSTNAMELEN + 24];
 	char			 details[1200], src[80], svc[40], pol[40];
 	char			 list[20], evt[200], ety[32];
+	char			 scoped_edge[MAXHOSTNAMELEN];
 	const char		*kind, *fn, *action, *type, *comment, *jail;
+	const char		*lookup_edge;
 	char			*neutral, *text;
 	int64_t			 fib;
 
@@ -424,6 +426,12 @@ sen_event(const char *edge_id, const char *edge_name, const ucl_object_t *e)
 	d = ucl_object_lookup(e, "data");
 	if (kind == NULL || d == NULL)
 		return;
+	jail = str(e, "jail") != NULL ? str(e, "jail") : "";
+	lookup_edge = edge_id;
+	if (edge_id != NULL && jail[0] != '\0') {
+		lookup_edge = snprintf(scoped_edge, sizeof(scoped_edge), "%s/%s",
+		    edge_id, jail) < (int)sizeof(scoped_edge) ? scoped_edge : NULL;
+	}
 	o = ucl_object_typed_new(UCL_OBJECT);
 	if (strcmp(kind, "sdwan-security") == 0) {
 		/* "security <service> <policy> <list|no-match>", as the
@@ -456,7 +464,7 @@ sen_event(const char *edge_id, const char *edge_name, const ucl_object_t *e)
 		    "src") != NULL ? str(d, "src") : "", str(d, "dst") != NULL ?
 		    str(d, "dst") : "", str(d, "iface") != NULL ? str(d, "iface")
 		    : "", edge_name);
-		put(o, "uni", uni_of(sw, edge_id, str(d, "iface")));
+		put(o, "uni", uni_of(sw, lookup_edge, str(d, "iface")));
 	} else if (strcmp(kind, "sdwan-ids") == 0) {
 		/* An instance sw<fib> of the service with that table. */
 		fib = str(d, "name") != NULL && strncmp(str(d, "name"), "sw", 2)
@@ -483,7 +491,7 @@ sen_event(const char *edge_id, const char *edge_name, const ucl_object_t *e)
 		    str(d, "dport") != NULL ? str(d, "dport") : "", str(d,
 		    "proto") != NULL ? str(d, "proto") : "", str(d, "iface") !=
 		    NULL ? str(d, "iface") : "", edge_name);
-		put(o, "uni", uni_of(sw, edge_id, str(d, "iface")));
+		put(o, "uni", uni_of(sw, lookup_edge, str(d, "iface")));
 	} else if (strcmp(kind, "sdwan-block") == 0) {
 		/* What a service's unbound, Squid or c-icap blocked, matched
 		 * by the agent to the policy and its list (sdblock.c). */
@@ -521,7 +529,7 @@ sen_event(const char *edge_id, const char *edge_name, const ucl_object_t *e)
 		    "detail") != NULL ? str(d, "detail") : "", str(d, "detail") !=
 		    NULL && str(d, "detail")[0] != '\0' ? ")" : "", src,
 		    edge_name);
-		put(o, "uni", uni_by_addr(sw, edge_id, src));
+		put(o, "uni", uni_by_addr(sw, lookup_edge, src));
 	} else {
 		ucl_object_unref(o);
 		return;
@@ -538,9 +546,6 @@ sen_event(const char *edge_id, const char *edge_name, const ucl_object_t *e)
 	put(o, "details", neutral);
 	put(o, "action", action);
 	put(o, "edge", edge_name);
-	/* Of a vnet jail's own rules (its own routing socket, agent
-	 * 0.347.0): where on the edge it was blocked. */
-	jail = str(e, "jail") != NULL ? str(e, "jail") : "";
 	put(o, "jail", jail);
 	keep(SEN_FILE, o);
 	snprintf(evt, sizeof(evt), "%s", str(o, "function"));
@@ -802,43 +807,78 @@ static ucl_object_t *
 notices_read(const char *file, const char *filter, int64_t *countp)
 {
 	struct ucl_parser	*p;
-	ucl_object_t		*all, *o, *out;
+	ucl_object_t		*recent[NOTICE_READ], *o, *out;
 	FILE			*fp;
 	char			 path[MAXPATHLEN], *line;
-	size_t			 cap;
-	ssize_t			 n;
-	int64_t			 k;
+	size_t			 cap, next, kept;
 
 	*countp = 0;
-	all = ucl_object_typed_new(UCL_ARRAY);
+	out = ucl_object_typed_new(UCL_ARRAY);
 	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, file);
 	if ((fp = fopen(path, "r")) == NULL)
-		return (all);
+		return (out);
 	(void)flock(fileno(fp), LOCK_SH);
 	line = NULL;
-	cap = 0;
-	while ((n = getline(&line, &cap, fp)) > 0) {
+	cap = next = kept = 0;
+	while (getline(&line, &cap, fp) > 0) {
 		(*countp)++;
 		if (filter != NULL && filter[0] != '\0' && strcasestr(line,
 		    filter) == NULL)
 			continue;
 		p = ucl_parser_new(UCL_PARSER_NO_IMPLICIT_ARRAYS |
 		    UCL_PARSER_DISABLE_MACRO | UCL_PARSER_NO_TIME);
-		if (ucl_parser_add_string(p, line, 0) && (o =
-		    ucl_parser_get_object(p)) != NULL)
-			ucl_array_append(all, o);
+		o = ucl_parser_add_string(p, line, 0) ? ucl_parser_get_object(p) :
+		    NULL;
 		ucl_parser_free(p);
+		if (o == NULL)
+			continue;
+		if (kept == nitems(recent))
+			ucl_object_unref(recent[next]);
+		else
+			kept++;
+		recent[next] = o;
+		next = (next + 1) % nitems(recent);
 	}
 	free(line);
 	(void)flock(fileno(fp), LOCK_UN);
 	fclose(fp);
-	out = ucl_object_typed_new(UCL_ARRAY);
-	for (k = (int64_t)ucl_array_size(all) - 1; k >= 0 && (int64_t)
-	    ucl_array_size(out) < NOTICE_READ; k--)
-		ucl_array_append(out, ucl_object_copy(ucl_array_find_index(all,
-		    (unsigned int)k)));
-	ucl_object_unref(all);
+	while (kept > 0) {
+		next = (next + nitems(recent) - 1) % nitems(recent);
+		ucl_array_append(out, recent[next]);
+		kept--;
+	}
 	return (out);
+}
+
+struct notice_view {
+	struct task	 task;
+	const char	*file;
+	char		*filter;
+	ucl_object_t	*events;
+	int64_t		 count;
+};
+
+static int
+notices_run(struct task *task)
+{
+	struct notice_view *view = (struct notice_view *)task;
+
+	view->events = notices_read(view->file, view->filter, &view->count);
+	return (WEB_OK);
+}
+
+void
+api_sdwan_notices_free(struct http_request *req)
+{
+	struct notice_view *view = req->hdlr_extra;
+
+	if (view == NULL || !task_finished(&view->task))
+		return;
+	task_destroy(&view->task);
+	ucl_object_unref(view->events);
+	free(view->filter);
+	free(view);
+	req->hdlr_extra = NULL;
 }
 
 /*
@@ -850,25 +890,39 @@ static int
 notices_api(struct http_request *req, const char *file,
     const char *const *keys, size_t nkeys, const char *name)
 {
-	ucl_object_t		*events, *out;
+	struct notice_view	*view;
+	ucl_object_t		*out;
 	const ucl_object_t	*e;
 	ucl_object_iter_t	 it;
 	struct buf		*b;
 	char			*q;
-	int64_t			 count;
 	size_t			 i, j;
 	const char		*v;
 
 	if (!guard(req, false))
 		return (WEB_OK);
-	q = NULL;
-	(void)http_argument_get_string(req, "q", &q);
-	events = notices_read(file, q, &count);
+	if ((view = req->hdlr_extra) == NULL) {
+		view = xcalloc(1, sizeof(*view));
+		req->hdlr_extra = view;
+		view->file = file;
+		if (http_argument_get_string(req, "q", &q) && q != NULL)
+			view->filter = xstrdup(q);
+		task_create(&view->task, notices_run);
+		task_bind_request(&view->task, req);
+		http_request_sleep(req);
+		task_run(&view->task);
+		return (WEB_RETRY);
+	}
+	if (!task_finished(&view->task)) {
+		http_request_sleep(req);
+		return (WEB_RETRY);
+	}
 	if (!want_csv(req)) {
 		out = ucl_object_typed_new(UCL_OBJECT);
-		ucl_object_insert_key(out, ucl_object_fromint(count), "count", 0,
-		    false);
-		ucl_object_insert_key(out, events, "notices", 0, false);
+		ucl_object_insert_key(out, ucl_object_fromint(view->count), "count",
+		    0, false);
+		ucl_object_insert_key(out, ucl_object_ref(view->events), "notices",
+		    0, false);
 		return (reply_json(req, 200, out));
 	}
 	b = buf_alloc(4096);
@@ -876,7 +930,7 @@ notices_api(struct http_request *req, const char *file,
 		buf_appendf(b, "%s%s", i > 0 ? "," : "", keys[i]);
 	buf_appendf(b, "\n");
 	it = NULL;
-	while ((e = ucl_object_iterate(events, &it, true)) != NULL) {
+	while ((e = ucl_object_iterate(view->events, &it, true)) != NULL) {
 		for (i = 0; i < nkeys; i++) {
 			v = str(e, keys[i]) != NULL ? str(e, keys[i]) : "";
 			buf_appendf(b, "%s\"", i > 0 ? "," : "");
@@ -890,7 +944,6 @@ notices_api(struct http_request *req, const char *file,
 		}
 		buf_appendf(b, "\n");
 	}
-	ucl_object_unref(events);
 	http_response_header(req, "content-type", "text/csv; charset=utf-8");
 	http_response_header(req, "content-disposition", name);
 	http_response(req, 200, b->data, b->offset);

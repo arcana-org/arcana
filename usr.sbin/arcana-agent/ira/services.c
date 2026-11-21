@@ -74,8 +74,9 @@
  * What the collector saw is kept by the jail and the name, the jails
  * that run looked at with the host each COLLECT_S; the watcher watches
  * a running one's process as the host's (its pid is the host's too),
- * and the event service-state says the jail; a stopped one is looked at
- * by its status every UNKNOWN_S.  A jail's stale pidfile is looked for
+ * and the event service-state says the jail. The watcher reads the
+ * service's pidfile beneath that jail's root and checks the process is
+ * in the jail where rc expects it.  A jail's stale pidfile is looked for
  * in the jail: its script's pidfile and program read by the probe run
  * there by the jail's own sh and rc.subr (jexec(8)), its processes and
  * its pidfile by the helper attached to it (rc_stale_helper()), which
@@ -142,6 +143,7 @@ struct collected {
 	char		 rp_pidfile[MAXPATHLEN];
 	char		 rp_procname[MAXPATHLEN];
 	char		 rp_interp[MAXPATHLEN];
+	char		 rp_svcj[MAXHOSTNAMELEN];
 	int		 rp_jid;
 };
 
@@ -662,6 +664,23 @@ svc_rcproc(struct work *w, const char *path, struct rcproc *rp)
 	return (true);
 }
 
+/* A regular file as the service's jail sees it. */
+static FILE *
+rc_open(struct work *w, const char *path)
+{
+	struct stat	 sb;
+	FILE		*fp;
+	int		 fd;
+
+	if ((fd = scope_open_read(w, path)) == -1)
+		return (NULL);
+	if (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) &&
+	    (fp = fdopen(fd, "r")) != NULL)
+		return (fp);
+	close(fd);
+	return (NULL);
+}
+
 /*
  * What rc.subr's _find_processes matches: the first word of a daemon's
  * command line is procname, its base name, or that as setproctitle(3)
@@ -693,7 +712,7 @@ rc_match(struct work *w, const char *av, size_t len,
 		    bn)) == 0);
 	}
 	interp = rp->interp;
-	if ((fp = fopen(rp->procname, "re")) != NULL) {
+	if ((fp = rc_open(w, rp->procname)) != NULL) {
 		if (fgets(word, sizeof(word), fp) != NULL && word[0] == '#' &&
 		    word[1] == '!') {
 			word[strcspn(word, "\n")] = '\0';
@@ -1053,22 +1072,24 @@ svc_pidfile(struct work *w, const struct script *sc,
 }
 
 /*
- * Whether a service runs and whether it is enabled, now: what a change
- * made in safe mode is put back to.
+ * Read the running state and, when requested, whether it is enabled.
+ * A safe start or stop needs a usable running state for rollback.
  */
-void
+bool
 service_state(struct work *w, const char *name, bool *running, bool *enabled)
 {
-	struct arc_service	s;
-	struct execres		res;
+	struct execres	res;
+	bool		known;
+	int		status;
 
-	memset(&s, 0, sizeof(s));
-	s.name = name;
-	svc_status(w, &s);
-	*running = s.running;
-	/* rc.subr's own answer, by the script's real rcvar: one quick run,
-	 * not sysrc -A's every variable with the defaults (seconds). */
-	*enabled = svc_run(w, name, "enabled", &res) == 0;
+	status = svc_run(w, name, "status", &res);
+	*running = status == 0;
+	/* rc.subr reports a stopped service with status 1 on stdout. */
+	known = !res.timedout && !res.cancelled && (status == 0 ||
+	    (status == 1 && res.errlen == 0));
+	if (enabled != NULL)
+		*enabled = svc_run(w, name, "enabled", &res) == 0;
+	return (known);
 }
 
 /* "service <name> rcvar": the first variable it names, or NULL. */
@@ -1293,22 +1314,24 @@ svc_about(struct work *w, const char *name, struct service_config_rsp *rsp)
 /*
  * The variables of a service: those in rc.conf whose name starts with
  * the script's name or with its rcvar's stem, as "sysrc -a" lists them.
- * Variables in the request are set (sysrc key=value) or unset (sysrc -x
- * key) first; only such names are accepted.
+ * Variables in the request are set or unset first. A safe job keeps
+ * the number attempted so it can check them after a failed write.
  */
 int
 do_service_config(struct work *w, const struct service_config_req *rq,
-    struct service_config_rsp *rsp)
+    struct service_config_rsp *rsp, struct service_config_progress *progress)
 {
 	const struct script	*sc;
 	struct script		*all;
 	struct arc_variable	*vars;
 	struct execres		 res;
-	const char		*name, *rcvar, *stem, *e, *p, *nl, *sep;
-	char			*argv[4];
+	const char		*name, *rcvar, *stem, *e, *p, *nl, *sep, *value;
+	char			*argv[3];
 	size_t			 n, i, nv, cap, stemlen, namelen;
 	int			 rc;
 
+	if (progress != NULL)
+		memset(progress, 0, sizeof(*progress));
 	name = rq->service;
 	rsp->has_ok = true;
 	rsp->ok = false;
@@ -1351,21 +1374,14 @@ do_service_config(struct work *w, const struct service_config_req *rq,
 	for (i = 0; i < rq->variables.n; i++) {
 		const struct arc_variable *var = &rq->variables.v[i];
 
-		argv[0] = (char *)(uintptr_t)opts.sysrc_bin;
-		if (var->remove) {
-			argv[1] = (char *)(uintptr_t)"-x";
-			argv[2] = (char *)(uintptr_t)var->key;
-			argv[3] = NULL;
-		} else {
-			argv[1] = wfmt(w, "%s=%s", var->key,
-			    var->value != NULL ? var->value : "");
-			argv[2] = NULL;
-		}
-		if (run_exec(w, argv, &res) != 0 && !(var->remove &&
-		    res.status == 1)) {
-			rsp->error = wtext(w, exec_error(w, &res, "sysrc"));
+		value = var->remove ? NULL : var->value != NULL ? var->value :
+		    "";
+		if (progress != NULL)
+			progress->attempted++;
+		if (rc_restore_value(w, var->key, value, &rsp->error) != 0)
 			goto out;
-		}
+		if (progress != NULL)
+			progress->completed++;
 	}
 
 	/* What rc.conf holds now. */
@@ -1813,29 +1829,48 @@ struct look {
 static pid_t
 rp_pid(struct work *w, const struct rcproc *rp)
 {
-	FILE	*fp;
-	long	 v;
-	pid_t	 pid = 0;
+	struct rcproc	 target;
+	FILE		*fp;
+	char		 line[64], *end;
+	long		 pid;
+	int		 jid;
 
-	if ((fp = fopen(rp->pidfile, "re")) == NULL)
+	if ((fp = rc_open(w, rp->pidfile)) == NULL)
 		return (0);
-	if (fscanf(fp, "%ld", &v) == 1 && v > 1 && v <= INT_MAX)
-		pid = (pid_t)v;
+	pid = 0;
+	if (fgets(line, sizeof(line), fp) != NULL) {
+		pid = strtol(line, &end, 10);
+		if (end == line || pid <= 1 || pid > INT_MAX)
+			pid = 0;
+	}
 	fclose(fp);
-	return (pid != 0 && rc_proc_is(w, pid, rp) ? pid : 0);
+	if (pid == 0)
+		return (0);
+	target = *rp;
+	/* A nested service jail may be made when the service starts. */
+	if (w->jail != NULL && rp->svcj[0] != '\0' && (jid = jail_getid(
+	    wfmt(w, "%s.%s", w->jail, rp->svcj))) >= 0)
+		target.jid = jid;
+	return (rc_proc_is(w, (pid_t)pid, &target) ? (pid_t)pid : 0);
 }
+
+struct pass_scripts {
+	struct script	*v;
+	size_t		 n;
+	bool		 read;
+};
 
 /* The scripts, read once a pass and only when one is needed. */
 static const struct script *
-pass_script(struct work *w, struct script **sc, size_t *n, bool *read,
+pass_script(struct work *w, struct pass_scripts *scripts,
     const char *name)
 {
 
-	if (!*read) {
-		scan_scripts(w, sc, n);
-		*read = true;
+	if (!scripts->read) {
+		scan_scripts(w, &scripts->v, &scripts->n);
+		scripts->read = true;
 	}
-	return (script_find(*sc, *n, name));
+	return (script_find(scripts->v, scripts->n, name));
 }
 
 /* l's pidfile and program read by its script, and kept with it. */
@@ -1845,10 +1880,8 @@ pass_rp(struct work *w, const struct script *f, struct look *l)
 	struct collected	*c;
 	size_t			 k;
 
-	/* A jail's: none read, its status looked at (the comment at the
-	 * top). */
-	l->rp_state = l->jail[0] == '\0' && f != NULL && svc_rcproc(w,
-	    f->path, &l->rp) ? RP_READ : RP_NONE;
+	l->rp_state = f != NULL && svc_rcproc(w, f->path, &l->rp) ?
+	    RP_READ : RP_NONE;
 	l->rp_at = time(NULL);
 	pthread_mutex_lock(&coll_lock);
 	for (k = 0; k < ncoll; k++) {
@@ -1865,6 +1898,8 @@ pass_rp(struct work *w, const struct script *f, struct look *l)
 			    sizeof(c->rp_procname));
 			(void)strlcpy(c->rp_interp, l->rp.interp,
 			    sizeof(c->rp_interp));
+			(void)strlcpy(c->rp_svcj, l->rp.svcj,
+			    sizeof(c->rp_svcj));
 			c->rp_jid = l->rp.jid;
 		}
 	}
@@ -1951,15 +1986,14 @@ svc_pass(int kq, const pid_t *gone, size_t ngone, bool pidfiles,
 	struct work		 w;
 	struct look		*lv, *l;
 	struct arc_service	 s;
-	struct script		*sc = NULL, *jsc = NULL;
+	struct pass_scripts	 host = {0}, jail = {0}, *scripts;
 	const struct script	*f;
 	struct collected	*c;
 	const char		*e;
-	char			 jread[MAXHOSTNAMELEN] = "";
-	size_t			 nl, i, nsc = 0, njsc = 0;
+	size_t			 nl, i;
 	time_t			 now;
 	pid_t			 pid;
-	bool			 full, read = false;
+	bool			 full, refresh;
 
 	work_init(&w);
 	w.nice = true;
@@ -1981,6 +2015,7 @@ svc_pass(int kq, const pid_t *gone, size_t ngone, bool pidfiles,
 			l->rp.pidfile = wstrdup(&w, c->rp_pidfile);
 			l->rp.procname = wstrdup(&w, c->rp_procname);
 			l->rp.interp = wstrdup(&w, c->rp_interp);
+			l->rp.svcj = wstrdup(&w, c->rp_svcj);
 			l->rp.jid = c->rp_jid;
 		}
 	}
@@ -1989,29 +2024,35 @@ svc_pass(int kq, const pid_t *gone, size_t ngone, bool pidfiles,
 	now = time(NULL);
 	for (i = 0; i < nl; i++) {
 		l = &lv[i];
-		pid = 0;
 		full = ngone > 0 && watch_gone(l->jail, l->name, gone, ngone);
+		if (w.jail == NULL ? l->jail[0] != '\0' :
+		    strcmp(w.jail, l->jail) != 0) {
+			jail = (struct pass_scripts){0};
+			if (scope_enter_jail(&w, l->jail, &e, false) != 0)
+				continue;
+		}
+		scripts = w.jail != NULL ? &jail : &host;
+		pid = 0;
+		refresh = l->rp_state == RP_UNREAD || now - l->rp_at >=
+		    COLLECT_S || (w.jail != NULL && l->rp_state == RP_READ &&
+		    l->rp.jid != w.jid);
 		if (full || !l->has_running)
 			;
 		else if (!l->running) {
 			if (!pidfiles && !unknown)
 				continue;
-			if (l->rp_state == RP_UNREAD || now - l->rp_at >=
-			    COLLECT_S)
-				pass_rp(&w, l->jail[0] != '\0' ? NULL :
-				    pass_script(&w, &sc, &nsc, &read, l->name),
-				    l);
+			if (refresh)
+				pass_rp(&w, pass_script(&w, scripts, l->name), l);
 			if (l->rp_state != RP_READ)
 				full = unknown;
 			else if (pidfiles && (pid = rp_pid(&w, &l->rp)) != 0)
 				full = (uint32_t)pid != l->quiet;
+			if (w.jail != NULL && unknown)
+				full = true;
 		} else {
 			pid = l->has_pid ? (pid_t)l->pid : 0;
-			if (pid == 0 && (l->rp_state == RP_UNREAD || now -
-			    l->rp_at >= COLLECT_S))
-				pass_rp(&w, l->jail[0] != '\0' ? NULL :
-				    pass_script(&w, &sc, &nsc, &read, l->name),
-				    l);
+			if (pid == 0 && refresh)
+				pass_rp(&w, pass_script(&w, scripts, l->name), l);
 			if (pid == 0 && l->rp_state == RP_READ)
 				pid = rp_pid(&w, &l->rp);
 			if (pid == 0)
@@ -2022,31 +2063,13 @@ svc_pass(int kq, const pid_t *gone, size_t ngone, bool pidfiles,
 		if (!full)
 			continue;
 		memset(&s, 0, sizeof(s));
-		if (l->jail[0] != '\0') {
-			/* A jail's, by its own service(8); its scripts read
-			 * there once a pass a jail, for its stale pidfile.  A
-			 * jail gone is the collector's to forget. */
-			if (scope_enter_jail(&w, l->jail, &e, false) != 0)
-				continue;
-			if (strcmp(jread, l->jail) != 0) {
-				scan_scripts(&w, &jsc, &njsc);
-				(void)strlcpy(jread, l->jail, sizeof(jread));
-			}
-			s.name = wtext(&w, l->name);
-			if ((f = script_find(jsc, njsc, l->name)) != NULL)
-				s.path = wtext(&w, f->path);
-			svc_status(&w, &s);
-			w.jail = NULL;
-			w.jid = 0;
-			w.jroot = NULL;
-		} else {
-			if ((f = pass_script(&w, &sc, &nsc, &read,
-			    l->name)) == NULL)
-				continue;
-			s.name = wtext(&w, f->name);
+		f = pass_script(&w, scripts, l->name);
+		if (f == NULL && w.jail == NULL)
+			continue;
+		s.name = wtext(&w, l->name);
+		if (f != NULL)
 			s.path = wtext(&w, f->path);
-			svc_status(&w, &s);
-		}
+		svc_status(&w, &s);
 		collect_keep(l->jail, &s, 1, false);
 		/* Nothing new at that pid: not looked at again for it. */
 		if (s.running && s.has_pid && !watch_pid(kq, l->jail, s.name,

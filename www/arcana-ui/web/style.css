@@ -4964,6 +4964,7 @@ section.setsect .set-head h2 { margin: 0; font-size: 1.1rem; }
 section.setsect .versions { font-size: .78rem; }
 section.setsect nav.tabs { margin-bottom: 0; }
 section.setsect .set-body { display: flex; flex-direction: column; gap: .7rem; }
+section.setsect .schema pre.cddl { max-height: min(45vh, 24rem); overflow: auto; }
 section.setsect h3 { margin: .4rem 0 0; font-size: .9rem; }
 section.setsect .set-form { display: flex; flex-direction: column; gap: .7rem; }
 section.setsect .set-form label { display: flex; flex-direction: column; gap: .25rem; }

@@ -404,12 +404,12 @@ feed_load(struct work *w, const struct feed_req *rq, struct feed_rsp *rs,
 	struct ipf_list		 v, old;
 	struct ktable		*kt;
 	const struct ktable	*t;
-	const char		*dir, *path, *tmp;
+	const char		*dir, *path;
 	struct stat		 sb;
 	FILE			*fp;
 	char			*buf, p[IPF_PREFIX_STRLEN];
 	size_t			 n, left, i, len, nk, add, rem;
-	int			 set, fd, step;
+	int			 set, step;
 	bool			 had;
 
 	memset(rs, 0, sizeof(*rs));
@@ -488,14 +488,10 @@ feed_load(struct work *w, const struct feed_req *rq, struct feed_rsp *rs,
 	(void)fclose(fp);
 	wadopt(w, buf);
 	path = wfmt(w, "%s/%s", dir, rq->name);
-	tmp = wfmt(w, "%s/.%s.tmp", dir, rq->name);
 	step = step_begin(w, STEP_FILE, "write", "%s", path);
-	if ((fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC |
-	    O_NOFOLLOW, 0600)) == -1 || write(fd, buf, len) != (ssize_t)len ||
-	    fsync(fd) != 0 || close(fd) != 0 || rename(tmp, path) != 0) {
+	if (file_replace(path, buf, len, 0600) != 0) {
 		*errp = wfmt(w, "%s: %s", path, strerror(errno));
 		step_end(w, step, false, "%s", *errp);
-		(void)unlink(tmp);
 		pthread_mutex_unlock(&feeds_lock);
 		return (-1);
 	}
@@ -615,7 +611,7 @@ feeds_mark(struct work *w, ucl_object_t *tables)
  * feed's table in another set is not Apply's.
  */
 int
-feeds_fill_set1(struct work *w)
+feeds_fill_set1(struct work *w, const char **errp)
 {
 	struct feedfile		 ff;
 	struct ipf_list		 l;
@@ -640,8 +636,11 @@ feeds_fill_set1(struct work *w)
 		e = NULL;
 		if (entries_of(w, ff.body, 0, NULL, &l, &left, &e) != 0 ||
 		    fill(w, names[i], 1, &l, &e) != 0) {
+			*errp = wfmt(w, "could not stage feed table %s: %s",
+			    names[i], e);
 			step_end(w, step, false, "%s", e);
-			continue;
+			pthread_mutex_unlock(&feeds_lock);
+			return (-1);
 		}
 		step_end(w, step, true, "%zu entries", ff.count);
 	}

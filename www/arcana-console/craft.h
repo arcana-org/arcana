@@ -95,6 +95,7 @@ struct craft {
 	int			 npeers;
 	enum craft_role		 role;
 	bool			 pre;		/* a candidate asking pre-votes */
+	bool			 apply_blocked;	/* local store needs repair */
 	uint64_t		 term;
 	char			 voted_for[CRAFT_NAME_MAX];
 	char			 leader[CRAFT_NAME_MAX];
@@ -105,14 +106,14 @@ struct craft {
 	uint64_t		 base_term;
 	uint64_t		 base_seq;
 	uint64_t		 commit;	/* the newest a majority holds */
-	uint64_t		 applied;	/* the newest taken out to apply */
+	uint64_t		 applied;	/* the newest applied successfully */
 	uint64_t		 now_ms;
 	uint64_t		 election_at;	/* a follower's deadline */
 	uint64_t		 heartbeat_at;	/* a leader's next beat */
 	uint64_t		 led_at;	/* when it became the leader */
 	uint64_t		 term_seq;	/* the leader's first write of it */
 	uint64_t		 heard_ms;	/* a leader's last word, here */
-	/* The writes taken out to apply: which term each was of. */
+	/* The writes applied: which term each was of. */
 	struct {
 		uint64_t	 seq;
 		uint64_t	 term;
@@ -143,9 +144,13 @@ int	 craft_propose(struct craft *, const char *, const uint8_t *, size_t,
 	    bool, uint64_t *, uint64_t *);
 void	 craft_snapshot_done(struct craft *, const char *, uint64_t);
 bool	 craft_snapshot_wanted(const struct craft *, uint64_t, uint64_t);
+void	 craft_snapshot_contact(struct craft *, uint64_t, const char *);
+void	 craft_apply_snapshot(struct craft *, uint64_t, uint64_t);
 void	 craft_install_snapshot(struct craft *, uint64_t, uint64_t, uint64_t,
 	    const char *);
-const struct craft_entry *craft_next_apply(struct craft *);
+const struct craft_entry *craft_next_apply(const struct craft *);
+void	 craft_mark_applied(struct craft *, const struct craft_entry *);
+void	 craft_apply_blocked(struct craft *, bool);
 bool	 craft_applied_as(const struct craft *, uint64_t, uint64_t);
 void	 craft_compact(struct craft *, size_t);
 const struct craft_entry *craft_entry_at(const struct craft *, uint64_t);

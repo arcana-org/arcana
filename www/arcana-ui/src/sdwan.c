@@ -84,6 +84,8 @@ static struct {
 	char		 plan_error[600];
 	unsigned int	 plan_gen;	/* of the document kept: a plan
 					 * asked before is of the one before */
+	ucl_object_t	*redirects;	/* redirect state of the plan's jail edges */
+	unsigned int	 redirects_gen;
 	char		 need_title[128];	/* an install's, for its task */
 	double		 plan_at, apply_at;
 	bool		 applying;
@@ -527,6 +529,15 @@ sdwan_open(void)
 }
 
 static void
+redirects_drop(void)
+{
+
+	ucl_object_unref(sd.redirects);
+	sd.redirects = NULL;
+	sd.redirects_gen++;
+}
+
+static void
 plan_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 {
 
@@ -534,6 +545,7 @@ plan_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 	 * and the one asked since answers for it. */
 	if ((unsigned int)(uintptr_t)arg != sd.plan_gen)
 		return;
+	redirects_drop();
 	if (status != 200) {
 		snprintf(sd.plan_error, sizeof(sd.plan_error), "%s", jstr(o,
 		    "error.message") != NULL ? jstr(o, "error.message") : err !=
@@ -2537,19 +2549,78 @@ job_fwd6(const ucl_object_t *j)
 	return (v);
 }
 
-/*
- * The edges the plan gives IPv6 fwd rules whose net.inet6.ip6.redirect
- * is 0 (their list's), on a kernel before FreeBSD main fb9969ca61ca:
- * a note each, never a refusal.
- */
+struct redirect_ask {
+	unsigned int	gen;
+	char		edge[];
+};
+
+static void
+redirect_cb(int status, const ucl_object_t *o, const char *err, void *arg)
+{
+	struct redirect_ask	*a = arg;
+	const ucl_object_t	*v;
+	ucl_object_iter_t	 it = NULL;
+	const char		*name, *value;
+
+	(void)err;
+	if (status == 200 && a->gen == sd.redirects_gen) {
+		while ((v = ucl_object_iterate(jget(o, "value"), &it, true)) !=
+		    NULL) {
+			name = jstr(v, "name");
+			value = jstr(v, "value");
+			if (name == NULL || strcmp(name, "net.inet6.ip6.redirect")
+			    != 0 || value == NULL)
+				continue;
+			ucl_object_replace_key(sd.redirects, ucl_object_frombool(
+			    strcmp(value, "0") != 0), a->edge, 0, true);
+			break;
+		}
+	}
+	free(a);
+}
+
+/* Probe only the jail edges that actually have IPv6 forwarding rules. */
+static bool
+jail_redirect_off(struct server *s, const char *edge, const char *jail)
+{
+	const ucl_object_t	*v;
+	struct redirect_ask	*a;
+	size_t			 len;
+	char			*quoted, *in;
+
+	if (sd.redirects == NULL)
+		sd.redirects = ucl_object_typed_new(UCL_OBJECT);
+	if ((v = ucl_object_lookup(sd.redirects, edge)) != NULL)
+		return (ucl_object_type(v) == UCL_BOOLEAN &&
+		    !ucl_object_toboolean(v));
+	ucl_object_insert_key(sd.redirects, ucl_object_typed_new(UCL_NULL),
+	    edge, 0, true);
+	len = strlen(edge) + 1;
+	if ((a = malloc(sizeof(*a) + len)) == NULL)
+		abort();
+	a->gen = sd.redirects_gen;
+	memcpy(a->edge, edge, len);
+	quoted = json_quote(jail);
+	if (asprintf(&in, "{\"prefix\":\"net.inet6.ip6.redirect\",\"jail\":%s}",
+	    quoted) == -1)
+		abort();
+	free(quoted);
+	host_yread(s, "arcana-sysctl:sysctl/read", in, NULL, false, redirect_cb,
+	    a);
+	free(in);
+	return (false);
+}
+
+/* Warn about IPv6 forwarding on an affected host or vnet jail. */
 static void
 view_fwd6(struct html *h)
 {
 	const ucl_object_t	*c, *j;
 	ucl_object_iter_t	 it, jit;
 	struct server		*s;
-	const char		*last;
+	const char		*last, *slash, *name;
 	char			 what[200];
+	size_t			 len;
 	int			 i;
 	bool			 found;
 
@@ -2570,19 +2641,30 @@ view_fwd6(struct html *h)
 		while (!found && (j = ucl_object_iterate(jget(c, "make"), &jit,
 		    true)) != NULL)
 			found = job_fwd6(j);
-		/* A host's own: a vnet jail edge (server/jail) has its own
-		 * net.inet6.ip6.redirect, which its host's list does not
-		 * say. */
-		s = NULL;
-		for (i = 0; strchr(last, '/') == NULL && i < app.nservers; i++)
-			if (strcmp(app.servers[i].id, last) == 0)
-				s = &app.servers[i];
-		if (!found || s == NULL ||
-		    jget(s->list, "host.ip6_redirect") == NULL ||
-		    jbool(s->list, "host.ip6_redirect"))
+		if (!found)
 			continue;
-		snprintf(what, sizeof(what), "the IPv6 fwd rules the plan puts "
-		    "on %s", jstr(c, "name") != NULL ? jstr(c, "name") : s->name);
+		slash = strchr(last, '/');
+		len = slash != NULL ? (size_t)(slash - last) : strlen(last);
+		s = NULL;
+		for (i = 0; i < app.nservers && s == NULL; i++)
+			if (strlen(app.servers[i].id) == len &&
+			    strncmp(app.servers[i].id, last, len) == 0)
+				s = &app.servers[i];
+		if (s == NULL || kernel_fwd6_fix(s) == KFIX_HAS)
+			continue;
+		name = jstr(c, "name");
+		if (slash != NULL) {
+			if (!jail_redirect_off(s, last, slash + 1))
+				continue;
+			snprintf(what, sizeof(what), "the IPv6 fwd rules the plan "
+			    "puts in jail %s on %s", slash + 1, s->name);
+		} else {
+			if (jget(s->list, "host.ip6_redirect") == NULL ||
+			    jbool(s->list, "host.ip6_redirect"))
+				continue;
+			snprintf(what, sizeof(what), "the IPv6 fwd rules the plan "
+			    "puts on %s", name != NULL ? name : s->name);
+		}
 		(void)kernel_fwd6_note(h, s, what);
 	}
 }
@@ -5429,6 +5511,10 @@ view_zt(struct html *h, const ucl_object_t *sw)
 			    "<span class=\"dim\">%lld event%s, the chain whole"
 			    "</span></p>", (long long)jint(sd.audit, "count", 0),
 			    jint(sd.audit, "count", 0) == 1 ? "" : "s");
+		else if (jint(sd.audit, "broken_at", 0) == 0)
+			h_raw(h, "<p><span class=\"chip st-down\">unverified"
+			    "</span> The console could not verify the audit "
+			    "trail.</p>");
 		else
 			h_fmt(h, "<p><span class=\"chip st-down\">altered</span> "
 			    "the chain breaks at event %lld: it was changed, or "
@@ -10740,6 +10826,7 @@ sent_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 	sd.plan = NULL;
 	sd.plan_error[0] = '\0';
 	sd.plan_gen++;
+	redirects_drop();
 	if (app.node == NODE_SDWAN && (sd.tab == SD_EDGES || sd.tab ==
 	    SD_OVERVIEW || sd.tab == SD_PATHS || sd.tab == SD_SECURITY))
 		plan_load();

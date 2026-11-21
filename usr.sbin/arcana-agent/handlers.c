@@ -475,9 +475,6 @@ check_spec(const struct arc_job_spec *sp)
 	case ARC_JOB_KIND_RTADVD:
 		if (sp->interface == NULL || sp->interface[0] == '\0')
 			return ("an rtadvd job needs an interface");
-		if (sp->safe)
-			return ("rtadvd's prefix is not undone: not in safe "
-			    "mode");
 		if (!sp->remove && (sp->names.n == 0 || !rtadvd_prefix_ok(
 		    sp->names.v[0])))
 			return ("an rtadvd job names the prefix advertised, an "
@@ -496,10 +493,6 @@ check_spec(const struct arc_job_spec *sp)
 	case ARC_JOB_KIND_NTP:
 		if (sp->jail != NULL && sp->jail[0] != '\0')
 			return ("a jail keeps the host's time");
-		/* Its undo would take arcana's block out, not put the old
-		 * servers back: not undone, so not safe. */
-		if (sp->safe)
-			return ("NTP servers are not undone: not in safe mode");
 		if (!sp->remove && sp->names.n == 0)
 			return ("name the NTP servers, or say remove");
 		for (i = 0; i < sp->names.n; i++)
@@ -633,6 +626,10 @@ check_spec(const struct arc_job_spec *sp)
 		    ARC_SERVICE_ACTION_PIDFILE)
 			return ("a pidfile written again has nothing to undo: "
 			    "not in safe mode");
+		if (sp->safe && sp->service_action == ARC_SERVICE_ACTION_STOP &&
+		    strcmp(sp->service, OWN_SERVICE) == 0 &&
+		    (sp->jail == NULL || sp->jail[0] == '\0'))
+			return ("the agent cannot undo stopping itself");
 		break;
 	case ARC_JOB_KIND_SERVICE_CONFIG:
 		if (sp->service == NULL || !valid_service(sp->service))

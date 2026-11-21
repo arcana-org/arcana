@@ -722,6 +722,21 @@ part_shell(void)
 	wait_js("document.querySelector('section.setsect button.tab.on"
 	    "[data-arg=look]') && document.querySelector('.crumb.place')"
 	    ".textContent === 'Settings'", 10);
+	/* Settings uses the Console's model, even before selecting a host. */
+	ATF_CHECK(js_true("!document.querySelector('.setsect .schema')"));
+	click_when(".setsect button[data-act=settings-schema]", 5);
+	wait_js("(() => { const s = document.querySelector('.setsect .schema');"
+	    "const p = s?.querySelector('pre.cddl'); return p && "
+	    "s.querySelector('h4').textContent.includes('arcana-console@') && "
+	    "p.textContent.includes('module: arcana-console') && "
+	    "p.textContent.includes('+--rw settings') && "
+	    "p.textContent.includes('+--rw update-url'); })()", 10);
+	ATF_CHECK(js_true("document.querySelector('.setsect button[data-act="
+	    "settings-schema]').getAttribute('aria-expanded') === 'true'"));
+	click_when(".setsect button[data-act=settings-schema]", 5);
+	wait_js("!document.querySelector('.setsect .schema')", 5);
+	ATF_CHECK(js_true("document.querySelector('.setsect button[data-act="
+	    "settings-schema]').getAttribute('aria-expanded') === 'false'"));
 	run("document.querySelector('button[data-act=set-tab][data-arg="
 	    "webconf]').click()");
 	wait_js("document.querySelector('section.setsect dl.kv') && document."
@@ -2550,16 +2565,17 @@ part_nettab_ifaces(void)
 	run("document.querySelector('tr[data-if=lo0] button[data-act=if-edit]')"
 	    ".click()");
 	wait_js("document.querySelector('form[data-form=if-set]')", 5);
-	/* The form has the interface's tables too: FIB and a tunnel's. */
+	/* Change the loopback's MTU and FIB. */
+	ATF_CHECK(js_true("document.querySelector('form[data-form=if-set] "
+	    "input[name=tunnelfib]').value === ''"));
 	run("const f = document.querySelector('form[data-form=if-set]'); "
-	    "f.mtu.value = '9000'; f.fib.value = '1'; f.tunnelfib.value = '1'; "
+	    "f.mtu.value = '9000'; f.fib.value = '1'; "
 	    "f.persist.checked = false; f.requestSubmit();");
 	click_when("button[data-act=queue-run]", 5);
 	wait_js("[...document.querySelectorAll('.dock .o-ok')].some(t => "
 	    "t.textContent.includes('lo0: set'))", 20);
 	ATF_CHECK(system("grep -q '^lo0 mtu 9000$' ifconfig.log") == 0);
-	ATF_CHECK(system("grep -q '^lo0 fib 1$' ifconfig.log && grep -q "
-	    "'^lo0 tunnelfib 1$' ifconfig.log") == 0);
+	ATF_CHECK(system("grep -q '^lo0 fib 1$' ifconfig.log") == 0);
 	/*
 	 * A task that waits says what it asked and where it is: the
 	 * request held back here, then the job's readings, to see each
@@ -4015,10 +4031,10 @@ part_relay(void)
 	    "'192.0.2.1:14350'; f.fec.value = '1:2,2:3,8:4,20:10'; f.mode.value "
 	    "= '1'; f.key.value = 'pwasecret'; f.requestSubmit();");
 	queued_run();
-	for (i = 0; i < 300 && system("grep -q '^arcana_relay_flags=\"-c "
+	for (i = 0; i < 300 && system("grep -qs '^arcana_relay_flags=\"-c "
 	    "-l127.0.0.1:51821 -r192.0.2.1:14350 -k pwasecret --mode 1 "
 	    "-f1:2,2:3,8:4,20:10 --report 10 --fifo /var/run/arcana_relay/fifo\"$' "
-	    "rc.conf") != 0; i++)
+	    "root/usr/local/etc/rc.conf.d/arcana_relay") != 0; i++)
 		usleep(100000);
 	ATF_CHECK_MSG(i < 300, "the relay's flags are not written");
 	wait_js("[...document.querySelectorAll('table.relay-report td')].some("
@@ -4035,7 +4051,8 @@ part_relay(void)
 	run("const f = document.querySelector('form[data-form=rl-fec]'); "
 	    "f.fec.value = '10:5'; f.requestSubmit();");
 	queued_run();
-	for (i = 0; i < 300 && system("grep -q -- '-f10:5 ' rc.conf") != 0; i++)
+	for (i = 0; i < 300 && system("grep -q -- '-f10:5 ' "
+	    "root/usr/local/etc/rc.conf.d/arcana_relay") != 0; i++)
 		usleep(100000);
 	ATF_CHECK_MSG(i < 300, "the ratios are not kept");
 	/* The overhead's history, and what FEC does: two monitors, the
@@ -4083,7 +4100,8 @@ part_relay(void)
 	queued_run();
 	for (i = 0; i < 300 && system("grep -q '^arcana_relay_profiles=\"lte\"$' "
 	    "rc.conf && grep -q '^arcana_relay_lte_flags=\"-s -l192.0.2.2:14351 "
-	    "-r127.0.0.1:51822' rc.conf") != 0; i++)
+	    "-r127.0.0.1:51822' root/usr/local/etc/rc.conf.d/arcana_relay")
+	    != 0; i++)
 		usleep(100000);
 	ATF_CHECK_MSG(i < 300, "the second relay's flags are not written");
 	/* In rc.subr's service jail of its own, held to its addresses. */
@@ -4121,6 +4139,8 @@ part_relay(void)
 	    "arcana_relay_profiles' rc.conf") != 0; i++)
 		usleep(100000);
 	ATF_CHECK_MSG(i < 300, "the second relay is not removed");
+	ATF_CHECK(system("! grep -q '^arcana_relay_lte_flags=' "
+	    "root/usr/local/etc/rc.conf.d/arcana_relay") == 0);
 	ATF_CHECK(access("running.arcana_relay_lte", F_OK) != 0);
 	dock_closed();
 	wait_js("!document.querySelector('nav.relays button[data-arg=lte]')",
@@ -4514,6 +4534,25 @@ part_cron_jail(void)
 	    "'table.cron').textContent.includes('/usr/local/bin/jail-job') && "
 	    "document.querySelector('table.cron').textContent.includes("
 	    "\"admin's\")", 20);
+	click_when("table.cron button[data-act=cronrun-ask]", 10);
+	wait_js("document.querySelector('form[data-form=confirm]')", 10);
+	run("document.querySelector('form[data-form=confirm]').requestSubmit()");
+	queued_run();
+	for (i = 0; i < 300 && system("grep -q 'cron-run root SHELL=/bin/sh "
+	    "-- /usr/local/bin/jail-job$' helper.log") != 0; i++)
+		usleep(100000);
+	ATF_CHECK_MSG(i < 300, "the displayed cron entry did not run");
+	dock_closed();
+	click_when("table.cron button[data-act=cronrun-ask]", 10);
+	wait_js("document.querySelector('form[data-form=confirm]')", 10);
+	put("jroot/etc/crontab", "SHELL=/bin/sh\n# the jail's own\n0 4 * * * "
+	    "root /usr/local/bin/different-job\n");
+	run("document.querySelector('form[data-form=confirm]').requestSubmit()");
+	queued_run();
+	wait_js("document.querySelector('.dock').textContent.includes("
+	    "'line 3 has changed')", 30);
+	ATF_CHECK(system("! grep -q 'cron-run .*different-job' helper.log") == 0);
+	dock_closed();
 	click_when("button[data-act=cr-new]", 10);
 	wait_js("document.querySelector('form[data-form=cr-entry]')", 10);
 	run("const f = document.querySelector('form[data-form=cr-entry]'); "
@@ -4668,7 +4707,8 @@ part_hosttabs(void)
 	    "[data-act=net-kind]')", 10);
 	host_tab("kernel");
 	wait_js("document.querySelectorAll('nav.hsects button.tab').length "
-	    "=== 5 && location.hash.endsWith('/system/kernel')", 10);
+	    "=== 6 && document.querySelector('nav.hsects button.tab[data-arg="
+	    "\"system/models\"]') && location.hash.endsWith('/system/kernel')", 10);
 	shot("8h-system-kernel");
 	host_tab("ssh");
 	wait_js("location.hash.endsWith('/security/ssh')", 10);
@@ -6510,14 +6550,11 @@ static void
 mute_kept(const char *a, const char *b, const char *c)
 {
 	char	test[400];
-	int	i;
 
 	snprintf(test, sizeof(test), "grep -A4 notify_mute data/servers.json "
 	    "| grep -q '\"%s\"' && grep -A4 notify_mute data/servers.json | "
 	    "grep -q '\"%s\"' && ! grep -A4 notify_mute data/servers.json | "
 	    "grep -q '\"%s\"'", a, b, c);
-	for (i = 0; i < 50 && !host_has(test); i++)
-		usleep(100000);
 	ATF_CHECK_MSG(host_has(test), "mutes kept are not %s and %s alone", a,
 	    b);
 }
@@ -6638,8 +6675,11 @@ part_firewall_host(void)
 	run("var f = document.querySelector('form[data-form=tr-mute]'); "
 	    "f.querySelector('input[name=utilization]').checked = false; "
 	    "f.requestSubmit();");
-	wait_js("!document.querySelector('form[data-form=tr-mute] "
-	    "input[name=utilization]:checked')", 10);
+	ATF_REQUIRE_MSG(host_has("! grep -q notify_mute data/servers.json"),
+	    "the console did not clear the host's mute");
+	/* The checked attribute reflects the saved state after the refresh. */
+	wait_js("document.querySelector('form[data-form=tr-mute] "
+	    "input[name=utilization]:not([checked]):not(:checked)')", 10);
 	/* Two at once, each way, in one request: ticked, then one unticked
 	 * and another ticked, then two unticked; the console keeps each. */
 	run("var f = document.querySelector('form[data-form=tr-mute]'); "
@@ -6647,29 +6687,28 @@ part_firewall_host(void)
 	    "f.querySelector('input[name=sessions]').checked = true; "
 	    "f.requestSubmit();");
 	wait_js("document.querySelector('form[data-form=tr-mute] "
-	    "input[name=utilization]:checked') && document.querySelector("
-	    "'form[data-form=tr-mute] input[name=sessions]:checked')", 10);
+	    "input[name=utilization][checked]:checked') && document.querySelector("
+	    "'form[data-form=tr-mute] input[name=sessions][checked]:checked')", 10);
 	mute_kept("utilization", "sessions", "all");
 	run("var f = document.querySelector('form[data-form=tr-mute]'); "
 	    "f.querySelector('input[name=utilization]').checked = false; "
 	    "f.querySelector('input[name=all]').checked = true; "
 	    "f.requestSubmit();");
-	wait_js("!document.querySelector('form[data-form=tr-mute] "
-	    "input[name=utilization]:checked') && document.querySelector("
-	    "'form[data-form=tr-mute] input[name=all]:checked')", 10);
+	wait_js("document.querySelector('form[data-form=tr-mute] "
+	    "input[name=utilization]:not([checked]):not(:checked)') && "
+	    "document.querySelector('form[data-form=tr-mute] "
+	    "input[name=all][checked]:checked')", 10);
 	mute_kept("sessions", "all", "utilization");
 	run("var f = document.querySelector('form[data-form=tr-mute]'); "
 	    "f.querySelector('input[name=sessions]').checked = false; "
 	    "f.querySelector('input[name=all]').checked = false; "
 	    "f.requestSubmit();");
-	wait_js("!document.querySelector('form[data-form=tr-mute] "
-	    "input:checked')", 10);
+	wait_js("document.querySelector('form[data-form=tr-mute]') && "
+	    "!document.querySelector('form[data-form=tr-mute] "
+	    "input:is([checked], :checked)')", 10);
 	ATF_CHECK(js_true("!document.body.textContent.includes('was not "
 	    "saved')"));
-	for (int i = 0; i < 50 && host_has("grep -q notify_mute "
-	    "data/servers.json"); i++)
-		usleep(100000);
-	ATF_CHECK_MSG(!host_has("grep -q notify_mute data/servers.json"),
+	ATF_CHECK_MSG(host_has("! grep -q notify_mute data/servers.json"),
 	    "a mute is left");
 	host_tab("summary");
 
@@ -8015,6 +8054,23 @@ part_netsect_map(void)
 		    ".click()");
 		wait_js("!(localStorage.getItem('arc_topo_bends') || '') && "
 		    "!(localStorage.getItem('arc_topo_peers') || '')", 5);
+		/* A release can arrive before the next animation frame. */
+		run("const sel = 'svg.topo g.tpeer[data-drag] :is(.cloud, .glyph)', "
+		    "peer = document.querySelector(sel), r = peer.getBounding"
+		    "ClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2, "
+		    "send = (target, type, cx) => target.dispatchEvent(new "
+		    "PointerEvent(type, {bubbles: true, cancelable: true, "
+		    "pointerId: 31, pointerType: 'mouse', clientX: cx, clientY: y})); "
+		    "window.peerX = r.x; send(peer, 'pointerdown', x); "
+		    "send(document, 'pointermove', x + 40); "
+		    "send(document, 'pointerup', x + 40);");
+		wait_js("Math.abs(document.querySelector('svg.topo g.tpeer"
+		    "[data-drag] :is(.cloud, .glyph)').getBoundingClientRect().x "
+		    "- window.peerX - 40) < 6 && "
+		    "(localStorage.getItem('arc_topo_peers') || '').length > 0", 5);
+		run("document.querySelector('button[data-act=topo-arrange]')"
+		    ".click()");
+		wait_js("!(localStorage.getItem('arc_topo_peers') || '')", 5);
 	}
 	/*
 	 * A host dragged by the mouse stays under it, all the way, and
@@ -8478,6 +8534,7 @@ part_netsect_paths(void)
 	 */
 	wait_js("window.arcanaStream && window.arcanaStream.readyState === 1 "
 	    "&& window.arcanaStreams[1] === 'fleet'", 10);
+	ATF_REQUIRE(system("cp jails jails.before-paths") == 0);
 	ATF_REQUIRE(system("sed -i '' '/^gw /d' jails") == 0);
 	run("Object.values(window.labIds).forEach((id, i) => window."
 	    "arcanaStream.dispatchEvent(new MessageEvent('fleet', { data: "
@@ -8564,6 +8621,46 @@ part_netsect_paths(void)
 	shot("8-network-traceroute");
 	run("document.querySelector('button[data-act=mtr-stop]').click()");
 	wait_js("document.querySelector('button[data-act=mtr-start]')", 5);
+	ATF_REQUIRE(rename("jails.before-paths", "jails") == 0);
+	put("root/etc/resolv.conf", "nameserver 192.0.2.53\n");
+	put("jroot/etc/resolv.conf", "nameserver 192.0.2.54\n");
+	run("const s = document.querySelector('[data-input=mtr-from]'); "
+	    "s.value = [...s.options].find(o => o.textContent === 'lab').value; "
+	    "s.dispatchEvent(new Event('input', {bubbles:true}));");
+	click_when("button[data-act=pingdns-dns]", 10);
+	wait_js("document.querySelector('.pingdns dl').textContent."
+	    "includes('192.0.2.53')", 15);
+	put("tools/ping", "#!/bin/sh\n"
+	    "echo '64 bytes from 192.0.2.77: icmp_seq=0 ttl=63 time=1.234 ms'\n"
+	    "echo '1 packets transmitted, 1 packets received, 0.0% packet loss'\n");
+	ATF_REQUIRE(chmod("tools/ping", 0755) == 0);
+	/* A ping from the selected host finishes after opening another. */
+	host_open("lab");
+	click_when("li[data-act=select-network]", 10);
+	wait_js("document.querySelector('[data-input=pingdns-to]')", 10);
+	run("const i = document.querySelector('[data-input=pingdns-to]'); "
+	    "i.value = '192.0.2.77'; i.dispatchEvent(new Event('input', "
+	    "{bubbles:true})); const send = window.fetch; window.fetch = (u, o) "
+	    "=> { const response = send(u, o); if (!String(u).endsWith("
+	    "':troubleshoot/ping')) return response; window.fetch = send; "
+	    "return response.then(r => new Promise(resolve => { "
+	    "window.releasePing = () => resolve(r); })); };");
+	click_when("button[data-act=pingdns-ping]", 10);
+	wait_js("window.releasePing && document.querySelector("
+	    "'button[data-act=pingdns-ping]:disabled')", 15);
+	host_open("lab2");
+	run("window.releasePing(); delete window.releasePing;");
+	click_when("li[data-act=select-network]", 10);
+	wait_js("document.querySelector('button[data-act=pingdns-ping]"
+	    ":enabled')", 10);
+	wait_js("document.querySelector('.pingdns table').textContent."
+	    "includes('192.0.2.77')", 15);
+	run("const i = document.querySelector('[data-input=pingdns-jail]'); "
+	    "i.value = 'gw'; i.dispatchEvent(new Event('input', {bubbles:true}));");
+	wait_js("!document.querySelector('.pingdns dl, .pingdns table')", 10);
+	click_when("button[data-act=pingdns-dns]", 10);
+	wait_js("document.querySelector('.pingdns dl').textContent."
+	    "includes('192.0.2.54')", 15);
 	/*
 	 * BGP, OSPF and BFD across the fleet: both agents' BIRD, a row a
 	 * session, a line each in the colour of its state.
@@ -9825,6 +9922,67 @@ ATF_TC_CLEANUP(pwa_hosts, tc)
 	browser_stop();
 }
 
+ATF_TC_WITH_CLEANUP(pwa_transport_switch);
+ATF_TC_HEAD(pwa_transport_switch, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "Switch a host from TCP to SCTP and back "
+	    "through its Console page");
+	atf_tc_set_md_var(tc, "timeout", "180");
+}
+ATF_TC_BODY(pwa_transport_switch, tc)
+{
+	static const char *const ways[] = { "tcp", "sctp", "tcp" };
+	char	uri[64], script[512], button[96];
+	int	fd, port;
+
+	if ((fd = socket(AF_INET, SOCK_STREAM, IPPROTO_SCTP)) == -1)
+		atf_tc_skip("cannot open an SCTP socket: %s", strerror(errno));
+	close(fd);
+	harness_tls_port = free_port();
+	harness_origin_tls = true;
+	browser_flags = ",\"--ignore-certificate-errors\"";
+	prologue(tc, 0);
+	port = free_port();
+	snprintf(uri, sizeof(uri), "tcp://127.0.0.1:%d", port);
+	agent_restart_with("-l", uri);
+	click_when("button[data-act=add-server]", 10);
+	snprintf(script, sizeof(script), "const f = document.querySelector("
+	    "'form[data-form=add-server]'); f.name.value = 'transport'; "
+	    "f.uri.value = '%s'; f.peer.value = 'localhost'; f.requestSubmit();",
+	    uri);
+	run(script);
+	wait_js("document.querySelector('.hostbar[data-server=transport]')", 20);
+	host_tab("summary");
+	for (size_t i = 0; i < nitems(ways); i++) {
+		if (i > 0) {
+			snprintf(button, sizeof(button), "button[data-act=tr-switch]"
+			    "[data-arg=%s]", ways[i]);
+			click_when(button, 20);
+			click_when("form[data-form=confirm] button.primary", 10);
+		}
+		snprintf(uri, sizeof(uri), "%s://127.0.0.1:%d", ways[i], port);
+		snprintf(script, sizeof(script), "document.querySelector("
+		    "'.transport .listeners li.up code')?.textContent === '%s' "
+		    "&& [...document.querySelectorAll('table.sessions tbody tr')]."
+		    "some(r => r.cells[0].textContent.trim() === '%s' && "
+		    "r.cells[2].textContent.includes('console'))", uri, ways[i]);
+		wait_js(script, 30);
+		snprintf(script, sizeof(script), "grep -Fq '%s' data/servers.json",
+		    uri);
+		ATF_CHECK_MSG(system(script) == 0, "the Console did not keep %s",
+		    uri);
+		if (i == 1)
+			wait_js("document.querySelector('table.sessions "
+			    "td.paths .path.active')", 15);
+	}
+}
+ATF_TC_CLEANUP(pwa_transport_switch, tc)
+{
+
+	browser_stop();
+}
+
 /*
  * Settings, Notifications: each way's cases, a table that sorts and
  * filters.  The mail's OSPF neighbour left out and a cool-down given
@@ -10602,6 +10760,7 @@ ATF_TC_HEAD(pwa_crashes, tc)
 ATF_TC_BODY(pwa_crashes, tc)
 {
 	char	wd[MAXPATHLEN], cmd[4 * MAXPATHLEN + 256];
+	FILE	*rc;
 
 	prologue(tc, 1);
 	ATF_REQUIRE(getcwd(wd, sizeof(wd)) != NULL);
@@ -10625,6 +10784,13 @@ ATF_TC_BODY(pwa_crashes, tc)
 	snprintf(cmd, sizeof(cmd), "pid 812 (nginx), jid 4, uid %d: exited "
 	    "on signal 11 (core dumped)\n", (int)getuid());
 	put("msgbuf", cmd);
+	ATF_REQUIRE(mkdir("kernel-dumps", 0755) == 0);
+	put("kernel-dumps/info.4294967295", "  Panic String: dump fixture\n");
+	put("kernel-dumps/vmcore.4294967295", "KERNEL-4294967295\n");
+	put("kernel-dumps/vmcore.72", "KERNEL-72\n");
+	ATF_REQUIRE((rc = fopen("rc.conf", "a")) != NULL);
+	ATF_REQUIRE(fprintf(rc, "dumpdir=\"%s/kernel-dumps\"\n", wd) > 0);
+	ATF_REQUIRE(fclose(rc) == 0);
 	host_tab("crashes");
 	wait_js("document.querySelector('table.crashes tr[data-core=\"nginx.812"
 	    ".core\"][data-jail=gw]') && document.querySelector('table.crashes "
@@ -10676,6 +10842,20 @@ ATF_TC_BODY(pwa_crashes, tc)
 	wait_js("!document.querySelector('table.crashes tr[data-jail=gw]') && "
 	    "document.querySelector('table.crashes tr[data-core=\"nginx.812."
 	    "core\"][data-jail=\"\"]')", 30);
+	click_when("button[data-act=kdump-info][data-arg='4294967295']", 30);
+	wait_js("document.querySelector('.kdumps pre') && document."
+	    "querySelector('.kdumps pre').textContent.includes('dump fixture')",
+	    10);
+	click_when("button[data-act=kdump-delete][data-arg='4294967295']", 10);
+	wait_js("document.querySelector('form[data-form=confirm]')", 5);
+	run("document.querySelector('form[data-form=confirm]').requestSubmit()");
+	queued_run();
+	ATF_CHECK_MSG(host_has("test ! -e kernel-dumps/info.4294967295 && "
+	    "test ! -e kernel-dumps/vmcore.4294967295 && "
+	    "test -e kernel-dumps/vmcore.72"), "the wrong dump files remain");
+	wait_js("!document.querySelector('button[data-act=kdump-delete]"
+	    "[data-arg=\"4294967295\"]') && document.querySelector('button[data-act="
+	    "kdump-delete][data-arg=\"72\"]')", 30);
 }
 ATF_TC_CLEANUP(pwa_crashes, tc)
 {
@@ -13246,7 +13426,26 @@ ATF_TC_HEAD(pwa_plugins_bird, tc)
 ATF_TC_BODY(pwa_plugins_bird, tc)
 {
 
+	ATF_REQUIRE(setenv("FAKEROUTEDUMP", "1", 1) == 0);
 	prologue(tc, 1);
+	/* An oversized live routing table must not stop the BGP form's
+	 * candidate edit and commit below. Verify that the fault is active. */
+	run("window.routing = null; (async () => { "
+	    "const hosts = await fetch('/restconf/data/arcana-console:hosts')"
+	    ".then(r => r.json()); const id = hosts['arcana-console:hosts']"
+	    ".host[0].id; const path = '/arcana-fleet:fleet/host=' + id + "
+	    "'/ietf-routing:routing'; const ds = '/restconf/ds/ietf-datastores:'; "
+	    "const live = await fetch(ds + 'operational' + path); "
+	    "const config = await fetch(ds + 'running' + path); "
+	    "window.routing = { live: live.status, error: await live.text(), "
+	    "running: config.status, config: await config.text() }; })();");
+	wait_js("window.routing !== null", 20);
+	ATF_REQUIRE_MSG(js_true("window.routing.live >= 400 && "
+	    "window.routing.error.includes('Cannot allocate memory')"),
+	    "the live route dump did not hit the test's memory error");
+	ATF_CHECK_MSG(js_true("window.routing.running === 200 && "
+	    "window.routing.config.includes('ipv4-master')"),
+	    "the running routing datastore could not be read");
 	part_plugins_bird();
 }
 ATF_TC_CLEANUP(pwa_plugins_bird, tc)
@@ -15698,14 +15897,20 @@ ATF_TC_CLEANUP(pwa_forms_ca, tc)
 	browser_stop();
 }
 
-/* The console's SD-WAN document, read into window.sdDoc. */
+/* Read the saved SD-WAN document until the requested change is visible. */
 static void
-sd_doc_read(void)
+sd_doc_read(const char *condition)
 {
+	char expr[1024];
 
-	run("window.sdDoc = null; fetch('/restconf/data/arcana-console:sdwan/"
-	    "document').then(r => r.json()).then(j => { window.sdDoc = j; });");
-	wait_js("window.sdDoc !== null", 20);
+	run("window.sdDoc = null; window.sdReadPending = false;");
+	snprintf(expr, sizeof(expr), "(() => { if (window.sdDoc && (%s)) "
+	    "return true; if (!window.sdReadPending) { window.sdReadPending = "
+	    "true; fetch('/restconf/data/arcana-console:sdwan/document', "
+	    "{cache: 'no-store'}).then(r => r.ok ? r.json() : null)"
+	    ".catch(() => null).then(j => { window.sdDoc = j; "
+	    "window.sdReadPending = false; }); } return false; })()", condition);
+	wait_js(expr, 20);
 }
 
 /*
@@ -15738,12 +15943,18 @@ part_forms_sdwan(void)
 	click_when("button[data-act=sd-secpol-add]", 20);
 	wait_js("document.querySelector('form[data-form=sd-secpol] "
 	    "input[name=fp0]')", 5);
+	/* The form can close before a slow save reaches the console. */
+	run("const fetch0 = window.fetch; window.fetch = function (u, o) { "
+	    "if (o?.method === 'PUT' && String(u).endsWith('sdwan/document')) { "
+	    "window.fetch = fetch0; return new Promise(ok => setTimeout(ok, "
+	    "2000)).then(() => fetch0.call(this, u, o)); } "
+	    "return fetch0.apply(this, arguments); };");
 	run("const f = document.querySelector('form[data-form=sd-secpol]'); "
 	    "f.name.value = 'lab-guard'; const c = [...f.querySelectorAll("
 	    "'input[name^=fp]')].find(i => i.value === 'guard-dnf'); "
 	    "c.checked = true; f.rate.value = '1000000'; f.requestSubmit();");
 	wait_js("!document.querySelector('form[data-form=sd-secpol]')", 20);
-	sd_doc_read();
+	sd_doc_read("JSON.stringify(window.sdDoc).includes('\"lab-guard\"')");
 	js_str(doc, sizeof(doc), "JSON.stringify(window.sdDoc).slice(0, 2000)");
 	ATF_CHECK_MSG(js_true("JSON.stringify(window.sdDoc).includes("
 	    "'lab-guard')"), "the security policy is not kept: %s", doc);
@@ -15758,7 +15969,7 @@ part_forms_sdwan(void)
 	run("const f = document.querySelector('form[data-form=sd-sfp]'); "
 	    "f.block.value += '\\ndav4=198.51.100.0/24'; f.requestSubmit();");
 	wait_js("!document.querySelector('form[data-form=sd-sfp]')", 20);
-	sd_doc_read();
+	sd_doc_read("JSON.stringify(window.sdDoc).includes('\"198.51.100.0/24\"')");
 	ATF_CHECK_MSG(js_true("JSON.stringify(window.sdDoc).includes("
 	    "'198.51.100.0/24') && JSON.stringify(window.sdDoc).includes("
 	    "'192.0.2.0/24')"), "the function policy's entry is not kept");
@@ -15786,7 +15997,7 @@ part_forms_sdwan(void)
 	    "f.name.value = 'contractors'; f.zone.value = 'staff'; "
 	    "f.pool.value = ''; f.reach.value = 'staff'; f.requestSubmit();");
 	wait_js("!document.querySelector('form[data-form=sd-group]')", 20);
-	sd_doc_read();
+	sd_doc_read("JSON.stringify(window.sdDoc).includes('\"contractors\"')");
 	ATF_CHECK_MSG(js_true("JSON.stringify(window.sdDoc).includes("
 	    "'\"contractors\"')"), "the group is not kept");
 	ATF_CHECK(js_true("(g => g && g.zone === 'staff' && g.reach.join() "
@@ -16023,7 +16234,10 @@ part_sdwan_bmp(void)
 	run("window.bmpRows = (k) => [...document.querySelectorAll('.sd-bmp "
 	    "table')[k].querySelectorAll('tbody tr')].map(r => [...r.cells]"
 	    ".map(c => c.textContent));");
-	wait_js("window.bmpRows(1).some(r => r[6] === '10.3.0.0/24')", 30);
+	/* Each edge's view arrives on its own poll. */
+	wait_js("window.bmpRows(0).length === 4 && (rs => rs.length === 8 && "
+	    "['lab', 'lab2'].every(e => rs.some(r => r[2] === e && r[6] === "
+	    "'10.3.0.0/24')))(window.bmpRows(1))", 30);
 	js_str(doc, sizeof(doc), "JSON.stringify(window.bmpRows(0))."
 	    "slice(0, 2000)");
 	ATF_CHECK_MSG(js_true("(rs => rs.length === 4 && ['lab', 'lab2']."
@@ -16243,7 +16457,9 @@ part_sdwan_inspect(void)
 	    "f.querySelector('input[name^=fp][value=guard-mbsf]').checked = "
 	    "true; f.requestSubmit();");
 	wait_js("!document.querySelector('form[data-form=sd-secpol]')", 20);
-	sd_doc_read();
+	sd_doc_read("(window.sdDoc['arcana-console:document'] || window.sdDoc)."
+	    "swvcs?.[0]?.security_policies?.some(p => "
+	    "p['function-policies']?.includes('guard-mbsf'))");
 	js_str(doc, sizeof(doc), "JSON.stringify(window.sdDoc).slice(0, 2000)");
 	ATF_REQUIRE_MSG(js_true("JSON.stringify(window.sdDoc).includes("
 	    "'guard-mbsf')"), "the MBSF is not kept: %s", doc);
@@ -16459,16 +16675,13 @@ part_archive(const atf_tc_t *tc)
 	    "'10 s' && r[2] === '30 d' && +r[3] >= 3) && window.archRows("
 	    "'arch-classes').some(r => r[0] === 'probe' && r[1] === '60 s' && "
 	    "r[2] === '7 d' && r[3] === '3')"), "%s", doc);
-	/* As many points as the plot is wide, the agent's own merged. */
-	js_str(doc, sizeof(doc), "JSON.stringify([window.archPlots().dataset, "
-	    "document.querySelector('section.arch figure.uplot svg')."
-	    "getBoundingClientRect().width])");
-	ATF_CHECK_MSG(js_true("(d => (w => Math.abs(+d.asked - w) <= Math.max("
+	/* The first request estimates the width. Wait for the archive to
+	 * redraw with the width measured after the plots appear. */
+	wait_js("(d => (w => Math.abs(+d.asked - w) <= Math.max("
 	    "+d.asked / 4, 2) && +d.step % 10 === 0 && 86400 / +d.step <= "
 	    "+d.asked + 1 && +d.points <= +d.asked + 1)(document.querySelector("
 	    "'section.arch figure.uplot svg').getBoundingClientRect().width))("
-	    "window.archPlots().dataset)"), "the points for the width: %s",
-	    doc);
+	    "window.archPlots().dataset)", 20);
 	run("document.querySelector('section.arch').scrollIntoView()");
 	shot("7v-archive-day");
 
@@ -17622,7 +17835,8 @@ tls_again(const char *cond)
  * net.inet6.ip6.redirect is 0: a kernel of main before fb9969ca61ca
  * (main-n291000) noted beside the rules; one built after it from
  * elsewhere, of the same osreldate, may predate it, said dimmer; one
- * built before it, older; one of main from it on, nothing.
+ * built before it, older. Main from the fix and osreldate 1600032
+ * suppress the notice.
  */
 static void
 part_tls_fwd6(void)
@@ -17634,13 +17848,6 @@ part_tls_fwd6(void)
 	    "textContent.includes('predates FreeBSD main fb9969ca61ca') && n."
 	    "textContent.includes('IPv6 fwd rules'); })()", 30);
 	shot("tls-fwd6");
-	/* Built after it, not from main: it may. */
-	put("kern.version", "FreeBSD 16.0-CURRENT #3: Thu Nov 19 15:15:26 +0330 "
-	    "2026\n    root@builder:/usr/obj/usr/src/amd64.amd64/sys/LAB\n");
-	tls_again("(() => { const n = document.querySelector('.sslview "
-	    ".kern-fwd6'); return n && n.dataset.fix === 'unknown' && n."
-	    "textContent.includes('may predate') && n.textContent.includes("
-	    "'#3: Thu Nov 19'); })()");
 	/* Built before it, not from main: older. */
 	put("kern.version", "FreeBSD 16.0-CURRENT #2: Wed Nov 18 23:00:00 +0330 "
 	    "2026\n    root@builder:/usr/obj/usr/src/amd64.amd64/sys/LAB\n");
@@ -17649,6 +17856,17 @@ part_tls_fwd6(void)
 	/* Main from the fix on: nothing. */
 	put("kern.version", "FreeBSD 16.0-CURRENT #0 main-n291371-fb9969ca61ca: "
 	    "Thu Nov 19 10:00:00 UTC 2026\n");
+	tls_again("!document.querySelector('.sslview .kern-fwd6') && document."
+	    "querySelector('.sslview .ssl-ca')");
+	/* At 1600031 a build date after the fix leaves the result unknown. */
+	put("kern.version", "FreeBSD 16.0-CURRENT #3: Sat Nov 28 13:10:00 UTC "
+	    "2026\n    root@builder:/usr/obj/usr/src/amd64.amd64/sys/LAB\n");
+	tls_again("(() => { const n = document.querySelector('.sslview "
+	    ".kern-fwd6'); return n && n.dataset.fix === 'unknown' && n."
+	    "textContent.includes('may predate') && n.textContent.includes("
+	    "'#3: Sat Nov 28'); })()");
+	/* The first osreldate after the fix identifies it on its own. */
+	put("kern.osreldate", "1600032\n");
 	tls_again("!document.querySelector('.sslview .kern-fwd6') && document."
 	    "querySelector('.sslview .ssl-ca')");
 }
@@ -17674,6 +17892,57 @@ ATF_TC_BODY(pwa_security_tls_fwd6, tc)
 	part_tls_fwd6();
 }
 ATF_TC_CLEANUP(pwa_security_tls_fwd6, tc)
+{
+
+	browser_stop();
+}
+
+ATF_TC_WITH_CLEANUP(pwa_sdwan_fwd6_jail);
+ATF_TC_HEAD(pwa_sdwan_fwd6_jail, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "the SD-WAN plan uses each jail's own "
+	    "IPv6 redirect setting for the forwarding warning");
+}
+ATF_TC_BODY(pwa_sdwan_fwd6_jail, tc)
+{
+
+	put("kern.osreldate", "1600031\n");
+	put("net.inet6.ip6.redirect", "1\n");
+	put("kern.version", "FreeBSD 16.0-CURRENT #0 main-n291000-0123456789ab: "
+	    "Mon Nov 16 10:00:00 UTC 2026\n");
+	prologue(tc, 1);
+	run("fetch('/restconf/data/arcana-console:hosts').then(r => r.json())"
+	    ".then(j => { window.fwdSid = j['arcana-console:hosts'].host[0].id;"
+	    " })");
+	wait_js("window.fwdSid", 10);
+	run("const fetch0 = window.fetch; window.fwdJails = []; "
+	    "const reply = (body) => Promise.resolve(new Response("
+	    "JSON.stringify(body), {headers: {'Content-Type': "
+	    "'application/yang-data+json'}})); "
+	    "window.fetch = (u, o) => { const path = String(u); "
+	    "if (path.includes('arcana-console:sdwan/plan')) { "
+	    "const changes = ['gw', 'other', 'ipv4'].map(jail => ({"
+	    "server: window.fwdSid + '/' + jail, name: 'lab/' + jail, "
+	    "key: 'rules', change: 'make', make: [{kind: 'rules', text: "
+	    "'fwd ' + (jail === 'ipv4' ? '192.0.2.1' : '2001:db8::1') + "
+	    "' ip from any to any'}]})); "
+	    "return reply({'arcana-console:plan': {changes}}); } "
+	    "if (path.includes('arcana-sysctl:sysctl/read')) { "
+	    "const input = JSON.parse(o.body)['arcana-sysctl:input']; "
+	    "if (input?.prefix === 'net.inet6.ip6.redirect') { "
+	    "fwdJails.push(input.jail); return reply({'arcana-sysctl:output': "
+	    "{value: [{name: input.prefix, type: 'int', value: "
+	    "input.jail === 'gw' ? '0' : '1'}]}}); } } return fetch0(u, o); };");
+	click_when("li[data-act=select-sdwan]", 20);
+	click_when("button[data-act=sd-tab][data-arg=edges]", 10);
+	wait_js("document.querySelector('section.sdwan .kern-fwd6')"
+	    "?.textContent.includes('jail gw on lab')", 20);
+	ATF_CHECK(js_true("[...new Set(fwdJails)].sort().join(',') === "
+	    "'gw,other' && document.querySelectorAll('section.sdwan "
+	    ".kern-fwd6').length === 1"));
+}
+ATF_TC_CLEANUP(pwa_sdwan_fwd6_jail, tc)
 {
 
 	browser_stop();
@@ -17772,6 +18041,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pwa_storage_relay);
 	ATF_TP_ADD_TC(tp, pwa_plugins_netmap);
 	ATF_TP_ADD_TC(tp, pwa_hosts);
+	ATF_TP_ADD_TC(tp, pwa_transport_switch);
 	ATF_TP_ADD_TC(tp, pwa_notify_cases);
 	ATF_TP_ADD_TC(tp, pwa_hostile);
 	ATF_TP_ADD_TC(tp, pwa_route_late);
@@ -17864,6 +18134,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pwa_pkg_bootstrap);
 	ATF_TP_ADD_TC(tp, pwa_pkg_bootstrap_installs);
 	ATF_TP_ADD_TC(tp, pwa_security_tls_fwd6);
+	ATF_TP_ADD_TC(tp, pwa_sdwan_fwd6_jail);
 	ATF_TP_ADD_TC(tp, pwa_jail_pkg_chflags);
 	return (atf_no_error());
 }

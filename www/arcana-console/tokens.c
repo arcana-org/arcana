@@ -34,6 +34,7 @@
 #include <sys/param.h>
 #include <sys/stat.h>
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,9 +45,11 @@
 #include "console.h"
 
 #define	TOKENS_FILE	"tokens.json"
+#define	TOKENS_LOCK	"tokens.lock"
 #define	TOKENS_MAX	32
 #define	TOKEN_PREFIX	"arcr_"		/* a read token */
 #define	TOKEN_WPREFIX	"arcw_"		/* a write token */
+#define	TOKEN_LEN	(sizeof(TOKEN_PREFIX) + 64)
 #define	TOKEN_SAVE	60	/* s between two writes of when one was used */
 
 struct token {
@@ -55,6 +58,7 @@ struct token {
 	char		name[65];
 	time_t		created;
 	time_t		last;
+	time_t		written;
 	bool		write;
 	char		maker[USER_NAME_LEN];	/* "": the built-in owner */
 	char		maker_id[USER_ID_LEN];	/* "": not checked */
@@ -63,7 +67,8 @@ struct token {
 static struct token	tokens[TOKENS_MAX];
 static int		ntokens;
 static struct timespec	tokens_mtime;
-static time_t		tokens_saved;
+static time_t		usage_queued;
+static bool		usage_pending;
 
 static void
 put(ucl_object_t *o, const char *key, ucl_object_t *v)
@@ -89,21 +94,31 @@ hex(const uint8_t *b, size_t n, char *out)
 		snprintf(out + 2 * i, 3, "%02x", b[i]);
 }
 
-/* The file, read again when it changed (another worker made one). */
-static void
-tokens_load(void)
+static int
+tokens_stat(struct stat *sb)
 {
+	char	path[MAXPATHLEN];
+
+	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, TOKENS_FILE);
+	return (stat(path, sb));
+}
+
+/* A peer's list takes effect, keeping newer local use of its live tokens. */
+void
+tokens_refresh(void)
+{
+	struct token		 previous[TOKENS_MAX];
 	struct stat		 sb;
 	ucl_object_t		*o;
 	const ucl_object_t	*e;
 	ucl_object_iter_t	 it;
 	const char		*h, *n;
-	char			 path[MAXPATHLEN];
 	unsigned int		 b;
-	int			 k;
+	int			 k, count;
 
-	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, TOKENS_FILE);
-	if (stat(path, &sb) == -1) {
+	if (tokens_stat(&sb) == -1) {
+		if (ntokens != 0)
+			cyang_changed("tokens");
 		ntokens = 0;
 		memset(&tokens_mtime, 0, sizeof(tokens_mtime));
 		return;
@@ -111,7 +126,10 @@ tokens_load(void)
 	if (sb.st_mtim.tv_sec == tokens_mtime.tv_sec &&
 	    sb.st_mtim.tv_nsec == tokens_mtime.tv_nsec)
 		return;
+	cyang_changed("tokens");
 	tokens_mtime = sb.st_mtim;
+	count = ntokens;
+	memcpy(previous, tokens, (size_t)count * sizeof(previous[0]));
 	ntokens = 0;
 	if ((o = store_load(TOKENS_FILE)) == NULL)
 		return;
@@ -134,8 +152,15 @@ tokens_load(void)
 		    "%s", n != NULL ? n : "");
 		tokens[ntokens].created = ucl_object_toint(ucl_object_lookup(e,
 		    "created"));
-		tokens[ntokens].last = ucl_object_toint(ucl_object_lookup(e,
-		    "last"));
+		tokens[ntokens].last = tokens[ntokens].written =
+		    ucl_object_toint(ucl_object_lookup(e, "last"));
+		for (int i = 0; i < count; i++)
+			if (memcmp(tokens[ntokens].hash, previous[i].hash,
+			    sizeof(previous[i].hash)) == 0) {
+				tokens[ntokens].last = MAX(tokens[ntokens].last,
+				    previous[i].last);
+				break;
+			}
 		tokens[ntokens].write = ucl_object_toboolean(ucl_object_lookup(
 		    e, "write"));
 		/* A maker whose name or id would not fit is no one: the
@@ -156,42 +181,47 @@ tokens_load(void)
 	ucl_object_unref(o);
 }
 
-static int
-tokens_save(void)
+void
+tokens_saved(void)
 {
-	struct stat	 sb;
-	ucl_object_t	*o, *a, *e;
-	char		 h[65], path[MAXPATHLEN];
-	int		 i, rc;
 
-	o = ucl_object_typed_new(UCL_OBJECT);
-	a = ucl_object_typed_new(UCL_ARRAY);
-	for (i = 0; i < ntokens; i++) {
-		hex(tokens[i].hash, 32, h);
-		e = ucl_object_typed_new(UCL_OBJECT);
-		put(e, "hash", ucl_object_fromstring(h));
-		put(e, "name", ucl_object_fromstring(tokens[i].name));
-		put(e, "created", ucl_object_fromint(tokens[i].created));
-		put(e, "last", ucl_object_fromint(tokens[i].last));
-		put(e, "write", ucl_object_frombool(tokens[i].write));
-		if (tokens[i].maker[0] != '\0')
-			put(e, "maker", ucl_object_fromstring(tokens[i].maker));
-		if (tokens[i].maker_id[0] != '\0')
-			put(e, "maker_id", ucl_object_fromstring(
-			    tokens[i].maker_id));
-		ucl_array_append(a, e);
-	}
-	put(o, "tokens", a);
-	rc = store_save(TOKENS_FILE, o);
-	ucl_object_unref(o);
-	/* What was written is what is held: not read again for it. */
-	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, TOKENS_FILE);
-	if (rc == 0 && stat(path, &sb) == 0)
-		tokens_mtime = sb.st_mtim;
-	tokens_saved = time(NULL);
-	cyang_changed("tokens");
+	tokens_refresh();
 	acl_publish();
-	return (rc);
+}
+
+void
+tokens_usage_done(void)
+{
+
+	usage_pending = false;
+}
+
+/* Pass only the hashes and timestamps to the background writer. */
+static void
+token_used(struct token *t, bool force)
+{
+	ucl_object_t	*used;
+	time_t		 now;
+	char		 hash[65];
+
+	now = time(NULL);
+	t->last = MAX(t->last, now);
+	if (usage_pending || (!force && now - usage_queued < TOKEN_SAVE))
+		return;
+	used = ucl_object_typed_new(UCL_OBJECT);
+	for (int i = 0; i < ntokens; i++) {
+		if (tokens[i].last <= tokens[i].written)
+			continue;
+		hex(tokens[i].hash, sizeof(tokens[i].hash), hash);
+		put(used, hash, ucl_object_fromint(tokens[i].last));
+	}
+	if (used->len == 0) {
+		ucl_object_unref(used);
+		return;
+	}
+	usage_queued = now;
+	usage_pending = true;
+	cyang_tokens_used(used);
 }
 
 /* The request's bearer token, if one of ours; NULL else. */
@@ -210,7 +240,7 @@ token_of(struct http_request *req)
 	    strncmp(v, TOKEN_WPREFIX, strlen(TOKEN_WPREFIX)) != 0) ||
 	    strlen(v) != strlen(TOKEN_PREFIX) + 64)
 		return (NULL);
-	tokens_load();
+	tokens_refresh();
 	digest(v, h);
 	for (i = 0; i < ntokens; i++)
 		if (memcmp(tokens[i].hash, h, sizeof(h)) == 0)
@@ -226,14 +256,10 @@ int
 token_kind(struct http_request *req)
 {
 	struct token	*t;
-	time_t		 now;
 
 	if ((t = token_of(req)) == NULL)
 		return (TOKEN_NONE);
-	now = time(NULL);
-	t->last = now;
-	if (now - tokens_saved >= TOKEN_SAVE)
-		(void)tokens_save();
+	token_used(t, false);
 	return (t->write ? TOKEN_WRITE : TOKEN_READ);
 }
 
@@ -250,14 +276,13 @@ token_login(const char *v, char *id, size_t idlen)
 	if (strncmp(v, TOKEN_WPREFIX, strlen(TOKEN_WPREFIX)) != 0 ||
 	    strlen(v) != strlen(TOKEN_WPREFIX) + 64)
 		return (NULL);
-	tokens_load();
+	tokens_refresh();
 	digest(v, h);
 	for (i = 0; i < ntokens; i++)
 		if (tokens[i].write && memcmp(tokens[i].hash, h, sizeof(h)) ==
 		    0) {
 			snprintf(id, idlen, "%s", tokens[i].id);
-			tokens[i].last = time(NULL);
-			(void)tokens_save();
+			token_used(&tokens[i], true);
 			return (tokens[i].name);
 		}
 	return (NULL);
@@ -269,7 +294,7 @@ token_kind_of(const char *id)
 {
 	int	i;
 
-	tokens_load();
+	tokens_refresh();
 	for (i = 0; i < ntokens; i++)
 		if (strcmp(tokens[i].id, id) == 0)
 			return (tokens[i].write ? TOKEN_WRITE : TOKEN_READ);
@@ -284,7 +309,7 @@ token_maker_of(const char *id, const char **makerp, const char **midp)
 	int	i;
 
 	*makerp = *midp = "";
-	tokens_load();
+	tokens_refresh();
 	for (i = 0; i < ntokens; i++)
 		if (strcmp(tokens[i].id, id) == 0) {
 			*makerp = tokens[i].maker;
@@ -302,7 +327,7 @@ tokens_acl(void)
 	ucl_object_t	*o, *e;
 	int		 i;
 
-	tokens_load();
+	tokens_refresh();
 	o = ucl_object_typed_new(UCL_OBJECT);
 	for (i = 0; i < ntokens; i++) {
 		e = ucl_object_typed_new(UCL_OBJECT);
@@ -313,6 +338,38 @@ tokens_acl(void)
 		put(o, tokens[i].id, e);
 	}
 	return (o);
+}
+
+static const ucl_object_t *
+stored_token(const ucl_object_t *doc, const char *id)
+{
+	const ucl_object_t	*e;
+	ucl_object_iter_t	 it = NULL;
+	const char		*hash;
+
+	if (strlen(id) != 16)
+		return (NULL);
+	while ((e = ucl_object_iterate(ucl_object_lookup(doc, "tokens"),
+	    &it, true)) != NULL) {
+		hash = ucl_str(e, "hash");
+		if (hash != NULL && strlen(hash) == 64 && strncasecmp(hash, id,
+		    16) == 0)
+			return (e);
+	}
+	return (NULL);
+}
+
+/* From a task, check the saved token without touching the loop's cache. */
+bool
+token_write_kept(const char *id)
+{
+	ucl_object_t	*doc;
+	bool		 found;
+
+	doc = store_load(TOKENS_FILE);
+	found = ucl_flag(stored_token(doc, id), "write");
+	ucl_object_unref(doc);
+	return (found);
 }
 
 /*
@@ -338,7 +395,7 @@ token_alive(const char *id)
 {
 	int	i;
 
-	tokens_load();
+	tokens_refresh();
 	for (i = 0; i < ntokens; i++)
 		if (tokens[i].write && strcmp(tokens[i].id, id) == 0)
 			return (true);
@@ -358,24 +415,73 @@ token_who(struct http_request *req)
 	return (who);
 }
 
-/*
- * A token of name and kind (NULL: read) made and kept for maker, a
- * console user, its id and its value (said once; TOKEN_LEN bytes) into
- * id and value: 0, or the HTTP status and why.
- */
-int
-token_new(const char *name, const char *kind, const struct principal *maker,
-    char *id, char *value, char *why, size_t len)
+/* Take the lock before reading the latest token list. */
+static int
+tokens_open(struct store_lock *lock, ucl_object_t **docp, char *why, size_t len)
 {
-	uint8_t	raw[32];
-	bool	write;
 
-	tokens_load();
-	if (maker == NULL || maker->kind != P_USER || maker->uid[0] == '\0') {
-		snprintf(why, len, "a token is made by a console user, whose "
-		    "reach it never exceeds");
-		return (403);
+	if (!store_lock_take(lock, TOKENS_LOCK)) {
+		snprintf(why, len, "could not lock the tokens");
+		return (503);
 	}
+	if ((*docp = store_load_list(TOKENS_FILE, "tokens")) == NULL) {
+		store_lock_give(lock);
+		snprintf(why, len, "the saved tokens could not be read");
+		return (500);
+	}
+	return (0);
+}
+
+static ucl_object_t *
+tokens_change(struct http_request *req)
+{
+	struct principal	 p;
+	ucl_object_t		*change;
+
+	req_principal(req, &p);
+	change = ucl_object_typed_new(UCL_OBJECT);
+	put(change, "author", principal_record(&p));
+	return (change);
+}
+
+static bool
+tokens_authorized(const ucl_object_t *change, struct principal *p,
+    struct store_lock *lock)
+{
+
+	return (principal_of_record(ucl_object_lookup(change, "author"), p) &&
+	    principal_console_current(p, lock) == CROLE_OWNER);
+}
+
+ucl_object_t *
+tokens_yang_create(struct http_request *req, const ucl_object_t *in)
+{
+	ucl_object_t	*change;
+	const char	*value;
+
+	change = tokens_change(req);
+	if ((value = ucl_str(in, "name")) != NULL)
+		put(change, "name", ucl_object_fromstring(value));
+	if ((value = ucl_str(in, "kind")) != NULL)
+		put(change, "kind", ucl_object_fromstring(value));
+	return (change);
+}
+
+int
+tokens_create(const ucl_object_t *change, ucl_object_t **out, char *why,
+    size_t len)
+{
+	struct store_lock	 lock;
+	struct principal	 maker;
+	ucl_object_t		*doc, *e, *list;
+	const char		*name, *kind;
+	char			 value[TOKEN_LEN], hash[65];
+	uint8_t			 raw[32];
+	bool			 write;
+	int			 rc;
+
+	name = ucl_str(change, "name");
+	kind = ucl_str(change, "kind");
 	if (name == NULL || name[0] == '\0' || strlen(name) > 64) {
 		snprintf(why, len, "a token has a name of 1 to 64 characters");
 		return (400);
@@ -385,59 +491,148 @@ token_new(const char *name, const char *kind, const struct principal *maker,
 		snprintf(why, len, "a token's kind is read or write");
 		return (400);
 	}
-	write = kind != NULL && strcmp(kind, "write") == 0;
-	if (ntokens == TOKENS_MAX) {
+	if ((rc = tokens_open(&lock, &doc, why, len)) != 0)
+		return (rc);
+	list = (ucl_object_t *)(uintptr_t)ucl_object_lookup(doc, "tokens");
+	if (!tokens_authorized(change, &maker, &lock)) {
+		snprintf(why, len, "a token is made by a console owner, whose "
+		    "reach it never exceeds");
+		rc = 403;
+	} else if (ucl_array_size(list) >= TOKENS_MAX) {
 		snprintf(why, len, "%d tokens at most: delete one first",
 		    TOKENS_MAX);
-		return (409);
+		rc = 409;
+	} else {
+		write = kind != NULL && strcmp(kind, "write") == 0;
+		arc4random_buf(raw, sizeof(raw));
+		memcpy(value, write ? TOKEN_WPREFIX : TOKEN_PREFIX,
+		    strlen(TOKEN_PREFIX));
+		hex(raw, sizeof(raw), value + strlen(TOKEN_PREFIX));
+		digest(value, raw);
+		hex(raw, sizeof(raw), hash);
+		explicit_bzero(raw, sizeof(raw));
+
+		e = ucl_object_typed_new(UCL_OBJECT);
+		put(e, "hash", ucl_object_fromstring(hash));
+		put(e, "name", ucl_object_fromstring(name));
+		put(e, "created", ucl_object_fromint(time(NULL)));
+		put(e, "last", ucl_object_fromint(0));
+		put(e, "write", ucl_object_frombool(write));
+		put(e, "maker", ucl_object_fromstring(maker.name));
+		put(e, "maker_id", ucl_object_fromstring(maker.uid));
+		ucl_array_append(list, e);
+		if (store_lock_save(&lock, TOKENS_FILE, doc) != 0) {
+			snprintf(why, len, "the token could not be written");
+			rc = 500;
+		} else {
+			*out = ucl_object_typed_new(UCL_OBJECT);
+			put(*out, "id", ucl_object_fromlstring(hash, 16));
+			put(*out, "token", ucl_object_fromstring(value));
+		}
+		explicit_bzero(value, sizeof(value));
 	}
-	arc4random_buf(raw, sizeof(raw));
-	memcpy(value, write ? TOKEN_WPREFIX : TOKEN_PREFIX,
-	    strlen(TOKEN_PREFIX));
-	hex(raw, sizeof(raw), value + strlen(TOKEN_PREFIX));
-	memset(&tokens[ntokens], 0, sizeof(tokens[ntokens]));
-	digest(value, tokens[ntokens].hash);
-	hex(tokens[ntokens].hash, 8, tokens[ntokens].id);
-	snprintf(tokens[ntokens].name, sizeof(tokens[ntokens].name), "%s",
-	    name);
-	tokens[ntokens].created = time(NULL);
-	tokens[ntokens].write = write;
-	(void)name_copy(tokens[ntokens].maker, sizeof(tokens[ntokens].maker),
-	    maker->name);
-	(void)name_copy(tokens[ntokens].maker_id,
-	    sizeof(tokens[ntokens].maker_id), maker->uid);
-	ntokens++;
-	explicit_bzero(raw, sizeof(raw));
-	if (tokens_save() != 0) {
-		ntokens--;
-		explicit_bzero(value, TOKEN_LEN);
-		snprintf(why, len, "the token could not be written");
-		return (500);
+	store_lock_give(&lock);
+	ucl_object_unref(doc);
+	return (rc);
+}
+
+/* A use can update an existing token, without changing its permissions. */
+static bool
+tokens_apply_usage(ucl_object_t *doc, const ucl_object_t *used)
+{
+	const ucl_object_t	*e, *v;
+	ucl_object_iter_t	 it = NULL;
+	const char		*hash;
+	char			 key[65];
+	int64_t			 at;
+	bool			 dirty = false;
+
+	while ((e = ucl_object_iterate(ucl_object_lookup(doc, "tokens"), &it,
+	    true)) != NULL) {
+		if ((hash = ucl_str(e, "hash")) == NULL || strlen(hash) != 64)
+			continue;
+		for (size_t i = 0; i < sizeof(key) - 1; i++)
+			key[i] = tolower((unsigned char)hash[i]);
+		key[sizeof(key) - 1] = '\0';
+		if ((v = ucl_object_lookup(used, key)) == NULL)
+			continue;
+		at = ucl_object_toint(v);
+		if (at > ucl_object_toint(ucl_object_lookup(e, "last"))) {
+			ucl_object_replace_key((ucl_object_t *)(uintptr_t)e,
+			    ucl_object_fromint(at), "last", 0, false);
+			dirty = true;
+		}
 	}
-	snprintf(id, 17, "%s", tokens[ntokens - 1].id);
+	return (dirty);
+}
+
+/* A deletion applies to all named tokens in a single save. */
+static int
+tokens_remove(ucl_object_t *doc, const ucl_object_t *ids, char *why, size_t len)
+{
+	const ucl_object_t	*e;
+	ucl_object_t		*kept;
+	ucl_object_iter_t	 it = NULL;
+	const char		*hash;
+	char			 id[17];
+
+	while ((e = ucl_object_iterate(ids, &it, true)) != NULL)
+		if (stored_token(doc, ucl_object_key(e)) == NULL) {
+			snprintf(why, len, "no such token");
+			return (404);
+		}
+	it = NULL;
+	kept = ucl_object_typed_new(UCL_ARRAY);
+	while ((e = ucl_object_iterate(ucl_object_lookup(doc, "tokens"), &it,
+	    true)) != NULL) {
+		hash = ucl_str(e, "hash");
+		if (hash != NULL && strlen(hash) == 64) {
+			for (size_t i = 0; i < sizeof(id) - 1; i++)
+				id[i] = tolower((unsigned char)hash[i]);
+			id[sizeof(id) - 1] = '\0';
+			if (ucl_object_lookup(ids, id) != NULL)
+				continue;
+		}
+		ucl_array_append(kept, ucl_object_ref(e));
+	}
+	ucl_object_replace_key(doc, kept, "tokens", 0, false);
 	return (0);
 }
 
-/* Token id gone: 0, or the HTTP status and why. */
 int
-token_drop(const char *id, char *why, size_t len)
+tokens_save(const ucl_object_t *change, char *why, size_t len)
 {
-	int	i;
+	struct store_lock	 lock;
+	struct principal	 actor;
+	ucl_object_t		*doc;
+	const ucl_object_t	*used, *ids, *e;
+	ucl_object_iter_t	 it = NULL;
+	bool			 save = false;
+	int			 rc;
 
-	tokens_load();
-	for (i = 0; i < ntokens; i++)
-		if (strcmp(tokens[i].id, id) == 0)
-			break;
-	if (i == ntokens) {
-		snprintf(why, len, "no such token");
-		return (404);
+	if ((rc = tokens_open(&lock, &doc, why, len)) != 0)
+		return (rc);
+	used = ucl_object_lookup(change, "used");
+	ids = ucl_object_lookup(change, "remove");
+	if (used != NULL)
+		save = tokens_apply_usage(doc, used);
+	else if (!tokens_authorized(change, &actor, &lock)) {
+		snprintf(why, len, "the caller can no longer remove tokens");
+		rc = 403;
+	} else {
+		rc = tokens_remove(doc, ids, why, len);
+		save = rc == 0;
 	}
-	tokens[i] = tokens[--ntokens];
-	if (tokens_save() != 0) {
+	if (save && store_lock_save(&lock, TOKENS_FILE, doc) != 0) {
 		snprintf(why, len, "the tokens could not be written");
-		return (500);
+		rc = 500;
 	}
-	return (0);
+	store_lock_give(&lock);
+	ucl_object_unref(doc);
+	if (rc == 0 && ids != NULL)
+		while ((e = ucl_object_iterate(ids, &it, true)) != NULL)
+			log_msg(LOG_NOTICE, "token %s deleted", ucl_object_key(e));
+	return (rc);
 }
 
 /* ---- arcana-console's tokens (cyang.c) ------------------------------- */
@@ -449,7 +644,7 @@ tokens_yang(void)
 	ucl_object_t	*o, *a, *e;
 	int		 i;
 
-	tokens_load();
+	tokens_refresh();
 	a = ucl_object_typed_new(UCL_ARRAY);
 	for (i = 0; i < ntokens; i++) {
 		e = ucl_object_typed_new(UCL_OBJECT);
@@ -467,53 +662,46 @@ tokens_yang(void)
 	return (o);
 }
 
-/* The tokens changed from was to now: those left out deleted; one made
- * or changed refused (the create action makes one).  0, or the HTTP
- * status and why. */
+/* The create action alone makes a token. An edit can only delete. */
 int
-tokens_yang_set(const ucl_object_t *was, const ucl_object_t *now,
-    char *why, size_t len)
+tokens_yang_changes(struct http_request *req, const ucl_object_t *was,
+    const ucl_object_t *now, ucl_object_t **changes, char *why, size_t len)
 {
-	const ucl_object_t	*e, *f;
-	ucl_object_iter_t	 it, fit;
-	const char		*id;
-	int			 rc;
+	const ucl_object_t	*old, *new, *e, *f;
+	ucl_object_iter_t	 it = NULL;
+	ucl_object_t		*ids;
+	const char		*id, *kind;
 
-	it = NULL;
-	while ((e = ucl_object_iterate(ucl_object_lookup(now, "token"), &it,
-	    true)) != NULL) {
+	old = ucl_object_lookup(was, "token");
+	new = ucl_object_lookup(now, "token");
+	while ((e = ucl_object_iterate(new, &it, true)) != NULL) {
 		id = ucl_str(e, "id");
-		fit = NULL;
-		while ((f = ucl_object_iterate(ucl_object_lookup(was, "token"),
-		    &fit, true)) != NULL)
-			if (strcmp(ucl_str(f, "id"), id) == 0)
-				break;
-		if (f == NULL) {
+		if ((f = cyang_entry(old, "id", id)) == NULL) {
 			snprintf(why, len, "a token is made by the create "
 			    "action, its value said once");
 			return (400);
 		}
+		kind = ucl_str(e, "kind");
 		if (strcmp(ucl_str(f, "name"), ucl_str(e, "name")) != 0 ||
-		    strcmp(ucl_str(f, "kind"), ucl_str(e, "kind") != NULL ?
-		    ucl_str(e, "kind") : "read") != 0) {
+		    strcmp(ucl_str(f, "kind"), kind != NULL ? kind : "read")
+		    != 0) {
 			snprintf(why, len, "a token's name and kind are kept: "
 			    "make another");
 			return (400);
 		}
 	}
+	ids = ucl_object_typed_new(UCL_OBJECT);
 	it = NULL;
-	while ((f = ucl_object_iterate(ucl_object_lookup(was, "token"), &it,
-	    true)) != NULL) {
+	while ((f = ucl_object_iterate(old, &it, true)) != NULL) {
 		id = ucl_str(f, "id");
-		fit = NULL;
-		while ((e = ucl_object_iterate(ucl_object_lookup(now, "token"),
-		    &fit, true)) != NULL)
-			if (strcmp(ucl_str(e, "id"), id) == 0)
-				break;
-		if (e == NULL && (rc = token_drop(id, why, len)) != 0)
-			return (rc);
-		if (e == NULL)
-			log_msg(LOG_NOTICE, "token %s deleted", id);
+		if (cyang_entry(new, "id", id) == NULL)
+			put(ids, id, ucl_object_frombool(true));
 	}
+	if (ids->len == 0) {
+		ucl_object_unref(ids);
+		return (0);
+	}
+	*changes = tokens_change(req);
+	put(*changes, "remove", ids);
 	return (0);
 }

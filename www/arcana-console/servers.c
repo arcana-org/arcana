@@ -17,6 +17,7 @@
 
 #include <sys/param.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 
 #include <openssl/evp.h>
@@ -35,29 +36,65 @@
 #include "console.h"
 
 #define	SERVERS		"servers.json"
+#define	SERVERS_LOCK	"servers.lock"
 #define	MAX_SERVERS	64
 
 static struct server	servers[MAX_SERVERS];
 static int		nservers;
+static ucl_object_t	*servers_disk;
+static TAILQ_HEAD(, host_dns) host_writers =
+    TAILQ_HEAD_INITIALIZER(host_writers);
+static bool		reload_pending;
+
+struct server_draft {
+	struct server	table[MAX_SERVERS];
+	int		count;
+	bool		local_done;
+};
 
 /*
  * The table is the worker's, but threads ask it the rollback timer of a
  * URI: what changes a URI, a server or a timer holds this lock.
  */
 static pthread_mutex_t	table_lock = PTHREAD_MUTEX_INITIALIZER;
+struct sampling_change {
+	char	id[9];
+	bool	off;
+};
+static struct sampling_change sampling_pending[MAX_SERVERS];
+static int nsampling;
+static bool sampling_kicked;
+struct sampling_write {
+	struct task		task;
+	ucl_object_t		*changes;
+	struct sampling_change	values[MAX_SERVERS];
+	int			count;
+};
+static struct sampling_write *sampling_active;
 
 static bool	valid_name(const char *);
 static bool	valid_uri(const char *);
-static int	save(void);
+static ucl_object_t *table_doc(const struct server *, int, bool);
+static void	set_disk(const ucl_object_t *);
+static struct server_draft *draft_read(const ucl_object_t *);
+static void	draft_use(struct server_draft *);
+static ucl_object_t *draft_changes(struct http_request *,
+		    struct server_draft *, bool);
+static int	start_store(struct http_request *, ucl_object_t *,
+		    const uint8_t *);
+static int	store_result(struct http_request *);
+static void	sampling_flush(void);
+static void	servers_resume_writes(void);
+static struct server_draft *draft_copy(void);
+static void	draft_free(struct server_draft *);
+static struct server *draft_find(struct server_draft *, const char *);
 static ucl_object_t *server_object(const struct server *, bool);
-static void	 add(const char *, const char *, const char *, const char *,
-		    const char *);
 static void	new_id(char *, size_t);
-static void	local_enrol(void);
 static const char *socket_path(const char *);
 static bool	same_socket(const char *, const char *);
-static bool	same_agent(const char *, const char *, const char *,
-		    const char *);
+static bool	same_agent(struct http_request *, const char *, const char *,
+		    const char *, const char *);
+static int	dns_submit(struct http_request *);
 static void	uri_host_of(const char *, char *, size_t);
 
 /*
@@ -103,13 +140,10 @@ valid_uri(const char *s)
 }
 
 static void
-add(const char *id, const char *name, const char *uri, const char *peer,
-    const char *tenant)
+server_init(struct server *s, const char *id, const char *name,
+    const char *uri, const char *peer, const char *tenant)
 {
-	struct server	*s;
 
-	pthread_mutex_lock(&table_lock);
-	s = &servers[nservers++];
 	strlcpy(s->id, id, sizeof(s->id));
 	s->name = xstrdup(name);
 	s->uri = xstrdup(uri);
@@ -124,7 +158,19 @@ add(const char *id, const char *name, const char *uri, const char *peer,
 	s->sampling_off = false;
 	s->term_never = false;
 	s->term_map = NULL;
-	pthread_mutex_unlock(&table_lock);
+}
+
+static void
+server_clear(struct server *s)
+{
+
+	free(s->name);
+	free(s->uri);
+	free(s->peer_name);
+	free(s->tenant);
+	free(s->notif_token);
+	ucl_object_unref(s->pkg_repos);
+	ucl_object_unref(s->term_map);
 }
 
 static const char *const mute_names[] = { "utilization", "sessions",
@@ -174,6 +220,32 @@ mute_list(unsigned int m)
 	return (a);
 }
 
+/* The table lock protects the most recent observation for this host. */
+static bool
+sampling_off(const struct server *s)
+{
+
+	for (int i = 0; i < nsampling; i++)
+		if (strcmp(sampling_pending[i].id, s->id) == 0)
+			return (sampling_pending[i].off);
+	if (sampling_active != NULL)
+		for (int i = 0; i < sampling_active->count; i++)
+			if (strcmp(sampling_active->values[i].id, s->id) == 0)
+				return (sampling_active->values[i].off);
+	return (s->sampling_off);
+}
+
+static bool
+server_sampled(const struct server *s)
+{
+	bool	sampled;
+
+	pthread_mutex_lock(&table_lock);
+	sampled = !sampling_off(s);
+	pthread_mutex_unlock(&table_lock);
+	return (sampled);
+}
+
 /*
  * What of host id the alerts leave out: its mutes, and its utilization
  * when its agent samples nothing.  For any thread.
@@ -187,7 +259,7 @@ servers_mute(const char *id)
 	pthread_mutex_lock(&table_lock);
 	for (i = 0; i < nservers; i++)
 		if (strcmp(servers[i].id, id) == 0) {
-			m = servers[i].mute | (servers[i].sampling_off ?
+			m = servers[i].mute | (sampling_off(&servers[i]) ?
 			    MUTE_UTIL : 0);
 			break;
 		}
@@ -195,90 +267,239 @@ servers_mute(const char *id)
 	return (m);
 }
 
-/* What host id's agent said of its sampling, kept when it changed. */
+static int
+sampling_kick_run(struct task *t __unused)
+{
+
+	return (0);
+}
+
+static void
+sampling_kick_done(struct task *t)
+{
+
+	pthread_mutex_lock(&table_lock);
+	sampling_kicked = false;
+	pthread_mutex_unlock(&table_lock);
+	task_destroy(t);
+	free(t);
+	sampling_flush();
+}
+
+/* Record only the last observation, from whichever task reads the agent. */
 void
 servers_sampling(const char *id, bool off)
 {
-	int	i;
+	struct task	*t;
+	int		 i, k;
+	bool		 kick = false;
 
 	pthread_mutex_lock(&table_lock);
-	for (i = 0; i < nservers; i++)
-		if (strcmp(servers[i].id, id) == 0 &&
-		    servers[i].sampling_off != off) {
-			servers[i].sampling_off = off;
-			(void)save();
-			break;
+	for (i = 0; i < nservers && strcmp(servers[i].id, id) != 0; i++)
+		;
+	if (i < nservers && sampling_off(&servers[i]) != off) {
+		for (k = 0; k < nsampling && strcmp(sampling_pending[k].id,
+		    id) != 0; k++)
+			;
+		if (k < MAX_SERVERS) {
+			if (k == nsampling) {
+				strlcpy(sampling_pending[k].id, id,
+				    sizeof(sampling_pending[k].id));
+				nsampling++;
+			}
+			sampling_pending[k].off = off;
+			kick = !sampling_kicked;
+			sampling_kicked = true;
 		}
+	}
 	pthread_mutex_unlock(&table_lock);
+	if (kick) {
+		t = xcalloc(1, sizeof(*t));
+		task_create(t, sampling_kick_run);
+		task_bind_callback(t, sampling_kick_done);
+		task_run(t);
+	}
+}
+
+static int
+sampling_run(struct task *t)
+{
+	struct sampling_write	*work = (struct sampling_write *)t;
+	char			 why[160];
+
+	return (servers_save(work->changes, why, sizeof(why)));
+}
+
+static void
+sampling_done(struct task *t)
+{
+	struct sampling_write	*work = (struct sampling_write *)t;
+
+	if (t->result == 0)
+		servers_saved(NULL, work->changes);
+	else if (t->result == 409)
+		reload_pending = true;
+	pthread_mutex_lock(&table_lock);
+	sampling_active = NULL;
+	pthread_mutex_unlock(&table_lock);
+	task_destroy(t);
+	ucl_object_unref(work->changes);
+	free(work);
+	servers_resume_writes();
+}
+
+static void
+sampling_flush(void)
+{
+	struct sampling_write	*work;
+	struct server_draft	*draft;
+	struct server		*s;
+	bool			 changed = false;
+
+	if (sampling_active != NULL || !TAILQ_EMPTY(&host_writers))
+		return;
+	pthread_mutex_lock(&table_lock);
+	if (nsampling == 0) {
+		pthread_mutex_unlock(&table_lock);
+		return;
+	}
+	work = xcalloc(1, sizeof(*work));
+	work->count = nsampling;
+	memcpy(work->values, sampling_pending,
+	    (size_t)nsampling * sizeof(work->values[0]));
+	nsampling = 0;
+	sampling_active = work;
+	pthread_mutex_unlock(&table_lock);
+	draft = draft_copy();
+	for (int i = 0; i < work->count; i++)
+		if ((s = draft_find(draft, work->values[i].id)) != NULL &&
+		    s->sampling_off != work->values[i].off) {
+			s->sampling_off = work->values[i].off;
+			changed = true;
+		}
+	task_create(&work->task, sampling_run);
+	if (!changed) {
+		draft_free(draft);
+		pthread_mutex_lock(&table_lock);
+		sampling_active = NULL;
+		pthread_mutex_unlock(&table_lock);
+		task_destroy(&work->task);
+		free(work);
+		return;
+	}
+	work->changes = draft_changes(NULL, draft, false);
+	task_bind_callback(&work->task, sampling_done);
+	task_run(&work->task);
+}
+
+/* On the request loop, between writes to the registry. */
+bool
+servers_reload_ready(void)
+{
+
+	return (sampling_active == NULL && TAILQ_EMPTY(&host_writers));
 }
 
 /* servers.json, written by another node of the cluster: read again. */
-void
+bool
 servers_reload(void)
 {
-	int	i;
 
-	pthread_mutex_lock(&table_lock);
-	for (i = 0; i < nservers; i++) {
-		free(servers[i].name);
-		free(servers[i].uri);
-		free(servers[i].peer_name);
-		free(servers[i].tenant);
-		free(servers[i].notif_token);
-		if (servers[i].term_map != NULL)
-			ucl_object_unref(servers[i].term_map);
+	if (!servers_reload_ready()) {
+		reload_pending = true;
+		return (false);
 	}
-	nservers = 0;
-	pthread_mutex_unlock(&table_lock);
-	servers_init();
+	return (servers_init());
 }
 
-void
+static bool
+servers_missing(void)
+{
+	struct stat	 sb;
+	char		 path[MAXPATHLEN];
+
+	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, SERVERS);
+	return (lstat(path, &sb) == -1 && errno == ENOENT);
+}
+
+bool
 servers_init(void)
 {
-	const ucl_object_t	*a, *o;
+	struct server_draft	*draft;
 	ucl_object_t		*doc;
+	const ucl_object_t	*list;
+	bool			 changed = false, ok;
+
+	pthread_mutex_lock(&table_lock);
+	ok = store_read(SERVERS, &doc) == 0;
+	list = ucl_object_lookup(doc, "servers");
+	/* A deletion clears the loaded registry. A read error retains it. */
+	ok = ok && (doc == NULL || (list != NULL &&
+	    ucl_object_type(list) == UCL_ARRAY));
+	if (ok && !cyang_same(servers_disk, doc)) {
+		draft = draft_read(doc);
+		draft_use(draft);
+		set_disk(doc);
+		draft_free(draft);
+		changed = true;
+	}
+	ucl_object_unref(doc);
+	pthread_mutex_unlock(&table_lock);
+	if (changed) {
+		cyang_changed("hosts");
+		acl_publish();
+	}
+	return (ok);
+}
+
+static struct server_draft *
+draft_read(const ucl_object_t *doc)
+{
+	const ucl_object_t	*a, *o;
+	struct server_draft	*draft;
+	struct server		*s;
 	ucl_object_iter_t	 it;
 	const char		*id, *name, *uri;
 	int64_t			 k;
 
-	if ((doc = store_load(SERVERS)) == NULL)
-		return;
+	draft = xcalloc(1, sizeof(*draft));
 	a = ucl_object_lookup(doc, "servers");
 	it = NULL;
 	while ((o = ucl_object_iterate(a, &it, true)) != NULL &&
-	    nservers < MAX_SERVERS) {
+	    draft->count < MAX_SERVERS) {
 		id = ucl_str(o, "id");
 		name = ucl_str(o, "name");
 		uri = ucl_str(o, "uri");
 		if (id == NULL || strlen(id) != 8 || name == NULL ||
 		    uri == NULL || !valid_uri(uri))
 			continue;
-		add(id, name, uri, ucl_str(o, "peer_name"), ucl_str(o, "tenant"));
+		s = &draft->table[draft->count++];
+		server_init(s, id, name, uri, ucl_str(o, "peer_name"),
+		    ucl_str(o, "tenant"));
 		k = ucl_object_toint(ucl_object_lookup(o, "safe_wait"));
-		servers[nservers - 1].safe_wait = k >= SAFE_WAIT_MIN &&
+		s->safe_wait = k >= SAFE_WAIT_MIN &&
 		    k <= SAFE_WAIT_MAX ? (int)k : 0;
 		if (ucl_object_type(ucl_object_lookup(o, "pkg_repos")) ==
 		    UCL_OBJECT)
-			servers[nservers - 1].pkg_repos = ucl_object_ref(
+			s->pkg_repos = ucl_object_ref(
 			    ucl_object_lookup(o, "pkg_repos"));
 		if ((name = ucl_str(o, "notif_token")) != NULL && strlen(name) ==
 		    64 && strspn(name, "0123456789abcdef") == 64)
-			servers[nservers - 1].notif_token = xstrdup(name);
+			s->notif_token = xstrdup(name);
 		if ((k = mute_parse(ucl_object_lookup(o, "notify_mute"),
 		    &uri)) != UINT_MAX)
-			servers[nservers - 1].mute = (unsigned int)k;
-		servers[nservers - 1].sampling_off = ucl_flag(o,
+			s->mute = (unsigned int)k;
+		s->sampling_off = ucl_flag(o,
 		    "sampling_off");
-		servers[nservers - 1].term_never = ucl_flag(o,
+		s->term_never = ucl_flag(o,
 		    "terminal_never");
 		if (ucl_object_type(ucl_object_lookup(o, "terminal_login")) ==
 		    UCL_ARRAY)
-			servers[nservers - 1].term_map = ucl_object_ref(
+			s->term_map = ucl_object_ref(
 			    ucl_object_lookup(o, "terminal_login"));
 	}
-	local_done = ucl_flag(doc, "local_done");
-	ucl_object_unref(doc);
+	draft->local_done = ucl_flag(doc, "local_done");
+	return (draft);
 }
 
 /* The path of a unix: URI, however many slashes it was written with. */
@@ -304,72 +525,6 @@ same_socket(const char *a, const char *b)
 	    NULL && strcmp(pa, pb) == 0);
 }
 
-/*
- * Look for the agent beside the console, until it was added once.  Its
- * socket is tried, not only looked at: one the console's user may not
- * connect to is no agent to add, and why is told to who asks.
- */
-static void
-local_enrol(void)
-{
-	struct sockaddr_un	 sun;
-	char			 host[MAXHOSTNAMELEN], id[9];
-	const char		*path;
-	int			 i, s, error;
-
-	if (cfg.local_agent == NULL || strncmp(cfg.local_agent, "unix:/",
-	    6) != 0) {
-		local_state = "off";
-		return;
-	}
-	for (i = 0; i < nservers; i++)
-		if (same_socket(servers[i].uri, cfg.local_agent)) {
-			local_state = "added";
-			if (!local_done) {
-				local_done = true;
-				(void)save();
-			}
-			return;
-		}
-	if (local_done) {
-		local_state = "removed";
-		return;
-	}
-	path = socket_path(cfg.local_agent);
-	memset(&sun, 0, sizeof(sun));
-	sun.sun_family = AF_UNIX;
-	if (strlcpy(sun.sun_path, path, sizeof(sun.sun_path)) >=
-	    sizeof(sun.sun_path) || nservers == MAX_SERVERS) {
-		local_state = "off";
-		return;
-	}
-	if ((s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) == -1)
-		return;
-	error = connect(s, (struct sockaddr *)&sun, sizeof(sun)) == -1 ?
-	    errno : 0;
-	close(s);
-	if (error != 0) {
-		/* Not running, or not for the console's user to reach. */
-		local_state = error == EACCES || error == EPERM ? "denied" :
-		    "absent";
-		return;
-	}
-	if (gethostname(host, sizeof(host)) == -1 || host[0] == '\0')
-		strlcpy(host, "this host", sizeof(host));
-	host[sizeof(host) - 1] = '\0';
-	host[strcspn(host, ".")] = '\0';
-	if (!valid_name(host))
-		strlcpy(host, "this host", sizeof(host));
-	new_id(id, sizeof(id));
-	add(id, host, cfg.local_agent, NULL, NULL);
-	local_done = true;
-	local_state = "added";
-	if (save() == -1)
-		log_msg(LOG_ERR, "cannot save the list of servers");
-	log_msg(LOG_NOTICE, "server %s added by itself: the agent beside "
-	    "the console, %s", id, cfg.local_agent);
-}
-
 static void
 new_id(char *id, size_t len)
 {
@@ -383,28 +538,47 @@ new_id(char *id, size_t len)
 }
 
 /*
- * Add a server and save the list.  -1 when the arguments do not pass,
- * the list is full or the URI is already there, or saving fails.
+ * Check an enrolment before consuming its token. DNS may need a task.
  */
 int
-servers_add(const char *name, const char *uri, const char *peer)
+servers_add_check(struct http_request *req, const char *name, const char *uri,
+    const char *peer)
 {
-	char	id[9];
-	int	i;
+	int	i, rc;
 
 	if (!valid_name(name) || !valid_uri(uri) || (peer != NULL &&
 	    (!valid_name(peer) || strchr(peer, ' ') != NULL)) ||
 	    nservers == MAX_SERVERS)
 		return (-1);
 	for (i = 0; i < nservers; i++)
-		if (same_agent(servers[i].uri, servers[i].peer_name, uri, peer))
+		if (same_agent(req, servers[i].uri, servers[i].peer_name,
+		    uri, peer))
 			return (-1);
-	new_id(id, sizeof(id));
-	add(id, name, uri, peer, NULL);
-	if (save() == -1)
-		return (-1);
-	log_msg(LOG_NOTICE, "server %s added: %s", id, uri);
-	return (0);
+	if ((rc = dns_submit(req)) != 0)
+		return (rc);
+	return (servers_enter(req) ? 0 : SERVERS_DNS_WAIT);
+}
+
+/* Queue an enrolment after validating the token and the host. */
+int
+servers_enrol(struct http_request *req, const char *name, const char *uri,
+    bool add, const uint8_t *hash)
+{
+	struct server_draft	*draft;
+	ucl_object_t		*changes = NULL;
+	char			 id[9];
+
+	if (add) {
+		new_id(id, sizeof(id));
+		draft = draft_copy();
+		server_init(&draft->table[draft->count++], id, name, uri, NULL,
+		    NULL);
+		changes = draft_changes(req, draft, false);
+		ucl_object_insert_key(changes, ucl_object_frombool(true),
+		    "enrol", 0, false);
+	}
+	return (changes != NULL || hash != NULL ?
+	    start_store(req, changes, hash) : 0);
 }
 
 /*
@@ -413,39 +587,40 @@ servers_add(const char *name, const char *uri, const char *peer)
  * where it was are closed.
  */
 int
-servers_move(const char *id, const char *uri)
+servers_move(struct http_request *req, const char *id, const char *from,
+    const char *uri)
 {
-	char	*old;
-	int	 i, k;
+	struct server_draft	*draft;
+	struct server		*s;
+	ucl_object_t		*changes;
+	int			 i, k, rc;
 
+	if (servers_saving(req))
+		return (store_result(req));
 	if (!valid_uri(uri))
 		return (-1);
 	for (i = 0; i < nservers; i++)
 		if (strcmp(servers[i].id, id) == 0)
 			break;
-	if (i == nservers)
+	if (i == nservers || strcmp(servers[i].uri, from) != 0 ||
+	    !host_role_ok(req, id, true, true))
 		return (-1);
 	for (k = 0; k < nservers; k++)
-		if (k != i && same_agent(servers[k].uri, servers[k].peer_name,
-		    uri, servers[i].peer_name))
+		if (k != i && same_agent(req, servers[k].uri,
+		    servers[k].peer_name, uri, servers[i].peer_name))
 			return (-1);
-	old = servers[i].uri;
-	pthread_mutex_lock(&table_lock);
-	servers[i].uri = xstrdup(uri);
-	pthread_mutex_unlock(&table_lock);
-	if (save() == -1) {
-		pthread_mutex_lock(&table_lock);
-		free(servers[i].uri);
-		servers[i].uri = old;
-		pthread_mutex_unlock(&table_lock);
-		return (-1);
-	}
-	log_msg(LOG_NOTICE, "server %s moved: %s to %s", id, old, uri);
-	hosts_forget(old);
-	/* Enrolled and not reached yet: its roles wait at the new one. */
-	hosts_nacm_sync_moved(old, uri);
-	free(old);
-	return (0);
+	if ((rc = dns_submit(req)) != 0)
+		return (rc);
+	if (!servers_enter(req))
+		return (SERVERS_DNS_WAIT);
+	draft = draft_copy();
+	s = &draft->table[i];
+	free(s->uri);
+	s->uri = xstrdup(uri);
+	changes = draft_changes(req, draft, true);
+	ucl_object_insert_key(changes, ucl_object_frombool(true), "move", 0,
+	    false);
+	return (start_store(req, changes, NULL));
 }
 
 /* Strings alike, NULL as NULL. */
@@ -467,21 +642,419 @@ uri_port(const char *uri)
 	return (atoi(p + 1));
 }
 
-/* Do hosts a and b, names or addresses, have an address in common? */
-static bool
-addrs_meet(const char *a, const char *b)
-{
-	struct addrinfo	 hints, *ra, *rb, *x, *y;
-	bool		 meet;
+/*
+ * Names compared by one request. The loop collects them during
+ * validation, and a task resolves only the new names. The loop then
+ * repeats validation with the current host table and authorization.
+ */
+struct dns_name {
+	char		 name[256];
+	struct addrinfo	*addrs;
+};
 
-	memset(&hints, 0, sizeof(hints));
-	hints.ai_socktype = SOCK_STREAM;
-	if (getaddrinfo(a, NULL, &hints, &ra) != 0)
+struct host_dns {
+	struct task	 task;
+	struct task	 store;
+	TAILQ_ENTRY(host_dns) writer;
+	struct http_request *req;
+	struct dns_name	*names;
+	ucl_object_t	*body;
+	ucl_object_t	*changes;
+	size_t		 count, resolved;
+	bool		 running, full, body_read;
+	bool		 saving, published;
+	bool		 discovering, local_checked;
+	const char	*probe_error;
+	char		 token[65];
+#ifdef ARCANA_CLUSTER
+	uint8_t		 enrol_hash[32];
+	bool		 spend;
+	int		 enrol_status;
+#endif
+};
+
+static struct host_dns *
+dns_of(struct http_request *req)
+{
+
+	if (req->host_dns == NULL)
+		req->host_dns = xcalloc(1, sizeof(*req->host_dns));
+	return (req->host_dns);
+}
+
+static void
+servers_resume_writes(void)
+{
+	struct host_dns	*head;
+
+	if (sampling_active != NULL)
+		return;
+	if (reload_pending) {
+		reload_pending = false;
+		servers_init();
+	}
+	head = TAILQ_FIRST(&host_writers);
+	if (head != NULL)
+		http_request_wakeup(head->req);
+	else
+		sampling_flush();
+}
+
+/* Hold the local write turn only after validation's DNS has finished. */
+bool
+servers_enter(struct http_request *req)
+{
+	struct host_dns	*dns = dns_of(req);
+
+	if (dns->req == NULL) {
+		dns->req = req;
+		TAILQ_INSERT_TAIL(&host_writers, dns, writer);
+	}
+	if (sampling_active == NULL && TAILQ_FIRST(&host_writers) == dns)
+		return (true);
+	http_request_sleep(req);
+	return (false);
+}
+
+static void
+servers_leave(struct host_dns *dns)
+{
+	struct host_dns	*head;
+
+	if (dns->req == NULL)
+		return;
+	head = TAILQ_FIRST(&host_writers);
+	TAILQ_REMOVE(&host_writers, dns, writer);
+	dns->req = NULL;
+	if (head == dns)
+		servers_resume_writes();
+}
+
+bool
+servers_saving(struct http_request *req)
+{
+
+	return (req->host_dns != NULL && req->host_dns->saving);
+}
+
+static const char *
+local_probe(const char *uri)
+{
+	struct sockaddr_un	sun;
+	int			s, error;
+
+	memset(&sun, 0, sizeof(sun));
+	sun.sun_family = AF_UNIX;
+	if (strlcpy(sun.sun_path, socket_path(uri), sizeof(sun.sun_path)) >=
+	    sizeof(sun.sun_path))
+		return ("off");
+	if ((s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK,
+	    0)) == -1)
+		return ("absent");
+	error = connect(s, (struct sockaddr *)&sun, sizeof(sun)) == -1 ?
+	    errno : 0;
+	close(s);
+	if (error == 0)
+		return (NULL);
+	return (error == EACCES || error == EPERM ? "denied" : "absent");
+}
+
+static int
+store_run(struct task *t)
+{
+	struct host_dns	*dns = __containerof(t, struct host_dns, store);
+	const char	*uri;
+	char		 why[256];
+
+	if ((uri = ucl_str(dns->changes, "local-probe")) != NULL &&
+	    (dns->probe_error = local_probe(uri)) != NULL)
+		return (404);
+#ifdef ARCANA_CLUSTER
+	if (dns->spend) {
+		struct cluster_enrol	en;
+		int			rc;
+
+		rc = cluster_enrol_spend(dns->enrol_hash, &en, why, sizeof(why));
+		if (rc != 1) {
+			dns->enrol_status = rc == 0 ? 403 : 503;
+			log_msg(LOG_NOTICE, "enrolment refused: %s", why);
+			return (dns->enrol_status);
+		}
+	}
+#endif
+	return (dns->changes != NULL ? servers_save(dns->changes, why,
+	    sizeof(why)) : 0);
+}
+
+static int
+start_store(struct http_request *req, ucl_object_t *changes,
+    const uint8_t *hash __unused)
+{
+	struct host_dns	*dns = dns_of(req);
+
+	dns->changes = changes;
+	dns->saving = true;
+#ifdef ARCANA_CLUSTER
+	if (hash != NULL) {
+		memcpy(dns->enrol_hash, hash, sizeof(dns->enrol_hash));
+		dns->spend = true;
+	}
+#endif
+	task_create(&dns->store, store_run);
+	task_bind_request(&dns->store, req);
+	task_run(&dns->store);
+	return (SERVERS_DNS_WAIT);
+}
+
+static int
+store_result(struct http_request *req)
+{
+	struct host_dns	*dns = req->host_dns;
+	int		 rc;
+
+	if (!task_finished(&dns->store)) {
+		http_request_sleep(req);
+		return (SERVERS_DNS_WAIT);
+	}
+	rc = dns->store.result;
+	if (!dns->published && dns->changes != NULL) {
+		dns->published = true;
+		if (rc == 0)
+			servers_saved(req, dns->changes);
+		else if (rc == 409 || rc == 412)
+			servers_reload();
+	}
+	return (rc);
+}
+
+int
+servers_enrol_result(struct http_request *req, bool *added)
+{
+	struct host_dns	*dns = req->host_dns;
+	int		 rc;
+
+	if ((rc = store_result(req)) == SERVERS_DNS_WAIT)
+		return (rc);
+	*added = rc == 0 && dns->changes != NULL;
+#ifdef ARCANA_CLUSTER
+	return (dns->enrol_status);
+#else
+	return (0);
+#endif
+}
+
+static void
+store_free(struct host_dns *dns)
+{
+
+	task_destroy(&dns->store);
+	ucl_object_unref(dns->changes);
+	dns->changes = NULL;
+	dns->saving = false;
+	dns->published = false;
+	servers_leave(dns);
+}
+
+/* The request sees discovery once its probe and registry save settle. */
+bool
+servers_local(struct http_request *req)
+{
+	struct host_dns		*dns;
+	struct server_draft	*draft;
+	ucl_object_t		*changes;
+	char			 host[MAXHOSTNAMELEN], id[9];
+	const char		*uri;
+	bool			 found;
+	int			 rc;
+
+	dns = req->host_dns;
+	if (dns != NULL && dns->local_checked)
+		return (true);
+	if (dns != NULL && dns->discovering && dns->saving) {
+		if ((rc = store_result(req)) == SERVERS_DNS_WAIT)
+			return (false);
+		if (rc == 0)
+			local_state = "added";
+		else if (dns->probe_error != NULL)
+			local_state = dns->probe_error;
+		else
+			log_msg(LOG_ERR, "cannot save the local agent");
+		dns->discovering = false;
+		dns->local_checked = true;
+		store_free(dns);
+		return (true);
+	}
+	uri = cfg.local_agent;
+	found = false;
+	if (uri != NULL && strncmp(uri, "unix:/", 6) == 0) {
+		for (int i = 0; i < nservers; i++)
+			if ((found = same_socket(servers[i].uri, uri)))
+				break;
+		local_state = found ? "added" : local_done ? "removed" : "off";
+	} else {
+		local_state = "off";
+		uri = NULL;
+	}
+	if (uri == NULL || local_done || (!found && nservers == MAX_SERVERS)) {
+		if (dns != NULL && dns->discovering) {
+			dns->discovering = false;
+			dns->local_checked = true;
+			servers_leave(dns);
+		}
+		return (true);
+	}
+	dns = dns_of(req);
+	dns->discovering = true;
+	if (!servers_enter(req))
 		return (false);
-	if (getaddrinfo(b, NULL, &hints, &rb) != 0) {
-		freeaddrinfo(ra);
+	draft = draft_copy();
+	draft->local_done = true;
+	if (!found) {
+		if (gethostname(host, sizeof(host)) == -1)
+			host[0] = '\0';
+		host[sizeof(host) - 1] = '\0';
+		host[strcspn(host, ".")] = '\0';
+		if (!valid_name(host))
+			strlcpy(host, "this host", sizeof(host));
+		new_id(id, sizeof(id));
+		server_init(&draft->table[draft->count++], id, host, uri, NULL,
+		    NULL);
+	}
+	changes = draft_changes(req, draft, false);
+	if (!found)
+		ucl_object_insert_key(changes, ucl_object_fromstring(uri),
+		    "local-probe", 0, false);
+	(void)start_store(req, changes, NULL);
+	return (false);
+}
+
+ucl_object_t *
+servers_dns_json(struct http_request *req)
+{
+	struct host_dns	*dns;
+
+	dns = dns_of(req);
+	if (!dns->body_read) {
+		dns->body = read_json(req);
+		dns->body_read = true;
+	}
+	return (dns->body != NULL ? ucl_object_ref(dns->body) : NULL);
+}
+
+static const struct addrinfo *
+dns_addresses(struct http_request *req, const char *host)
+{
+	struct host_dns	*dns;
+	struct dns_name	*name;
+	size_t		 i;
+
+	dns = dns_of(req);
+	for (i = 0; i < dns->count; i++)
+		if (strcasecmp(dns->names[i].name, host) == 0)
+			return (dns->names[i].addrs);
+	/* Allow both documents and fresh names from concurrent changes. */
+	if (dns->count == 4 * MAX_SERVERS) {
+		dns->full = true;
+		return (NULL);
+	}
+	dns->names = xrealloc(dns->names,
+	    (dns->count + 1) * sizeof(*dns->names));
+	name = &dns->names[dns->count++];
+	strlcpy(name->name, host, sizeof(name->name));
+	name->addrs = NULL;
+	return (NULL);
+}
+
+static int
+dns_resolve(struct task *task)
+{
+	struct host_dns	*dns = __containerof(task, struct host_dns, task);
+	struct addrinfo	 hints = { .ai_socktype = SOCK_STREAM }, *addrs;
+	size_t		 i;
+
+	for (i = dns->resolved; i < dns->count; i++)
+		if (getaddrinfo(dns->names[i].name, NULL, &hints, &addrs) == 0)
+			dns->names[i].addrs = addrs;
+	dns->resolved = dns->count;
+	return (WEB_OK);
+}
+
+static int
+dns_submit(struct http_request *req)
+{
+	struct host_dns	*dns = req->host_dns;
+
+	if (dns == NULL)
+		return (0);
+	if (dns->full)
+		return (-1);
+	if (dns->resolved == dns->count)
+		return (0);
+	task_create(&dns->task, dns_resolve);
+	task_bind_request(&dns->task, req);
+	dns->running = true;
+	http_request_sleep(req);
+	task_run(&dns->task);
+	return (SERVERS_DNS_WAIT);
+}
+
+bool
+servers_dns_resume(struct http_request *req)
+{
+	struct host_dns	*dns = req->host_dns;
+
+	if (dns == NULL || !dns->running)
+		return (true);
+	if (!task_finished(&dns->task)) {
+		http_request_sleep(req);
 		return (false);
 	}
+	task_destroy(&dns->task);
+	dns->running = false;
+	return (true);
+}
+
+void
+servers_dns_free(struct http_request *req)
+{
+	struct host_dns	*dns = req->host_dns;
+	size_t		 i;
+
+	if (dns == NULL)
+		return;
+	if (dns->saving && !task_finished(&dns->store))
+		return;
+	if (dns->running) {
+		if (!task_finished(&dns->task))
+			return;
+		task_destroy(&dns->task);
+	}
+	if (dns->saving) {
+		(void)store_result(req);
+		store_free(dns);
+	}
+	servers_leave(dns);
+	for (i = 0; i < dns->count; i++)
+		if (dns->names[i].addrs != NULL)
+			freeaddrinfo(dns->names[i].addrs);
+	free(dns->names);
+	ucl_object_unref(dns->body);
+	ucl_object_unref(dns->changes);
+	explicit_bzero(dns->token, sizeof(dns->token));
+#ifdef ARCANA_CLUSTER
+	explicit_bzero(dns->enrol_hash, sizeof(dns->enrol_hash));
+#endif
+	free(dns);
+	req->host_dns = NULL;
+}
+
+/* Do the resolved hosts have an address in common? */
+static bool
+addrs_meet(const struct addrinfo *ra, const struct addrinfo *rb)
+{
+	const struct addrinfo	*x, *y;
+	bool			 meet;
+
 	meet = false;
 	for (x = ra; x != NULL && !meet; x = x->ai_next)
 		for (y = rb; y != NULL && !meet; y = y->ai_next) {
@@ -500,8 +1073,6 @@ addrs_meet(const char *a, const char *b)
 				    y->ai_addr)->sin6_addr,
 				    sizeof(struct in6_addr)) == 0;
 		}
-	freeaddrinfo(ra);
-	freeaddrinfo(rb);
 	return (meet);
 }
 
@@ -514,9 +1085,11 @@ addrs_meet(const char *a, const char *b)
  * spelling of a registered agent's is that agent.
  */
 static bool
-same_agent(const char *a, const char *pa, const char *b, const char *pb)
+same_agent(struct http_request *req, const char *a, const char *pa,
+    const char *b, const char *pb)
 {
-	char	ha[256], hb[256];
+	const struct addrinfo	*ra, *rb;
+	char			 ha[256], hb[256];
 
 	if (strncmp(a, "unix:", 5) == 0 || strncmp(b, "unix:", 5) == 0)
 		return (strcmp(a, b) == 0 || same_socket(a, b));
@@ -529,7 +1102,9 @@ same_agent(const char *a, const char *pa, const char *b, const char *pb)
 	if (strcasecmp(pa != NULL ? pa : ha, pb != NULL ? pb : hb) == 0 ||
 	    strcasecmp(ha, hb) == 0)
 		return (true);
-	return (addrs_meet(ha, hb));
+	ra = dns_addresses(req, ha);
+	rb = dns_addresses(req, hb);
+	return (addrs_meet(ra, rb));
 }
 
 /* The host of a tcp:// or sctp:// URI, without brackets; "" another. */
@@ -690,32 +1265,43 @@ token_hash(const char *token, char *out)
  * ENOENT: no such server; an errno of the store otherwise.
  */
 int
-servers_notif_token_new(const char *id, char *token, size_t len)
+servers_notif_token_new(struct http_request *req, const char *id,
+    char *token, size_t len)
 {
-	uint8_t	raw[32];
-	char	hash[65];
-	int	i, error;
+	struct server_draft	*draft;
+	struct server		*s;
+	struct host_dns		*dns;
+	uint8_t			 raw[32];
+	char			 hash[65];
+	int			 rc;
 
-	if (len < 65)
+	if (len < sizeof(dns->token))
 		return (EINVAL);
-	arc4random_buf(raw, sizeof(raw));
-	for (size_t k = 0; k < sizeof(raw); k++)
-		snprintf(token + 2 * k, 3, "%02x", raw[k]);
-	explicit_bzero(raw, sizeof(raw));
-	token_hash(token, hash);
-	pthread_mutex_lock(&table_lock);
-	for (i = 0; i < nservers && strcmp(servers[i].id, id) != 0; i++)
-		;
-	if (i == nservers) {
-		pthread_mutex_unlock(&table_lock);
-		explicit_bzero(token, len);
+	if (servers_saving(req)) {
+		rc = store_result(req);
+		if (rc == SERVERS_DNS_WAIT)
+			return (rc);
+		if (rc != 0)
+			return (EIO);
+		strlcpy(token, req->host_dns->token, len);
+		return (0);
+	}
+	if (!servers_enter(req))
+		return (SERVERS_DNS_WAIT);
+	dns = req->host_dns;
+	draft = draft_copy();
+	if ((s = draft_find(draft, id)) == NULL) {
+		draft_free(draft);
 		return (ENOENT);
 	}
-	free(servers[i].notif_token);
-	servers[i].notif_token = xstrdup(hash);
-	error = save() == 0 ? 0 : EIO;
-	pthread_mutex_unlock(&table_lock);
-	return (error);
+	arc4random_buf(raw, sizeof(raw));
+	for (size_t k = 0; k < sizeof(raw); k++)
+		snprintf(dns->token + 2 * k, 3, "%02x", raw[k]);
+	explicit_bzero(raw, sizeof(raw));
+	token_hash(dns->token, hash);
+	free(s->notif_token);
+	s->notif_token = xstrdup(hash);
+	return (start_store(req, draft_changes(req, draft, true), NULL));
 }
 
 /* Whether token is the server id's: its hash, compared whole. */
@@ -790,6 +1376,45 @@ server_at(int i)
 	return (i >= 0 && i < nservers ? &servers[i] : NULL);
 }
 
+/* A server's current name, or just whether it is present, for a thread. */
+bool
+servers_name(const char *id, char *name, size_t len)
+{
+	const struct server	*s;
+	bool			 found;
+
+	if (id == NULL)
+		return (false);
+	pthread_mutex_lock(&table_lock);
+	s = server_find(id);
+	found = s != NULL;
+	if (s != NULL && name != NULL)
+		strlcpy(name, s->name, len);
+	pthread_mutex_unlock(&table_lock);
+	return (found);
+}
+
+/* Copy a whole registry snapshot while it is stable. */
+int
+servers_refs(struct hostref *out, int max)
+{
+	const struct server	*s;
+	int			 n;
+
+	pthread_mutex_lock(&table_lock);
+	n = MIN(nservers, max);
+	for (int i = 0; i < n; i++) {
+		s = &servers[i];
+		strlcpy(out[i].id, s->id, sizeof(out[i].id));
+		strlcpy(out[i].name, s->name, sizeof(out[i].name));
+		strlcpy(out[i].uri, s->uri, sizeof(out[i].uri));
+		strlcpy(out[i].peer, s->peer_name != NULL ? s->peer_name : "",
+		    sizeof(out[i].peer));
+	}
+	pthread_mutex_unlock(&table_lock);
+	return (n);
+}
+
 static ucl_object_t *
 server_object(const struct server *s, bool kept)
 {
@@ -837,24 +1462,92 @@ server_object(const struct server *s, bool kept)
 	return (o);
 }
 
-static int
-save(void)
+static ucl_object_t *
+table_doc(const struct server *table, int count, bool done)
 {
 	ucl_object_t	*doc, *a;
-	int		 i, rc;
 
 	doc = ucl_object_typed_new(UCL_OBJECT);
 	a = ucl_object_typed_new(UCL_ARRAY);
-	for (i = 0; i < nservers; i++)
-		ucl_array_append(a, server_object(&servers[i], true));
+	for (int i = 0; i < count; i++)
+		ucl_array_append(a, server_object(&table[i], true));
 	ucl_object_insert_key(doc, a, "servers", 0, false);
-	ucl_object_insert_key(doc, ucl_object_frombool(local_done),
+	ucl_object_insert_key(doc, ucl_object_frombool(done),
 	    "local_done", 0, false);
-	rc = store_save(SERVERS, doc);
-	ucl_object_unref(doc);
-	cyang_changed("hosts");
-	acl_publish();
+	return (doc);
+}
+
+static void
+set_disk(const ucl_object_t *doc)
+{
+	ucl_object_t	*old;
+
+	old = servers_disk;
+	servers_disk = ucl_object_ref(doc);
+	ucl_object_unref(old);
+}
+
+static int
+store_table(const ucl_object_t *expected, const ucl_object_t *doc,
+    bool conditional, uint64_t acl, char *why, size_t len)
+{
+	struct store_lock	 lock;
+	ucl_object_t		*saved;
+	int			 rc;
+
+	if (!store_lock_take(&lock, SERVERS_LOCK)) {
+		snprintf(why, len, "cannot lock the host registry");
+		return (500);
+	}
+	saved = store_load(SERVERS);
+	if (saved == NULL && !servers_missing()) {
+		snprintf(why, len, "cannot read the host registry");
+		rc = 500;
+	} else if (saved == NULL || expected == NULL ?
+	    saved != expected : ucl_object_compare(saved, expected) != 0) {
+		snprintf(why, len, "the host registry changed before the save");
+		rc = conditional ? 412 : 409;
+	} else if (acl != 0 && acl != acl_generation()) {
+		snprintf(why, len, "access changed before the host registry save");
+		rc = 409;
+	} else if (store_lock_save(&lock, SERVERS, doc) != 0) {
+		snprintf(why, len, "cannot save the host registry");
+		rc = 500;
+	} else
+		rc = 0;
+	ucl_object_unref(saved);
+	store_lock_give(&lock);
 	return (rc);
+}
+
+int
+servers_save(const ucl_object_t *changes, char *why, size_t len)
+{
+	uint64_t	acl;
+#ifdef ARCANA_CLUSTER
+	int		fd, rc;
+#endif
+
+	acl = (uint64_t)ucl_object_toint(ucl_object_lookup(changes, "acl"));
+#ifdef ARCANA_CLUSTER
+	if (cluster_on()) {
+		if ((fd = store_local_lock(SERVERS_LOCK)) == -1) {
+			snprintf(why, len, "cannot lock the host registry");
+			return (500);
+		}
+		if (acl != 0 && acl != acl_generation()) {
+			snprintf(why, len, "access changed before the host "
+			    "registry save");
+			rc = 409;
+		} else
+			rc = cluster_hosts_save(changes, why, len);
+		close(fd);
+		return (rc);
+	}
+#endif
+	return (store_table(ucl_object_lookup(changes, "expected"),
+	    ucl_object_lookup(changes, "after"), ucl_flag(changes, "tagged"),
+	    acl, why, len));
 }
 
 /* Why v is no pkg_repos ({"<jail>" or ".": {upgrade, install, base}}),
@@ -890,28 +1583,86 @@ pkg_repos_why(const ucl_object_t *v)
 	return (NULL);
 }
 
-/* Server i taken off the list, not saved. */
+static struct server_draft *
+draft_copy(void)
+{
+	struct server_draft	*draft;
+	struct server		*s;
+
+	draft = xcalloc(1, sizeof(*draft));
+	pthread_mutex_lock(&table_lock);
+	draft->count = nservers;
+	draft->local_done = local_done;
+	for (int i = 0; i < nservers; i++) {
+		s = &draft->table[i];
+		*s = servers[i];
+		s->name = xstrdup(s->name);
+		s->uri = xstrdup(s->uri);
+		if (s->peer_name != NULL)
+			s->peer_name = xstrdup(s->peer_name);
+		if (s->tenant != NULL)
+			s->tenant = xstrdup(s->tenant);
+		if (s->notif_token != NULL)
+			s->notif_token = xstrdup(s->notif_token);
+		if (s->pkg_repos != NULL)
+			s->pkg_repos = ucl_object_ref(s->pkg_repos);
+		if (s->term_map != NULL)
+			s->term_map = ucl_object_ref(s->term_map);
+	}
+	pthread_mutex_unlock(&table_lock);
+	return (draft);
+}
+
 static void
-remove_at(int i)
+draft_free(struct server_draft *draft)
 {
 
-	log_msg(LOG_NOTICE, "server %s removed: %s", servers[i].id,
-	    servers[i].uri);
-	hosts_forget(servers[i].uri);
-	pthread_mutex_lock(&table_lock);
-	free(servers[i].name);
-	free(servers[i].uri);
-	free(servers[i].peer_name);
-	free(servers[i].tenant);
-	free(servers[i].notif_token);
-	if (servers[i].pkg_repos != NULL)
-		ucl_object_unref(servers[i].pkg_repos);
-	if (servers[i].term_map != NULL)
-		ucl_object_unref(servers[i].term_map);
-	memmove(&servers[i], &servers[i + 1],
-	    (size_t)(nservers - i - 1) * sizeof(servers[0]));
-	nservers--;
-	pthread_mutex_unlock(&table_lock);
+	for (int i = 0; i < draft->count; i++)
+		server_clear(&draft->table[i]);
+	free(draft);
+}
+
+static struct server *
+draft_find(struct server_draft *draft, const char *id)
+{
+
+	for (int i = 0; i < draft->count; i++)
+		if (strcmp(draft->table[i].id, id) == 0)
+			return (&draft->table[i]);
+	return (NULL);
+}
+
+static void
+draft_remove(struct server_draft *draft, struct server *s)
+{
+	int	i;
+
+	i = (int)(s - draft->table);
+	server_clear(s);
+	draft->count--;
+	memmove(s, s + 1, (size_t)(draft->count - i) * sizeof(*s));
+}
+
+/* The new table takes effect and the draft takes ownership of the old one. */
+static void
+draft_use(struct server_draft *draft)
+{
+	struct server	old;
+	int		previous;
+	bool		done;
+
+	previous = nservers;
+	for (int i = 0; i < MAX(previous, draft->count); i++) {
+		old = i < previous ? servers[i] : (struct server){0};
+		servers[i] = i < draft->count ? draft->table[i] :
+		    (struct server){0};
+		draft->table[i] = old;
+	}
+	nservers = draft->count;
+	draft->count = previous;
+	done = local_done;
+	local_done = draft->local_done;
+	draft->local_done = done;
 }
 
 /*
@@ -1042,6 +1793,20 @@ mv_start(struct http_request *req, struct mv *m, int stage)
 	task_run(&m->task);
 }
 
+static bool
+mv_back(struct http_request *req, struct mv *m)
+{
+	const struct server	*s;
+
+	/* Another request may have adopted the tentative listener. */
+	s = server_find(m->sid);
+	if (s != NULL && strcmp(s->uri, m->to) == 0)
+		return (false);
+	task_destroy(&m->task);
+	mv_start(req, m, MV_BACK);
+	return (true);
+}
+
 int
 api_server_move(struct http_request *req)
 {
@@ -1050,24 +1815,32 @@ api_server_move(struct http_request *req)
 	ucl_object_t		*body, *top;
 	const char		*to;
 	char			 id[16];
+	int			 rc;
 
 	if ((m = req->hdlr_extra) != NULL) {
+		if (!servers_dns_resume(req))
+			return (WEB_RETRY);
 		if (task_state(&m->task) != TASK_STATE_FINISHED) {
 			http_request_sleep(req);
 			return (WEB_RETRY);
 		}
 		if (m->stage == MV_TRY && m->ok) {
-			task_destroy(&m->task);
-			if (servers_move(m->sid, m->to) == -1) {
+			rc = servers_move(req, m->sid, m->from, m->to);
+			if (rc == SERVERS_DNS_WAIT)
+				return (WEB_RETRY);
+			if (rc != 0) {
 				m->ok = false;
 				snprintf(m->error, sizeof(m->error), "It answers "
 				    "at %s, but the console could not keep the "
 				    "change: the host is reached as before",
 				    m->to);
-				mv_start(req, m, MV_BACK);
-			} else
+				if (mv_back(req, m))
+					return (WEB_RETRY);
+			} else {
+				task_destroy(&m->task);
 				mv_start(req, m, MV_DROP);
-			return (WEB_RETRY);
+				return (WEB_RETRY);
+			}
 		}
 		top = ucl_object_typed_new(UCL_OBJECT);
 		ucl_object_insert_key(top, ucl_object_frombool(m->ok), "ok", 0,
@@ -1126,10 +1899,28 @@ void
 api_server_move_free(struct http_request *req)
 {
 	struct mv	*m = req->hdlr_extra;
+	bool		 committed = false;
+	int		 rc;
 
+	if (servers_saving(req)) {
+		if ((rc = store_result(req)) == SERVERS_DNS_WAIT)
+			return;
+		committed = rc == 0;
+	}
+	servers_dns_free(req);
 	/* Asked while the task runs too: only once it is done. */
 	if (m == NULL || !task_finished(&m->task))
 		return;
+	/* Finish either outcome even when the browser has gone away. */
+	if (m->stage == MV_TRY && m->ok) {
+		if (committed) {
+			task_destroy(&m->task);
+			mv_start(req, m, MV_DROP);
+			return;
+		}
+		if (mv_back(req, m))
+			return;
+	}
 	task_destroy(&m->task);
 	free(m);
 	req->hdlr_extra = NULL;
@@ -1242,51 +2033,51 @@ term_why(const ucl_object_t *e)
 	return (NULL);
 }
 
-/*
- * Host s's mapped logins as entry e has them now: each with its user's
- * id, its author and time kept where it is unchanged, else who made it
- * now; each added, changed or removed in the audit trail.  The table's
- * lock is the caller's.
- */
+static const ucl_object_t *
+term_mapping(const ucl_object_t *list, const char *jail, const char *uid)
+{
+	const ucl_object_t	*m;
+	ucl_object_iter_t	 it = NULL;
+
+	while ((m = ucl_object_iterate(list, &it, true)) != NULL)
+		if (same_str(ucl_str(m, "jail"), jail) &&
+		    same_str(ucl_str(m, "user_id"), uid))
+			return (m);
+	return (NULL);
+}
+
+/* Keep the existing author and date when a mapped account is unchanged. */
 static ucl_object_t *
 term_map_of(struct http_request *req, const struct server *s,
     const ucl_object_t *e)
 {
 	const ucl_object_t	*m, *o;
-	ucl_object_iter_t	 it, it2;
+	ucl_object_iter_t	 it = NULL;
 	ucl_object_t		*a, *r;
 	struct principal	 p;
-	const char		*uid, *was;
-	char			 who[USER_NAME_LEN + 16], where[400], when[32];
+	const char		*uid, *jail, *account;
+	char			 who[USER_NAME_LEN + 16], when[32];
 	time_t			 now;
-	bool			 seen;
 
 	req_principal(req, &p);
 	(void)principal_who(&p, who, sizeof(who));
 	now = time(NULL);
 	strftime(when, sizeof(when), "%Y-%m-%dT%H:%M:%SZ", gmtime(&now));
 	a = ucl_object_typed_new(UCL_ARRAY);
-	it = NULL;
 	while ((m = ucl_object_iterate(ucl_object_lookup(e, "terminal-login"),
 	    &it, true)) != NULL) {
 		uid = user_id(ucl_str(m, "user"));
+		jail = ucl_str(m, "jail");
+		account = ucl_str(m, "account");
 		r = ucl_object_typed_new(UCL_OBJECT);
-		ucl_object_insert_key(r, ucl_object_fromstring(ucl_str(m,
-		    "jail")), "jail", 0, false);
+		ucl_object_insert_key(r, ucl_object_fromstring(jail), "jail",
+		    0, false);
 		ucl_object_insert_key(r, ucl_object_fromstring(uid), "user_id",
 		    0, false);
-		ucl_object_insert_key(r, ucl_object_fromstring(ucl_str(m,
-		    "account")), "account", 0, false);
-		was = NULL;
-		it2 = NULL;
-		while ((o = ucl_object_iterate(s->term_map, &it2, true)) !=
-		    NULL)
-			if (same_str(ucl_str(o, "jail"), ucl_str(m, "jail")) &&
-			    same_str(ucl_str(o, "user_id"), uid)) {
-				was = ucl_str(o, "account");
-				break;
-			}
-		if (o != NULL && same_str(was, ucl_str(m, "account"))) {
+		ucl_object_insert_key(r, ucl_object_fromstring(account),
+		    "account", 0, false);
+		o = term_mapping(s->term_map, jail, uid);
+		if (o != NULL && same_str(ucl_str(o, "account"), account)) {
 			ucl_object_insert_key(r, ucl_object_fromstring(ucl_str(o,
 			    "author")), "author", 0, false);
 			ucl_object_insert_key(r, ucl_object_fromstring(ucl_str(o,
@@ -1296,50 +2087,66 @@ term_map_of(struct http_request *req, const struct server *s,
 			    "author", 0, false);
 			ucl_object_insert_key(r, ucl_object_fromstring(when),
 			    "at", 0, false);
-			snprintf(where, sizeof(where), "host %s (%s)%s%s",
-			    s->name, s->id, strcmp(ucl_str(m, "jail"), ".") !=
-			    0 ? ", jail " : "", strcmp(ucl_str(m, "jail"), ".")
-			    != 0 ? ucl_str(m, "jail") : "");
-			audit_add("terminal-mapping", "Administer", "terminal",
-			    "a mapped login: login -f, the account's full "
-			    "rights without its password", where, who,
-			    "console user %s logged in as %s%s%s",
-			    ucl_str(m, "user"), ucl_str(m, "account"), was !=
-			    NULL ? ", was " : "", was != NULL ? was : "");
-			log_msg(LOG_NOTICE, "server %s: %s mapped console user "
-			    "%s to %s on %s", s->id, who, ucl_str(m, "user"),
-			    ucl_str(m, "account"), ucl_str(m, "jail"));
 		}
 		ucl_array_append(a, r);
-	}
-	/* Those taken out. */
-	it = NULL;
-	while ((o = ucl_object_iterate(s->term_map, &it, true)) != NULL) {
-		seen = false;
-		it2 = NULL;
-		while ((m = ucl_object_iterate(ucl_object_lookup(e,
-		    "terminal-login"), &it2, true)) != NULL)
-			if (same_str(ucl_str(o, "jail"), ucl_str(m, "jail")) &&
-			    same_str(ucl_str(o, "user_id"), user_id(ucl_str(m,
-			    "user"))))
-				seen = true;
-		if (seen || user_of_id(ucl_str(o, "user_id")) == NULL)
-			continue;
-		snprintf(where, sizeof(where), "host %s (%s)%s%s", s->name,
-		    s->id, !same_str(ucl_str(o, "jail"), ".") ? ", jail " : "",
-		    !same_str(ucl_str(o, "jail"), ".") ? ucl_str(o, "jail") :
-		    "");
-		audit_add("terminal-mapping", "Administer", "terminal", "a "
-		    "mapped login: login -f, the account's full rights "
-		    "without its password", where, who, "console user %s no "
-		    "longer logged in as %s", user_of_id(ucl_str(o,
-		    "user_id")), ucl_str(o, "account"));
 	}
 	if (ucl_array_size(a) == 0) {
 		ucl_object_unref(a);
 		return (NULL);
 	}
 	return (a);
+}
+
+static void
+term_map_audit(struct http_request *req, const ucl_object_t *before,
+    const struct server *s)
+{
+	static const char changes[] = "a mapped login: login -f, the "
+	    "account's full rights without its password";
+	const ucl_object_t	*m, *old;
+	ucl_object_iter_t	 it;
+	struct principal	 p;
+	const char		*uid, *jail, *account, *user, *was;
+	char			 who[USER_NAME_LEN + 16], where[400];
+
+	if (cyang_same(before, s->term_map))
+		return;
+	req_principal(req, &p);
+	(void)principal_who(&p, who, sizeof(who));
+	it = NULL;
+	while ((m = ucl_object_iterate(s->term_map, &it, true)) != NULL) {
+		uid = ucl_str(m, "user_id");
+		jail = ucl_str(m, "jail");
+		account = ucl_str(m, "account");
+		old = term_mapping(before, jail, uid);
+		was = ucl_str(old, "account");
+		user = user_of_id(uid);
+		if (user == NULL || same_str(was, account))
+			continue;
+		snprintf(where, sizeof(where), "host %s (%s)%s%s", s->name,
+		    s->id, same_str(jail, ".") ? "" : ", jail ",
+		    same_str(jail, ".") ? "" : jail);
+		audit_add("terminal-mapping", "Administer", "terminal", changes,
+		    where, who, "console user %s logged in as %s%s%s", user,
+		    account, was != NULL ? ", was " : "", was != NULL ?
+		    was : "");
+		log_msg(LOG_NOTICE, "server %s: %s mapped console user %s to %s "
+		    "on %s", s->id, who, user, account, jail);
+	}
+	it = NULL;
+	while ((old = ucl_object_iterate(before, &it, true)) != NULL) {
+		uid = ucl_str(old, "user_id");
+		jail = ucl_str(old, "jail");
+		user = user_of_id(uid);
+		if (user == NULL || term_mapping(s->term_map, jail, uid) != NULL)
+			continue;
+		snprintf(where, sizeof(where), "host %s (%s)%s%s", s->name,
+		    s->id, same_str(jail, ".") ? "" : ", jail ",
+		    same_str(jail, ".") ? "" : jail);
+		audit_add("terminal-mapping", "Administer", "terminal", changes,
+		    where, who, "console user %s no longer logged in as %s",
+		    user, ucl_str(old, "account"));
+	}
 }
 
 /*
@@ -1410,7 +2217,6 @@ servers_yang(struct http_request *req)
 	const char		*u;
 	int			 i;
 
-	local_enrol();
 	u = session_user(req);
 	list = ucl_object_typed_new(UCL_ARRAY);
 	for (i = 0; i < nservers; i++) {
@@ -1458,7 +2264,7 @@ servers_yang(struct http_request *req)
 			ucl_object_insert_key(e, mute_list(servers[i].mute),
 			    "notify-mute", 0, false);
 		ucl_object_insert_key(e, ucl_object_frombool(
-		    !servers[i].sampling_off), "sampled", 0, false);
+		    server_sampled(&servers[i])), "sampled", 0, false);
 		if (servers[i].term_never)
 			ucl_object_insert_key(e, ucl_object_fromstring("never"),
 			    "terminal-prompt", 0, false);
@@ -1550,13 +2356,15 @@ dup_or_null(const char *s)
  * why.
  */
 int
-servers_yang_set(struct http_request *req, const ucl_object_t *was,
-    const ucl_object_t *now, char *why, size_t len)
+servers_yang_changes(struct http_request *req, const ucl_object_t *was,
+    const ucl_object_t *now, ucl_object_t **changes, char *why, size_t len)
 {
 	const ucl_object_t	*wl, *nl, *e, *o;
 	ucl_object_iter_t	 it, it2;
 	const char		*id, *w, *pn, *nu, *rt, *t;
-	char			 oldhost[256], *old;
+	struct server_draft	*draft;
+	struct server		*s;
+	char			 oldhost[256];
 	int			 i, nnew, ngone, st;
 	bool			 seen;
 
@@ -1629,17 +2437,17 @@ servers_yang_set(struct http_request *req, const ucl_object_t *was,
 		    0) {
 			return (st);
 		} else {
-			const struct server	*s = server_find(id);
+			const struct server	*current = server_find(id);
 			const char		*pf = ucl_str(e, "peer-name");
 			const char		*eu = ucl_str(e, "uri");
 			char			 oh[256];
 
 			/* As the change below makes it; no URI refused below. */
-			uri_host_of(s->uri, oh, sizeof(oh));
-			if (eu != NULL && pf == NULL && s->peer_name == NULL &&
-			    oh[0] != '\0' && strcmp(eu, s->uri) != 0)
+			uri_host_of(current->uri, oh, sizeof(oh));
+			if (eu != NULL && pf == NULL && current->peer_name == NULL &&
+			    oh[0] != '\0' && strcmp(eu, current->uri) != 0)
 				pf = oh;
-			if (eu != NULL && !owner_asks(req) && peer_changes(s, eu,
+			if (eu != NULL && !owner_asks(req) && peer_changes(current, eu,
 			    pf)) {
 				snprintf(why, len, "which agent host %s is, its "
 				    "certificate's name, a console owner alone "
@@ -1678,7 +2486,7 @@ servers_yang_set(struct http_request *req, const ucl_object_t *was,
 			    "uri")) == 0 && same_str(ucl_str(o, "peer-name"),
 			    ucl_str(e, "peer-name")))
 				continue;
-			if (!same_agent(servers[i].uri, servers[i].peer_name,
+			if (!same_agent(req, servers[i].uri, servers[i].peer_name,
 			    ucl_str(e, "uri"), ucl_str(e, "peer-name")))
 				continue;
 			/* Which host, to one who may read it alone. */
@@ -1718,7 +2526,7 @@ servers_yang_set(struct http_request *req, const ucl_object_t *was,
 		it2 = NULL;
 		while ((o = ucl_object_iterate(nl, &it2, true)) != NULL &&
 		    o != e)
-			if (same_agent(ucl_str(o, "uri"), ucl_str(o,
+			if (same_agent(req, ucl_str(o, "uri"), ucl_str(o,
 			    "peer-name"), ucl_str(e, "uri"), ucl_str(e,
 			    "peer-name"))) {
 				snprintf(why, len, "%s is already %s",
@@ -1726,16 +2534,24 @@ servers_yang_set(struct http_request *req, const ucl_object_t *was,
 				return (409);
 			}
 	}
-	/* Then kept. */
+	st = dns_submit(req);
+	if (st == SERVERS_DNS_WAIT)
+		return (st);
+	if (st != 0) {
+		snprintf(why, len, "the host list changed too often during DNS");
+		return (503);
+	}
+	if (!servers_enter(req))
+		return (SERVERS_DNS_WAIT);
+
+	/* Build the entire change before touching the published hosts. */
+	draft = draft_copy();
 	it = NULL;
 	while ((e = ucl_object_iterate(wl, &it, true)) != NULL) {
 		id = ucl_str(e, "id");
-		if (cyang_entry(nl, "id", id) != NULL)
-			continue;
-		for (i = 0; i < nservers && strcmp(servers[i].id, id) != 0; i++)
-			;
-		if (i < nservers)
-			remove_at(i);
+		if (cyang_entry(nl, "id", id) == NULL &&
+		    (s = draft_find(draft, id)) != NULL)
+			draft_remove(draft, s);
 	}
 	it = NULL;
 	while ((e = ucl_object_iterate(nl, &it, true)) != NULL) {
@@ -1743,77 +2559,144 @@ servers_yang_set(struct http_request *req, const ucl_object_t *was,
 		if ((o = cyang_entry(wl, "id", id)) != NULL && cyang_same(o, e))
 			continue;
 		t = rt[0] != '\0' ? rt : ucl_str(e, "tenant");
-		if (o == NULL) {
-			add(id, ucl_str(e, "name"), ucl_str(e, "uri"),
-			    ucl_str(e, "peer-name"), t);
-			log_msg(LOG_NOTICE, "server %s added: %s", id,
-			    ucl_str(e, "uri"));
-		} else
-			log_msg(LOG_NOTICE, "server %s changed", id);
-		for (i = 0; i < nservers && strcmp(servers[i].id, id) != 0; i++)
-			;
-		if (i == nservers)
-			continue;
 		pn = ucl_str(e, "peer-name");
 		nu = ucl_str(e, "uri");
-		/*
-		 * Reached elsewhere: its certificate names the host it was
-		 * enrolled as, still the one checked unless a peer name
-		 * says another.
-		 */
-		uri_host_of(servers[i].uri, oldhost, sizeof(oldhost));
-		if (o != NULL && pn == NULL && servers[i].peer_name == NULL &&
-		    oldhost[0] != '\0' && strcmp(nu, servers[i].uri) != 0)
-			pn = oldhost;
-		pthread_mutex_lock(&table_lock);
-		if (strcmp(servers[i].name, ucl_str(e, "name")) != 0) {
-			free(servers[i].name);
-			servers[i].name = xstrdup(ucl_str(e, "name"));
+		if (o == NULL) {
+			s = &draft->table[draft->count++];
+			server_init(s, id, ucl_str(e, "name"), nu, pn, t);
+		} else if ((s = draft_find(draft, id)) != NULL) {
+			/* A move keeps checking the old certificate name. */
+			uri_host_of(s->uri, oldhost, sizeof(oldhost));
+			if (pn == NULL && s->peer_name == NULL &&
+			    oldhost[0] != '\0' && strcmp(nu, s->uri) != 0)
+				pn = oldhost;
+			free(s->name);
+			s->name = xstrdup(ucl_str(e, "name"));
+			free(s->peer_name);
+			s->peer_name = dup_or_null(pn);
+			free(s->tenant);
+			s->tenant = dup_or_null(t);
+			free(s->uri);
+			s->uri = xstrdup(nu);
+		} else {
+			continue;
 		}
-		if (o != NULL) {
-			free(servers[i].peer_name);
-			servers[i].peer_name = dup_or_null(pn);
-		}
-		free(servers[i].tenant);
-		servers[i].tenant = dup_or_null(t);
-		servers[i].safe_wait = (int)ucl_object_toint(ucl_object_lookup(e,
+		s->safe_wait = (int)ucl_object_toint(ucl_object_lookup(e,
 		    "safe-wait"));
-		if (servers[i].pkg_repos != NULL)
-			ucl_object_unref(servers[i].pkg_repos);
-		servers[i].pkg_repos = pkg_repos_of(e);
-		servers[i].mute = mute_parse(ucl_object_lookup(e,
-		    "notify-mute"), &w);
-		if (servers[i].term_never != same_str(ucl_str(e,
-		    "terminal-prompt"), "never"))
-			term_prompt_audit(req, &servers[i],
-			    !servers[i].term_never);
-		servers[i].term_never = same_str(ucl_str(e, "terminal-prompt"),
-		    "never");
+		ucl_object_unref(s->pkg_repos);
+		s->pkg_repos = pkg_repos_of(e);
+		s->mute = mute_parse(ucl_object_lookup(e, "notify-mute"), &w);
+		s->term_never = same_str(ucl_str(e, "terminal-prompt"), "never");
 		{
-			ucl_object_t	*tm = term_map_of(req, &servers[i], e);
+			ucl_object_t	*tm = term_map_of(req, s, e);
 
-			if (servers[i].term_map != NULL)
-				ucl_object_unref(servers[i].term_map);
-			servers[i].term_map = tm;
-		}
-		old = NULL;
-		if (strcmp(nu, servers[i].uri) != 0) {
-			old = servers[i].uri;
-			servers[i].uri = xstrdup(nu);
-		}
-		pthread_mutex_unlock(&table_lock);
-		if (old != NULL) {
-			log_msg(LOG_NOTICE, "server %s moved: %s to %s", id, old,
-			    nu);
-			hosts_forget(old);
-			hosts_nacm_sync_moved(old, nu);
-			hosts_forget(nu);
-			free(old);
+			ucl_object_unref(s->term_map);
+			s->term_map = tm;
 		}
 	}
-	if (save() == -1) {
-		snprintf(why, len, "cannot save");
-		return (500);
-	}
+	*changes = draft_changes(req, draft, true);
 	return (0);
+}
+
+static ucl_object_t *
+draft_changes(struct http_request *req, struct server_draft *draft,
+    bool check_acl)
+{
+	ucl_object_t	*change;
+	const char	*match;
+
+	change = ucl_object_typed_new(UCL_OBJECT);
+	if (servers_disk != NULL)
+		ucl_object_insert_key(change, ucl_object_copy(servers_disk),
+		    "expected", 0, false);
+	ucl_object_insert_key(change, table_doc(draft->table, draft->count,
+	    draft->local_done), "after", 0, false);
+	if (check_acl) {
+		ucl_object_t	*saved;
+		struct principal	p;
+
+		ucl_object_insert_key(change, ucl_object_fromint(
+		    (int64_t)acl_generation()), "acl", 0, false);
+		if (cluster_on()) {
+			if ((saved = users_saved_base()) != NULL)
+				ucl_object_insert_key(change, saved,
+				    "expected-users", 0, false);
+			req_principal(req, &p);
+			if (p.kind == P_WTOKEN)
+				ucl_object_insert_key(change,
+				    ucl_object_fromstring(p.name),
+				    "write-token", 0, false);
+		}
+	}
+	if (req != NULL && http_request_header(req, "if-match", &match) &&
+	    strcmp(match, "*") != 0)
+		ucl_object_insert_key(change, ucl_object_frombool(true),
+		    "tagged", 0, false);
+	draft_free(draft);
+	return (change);
+}
+
+/* Publish the saved table before closing connections and auditing changes. */
+void
+servers_saved(struct http_request *req, const ucl_object_t *changes)
+{
+	struct server_draft	*draft;
+	const struct server	*before, *after;
+	const ucl_object_t	*doc;
+	ucl_object_t		*was, *now;
+	bool			 same;
+
+	doc = ucl_object_lookup(changes, "after");
+	draft = draft_read(doc);
+	pthread_mutex_lock(&table_lock);
+	draft_use(draft);
+	set_disk(doc);
+	pthread_mutex_unlock(&table_lock);
+	cyang_changed("hosts");
+	if (req == NULL) {
+		draft_free(draft);
+		return;
+	}
+	acl_publish();
+
+	for (int i = 0; i < draft->count; i++) {
+		before = &draft->table[i];
+		if (server_find(before->id) != NULL)
+			continue;
+		log_msg(LOG_NOTICE, "server %s removed: %s", before->id,
+		    before->uri);
+		hosts_forget(before->uri);
+	}
+	for (int i = 0; i < nservers; i++) {
+		after = &servers[i];
+		before = draft_find(draft, after->id);
+		if (before == NULL) {
+			log_msg(LOG_NOTICE, "server %s added: %s", after->id,
+			    after->uri);
+			if (ucl_flag(changes, "enrol"))
+				hosts_nacm_sync_later(after->uri);
+		} else {
+			was = server_object(before, true);
+			now = server_object(after, true);
+			same = ucl_object_compare(was, now) == 0;
+			ucl_object_unref(was);
+			ucl_object_unref(now);
+			if (same)
+				continue;
+			log_msg(LOG_NOTICE, "server %s changed", after->id);
+			if (strcmp(before->uri, after->uri) != 0) {
+				log_msg(LOG_NOTICE, "server %s moved: %s to %s",
+				    after->id, before->uri, after->uri);
+				hosts_forget(before->uri);
+				hosts_nacm_sync_moved(before->uri, after->uri);
+				if (!ucl_flag(changes, "move"))
+					hosts_forget(after->uri);
+			}
+		}
+		if ((before != NULL && before->term_never) != after->term_never)
+			term_prompt_audit(req, after, after->term_never);
+		term_map_audit(req, before != NULL ? before->term_map : NULL,
+		    after);
+	}
+	draft_free(draft);
 }

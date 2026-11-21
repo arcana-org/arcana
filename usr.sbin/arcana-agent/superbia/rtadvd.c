@@ -20,7 +20,6 @@
 #include <arpa/inet.h>
 
 #include <ctype.h>
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +28,34 @@
 
 #define	BEGIN	"# arcana: the UNIs' router advertisements, set by the console; begin\n"
 #define	END	"# arcana: end\n"
+
+/* rc.subr's checkyesno. */
+bool
+rtadvd_enabled(const char *value)
+{
+
+	return (value != NULL && (strcasecmp(value, "YES") == 0 ||
+	    strcasecmp(value, "TRUE") == 0 || strcasecmp(value, "ON") == 0 ||
+	    strcmp(value, "1") == 0));
+}
+
+/* Unset, empty or auto selects every IPv6 interface but lo0. */
+enum rtl
+rtadvd_list(const char *list)
+{
+	size_t	n;
+
+	if (list == NULL)
+		return (RTL_AUTO);
+	list += strspn(list, " \t");
+	n = strcspn(list, " \t");
+	if (list[n + strspn(list + n, " \t")] != '\0')
+		return (RTL_LIST);
+	if (n == 0 || (n == 4 && strncasecmp(list, "auto", 4) == 0))
+		return (RTL_AUTO);
+	return (n == 4 && strncasecmp(list, "none", 4) == 0 ? RTL_NONE :
+	    RTL_LIST);
+}
 
 /* A prefix of length 64 (R137: a SLAAC prefix is a /64). */
 bool
@@ -108,6 +135,73 @@ rtadvd_enter(struct work *w, const char *jail, const char **errp)
 	return (scope_enter(w, jail, errp));
 }
 
+/* Plan the scoped boot settings before writing the interface's record. */
+static int
+rtadvd_boot_edit(struct work *w, struct service_file_edit *edit,
+    const char *ifname, bool remove, const char **errp)
+{
+	const char	*enable, *list, *p;
+	char		*remaining = NULL;
+	size_t		 n, used = 0, next = 0;
+	enum rtl	 kind;
+	bool		 on, there = false, others = false;
+
+	if (rc_read(w, "rtadvd_enable", &enable, errp) != 0 ||
+	    rc_read(w, "rtadvd_interfaces", &list, errp) != 0)
+		return (-1);
+	on = rtadvd_enabled(enable);
+	kind = rtadvd_list(list);
+	if (on && kind == RTL_AUTO) {
+		if (remove != (strcmp(ifname, "lo0") == 0)) {
+			*errp = wfmt(w, "%s: rtadvd_interfaces is auto, rtadvd "
+			    "advertises on every IPv6 interface but lo0: name "
+			    "the interfaces in rtadvd_interfaces to %s it",
+			    ifname, remove ? "leave out" : "add");
+			return (-1);
+		}
+		if (remove)
+			edit->action = SERVICE_FILE_RESTART_IF_RUNNING;
+		return (0);
+	}
+	if (kind == RTL_LIST) {
+		if (remove)
+			remaining = wcalloc(w, strlen(list) + 1, 1);
+		p = list + strspn(list, " \t");
+		while (*p != '\0') {
+			n = strcspn(p, " \t");
+			if (n == strlen(ifname) && memcmp(p, ifname, n) == 0)
+				there = true;
+			else {
+				others = true;
+				if (remove) {
+					if (used != 0)
+						remaining[used++] = ' ';
+					memcpy(remaining + used, p, n);
+					used += n;
+				}
+			}
+			p += n;
+			p += strspn(p, " \t");
+		}
+	}
+	edit->verify_settings = true;
+	if ((remove && there) || (!remove && !there)) {
+		edit->settings[next].key = "rtadvd_interfaces";
+		edit->settings[next].expected = list;
+		edit->settings[next++].value = remove ? remaining :
+		    kind == RTL_LIST ? wfmt(w, "%s %s", list, ifname) : ifname;
+	}
+	if (remove)
+		edit->action = others ? SERVICE_FILE_RESTART_IF_RUNNING :
+		    SERVICE_FILE_STOP;
+	if ((!remove && !on) || (remove && there && !others && on)) {
+		edit->settings[next].key = "rtadvd_enable";
+		edit->settings[next].expected = enable;
+		edit->settings[next].value = remove ? "NO" : "YES";
+	}
+	return (0);
+}
+
 /*
  * rtadvd.conf with the interface's entry in arcana's block (prefix, and
  * the DNS servers as RDNSS), or without it; with persist, rtadvd
@@ -116,14 +210,20 @@ rtadvd_enter(struct work *w, const char *jail, const char **errp)
  */
 int
 do_rtadvd(struct work *w, const char *ifname, const char *const *names,
-    size_t n, bool remove, bool persist, const char **errp)
+    size_t n, bool remove, bool persist, struct service_file_change *change,
+    const char **errp)
 {
-	struct execres	 res;
+	struct service_file_edit edit = {
+		.service = "rtadvd",
+		.path = opts.rtadvd_conf,
+		.backup = ".rtadvd.conf.was",
+	};
+	struct service_file_change local = { 0 };
 	struct in6_addr	 a;
-	char		*old, *out, *inner, *body, *kept, *argv[4], pfx[64];
-	size_t		 len, i;
-	int		 step, left;
-	bool		 enabled;
+	char		*old, *out, *inner, *body, *kept, pfx[64];
+	size_t		 i;
+	int		 left;
+	bool		 safe = change != NULL;
 
 	if (!ifname_ok(ifname)) {
 		*errp = "an interface's name is letters, digits, . and _";
@@ -144,16 +244,10 @@ do_rtadvd(struct work *w, const char *ifname, const char *const *names,
 			    "server", names[i]);
 			return (-1);
 		}
-	step = step_begin(w, STEP_FILE, "write", "%s", opts.rtadvd_conf);
-	if ((old = scope_slurp(w, opts.rtadvd_conf, &len)) == NULL) {
-		if (errno != ENOENT) {
-			step_end(w, step, false, "%s", strerror(errno));
-			*errp = wfmt(w, "%s: %s", opts.rtadvd_conf, strerror(
-			    errno));
-			return (-1);
-		}
-		old = wstrdup(w, "");
-	}
+	if (!safe)
+		change = &local;
+	if ((old = service_file_read(w, &edit, change, errp)) == NULL)
+		return (-1);
 	/* The block as it was, out; the other interfaces' entries stay,
 	 * in the new one at the end. */
 	out = block_cut(w, old, BEGIN, END, &inner);
@@ -175,38 +269,13 @@ do_rtadvd(struct work *w, const char *ifname, const char *const *names,
 				strcat(body, "\":");
 			}
 			strcat(body, "\n");
-			left++;
 		}
 		out = block_add(w, out, BEGIN, END, body);
 	}
-	if (scope_replace(w, opts.rtadvd_conf, out, strlen(out), 0644,
-	    ".rtadvd.conf.was") != 0) {
-		step_end(w, step, false, "%s", strerror(errno));
-		*errp = wfmt(w, "%s: %s", opts.rtadvd_conf, strerror(errno));
-		return (-1);
-	}
-	step_end(w, step, true, NULL);
 	if (persist) {
-		if (rc_set(w, "rtadvd_interfaces", remove ? "-=" : "+=", ifname,
-		    errp) != 0)
+		if (rtadvd_boot_edit(w, &edit, ifname, remove, errp) != 0)
 			return (-1);
-		if (!remove && rc_set(w, "rtadvd_enable", "=", "YES", errp) != 0)
-			return (-1);
-		if (remove && left == 0 && rc_set(w, "rtadvd_enable", "=", "NO",
-		    errp) != 0)
-			return (-1);
-	}
-	enabled = rc_get(w, "rtadvd_enable") != NULL && strcasecmp(rc_get(w,
-	    "rtadvd_enable"), "YES") == 0;
-	argv[0] = (char *)(uintptr_t)opts.service_bin;
-	argv[1] = (char *)(uintptr_t)"rtadvd";
-	argv[2] = (char *)(uintptr_t)(remove && left == 0 ? "onestop" :
-	    enabled ? "restart" : "onerestart");
-	argv[3] = NULL;
-	/* A jail's rtadvd, there. */
-	if (run_exec(w, scope_jexec(w, argv), &res) != 0 && !remove) {
-		*errp = wtext(w, exec_error(w, &res, "service rtadvd"));
-		return (-1);
-	}
-	return (0);
+	} else if (remove && left == 0)
+		edit.action = SERVICE_FILE_STOP;
+	return (service_file_update(w, &edit, out, change, safe, errp));
 }

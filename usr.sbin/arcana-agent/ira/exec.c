@@ -308,8 +308,9 @@ agent_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
 static char **
 trace_argv(struct work *w, char *const argv[], bool *secretp)
 {
-	char	**v;
-	size_t	  n, i, keep;
+	const char	*masked;
+	char		**v;
+	size_t		 n, i, keep;
 
 	*secretp = false;
 	for (n = 0; argv[n] != NULL; n++)
@@ -317,7 +318,12 @@ trace_argv(struct work *w, char *const argv[], bool *secretp)
 	v = wcalloc(w, n + 1, sizeof(*v));
 	for (i = 0; i < n; i++) {
 		v[i] = (char *)(uintptr_t)traced(w, argv[i]);
-		if (i > 0 && secret_assign(argv[i], &keep)) {
+		if (i > 0 && argv[0] == opts.sysrc_bin &&
+		    strncmp(argv[i], "ifconfig_", 9) == 0 &&
+		    (masked = wmask(w, argv[i])) != argv[i]) {
+			v[i] = (char *)(uintptr_t)masked;
+			*secretp = true;
+		} else if (i > 0 && secret_assign(argv[i], &keep)) {
 			v[i] = wfmt(w, "%.*s%s", (int)keep, argv[i], MASK_MARK);
 			*secretp = true;
 		} else if (i > 1 && secret_word(argv[i - 1]) && argv[i][0] !=

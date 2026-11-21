@@ -256,7 +256,8 @@ has_key(struct work *w, const char *ifname)
 	argv[3] = (char *)(uintptr_t)"private-key";
 	argv[4] = NULL;
 	exec_set_secret(true);
-	rc = run_exec(w, argv, &res);
+	/* Only reads: a dry run asks it too. */
+	rc = run_read(w, argv, &res);
 	exec_set_secret(false);
 	if (rc != 0 || res.out == NULL)
 		return (-1);
@@ -311,23 +312,55 @@ conf_path(struct work *w, const char *ifname)
 	return (wfmt(w, "%s/%s.conf", opts.wg_dir, ifname));
 }
 
+/* wg-quick creates the interface and configures its addresses at boot. */
+static int
+wg_keep_rc(struct work *w, const char *ifname, bool safe,
+    unsigned int *changed, const char **errp)
+{
+	const char	*e;
+
+	if (rc_set(w, "cloned_interfaces", "-=", ifname, &e) != 0 && safe) {
+		*errp = e;
+		return (-1);
+	}
+	if (!w->dry)
+		*changed |= WG_RC;
+	if (rc_forget_if(w, ifname, safe ? errp : NULL) != 0 ||
+	    rc_set(w, "wireguard_interfaces", "+=", ifname, errp) != 0 ||
+	    rc_set(w, "wireguard_enable", "=", "YES", errp) != 0)
+		return (-1);
+	return (0);
+}
+
 /*
  * The interface as it is now, written for wg-quick(8): what wg(8)
  * showconf prints, and after its first line the addresses and the MTU,
  * which wg(8) knows nothing of.  rc.conf is told to bring it up.
  */
 static int
-wg_save(struct work *w, const char *ifname, const char **errp)
+wg_save(struct work *w, const char *ifname, bool safe, unsigned int *changed,
+    const char **errp)
 {
 	struct execres		 res;
 	struct ucl_parser	*p;
 	ucl_object_t		*top;
 	const ucl_object_t	*o, *a, *v, *pl;
 	ucl_object_iter_t	 it, ait;
-	const char		*nl, *e, *json;
+	const char		*nl, *json;
 	char			*argv[4], *path, *extra, *text;
 	int			 rc, step;
 
+	/*
+	 * A dry run's: what wg shows now is not what the job leaves, so
+	 * the file is said, not written, and rc.conf's words as they
+	 * would be.
+	 */
+	if (w->dry) {
+		(void)work_dry(w, step_begin(w, STEP_FILE, "write", "%s, "
+		    "for wg-quick(8), mode 0600: wg showconf %s with its "
+		    "addresses and MTU", conf_path(w, ifname), ifname));
+		return (wg_keep_rc(w, ifname, safe, changed, errp));
+	}
 	argv[0] = (char *)(uintptr_t)opts.wg_bin;
 	argv[1] = (char *)(uintptr_t)"showconf";
 	argv[2] = (char *)(uintptr_t)ifname;
@@ -338,6 +371,10 @@ wg_save(struct work *w, const char *ifname, const char **errp)
 	if (rc != 0 || res.out == NULL || (nl = strchr(res.out, '\n')) ==
 	    NULL) {
 		*errp = wtext(w, exec_error(w, &res, "wg showconf"));
+		return (-1);
+	}
+	if (res.truncated) {
+		*errp = "wg showconf: output was truncated";
 		return (-1);
 	}
 	/* Its addresses and its MTU, as the interfaces are told. */
@@ -384,15 +421,9 @@ wg_save(struct work *w, const char *ifname, const char **errp)
 		*errp = wfmt(w, "%s: %s", path, strerror(errno));
 		return (-1);
 	}
+	*changed |= WG_CONF;
 	step_end(w, step, true, "for wg-quick(8), mode 0600");
-	/* wg-quick makes the interface itself: rc.conf must not as well. */
-	e = NULL;
-	(void)rc_set(w, "cloned_interfaces", "-=", ifname, &e);
-	rc_forget_if(w, ifname);
-	if (rc_set(w, "wireguard_interfaces", "+=", ifname, errp) != 0 ||
-	    rc_set(w, "wireguard_enable", "=", "YES", errp) != 0)
-		return (-1);
-	return (0);
+	return (wg_keep_rc(w, ifname, safe, changed, errp));
 }
 
 /* The interface is gone: so is what would bring it up at boot. */
@@ -413,12 +444,14 @@ wg_forget(struct work *w, const char *ifname)
 }
 
 int
-do_wg(struct work *w, const struct arc_job_spec *sp, const char **errp)
+do_wg(struct work *w, const struct arc_job_spec *sp, unsigned int *changed,
+    const char **errp)
 {
 	struct execres	 res;
 	char		*argv[16], *psk;
 	int		 n, k, rc;
 
+	*changed = 0;
 	psk = NULL;
 	if ((*errp = wg_check(w, sp)) != NULL)
 		return (-1);
@@ -432,8 +465,12 @@ do_wg(struct work *w, const struct arc_job_spec *sp, const char **errp)
 			*errp = wfmt(w, "wg cannot show %s", sp->interface);
 			return (-1);
 		}
-		if (k == 0 && new_key(w, sp->interface, errp) != 0)
-			return (-1);
+		if (k == 0) {
+			if (new_key(w, sp->interface, errp) != 0)
+				return (-1);
+			if (!w->dry)
+				*changed |= WG_LIVE;
+		}
 		if (sp->has_listen_port) {
 			argv[n++] = (char *)(uintptr_t)"listen-port";
 			argv[n++] = wfmt(w, "%u", sp->listen_port);
@@ -488,8 +525,10 @@ do_wg(struct work *w, const struct arc_job_spec *sp, const char **errp)
 		*errp = wtext(w, exec_error(w, &res, "wg"));
 		return (-1);
 	}
+	if (n > 3 && !w->dry)
+		*changed |= WG_LIVE;
 	if (sp->persist)
-		return (wg_save(w, sp->interface, errp));
+		return (wg_save(w, sp->interface, sp->safe, changed, errp));
 	return (0);
 }
 
@@ -524,6 +563,10 @@ wg_showconf(struct work *w, const char *ifname, char **textp,
 	exec_set_secret(false);
 	if (rc != 0 || res.out == NULL) {
 		*errp = wtext(w, exec_error(w, &res, "wg showconf"));
+		return (-1);
+	}
+	if (res.truncated) {
+		*errp = "wg showconf: output was truncated";
 		return (-1);
 	}
 	if ((*textp = strndup(res.out, res.outlen)) == NULL) {

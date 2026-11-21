@@ -617,7 +617,7 @@ if_row(const ucl_object_t *e, const ucl_object_t *nis, int family)
 	cp(o, "description", e, "description");
 	if ((fib = ni_fib(nis, jstr(e, "bind-ni-name"))) != 0)
 		put(o, "fib", ucl_object_fromint(fib));
-	if (jint(e, "tunnel-fib", 0) != 0)
+	if (jget(e, "tunnel-fib") != NULL)
 		put(o, "tunnelfib", ucl_object_fromint(jint(e, "tunnel-fib",
 		    0)));
 	if (jstr(e, "tunnel.local") != NULL) {

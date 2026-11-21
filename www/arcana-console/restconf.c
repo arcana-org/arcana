@@ -669,6 +669,25 @@ api_restconf_ds(struct http_request *req)
 	    "arcana-fleet:fleet/host=<id>"));
 }
 
+static bool
+data_root(const char *path)
+{
+
+	return (strcmp(path, "/restconf/data") == 0 ||
+	    strcmp(path, "/restconf/data/") == 0);
+}
+
+void
+api_restconf_data_free(struct http_request *req)
+{
+
+	if (data_root(req->path) || vn_path(req->path)) {
+		servers_dns_free(req);
+		api_vn_free(req);
+	} else
+		api_call_free(req);
+}
+
 /*
  * GET /restconf/data[/...]: the console's own nodes here; a host's
  * (FLEET "/host=") read from its agent (hosts.c, restconf_run()).
@@ -679,6 +698,7 @@ api_restconf_data(struct http_request *req)
 	ucl_object_t	*top;
 	const char	*p = req->path + strlen("/restconf/data");
 	char		 sid[16];
+	int		 rc;
 
 	if (req->method == HTTP_METHOD_OPTIONS)
 		return (options(req));
@@ -699,12 +719,8 @@ api_restconf_data(struct http_request *req)
 	}
 	if (restconf_host(req->path, sid, sizeof(sid)))
 		return (api_restconf_host(req));
-	if (l3nm_path(req->path))
-		return (api_l3nm(req));
 	if (vn_path(req->path))
 		return (api_vn(req));
-	if (cyang_path(req->path))
-		return (api_cyang(req));
 	if (req->method != HTTP_METHOD_GET)
 		return (restconf_error(req, 405, "the console's own data is "
 		    "read alone; a host's changes are below its entry"));
@@ -714,7 +730,7 @@ api_restconf_data(struct http_request *req)
 		return (restconf_error(req, 400, "no query parameter is taken "
 		    "of the console's own data"));
 	top = ucl_object_typed_new(UCL_OBJECT);
-	if (*p == '\0' || strcmp(p, "/") == 0) {
+	if (data_root(req->path)) {
 		ucl_object_insert_key(top, fleet_object(req),
 		    "arcana-fleet:fleet", 0, false);
 		ucl_object_insert_key(top, state_object(req),
@@ -723,9 +739,15 @@ api_restconf_data(struct http_request *req)
 		    "ietf-yang-library:yang-library", 0, false);
 		ucl_object_insert_key(top, mounts_object(),
 		    "ietf-yang-schema-mount:schema-mounts", 0, false);
-		l3nm_into(req, top);
-		vn_into(req, top);
-		cyang_into(req, top);
+		if (!cyang_into(req, top)) {
+			ucl_object_unref(top);
+			return (WEB_RETRY);
+		}
+		rc = l3nm_vn_into(req, top);
+		if (rc == WEB_RETRY || req->status != 0) {
+			ucl_object_unref(top);
+			return (rc);
+		}
 	} else if (strcmp(p, "/arcana-fleet:fleet") == 0)
 		ucl_object_insert_key(top, fleet_object(req),
 		    "arcana-fleet:fleet", 0, false);
@@ -1371,6 +1393,7 @@ bad:
 static struct rcreq *
 parse(const char *path, const char *query, bool own, const char **why)
 {
+	static const char origin_arg[] = "with-origin";
 	struct rcreq	*r;
 	const char	*e;
 	char		*copy, *rest;
@@ -1382,17 +1405,21 @@ parse(const char *path, const char *query, bool own, const char **why)
 	}
 	r->ds = -1;
 	r->method = HTTP_METHOD_GET;
-	/* The query.  libwebsockets cuts it at ";" as at "&": a piece with
-	 * no "=" is the rest of the one before it (fields'). */
+	/* Recover fields selectors split by libwebsockets at semicolons.
+	 * Keep the valueless with-origin parameter separate. */
 	qcopy = query != NULL ? strdup(query) : NULL;
-	for (q = qcopy; q != NULL && (q = strchr(q, '&')) != NULL; q++)
-		if (memchr(q + 1, '=', strcspn(q + 1, "&")) == NULL)
+	for (q = qcopy; q != NULL && (q = strchr(q, '&')) != NULL; q++) {
+		size_t len = strcspn(q + 1, "&");
+
+		if (memchr(q + 1, '=', len) == NULL && (len !=
+		    sizeof(origin_arg) - 1 || memcmp(q + 1, origin_arg, len) != 0))
 			*q = ';';
+	}
 	for (q = qcopy; q != NULL && (arg = strsep(&q, "&")) != NULL;) {
 		if (arg[0] == '\0')
 			continue;
 		/* with-origin has no value (RFC 8527 section 3.2.2). */
-		if (strcmp(arg, "with-origin") == 0) {
+		if (strcmp(arg, origin_arg) == 0) {
 			r->origin = true;
 			continue;
 		}
@@ -1410,10 +1437,15 @@ parse(const char *path, const char *query, bool own, const char **why)
 				goto bad;
 			}
 		} else if (strcmp(arg, "depth") == 0) {
-			if (strcmp(val, "unbounded") == 0)
+			const char *invalid;
+
+			if (strcmp(val, "unbounded") == 0) {
 				r->depth = 0;
-			else if ((r->depth = atoi(val)) < 1 || r->depth >
-			    65535 || strspn(val, "0123456789") != strlen(val)) {
+				continue;
+			}
+			r->depth = (int)strtonum(val, 1, 65535, &invalid);
+			if (invalid != NULL || val[strspn(val, "0123456789")] !=
+			    '\0') {
 				*why = "depth is 1 to 65535, or unbounded";
 				goto bad;
 			}
@@ -2474,6 +2506,7 @@ restconf_act_role(const struct rcreq *r)
 	static const char *const reads[] = { "arcana-bird:routes",
 	    "arcana-bird:ospf", "arcana-firewall:trace",
 	    "arcana-firewall:from-rc", "arcana-troubleshoot:path-check",
+	    "arcana-troubleshoot:ping", "arcana-troubleshoot:resolvers",
 	    "arcana-troubleshoot:traceroute", "arcana-builder:port-options",
 	    "arcana-packages:refresh", "ietf-routing:active-route" };
 	static const char *const admins[] = { "arcana-agent:update",
@@ -2997,13 +3030,13 @@ tag_listed(const char *list, const char *etag, bool weak)
 	return (false);
 }
 
-int
-restconf_precondition(struct http_request *req, struct rcreq *r,
-    const char *uri)
+static int
+precondition(struct http_request *req, struct rcreq *r, const char *uri,
+    const char *etag, time_t at)
 {
 	const char	*im, *inm, *ims, *ius;
-	char		 etag[48];
-	time_t		 at, since;
+	char		 tag[48];
+	time_t		 since;
 	bool		 edit;
 	int		 i;
 
@@ -3018,9 +3051,13 @@ restconf_precondition(struct http_request *req, struct rcreq *r,
 		ims = NULL;
 	if (!http_request_header(req, "if-unmodified-since", &ius))
 		ius = NULL;
-	if ((im == NULL && inm == NULL && ims == NULL && ius == NULL) ||
-	    !tag_now(uri, i, etag, sizeof(etag), &at))
+	if (im == NULL && inm == NULL && ims == NULL && ius == NULL)
 		return (0);
+	if (etag == NULL) {
+		if (!tag_now(uri, i, tag, sizeof(tag), &at))
+			return (0);
+		etag = tag;
+	}
 	/* RFC 9110 section 13.2.2's order: If-Match, else
 	 * If-Unmodified-Since; If-None-Match, else If-Modified-Since. */
 	r->tag = "operation-failed";
@@ -3047,23 +3084,53 @@ restconf_precondition(struct http_request *req, struct rcreq *r,
 	return (0);
 }
 
+int
+restconf_precondition(struct http_request *req, struct rcreq *r,
+    const char *uri)
+{
+
+	return (precondition(req, r, uri, NULL, 0));
+}
+
+int
+restconf_precondition_at(struct http_request *req, struct rcreq *r,
+    const char *etag, time_t at)
+{
+
+	return (precondition(req, r, NULL, etag, at));
+}
+
 void
 restconf_headers(struct http_request *req, const struct rcreq *r,
     const char *uri, int status)
 {
-	char		 etag[48], date[64];
-	struct tm	 tm;
+	char		 etag[48];
 	time_t		 at;
 	int		 i;
+
+	i = r != NULL ? tag_ds(r) : -1;
+	if (i < 0 || r->rpc != NULL || r->act != NULL || uri == NULL ||
+	    (status != 304 && (status < 200 || status > 299)) ||
+	    !tag_now(uri, i, etag, sizeof(etag), &at))
+		restconf_headers_at(req, r, status, NULL, 0);
+	else
+		restconf_headers_at(req, r, status, etag, at);
+}
+
+void
+restconf_headers_at(struct http_request *req, const struct rcreq *r,
+    int status, const char *etag, time_t at)
+{
+	char		 date[64];
+	struct tm	 tm;
 
 	if (r == NULL)
 		return;
 	if (status == 201 && r->location != NULL)
 		http_response_header(req, "location", r->location);
 	/* A read's, or the datastore's after a change. */
-	if ((i = tag_ds(r)) < 0 || r->rpc != NULL || r->act != NULL ||
-	    (status != 304 && (status < 200 || status > 299)) || uri == NULL ||
-	    !tag_now(uri, i, etag, sizeof(etag), &at))
+	if (tag_ds(r) < 0 || r->rpc != NULL || r->act != NULL || etag == NULL ||
+	    (status != 304 && (status < 200 || status > 299)))
 		return;
 	gmtime_r(&at, &tm);
 	strftime(date, sizeof(date), "%a, %d %b %Y %H:%M:%S GMT", &tm);

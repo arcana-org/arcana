@@ -12,7 +12,9 @@
 # port's own rc script, speederv2, runs the admin's relay as before;
 # this one runs those Arcana makes, each a profile.
 #
-# Add these lines to /etc/rc.conf to enable the relays:
+# Set arcana_relay_enable in /etc/rc.conf to enable the relays. Arcana
+# stores the flags in /usr/local/etc/rc.conf.d/arcana_relay (mode 0600).
+# load_rc_config reads that file after /etc/rc.conf.
 #
 # arcana_relay_enable (bool):	Set to "YES" to run them.
 # arcana_relay_profiles (str):	The relays, by name, separated by

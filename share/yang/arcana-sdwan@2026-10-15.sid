@@ -2,8 +2,8 @@
   "ietf-sid-file:sid-file": {
     "module-name": "arcana-sdwan",
     "module-revision": "2026-10-15",
-    "sid-file-version": 17,
-    "description": "RFC 9595's experimental range, for now (share/yang/SIDS.md): 72 100, 200, 81 000, 200, 93 200, 100, 95 600, 300, 96 600, 100, and 97 200, 100 (listed first, so that new items go there).",
+    "sid-file-version": 18,
+    "description": "RFC 9595's experimental range, for now (share/yang/SIDS.md): 72 100, 200, 81 000, 200, 93 200, 100, 95 600, 300, 96 600, 100, 97 200, 100, and 97 300, 20 (listed first, so that new items go there).",
     "dependency-revision": [
       {
         "module-name": "cblink-gen",
@@ -27,6 +27,10 @@
       }
     ],
     "assignment-range": [
+      {
+        "entry-point": "97300",
+        "size": "20"
+      },
       {
         "entry-point": "97200",
         "size": "100"
@@ -5047,6 +5051,36 @@
         "namespace": "data",
         "identifier": "/arcana-sdwan:sdwan/jail/proxy-instance/spec/zones/dnf-id",
         "sid": "97299"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-sdwan:sdwan/jail/proxy-instance/spec/zones/dnf-report",
+        "sid": "97300"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-sdwan:sdwan/jail/proxy-instance/spec/zones/dnf-report/notify",
+        "sid": "97301"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-sdwan:sdwan/jail/proxy-instance/spec/zones/dnf-report/quarantine",
+        "sid": "97302"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-sdwan:sdwan/proxy-instance/spec/zones/dnf-report",
+        "sid": "97303"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-sdwan:sdwan/proxy-instance/spec/zones/dnf-report/notify",
+        "sid": "97304"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-sdwan:sdwan/proxy-instance/spec/zones/dnf-report/quarantine",
+        "sid": "97305"
       }
     ]
   }

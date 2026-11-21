@@ -10,6 +10,7 @@
 #include <spawn.h>
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 
 #include <pthread.h>
 #include <stdarg.h>
@@ -23,7 +24,7 @@
 
 #include "textfit.h"
 
-#define	ARCANA_AGENT_VERSION	"0.351.0"
+#define	ARCANA_AGENT_VERSION	"0.352.1"
 
 /* The nice(1) value of a program a read runs. */
 #define	READ_NICE		10
@@ -588,12 +589,18 @@ int		 jail_allow_names(struct work *, const char ***, size_t *);
 int		 jail_allow_live(struct work *, int, const char **, size_t,
 		    const char ***);
 const char	*jail_allow_check(const struct arc_job_spec *);
+struct jail_allow_change {
+	int	 jid;
+	bool	 file;
+	bool	 live;
+};
 int		 do_jail_allow(struct work *, const struct arc_job_spec *,
-		    const char **);
+		    struct jail_allow_change *, const char **);
 int		 jail_allow_undo_prepare(struct work *, const struct arc_job_spec *,
-		    const char **, struct arc_variable **, size_t *, const char **);
+		    struct jail_allow_change *, const char **, struct arc_variable **,
+		    size_t *, const char **);
 int		 jail_allow_undo(struct work *, const struct arc_job_spec *,
-		    const struct arc_variable *, size_t, const char **);
+		    int, const struct arc_variable *, size_t, const char **);
 struct json_rsp;
 void		 do_jail_files(struct work *, struct json_rsp *);
 
@@ -718,6 +725,7 @@ char		*poudriere_title(const struct arc_job_spec *);
  * job that takes one away. */
 void		 do_crashes(struct work *, const char *const *, size_t,
 		    struct json_rsp *);
+void		 do_dumps(struct work *, struct json_rsp *);
 const char	*crash_check(const struct arc_job_spec *);
 char		*crash_title(const struct arc_job_spec *);
 int		 do_crash_job(struct work *, const struct arc_job_spec *,
@@ -731,24 +739,45 @@ int		 do_clamav_job(struct work *, const struct arc_job_spec *,
 void		 do_builder(struct work *, struct json_rsp *);
 void		 do_builder_options(struct work *, const struct arc_job_spec *,
 		    struct json_rsp *);
+struct ssh_change {
+	struct ssh_file_change {
+		const char	*path, *before, *after;
+		size_t		 before_len, after_len;
+		mode_t		 mode;
+		bool		 written;
+	} config, companion;
+	bool		reload_attempted;
+};
 int		 do_ssh_job(struct work *, const struct arc_job_spec *,
-		    const char **);
-int		 ssh_undo(struct work *, const struct arc_job_spec *,
-		    const char **);
+		    struct ssh_change *, const char **);
+int		 ssh_undo(struct work *, const struct ssh_change *, const char **);
 /* invidia/carp.c: carp(4)'s vhids, read and set by netlink */
 struct ucl_object_s;
 void		 carp_read(struct ucl_object_s *, struct ucl_object_s *);
 int		 carp_helper(int, char **);
+int		 carp_snap(struct work *, const struct arc_job_spec *,
+		    const char **, char **, const char **);
+int		 carp_addr_snap(struct work *, const struct arc_job_spec *,
+		    const char **, const char **);
+int		 carp_back(struct work *, const struct arc_job_spec *,
+		    const char *, const char *, const char *, const char **);
 const char	*carp_check(const struct arc_job_spec *);
 const char	*carp_vhid_of(const struct arc_job_spec *);
 int		 do_carp(struct work *, const struct arc_job_spec *,
-		    const char **);
+		    bool *, bool *, const char **);
 /* invidia/neigh.c: a neighbour set by hand, or taken away */
 const char	*neigh_check(const struct arc_job_spec *);
 int		 do_neigh(struct work *, const struct arc_job_spec *,
 		    const char **);
 int		 do_address(struct work *, const struct address_req *,
 		    struct address_rsp *);
+struct jail_address_change;
+int		 do_address_tracked(struct work *, const struct address_req *,
+		    struct address_rsp *, struct jail_address_change **);
+bool		 jail_address_changed(const struct jail_address_change *);
+int		 jail_address_undo(struct work *, const struct jail_address_change *,
+		    const char **);
+void		 jail_address_forget(struct jail_address_change *);
 
 /*
  * ira/services.c: the rc.d scripts, by service(8) and sysrc(8), which
@@ -805,12 +834,15 @@ const char	*service_rcvar(struct work *, const char *, const char **);
 bool		 valid_var_name(const char *);
 int		 do_service_action(struct work *, const char *, uint8_t,
 		    struct service_action_rsp *);
+struct service_config_progress {
+	size_t	attempted, completed;
+};
 int		 do_service_config(struct work *,
 		    const struct service_config_req *,
-		    struct service_config_rsp *);
+		    struct service_config_rsp *, struct service_config_progress *);
 int		 service_read(struct work *, const char *,
 		    struct service_config_rsp *);
-void		 service_state(struct work *, const char *, bool *, bool *);
+bool		 service_state(struct work *, const char *, bool *, bool *);
 /* A viewer's: what the collector saw, no rc.d script run for it. */
 int		 do_services_collected(struct work *, struct services_rsp *);
 int		 service_read_collected(struct work *, const char *,
@@ -838,11 +870,34 @@ int		 do_network(struct work *, uint8_t, uint8_t, const char *,
 int		 do_route_lookup(struct work *, const char *, uint32_t,
 		    struct json_rsp *);
 int		 do_traceroute(struct work *, const char *, struct json_rsp *);
+int		 do_ping(struct work *, const char *, unsigned int, unsigned int,
+		    const char *, bool, unsigned int, struct json_rsp *);
+int		 do_resolvers(struct work *, struct json_rsp *);
 
 /* invidia/interfaces.c */
 int		 do_interfaces(struct work *, uint8_t, struct net_rsp *);
 int		 do_if_address(struct work *, const char *, const char *, bool,
 		    bool, const char **);
+struct rc_alias_change {
+	struct arc_variable	*saved;
+	size_t			 nsaved;
+};
+struct if_alias_change {
+	struct rc_alias_change	 kept;
+	const char		*address;
+	const char		*peer;
+	int			 af;
+	int			 before_plen;
+	bool			 live;
+};
+int		 do_if_address_tracked(struct work *, const char *, const char *,
+		    bool, bool, struct if_alias_change *, const char **);
+int		 if_alias_undo_live(struct work *, const char *,
+		    const struct if_alias_change *, const char **);
+int		 if_alias_snapshot(struct work *, const char *, const char *,
+		    int, struct if_alias_change *, const char **, const char **);
+bool		 if_alias_differs(struct work *, const char *, const char *,
+		    const char *);
 int		 do_if_state(struct work *, const char *, bool, const char **);
 /* What an if-set changes: 0, -1 and NULL leave each as it is. */
 struct if_change {
@@ -860,8 +915,8 @@ struct addr_state {
 	bool		 dhcp;
 	bool		 slaac;
 };
-void		 if_addr_state(struct work *, const char *,
-		    struct addr_state *);
+int		 if_addr_state(struct work *, const char *,
+		    struct addr_state *, const char **);
 int		 if_addr_restore(struct work *, const char *,
 		    const struct addr_state *, bool, const char **);
 void		 if_addr_forget(struct work *, const char *);
@@ -869,9 +924,29 @@ const char	*if_addr_record_get(struct work *, const char *);
 void		 if_addr_record_set(struct work *, const char *, const char *);
 int		 do_if_set(struct work *, const char *,
 		    const struct if_change *, bool, const char **);
+enum if_set_changes {
+	IF_SET_MTU = 1, IF_SET_FIB = 2, IF_SET_TUNFIB = 4,
+	IF_SET_DESCR = 8, IF_SET_ADDR = 16, IF_SET_RC = 32,
+	IF_SET_RC6 = 64, IF_SET_RC_DESCR = 128, IF_SET_ADDR_RECORD = 256,
+};
+int		 do_if_set_tracked(struct work *, const char *,
+		    const struct if_change *, bool, unsigned int *, const char **);
 int		 do_if_create(struct work *, const struct arc_job_spec *,
 		    const char **, const char **);
+struct if_create_change {
+	struct arc_variable	 saved[5];
+	size_t			 nsaved;
+};
+int		 do_if_create_tracked(struct work *, const struct arc_job_spec *,
+		    const char **, struct if_create_change *, const char **);
+int		 if_create_undo(struct work *, const char *,
+		    const struct if_create_change *, const char **);
 int		 do_if_destroy(struct work *, const char *, bool, const char **);
+enum if_destroy_changes {
+	IF_DESTROY_LIVE = 1, IF_DESTROY_RC = 2,
+};
+int		 do_if_destroy_tracked(struct work *, const char *, bool,
+		    unsigned int *, const char **);
 bool		 if_clonable(struct work *, const char *, const char **);
 void		 if_current(struct work *, const char *, unsigned int *, int *,
 		    int *, char *, size_t);
@@ -882,7 +957,7 @@ const char	*if_counters_text(struct work *, const char *);
 const char	*fib_routes_text(struct work *, const char *);
 int		 rt_count(int, int, uint32_t *);
 const char	*if_json(struct work *);
-struct ucl_object_s *if_object(struct work *, const char *);
+int		 if_snapshot(struct work *, const char *, struct ucl_object_s **);
 int		 if_recreate(struct work *, const char *, const struct ucl_object_s *, int,
 		    int, const char **);
 bool		 if_owning(const struct sockaddr *, char *, size_t);
@@ -898,10 +973,24 @@ struct route_more {
 	const char	*name;		/* rc.conf's for it, or NULL: arc_... */
 	bool		 rc_only;	/* rc.conf alone, the kernel as it is */
 };
+struct route_multipath;
+struct route_change {
+	/* The route list, the saved entry, and a previous name if renamed. */
+	struct arc_variable	 saved[3];
+	size_t			 nsaved;
+	struct route_multipath	*multipath;
+	const char		*deleted_destination;
+	const char		*deleted_gateway;
+	struct route_more	 deleted_more;
+	bool			 live;
+};
 int		 do_route(struct work *, const char *, const char *, bool,
 		    uint32_t, const struct route_more *, bool, const char **);
-int		 route_snapshot(struct work *, const char *, uint32_t,
-		    const char **, struct route_more *, bool *, const char **);
+int		 do_route_tracked(struct work *, const char *, const char *, bool,
+		    uint32_t, const struct route_more *, bool, struct route_change *,
+		    const char **);
+int		 route_undo_multipath(struct work *, const struct route_multipath *,
+		    const char **);
 int		 do_kept_routes(struct work *, struct net_rsp *);
 
 /* invidia/rcconf.c: what of the network rc.conf keeps. */
@@ -909,20 +998,39 @@ bool		 rc_name_ok(const char *);
 bool		 rc_value_ok(const char *);
 const char	*rc_ifname(struct work *, const char *);
 const char	*rc_get(struct work *, const char *);
+int		 rc_read(struct work *, const char *, const char **,
+		    const char **);
+int		 rc_read_override(struct work *, const char *, const char **,
+		    const char **, const char **);
 int		 rc_set(struct work *, const char *, const char *, const char *,
 		    const char **);
-void		 rc_unset(struct work *, const char *);
+int		 rc_unset(struct work *, const char *);
+int		 rc_restore_value(struct work *, const char *, const char *,
+		    const char **);
+bool		 rc_same(const char *, const char *);
+int		 rc_restore_vars(struct work *, const struct arc_variable *,
+		    size_t, const char **);
 int		 rc_alias(struct work *, const char *, const char *,
 		    const char *, const char *, bool, const char **);
+int		 rc_alias_tracked(struct work *, const char *, const char *,
+		    const char *, const char *, bool, struct rc_alias_change *,
+		    const char **);
 int		 rc_word(struct work *, const char *, const char *,
 		    const char *, const char **);
-void		 rc_forget_if(struct work *, const char *);
+const char	**rc_if_names(struct work *, const char *, size_t *,
+		    const char **);
+int		 rc_forget_if(struct work *, const char *, const char **);
 
 /* invidia/wireguard.c: WireGuard, through the base system's wg(8). */
+enum wg_changes {
+	WG_LIVE = 1 << 0,
+	WG_CONF = 1 << 1,
+	WG_RC = 1 << 2,
+};
 int		 do_wireguard(struct work *, struct net_rsp *);
 const char	*wg_check(struct work *, const struct arc_job_spec *);
 int		 do_wg(struct work *, const struct arc_job_spec *,
-		    const char **);
+		    unsigned int *, const char **);
 void		 wg_forget(struct work *, const char *);
 char		*wg_conf_path(struct work *, const char *);
 int		 wg_showconf(struct work *, const char *, char **, const char **);
@@ -933,11 +1041,20 @@ bool		 wg_key_ok(const char *);
 /* luxuria/ipsec.c: a plugin, strongSwan through swanctl(8). */
 int		 do_ipsec(struct work *, struct net_rsp *);
 const char	*ipsec_check(const struct arc_job_spec *);
+enum {
+	IPSEC_CONF, IPSEC_MODEL, IPSEC_PEER, IPSEC_NFILES
+};
+struct ipsec_change {
+	const char	*after[IPSEC_NFILES];	/* NULL for a removed file */
+	bool		 changed[IPSEC_NFILES];
+	bool		 reload_attempted;
+};
 int		 do_ipsec_job(struct work *, const struct arc_job_spec *,
-		    const char **);
+		    struct ipsec_change *, const char **);
 void		 ipsec_conn_files(struct work *, const char *, const char **,
 		    const char **, const char **);
 int		 ipsec_undo(struct work *, const char *, bool, const char **);
+const char	*ipsec_finish_removal(struct work *, const char *);
 int		 ipsec_toggle(struct work *, const char *, bool, const char **);
 
 /* luxuria/bird.c: a plugin, through birdc(8). */
@@ -946,7 +1063,7 @@ void		 bird_watch_start(void);
 void		 smtpd_watch_start(void);
 void		 smtpd_cert_renewed(struct work *);
 const char	*bird_check(const char *, const char *const *, size_t);
-int		 bird_proto_enabled(struct work *, const char *, bool *,
+int		 bird_proto_toggle(struct work *, const char *, bool, bool *,
 		    const char **);
 int		 bird_configure_safe(struct work *, int, const char **);
 int		 bird_configure_confirm(struct work *, const char **);
@@ -984,15 +1101,75 @@ int		 do_bird_routes(struct work *, const char *,
 int		 do_bird_ospf(struct work *, const char *,
 		    struct net_rsp *);
 /* superbia/kernel.c: the kernel's modules and memory. */
+struct kmod_change {
+	const char	*saved;		/* previous boot override, if any */
+	const char	*written;	/* boot value the job wrote */
+	const char	*undo_verb;	/* inverse of a completed live change */
+};
+
 const char	*do_kernel(struct work *, const char **);
-bool		 kld_listed(struct work *, const char *);
 int		 do_kmod(struct work *, const char *, const char *, bool,
 		    const char **);
+int		 do_kmod_tracked(struct work *, const char *, const char *,
+		    bool, struct kmod_change *, const char **);
+int		 kmod_undo(struct work *, const char *,
+		    const struct kmod_change *, const char **);
 bool		 kmod_name_ok(const char *);
+
+/* superbia/sysfiles.c: a daemon's file, boot settings and service. */
+enum service_file_action {
+	SERVICE_FILE_RESTART,
+	SERVICE_FILE_RESTART_IF_RUNNING,
+	SERVICE_FILE_STOP,
+	SERVICE_FILE_STOP_IF_DISABLED,
+};
+
+struct service_file_edit {
+	const char	*service;
+	const char	*path;
+	const char	*backup;
+	struct {
+		const char	*key;
+		const char	*value;
+		const char	*expected;
+	} settings[2];
+	enum service_file_action action;
+	bool		 verify_settings;
+};
+
+struct service_file_change {
+	const char		*path;
+	const char		*backup;
+	const char		*service;
+	const char		*before;
+	const char		*after;
+	struct stat		 original;
+	struct stat		 installed;
+	size_t			 before_len;
+	mode_t			 mode;
+	struct arc_variable	 saved[2];
+	const char		*assigned[2];
+	size_t			 attempted;
+	bool			 observed;
+	bool			 was_running;
+	bool			 told;
+};
+
+int		 service_run_scoped(struct work *, const char *, const char *,
+		    bool *, const char **);
+int		 service_restore_running(struct work *, const char *, bool,
+		    const char **);
+char		*service_file_read(struct work *, const struct service_file_edit *,
+		    struct service_file_change *, const char **);
+int		 service_file_update(struct work *,
+		    const struct service_file_edit *, const char *,
+		    struct service_file_change *, bool, const char **);
+int		 service_file_undo(struct work *, const struct service_file_change *,
+		    const char **);
 
 /* superbia/ntp.c: the NTP servers. */
 int		 do_ntp(struct work *, const char *const *, size_t, bool, bool,
-		    const char **);
+		    struct service_file_change *, const char **);
 bool		 ntp_server_ok(const char *);
 /* gula: what runs, what was written down, how busy it has been. */
 int		 do_processes(struct work *, const char *, struct json_rsp *);
@@ -1001,6 +1178,7 @@ char		*proc_title(const struct arc_job_spec *);
 int		 do_proc_job(struct work *, const struct arc_job_spec *,
 		    const char **);
 bool		 log_name_ok(const char *);
+void		 log_match(const char *, int);
 int		 do_log(struct work *, const char *, const char *, bool,
 		    uint64_t, uint32_t, struct json_rsp *);
 void		 history_start(void);
@@ -1206,7 +1384,8 @@ struct ucl_object_s *bmp_json(const char *, const char *);
 void		 acl_start(void);
 /* invidia/sdwan.c: the rules that steer, and the steering. */
 void		 sdwan_start(void);
-int		 do_sdwan_rules(struct work *, const char *, const char **);
+int		 do_sdwan_rules(struct work *, const char *, bool *,
+		    const char **);
 int		 do_sdwan_steer(struct work *, const char *, const char **);
 void		 sdwan_probe_changed(void);
 struct ucl_object_s;
@@ -1311,11 +1490,18 @@ int		 sdwan_urlf_list(const struct ucl_object_s *, const char *,
 bool		 sdwan_mdr_sig(const struct ucl_object_s *, const char *,
 		    const char **, int *);
 /* luxuria/sdblock.c: the daemons' logs of what they blocked, events. */
+struct log_cursor {
+	dev_t	dev;
+	ino_t	ino;
+	off_t	off;
+};
+bool		 log_cursor_seek(struct log_cursor *, const struct stat *, FILE *);
 enum { SDB_UNBOUND, SDB_SQUID, SDB_ICAP };
 void		 sdblock_watch(int, int, const char *const *,
 		    const char *const *, const struct ucl_object_s *const *);
 void		 sdblock_watch_jail(int, const char *, const char *, int,
 		    const char *const *, const char *const *,
+		    const struct ucl_object_s *const *,
 		    const struct ucl_object_s *const *);
 /* luxuria/idsconf.c: Suricata's YAML from an instance's settings. */
 char		*ids_conf_render(struct work *, const struct ucl_object_s *,
@@ -1339,25 +1525,31 @@ void		 do_system(struct work *, const char *const *, size_t,
 		    struct json_rsp *);
 const char	*sysfile_check(const struct arc_job_spec *);
 char		*sysfile_title(const struct arc_job_spec *);
+struct sysfile_change {
+	const char	*periodic_before;
+	size_t		 before_len;
+	char		*periodic_after;
+	size_t		 periodic_len, attempted, writes;
+	mode_t		 mode;
+	bool		 wrote_file;
+};
 int		 do_sysfile_job(struct work *, const struct arc_job_spec *,
-		    const char **);
+		    struct sysfile_change *, const char **);
 const char	*sysfile_path(struct work *, const char *);
 int		 sysfile_tell(struct work *, const char *, const char **);
 /* superbia/cron.c: cron(8)'s entries, Arcana's file and its part of a
  * user's crontab. */
 void		 do_cron(struct work *, struct json_rsp *);
 int		 cron_next_helper(int, char **);
+int		 cron_run_helper(int, char **);
 const char	*cron_check(const struct arc_job_spec *);
 char		*cron_title(const struct arc_job_spec *);
-int		 do_cron_job(struct work *, const struct arc_job_spec *,
-		    const char **);
-const char	*cron_path(struct work *);
-struct cron_was {			/* a user's crontab as it was */
-	const char	*text;
-	bool		 had;		/* the user had one */
-	bool		 taken;
+struct cron_was {
+	const char	*before, *after;	/* NULL for an absent file or tab */
+	mode_t		 mode;
+	bool		 attempted;
 };
-int		 cron_snap(struct work *, const struct arc_job_spec *,
+int		 do_cron_job(struct work *, const struct arc_job_spec *,
 		    struct cron_was *, const char **);
 int		 cron_undo(struct work *, const struct arc_job_spec *,
 		    const struct cron_was *, const char **);
@@ -1372,18 +1564,30 @@ int		 do_netstore_job(struct work *, const struct arc_job_spec *,
 void		 do_speeder(struct work *, struct json_rsp *);
 const char	*speeder_check(const struct arc_job_spec *);
 char		*speeder_title(const struct arc_job_spec *);
-int		 do_speeder_job(struct work *, const struct arc_job_spec *,
-		    const char **);
 /* A relay as it was, for safe mode: its profile (NULL: the plain one). */
 struct speeder_was {
 	const char	*profile, *flags, *enable, *profiles;
-	const char	*svcj, *svcj_options, *svcj_ipaddrs;
-	bool		 running;
+	const char	*flags_to;
+	struct speeder_setting {
+		const char	*name, *before, *after;
+	}		 settings[6];
+	size_t		 nsettings;
+	struct speeder_relay_state {
+		const char	*profile;
+		bool		 running, attempted;
+	}		*relays;
+	size_t		 nrelays;
+	const char	*enable_to;
+	bool		 running, attempted, live_attempted, flags_attempted;
+	bool		 reload, stop_before_restore, migrate;
 };
-void		 speeder_snap(struct work *, const struct arc_job_spec *,
-		    struct speeder_was *);
+int		 do_speeder_job(struct work *, const struct arc_job_spec *,
+		    struct speeder_was *, const char **);
+int		 speeder_snap(struct work *, const struct arc_job_spec *,
+		    struct speeder_was *, const char **);
 int		 speeder_back(struct work *, const struct speeder_was *,
 		    const char **);
+const char	*speeder_confirm(struct work *, const struct speeder_was *);
 /* A relay's rates, for the history: by its syslog tag, bytes a second
  * taken in plain and added by the FEC, both ways, over its last report. */
 struct speeder_rate {
@@ -1446,8 +1650,12 @@ struct ucl_object_s *suricata_build_json(struct work *);
 struct ucl_object_s *suricata_captures_json(struct work *, const char *);
 void		 suricata_profiling(struct work *, const char *,
 		    struct json_rsp *);
+/* superbia/rtadvd.c: jobs and the rc.d interface selection rules. */
+enum rtl { RTL_AUTO, RTL_NONE, RTL_LIST };
+enum rtl	 rtadvd_list(const char *);
+bool		 rtadvd_enabled(const char *);
 int		 do_rtadvd(struct work *, const char *, const char *const *,
-		    size_t, bool, bool, const char **);
+		    size_t, bool, bool, struct service_file_change *, const char **);
 int		 rtadvd_enter(struct work *, const char *, const char **);
 /* invidia/pfkey.c: PF_KEYv2 in the agent's own process.  An SA as it is
  * put in or read back: the keys raw, put in only, never read back.  A
@@ -1620,13 +1828,20 @@ bool		 sysctl_tunable(struct work *, const char *,
 const char	*sysctl_conf_path(char *, size_t);
 void		 sysctl_conf_lock(void);
 void		 sysctl_conf_unlock(void);
+struct sysctl_change {
+	const char	*live_before, *live_after;
+	char		*conf_before, *conf_after;
+	mode_t		 conf_mode;
+	bool		 live;
+};
 int		 do_sysctl_set(struct work *, const char *, const char *, bool,
-		    const char **);
+		    struct sysctl_change *, const char **);
 bool		 sysctl_name_ok(const char *);
-const char	*sysctl_get(struct work *, const char *, const char **);
-const char	*sysctl_conf_get(struct work *, const char *);
-int		 sysctl_conf_restore(struct work *, const char *, const char *,
-		    const char **);
+int		 sysctl_prepare(struct work *, const char *, bool,
+		    struct sysctl_change *, const char **);
+int		 sysctl_undo(struct work *, const char *,
+		    const struct sysctl_change *, const char **);
+bool		 sysctl_unchanged(const struct sysctl_change *);
 bool		 valid_jail(const char *);
 /* What builds share: the build directory's keys and clones. */
 extern pthread_mutex_t	 build_lock;
@@ -1643,10 +1858,18 @@ bool		 sysctl_value_ok(const char *);
 int		 do_l2(struct work *, bool, struct net_rsp *);
 const char	*bridge_holding(struct work *, const char *);
 const char	*l2_check(const struct arc_job_spec *);
-int		 l2_destroy(struct work *, const char *, const char **);
+struct l2_change {
+	struct arc_variable	 saved[3];
+	const char		*created;
+	size_t			 nsaved;
+	bool			 bridge_live;
+	bool			 member_raised;
+};
 char		*l2_title(const struct arc_job_spec *);
 int		 do_l2_job(struct work *, const struct arc_job_spec *,
-		    const char **);
+		    struct l2_change *, const char **);
+int		 l2_undo_live(struct work *, const struct arc_job_spec *,
+		    const struct l2_change *, const char **);
 int		 do_ipfw(struct work *, struct net_rsp *);
 int		 do_fw_trace(struct work *, const char *, uint32_t, uint32_t,
 		    struct json_rsp *);
@@ -1668,7 +1891,17 @@ int		 ipfw_kept_commit(struct work *, cbl_req *, const char *,
 int		 ipfw_kept_undo(struct work *, const char *, const char **);
 const char	*ipfw_check(const struct arc_job_spec *);
 char		*ipfw_title(const struct arc_job_spec *);
-int		 do_ipfw_job(struct work *, const struct arc_job_spec *, bool *,
+struct ipfw_job_change {
+	struct arc_variable	*modules;
+	const char		*rule;
+	const char		*kept;
+	size_t			 nmodules;
+	size_t			 nrc;
+	bool			 was_on;
+	bool			 live;
+};
+int		 do_ipfw_job(struct work *, const struct arc_job_spec *,
+		    const char *, struct ipfw_job_change *, bool *,
 		    const char **);
 const char	*ipfw_settle(struct work *, bool);
 /*
@@ -1694,9 +1927,13 @@ int		 feed_load(struct work *, const struct feed_req *,
 		    struct feed_rsp *, const char **);
 int		 feed_drop(struct work *, const char *, bool *, const char **);
 void		 feeds_mark(struct work *, struct ucl_object_s *);
-int		 feeds_fill_set1(struct work *);
+int		 feeds_fill_set1(struct work *, const char **);
 void		 feeds_start(void);
-const char	*ipfw_unadd(struct work *, const struct arc_job_spec *);
+const char	*ipfw_unadd(struct work *, long, const char *);
+int		 ipfw_table_entry(struct work *, const char *, const char *,
+		    const char **, const char **);
+const char	*ipfw_table_undo(struct work *, const struct arc_job_spec *,
+		    const char *);
 int		 transport_watch(cbl_ctx *);
 void		 transport_add(const char *, cbl_listener *);
 void		 transport_init(cbl_ctx *, cbl_loop *, cbl_tls *);
@@ -1830,14 +2067,30 @@ int		 idsfw_set(struct work *, int, const struct idsfw *,
 void		 plugins_there(struct work *, int, const char *,
 		    const char *const **, size_t *);
 void		 plugins_forget(void);
+struct if_vnet_change {
+	const char	*ifname;
+	const char	*path;
+	char		*before;
+	char		*after;
+	size_t		 before_len;
+	size_t		 after_len;
+	int		 jid;
+	bool		 live;
+	bool		 write_attempted;
+};
 int		 do_if_vnet(struct work *, const char *, const char *, bool,
-		    bool, const char **);
+		    bool, struct if_vnet_change *, const char **);
+int		 if_vnet_undo(struct work *, const char *, bool,
+		    struct if_vnet_change *, const char **);
 char *const	*scope_argv(struct work *, char *const []);
 char *const	*scope_jexec(struct work *, char *const []);
 pid_t		 scope_pidfile(struct work *, const char *, const char *);
 void		 scope_pid_stop(struct work *, const char *, const char *, int);
 int		 scope_dirfd(struct work *, const char *);
 int		 scope_open_dir(struct work *, const char *, const char **);
+struct stat;
+char		*scope_slurp_stat(struct work *, const char *, size_t *,
+		    struct stat *);
 char		*scope_slurp(struct work *, const char *, size_t *);
 int		 scope_replace(struct work *, const char *, const char *,
 		    size_t, mode_t, const char *);
@@ -1864,7 +2117,8 @@ char		*ifq_text(const char *, const char *, const char *);
 char		**helper_argv(struct work *, const char *, size_t,
 		    const char *const []);
 int		 route_helper(int, char **);
-int		 route_list(FILE *, int, uint32_t, const char *, const char *);
+int		 route_list(FILE *, int, uint32_t, const char *, const char *,
+		    bool);
 int		 route_lookup(FILE *, const char *, uint32_t);
 int		 route_loopback(int);
 int		 neigh_list(FILE *, int, const char *);

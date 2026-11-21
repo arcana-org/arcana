@@ -655,6 +655,61 @@ yr_crashes(cbl_conn *conn, const char *const *words, size_t n,
 }
 
 int
+yr_dumps(cbl_conn *conn, ucl_object_t **data, char *err, size_t errlen)
+{
+	struct arcana_crashes_crashes_dumps_input	in;
+
+	memset(&in, 0, sizeof(in));
+	return (flat_call(conn, "arcana-crashes", "crashes", "dumps", &in,
+	    sizeof(struct arcana_crashes_crashes_dumps_output), NULL, data, err,
+	    errlen));
+}
+
+/* An address of either family, as the union types take it. */
+#define	YR_ADDRESS(u, s) do {						\
+	(u).which = strchr((s), ':') != NULL;				\
+	(u).v.m0 = (s);							\
+} while (0)
+
+int
+yr_ping(cbl_conn *conn, const char *jail, const char *address, int count,
+    int size, const char *source, long fib, ucl_object_t **data, char *err,
+    size_t errlen)
+{
+	struct arcana_troubleshoot_troubleshoot_ping_input	in;
+
+	memset(&in, 0, sizeof(in));
+	in.has_address = true;
+	YR_ADDRESS(in.address, address);
+	if ((in.has_count = count > 0))
+		in.count = (uint8_t)count;
+	if ((in.has_size = size >= 0))
+		in.size = (uint16_t)size;
+	if ((in.has_source = source != NULL))
+		YR_ADDRESS(in.source, source);
+	if ((in.has_fib = fib >= 0))
+		in.fib = (uint32_t)fib;
+	in.jail = jail != NULL && jail[0] != '\0' ? jail : NULL;
+	return (flat_call(conn, "arcana-troubleshoot", "troubleshoot", "ping",
+	    &in, sizeof(struct arcana_troubleshoot_troubleshoot_ping_output),
+	    NULL, data, err, errlen));
+}
+
+int
+yr_resolvers(cbl_conn *conn, const char *jail, ucl_object_t **data,
+    char *err, size_t errlen)
+{
+	struct arcana_troubleshoot_troubleshoot_resolvers_input	in;
+
+	memset(&in, 0, sizeof(in));
+	in.jail = jail != NULL && jail[0] != '\0' ? jail : NULL;
+	return (flat_call(conn, "arcana-troubleshoot", "troubleshoot",
+	    "resolvers", &in,
+	    sizeof(struct arcana_troubleshoot_troubleshoot_resolvers_output),
+	    NULL, data, err, errlen));
+}
+
+int
 yr_system(cbl_conn *conn, const char *jail, const char *const *words,
     size_t n, ucl_object_t **data, char *err, size_t errlen)
 {

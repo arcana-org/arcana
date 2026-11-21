@@ -2,7 +2,7 @@
   "ietf-sid-file:sid-file": {
     "module-name": "arcana-troubleshoot",
     "module-revision": "2026-10-15",
-    "sid-file-version": 3,
+    "sid-file-version": 4,
     "description": "RFC 9595's experimental range, for now (share/yang/SIDS.md).",
     "dependency-revision": [
       {
@@ -813,6 +813,186 @@
         "namespace": "data",
         "identifier": "/arcana-troubleshoot:troubleshoot/path-check/output/firewall/reply-out/action",
         "sid": "70656"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping",
+        "sid": "70657"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/input",
+        "sid": "70658"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/input/address",
+        "sid": "70659"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/input/count",
+        "sid": "70660"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/input/fib",
+        "sid": "70661"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/input/jail",
+        "sid": "70662"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/input/size",
+        "sid": "70663"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/input/source",
+        "sid": "70664"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/output",
+        "sid": "70665"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/output/address",
+        "sid": "70666"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/output/family",
+        "sid": "70667"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/output/loss",
+        "sid": "70668"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/output/note",
+        "sid": "70669"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/output/received",
+        "sid": "70670"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/output/reply",
+        "sid": "70671"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/output/reply/bytes",
+        "sid": "70672"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/output/reply/from",
+        "sid": "70673"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/output/reply/rtt",
+        "sid": "70674"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/output/reply/sequence",
+        "sid": "70675"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/output/reply/ttl",
+        "sid": "70676"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/output/rtt-avg",
+        "sid": "70677"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/output/rtt-max",
+        "sid": "70678"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/output/rtt-min",
+        "sid": "70679"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/output/rtt-stddev",
+        "sid": "70680"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/output/transmitted",
+        "sid": "70681"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/resolvers",
+        "sid": "70682"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/resolvers/input",
+        "sid": "70683"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/resolvers/input/jail",
+        "sid": "70684"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/resolvers/output",
+        "sid": "70685"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/resolvers/output/forward-tls",
+        "sid": "70686"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/resolvers/output/forwarder",
+        "sid": "70687"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/resolvers/output/local-unbound",
+        "sid": "70688"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/resolvers/output/nameserver",
+        "sid": "70689"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/resolvers/output/note",
+        "sid": "70690"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/resolvers/output/option",
+        "sid": "70691"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/resolvers/output/search",
+        "sid": "70692"
       }
     ]
   }

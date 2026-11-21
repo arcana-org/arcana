@@ -68,25 +68,102 @@ rc_ifname(struct work *w, const char *ifname)
 	return (s);
 }
 
-/* The value of name, or NULL when rc.conf does not set it. */
-const char *
-rc_get(struct work *w, const char *name)
+static bool
+rc_missing(const struct execres *res)
+{
+
+	return (res->status == 1 && res->outlen == 0 && res->errlen == 0);
+}
+
+/* Read a variable exactly. An unset variable has no value or diagnostic. */
+int
+rc_read(struct work *w, const char *name, const char **value, const char **errp)
 {
 	struct execres	 res;
-	char		*argv[5], *v;
+	char		*argv[5];
+	size_t		 n;
 
-	if (!rc_name_ok(name))
-		return (NULL);
+	*value = NULL;
+	if (!rc_name_ok(name)) {
+		if (errp != NULL)
+			*errp = "not an rc.conf variable name";
+		return (-1);
+	}
 
 	argv[0] = (char *)(uintptr_t)opts.sysrc_bin;
 	argv[1] = (char *)(uintptr_t)"-i";
 	argv[2] = (char *)(uintptr_t)"-n";
 	argv[3] = (char *)(uintptr_t)name;
 	argv[4] = NULL;
-	if (run_read(w, argv, &res) != 0 || res.out == NULL)
+	if (run_read(w, argv, &res) != 0) {
+		if (rc_missing(&res))
+			return (0);
+		if (errp != NULL)
+			*errp = wtext(w, wmask(w, exec_error(w, &res, "sysrc")));
+		return (-1);
+	}
+	if (res.out != NULL) {
+		n = strcspn(res.out, "\n");
+		if (errp != NULL && res.out[n] == '\n' && res.out[n + 1] != '\0') {
+			*errp = wfmt(w, "%s has more than one line", name);
+			return (-1);
+		}
+		*value = wstrndup(w, res.out, n);
+	}
+	return (0);
+}
+
+/* Find the file that defines the setting without reading its value. */
+static int
+rc_origin(struct work *w, const char *name, struct execres *res)
+{
+	char	*argv[6];
+
+	argv[0] = (char *)(uintptr_t)opts.sysrc_bin;
+	argv[1] = (char *)(uintptr_t)"-i";
+	argv[2] = (char *)(uintptr_t)"-F";
+	argv[3] = (char *)(uintptr_t)"-n";
+	argv[4] = (char *)(uintptr_t)name;
+	argv[5] = NULL;
+	return (run_read(w, argv, res));
+}
+
+/* Read the effective value and the override a rollback must restore. */
+int
+rc_read_override(struct work *w, const char *name, const char **value,
+    const char **override, const char **errp)
+{
+	struct execres	res;
+
+	*override = NULL;
+	if (rc_read(w, name, value, errp) != 0)
+		return (-1);
+	if (*value == NULL)
+		return (0);
+	if (rc_origin(w, name, &res) != 0) {
+		*errp = wtext(w, wmask(w, exec_error(w, &res, "sysrc")));
+		return (-1);
+	}
+	if (strcmp(res.out, "/etc/defaults/rc.conf\n") == 0)
+		return (0);
+	if (!rc_value_ok(*value)) {
+		*errp = wfmt(w, "%s could not be restored to its current value",
+		    name);
+		return (-1);
+	}
+	*override = *value;
+	return (0);
+}
+
+/* For ordinary reads, an empty or unavailable value is left out. */
+const char *
+rc_get(struct work *w, const char *name)
+{
+	const char	*v;
+
+	if (rc_read(w, name, &v, NULL) != 0 || v == NULL || v[0] == '\0')
 		return (NULL);
-	v = wstrndup(w, res.out, strcspn(res.out, "\n"));
-	return (v[0] != '\0' ? v : NULL);
+	return (v);
 }
 
 /* name=value, or with op "+=" and "-=" an item on or off its list. */
@@ -107,27 +184,81 @@ rc_set(struct work *w, const char *name, const char *op, const char *value,
 	argv[1] = wfmt(w, "%s%s%s", name, op, value);
 	argv[2] = NULL;
 	if (run_exec(w, argv, &res) != 0) {
-		*errp = wtext(w, exec_error(w, &res, "sysrc"));
+		*errp = wtext(w, wmask(w, exec_error(w, &res, "sysrc")));
 		return (-1);
 	}
 	return (0);
 }
 
 /* Take name out of rc.conf; that it was not there is no failure. */
-void
+int
 rc_unset(struct work *w, const char *name)
 {
 	struct execres	 res;
 	char		*argv[5];
 
 	if (!rc_name_ok(name))
-		return;
+		return (-1);
 	argv[0] = (char *)(uintptr_t)opts.sysrc_bin;
 	argv[1] = (char *)(uintptr_t)"-i";
 	argv[2] = (char *)(uintptr_t)"-x";
 	argv[3] = (char *)(uintptr_t)name;
 	argv[4] = NULL;
-	(void)run_exec(w, argv, &res);
+	if (run_exec(w, argv, &res) == 0)
+		return (0);
+	/* A silent status 1 can mean that the setting was already absent. */
+	if (!rc_missing(&res))
+		return (-1);
+	if (rc_origin(w, name, &res) != 0)
+		return (rc_missing(&res) ? 0 : -1);
+	return (res.out != NULL && strcmp(res.out, "/etc/defaults/rc.conf\n") ==
+	    0 ? 0 : -1);
+}
+
+/* An empty override and an inherited value are different. */
+bool
+rc_same(const char *a, const char *b)
+{
+
+	return (a == b || (a != NULL && b != NULL && strcmp(a, b) == 0));
+}
+
+int
+rc_restore_value(struct work *w, const char *name, const char *value,
+    const char **errp)
+{
+
+	if (value != NULL)
+		return (rc_set(w, name, "=", value, errp));
+	if (rc_unset(w, name) == 0)
+		return (0);
+	*errp = wfmt(w, "could not unset %s", name);
+	return (-1);
+}
+
+/* Attempt every saved variable even if one cannot be restored. */
+int
+rc_restore_vars(struct work *w, const struct arc_variable *vars, size_t n,
+    const char **errp)
+{
+	const struct arc_variable	*v;
+	const char			*e;
+	size_t				 i;
+	int				 rc;
+
+	rc = 0;
+	*errp = NULL;
+	for (i = 0; i < n; i++) {
+		v = &vars[i];
+		exec_set_secret(true);
+		if (rc_restore_value(w, v->key, v->value, &e) != 0) {
+			if (rc == 0)
+				*errp = e;
+			rc = -1;
+		}
+		exec_set_secret(false);
+	}
+	return (rc);
 }
 
 /* Is word one of the words of value? */
@@ -153,17 +284,25 @@ has_word(const char *value, const char *word)
  * without its prefix length, spec what follows the family.
  */
 int
-rc_alias(struct work *w, const char *ifname, const char *af, const char *addr,
-    const char *spec, bool remove, const char **errp)
+rc_alias_tracked(struct work *w, const char *ifname, const char *af,
+    const char *addr, const char *spec, bool remove,
+    struct rc_alias_change *change, const char **errp)
 {
-	const char	*v, *next;
-	int		 n, at;
+	const char	*names[ALIAS_MAX], *values[ALIAS_MAX], *v;
+	int		 n, at, first, end, i;
 
+	if (change != NULL)
+		memset(change, 0, sizeof(*change));
 	ifname = rc_ifname(w, ifname);
 	at = -1;
 	for (n = 0; n < ALIAS_MAX; n++) {
-		if ((v = rc_get(w, wfmt(w, "ifconfig_%s_alias%d", ifname,
-		    n))) == NULL)
+		names[n] = wfmt(w, "ifconfig_%s_alias%d", ifname, n);
+		if (change == NULL)
+			v = rc_get(w, names[n]);
+		else if (rc_read(w, names[n], &v, errp) != 0)
+			return (-1);
+		values[n] = v;
+		if (v == NULL || v[0] == '\0')
 			break;
 		if (at == -1 && has_word(v, addr))
 			at = n;
@@ -175,20 +314,51 @@ rc_alias(struct work *w, const char *ifname, const char *af, const char *addr,
 			*errp = "too many aliases in rc.conf";
 			return (-1);
 		}
-		return (rc_set(w, wfmt(w, "ifconfig_%s_alias%d", ifname, n),
-		    "=", wfmt(w, "%s %s", af, spec), errp));
+		first = n;
+		end = n + 1;
+	} else {
+		if (at == -1)
+			return (0);	/* not kept: nothing to forget */
+		first = at;
+		end = n;
 	}
-	if (at == -1)
-		return (0);		/* not kept: nothing to forget */
-	for (; at + 1 < n; at++) {
-		next = rc_get(w, wfmt(w, "ifconfig_%s_alias%d", ifname,
-		    at + 1));
-		if (next == NULL || rc_set(w, wfmt(w, "ifconfig_%s_alias%d",
-		    ifname, at), "=", next, errp) != 0)
+	if (change != NULL) {
+		change->saved = wcalloc(w, (size_t)(end - first),
+		    sizeof(*change->saved));
+		for (i = first; i < end; i++) {
+			if (!rc_value_ok(values[i])) {
+				*errp = wfmt(w, "%s cannot be put back through "
+				    "sysrc", names[i]);
+				return (-1);
+			}
+			change->saved[i - first].key =
+			    (char *)(uintptr_t)names[i];
+			change->saved[i - first].value =
+			    (char *)(uintptr_t)values[i];
+		}
+	}
+	for (i = first; i < end; i++) {
+		v = !remove ? wfmt(w, "%s %s", af, spec) :
+		    i + 1 < n ? values[i + 1] : NULL;
+		if (v != NULL) {
+			if (rc_set(w, names[i], "=", v, errp) != 0)
+				return (-1);
+		} else if (rc_unset(w, names[i]) != 0) {
+			*errp = wfmt(w, "could not unset %s", names[i]);
 			return (-1);
+		}
+		if (change != NULL && !w->dry)
+			change->nsaved++;
 	}
-	rc_unset(w, wfmt(w, "ifconfig_%s_alias%d", ifname, at));
 	return (0);
+}
+
+int
+rc_alias(struct work *w, const char *ifname, const char *af, const char *addr,
+    const char *spec, bool remove, const char **errp)
+{
+
+	return (rc_alias_tracked(w, ifname, af, addr, spec, remove, NULL, errp));
 }
 
 /*
@@ -197,6 +367,31 @@ rc_alias(struct work *w, const char *ifname, const char *af, const char *addr,
  * not; a table's pair first on the line; with value NULL, the pair
  * taken out.
  */
+/* v without the pair key N (key ends in a space): NULL when nothing
+ * is left; v itself when it has no such pair. */
+static const char *
+word_out(struct work *w, const char *v, const char *key)
+{
+	const char	*p, *e;
+	size_t		 len;
+
+	len = strlen(key);
+	for (p = v; (p = strstr(p, key)) != NULL; p += len) {
+		if (p != v && p[-1] != ' ')
+			continue;
+		e = p + len + strspn(p + len, "0123456789");
+		/* Out, and the space after it, or before it at the end. */
+		e += strspn(e, " ");
+		if (*e == '\0')
+			while (p > v && p[-1] == ' ')
+				p--;
+		if (p == v && *e == '\0')
+			return (NULL);
+		return (wfmt(w, "%.*s%s", (int)(p - v), v, e));
+	}
+	return (v);
+}
+
 int
 rc_word(struct work *w, const char *ifname, const char *word,
     const char *value, const char **errp)
@@ -208,61 +403,91 @@ rc_word(struct work *w, const char *ifname, const char *word,
 	name = wfmt(w, "ifconfig_%s", rc_ifname(w, ifname));
 	key = wfmt(w, "%s ", word);
 	len = strlen(key);
+	v = rc_get(w, name);
 	/*
 	 * A table leads the line: ifconfig(8) takes its words in order at
 	 * boot, and an address set before the table has its route in
-	 * table 0.  Taken out where it was, put first.
+	 * table 0.  Taken out where it was, put first: one sysrc, worked
+	 * out from the line read once (a dry run's is the job's).
 	 */
 	if (value != NULL && (strcmp(word, "fib") == 0 || strcmp(word,
 	    "tunnelfib") == 0)) {
-		if (rc_word(w, ifname, word, NULL, errp) != 0)
-			return (-1);
-		v = rc_get(w, name);
+		v = v != NULL ? word_out(w, v, key) : NULL;
 		return (rc_set(w, name, "=", v != NULL && v[0] != '\0' ?
 		    wfmt(w, "%s%s %s", key, value, v) : wfmt(w, "%s%s", key,
 		    value), errp));
 	}
-	if ((v = rc_get(w, name)) == NULL)
+	if (v == NULL)
 		return (value == NULL ? 0 : rc_set(w, name, "=", wfmt(w,
 		    "%s%s", key, value), errp));
+	if (value == NULL) {
+		if ((p = word_out(w, v, key)) == v)
+			return (0);
+		if (p == NULL) {
+			if (rc_unset(w, name) == 0)
+				return (0);
+			*errp = wfmt(w, "could not unset %s", name);
+			return (-1);
+		}
+		return (rc_set(w, name, "=", p, errp));
+	}
 	for (p = v; (p = strstr(p, key)) != NULL; p += len) {
 		if (p != v && p[-1] != ' ')
 			continue;
 		e = p + len + strspn(p + len, "0123456789");
-		if (value != NULL)
-			return (rc_set(w, name, "=", wfmt(w, "%.*s%s%s%s",
-			    (int)(p - v), v, key, value, e), errp));
-		/* Out, and the space after it, or before it at the end. */
-		e += strspn(e, " ");
-		if (*e == '\0')
-			while (p > v && p[-1] == ' ')
-				p--;
-		if (p == v && *e == '\0') {
-			rc_unset(w, name);
-			return (0);
-		}
-		return (rc_set(w, name, "=", wfmt(w, "%.*s%s", (int)(p - v),
-		    v, e), errp));
+		return (rc_set(w, name, "=", wfmt(w, "%.*s%s%s%s",
+		    (int)(p - v), v, key, value, e), errp));
 	}
-	return (value == NULL ? 0 : rc_set(w, name, "=", wfmt(w, "%s %s%s", v,
-	    key, value), errp));
+	return (rc_set(w, name, "=", wfmt(w, "%s %s%s", v, key, value), errp));
 }
 
-/* Every variable rc.conf keeps of a cloned interface that is no more. */
-void
-rc_forget_if(struct work *w, const char *ifname)
+/* The variables removed when rc.conf stops bringing up a clone. */
+const char **
+rc_if_names(struct work *w, const char *ifname, size_t *np,
+    const char **errp)
 {
-	int	n;
+	const char	**names, *name, *value;
+	int		 n, error;
 
 	ifname = rc_ifname(w, ifname);
-	rc_unset(w, wfmt(w, "ifconfig_%s", ifname));
-	rc_unset(w, wfmt(w, "ifconfig_%s_descr", ifname));
-	rc_unset(w, wfmt(w, "ifconfig_%s_ipv6", ifname));
-	rc_unset(w, wfmt(w, "create_args_%s", ifname));
+	names = wcalloc(w, 4 + ALIAS_MAX, sizeof(*names));
+	names[0] = wfmt(w, "ifconfig_%s", ifname);
+	names[1] = wfmt(w, "ifconfig_%s_descr", ifname);
+	names[2] = wfmt(w, "ifconfig_%s_ipv6", ifname);
+	names[3] = wfmt(w, "create_args_%s", ifname);
+	*np = 4;
 	for (n = 0; n < ALIAS_MAX; n++) {
-		if (rc_get(w, wfmt(w, "ifconfig_%s_alias%d", ifname, n)) ==
-		    NULL)
+		name = wfmt(w, "ifconfig_%s_alias%d", ifname, n);
+		/* A CARP alias can contain its passphrase. */
+		exec_set_secret(true);
+		error = rc_read(w, name, &value, errp);
+		exec_set_secret(false);
+		if (error != 0) {
+			if (errp != NULL)
+				return (NULL);
 			break;
-		rc_unset(w, wfmt(w, "ifconfig_%s_alias%d", ifname, n));
+		}
+		if (value == NULL || value[0] == '\0')
+			break;
+		names[(*np)++] = name;
 	}
+	return (names);
+}
+
+/* Remove a clone's variables. With no error output this is best effort. */
+int
+rc_forget_if(struct work *w, const char *ifname, const char **errp)
+{
+	const char	**names;
+	size_t		 i, n;
+
+	if ((names = rc_if_names(w, ifname, &n, errp)) == NULL)
+		return (-1);
+	for (i = 0; i < n; i++) {
+		if (rc_unset(w, names[i]) == 0 || errp == NULL)
+			continue;
+		*errp = wfmt(w, "could not unset %s", names[i]);
+		return (-1);
+	}
+	return (0);
 }

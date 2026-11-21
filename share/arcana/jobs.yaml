@@ -503,16 +503,16 @@ kinds:
     uses: jail args text force
     values: verb=conf|enable|disable|start|stop|restart
   - kind: cron
-    title: A cron entry or variable of Arcana's added, deleted, replaced, set or unset, in its file or a user's crontab
-    needs: verb text
-    uses: jail user description args safe
-    values: verb=add|delete|replace|setvar|unsetvar
+    title: A cron entry or variable of Arcana's added, deleted, replaced, set or unset, in its file or a user's crontab; or an entry run now
+    needs: verb
+    uses: jail user description args text safe
+    values: verb=add|delete|replace|setvar|unsetvar|run
     destroys: verb=delete|unsetvar
   - kind: crash
-    title: A core the kernel dumped taken away
+    title: A core the kernel dumped taken away, or a kernel dump savecore saved
     needs: verb args
     uses: jail
-    values: verb=delete
+    values: verb=delete|dump-delete
     destroys: always
   - kind: pkg-audit-fetch
     title: The vulnerability database fetched (pkg audit -F)

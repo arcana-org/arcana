@@ -131,12 +131,14 @@ struct http_arg {
 
 struct route;
 struct task;
+struct host_dns;
 
 struct http_request {
 	int			 method;
 	char			*path;		/* decoded */
 	char			*query_string;	/* escaped, as a URL has it */
 	void			*hdlr_extra;	/* the handler's */
+	struct host_dns		*host_dns;	/* host registry validation */
 	struct conn		*owner;		/* of a WebSocket being made */
 	struct http_body	*http_body;	/* NULL when it had none */
 
@@ -158,6 +160,9 @@ struct http_request {
 	bool			 stream_end;
 	int			 flags;
 	TAILQ_ENTRY(http_request) list;
+	uint64_t		 audit_ticket;
+	size_t			 reply_pending;
+	TAILQ_ENTRY(http_request) reply_link;
 };
 
 /* A route: an exact path, or a POSIX extended expression when it starts
@@ -177,6 +182,7 @@ extern const size_t		nroutes;
 
 void		 http_response(struct http_request *, int, const void *,
 		    size_t);
+bool		 http_response_reset(struct http_request *);
 const char	*web_peer(struct http_request *, char *, size_t);
 void		 http_response_header(struct http_request *, const char *,
 		    const char *);
@@ -248,6 +254,7 @@ struct task {
 	task_fn			*entry;
 	task_cb			*cb;
 	struct http_request	*req;
+	struct http_request	*reply_to;
 	int			 state;
 	int			 result;
 	bool			 queued;	/* on the loop's list of ready */
@@ -274,13 +281,24 @@ void		 web_describe(struct http_request *, char *, size_t, char *,
 /* Who this thread acts for, in words, and from where: its request's
  * or its task's; "" for none (the console's own). */
 void		 web_acting_words(char *, size_t, char *, size_t);
+bool		 web_audit_defer(uint64_t);
+void		 web_wake(void);
+int		 audit_init(void);
+void		 audit_quiesce(void);
+bool		 audit_done(uint64_t);
 /* The program's: said as the worker stops; its writes let finish. */
 void		 hosts_tally_log(void);
+void		 cplug_store_quiesce(void);
+void		 feeds_signins_quiesce(void);
+void		 auth_sessions_quiesce(void);
+void		 credentials_quiesce(void);
 void		 store_quiesce(void);
 
 void		 task_create(struct task *, task_fn *);
 void		 task_bind_request(struct task *, struct http_request *);
 void		 task_bind_callback(struct task *, task_cb *);
+/* A completion callback whose task must finish before the current reply. */
+void		 task_bind_reply(struct task *, task_cb *);
 void		 task_bind_principal(struct task *, const struct principal *);
 void		 task_run(struct task *);
 int		 task_state(struct task *);
@@ -304,6 +322,7 @@ int		 arcw_init(void);
  * reads may be older than what it said it changed); NULL for none.  On
  * the loop, cheap. */
 const char	*arcw_warning(void);
+bool		 arcw_available(struct http_request *);
 /* The web.conf the console reads. */
 extern const char	*web_conf_path;
 /* Its certificate and key, of server { }; NULL without TLS. */

@@ -313,6 +313,10 @@ renew_body()
 	atf_check -o save:st.json "$JGC" -c "$URI" $C1 tls
 	atf_check -o match:'"subject":"CN=server","issuer":"CN=ca"' \
 	    -o match:'"pending":false' cat st.json
+	# The host's agent part: when its certificate runs out, the days
+	# left until then.
+	atf_check -o match:'"tls-not-after": ?"20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9:]+Z"' \
+	    -o match:'"tls-days-left": ?[0-9]+' "$JGC" -c "$URI" $C1 get host
 	# A key made there, never sent; the request for it signed here.
 	atf_check -o save:csr.json "$JGC" -c "$URI" $C1 tls csr
 	csr_of csr.json > new.csr

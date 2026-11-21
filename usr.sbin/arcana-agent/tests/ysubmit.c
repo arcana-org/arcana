@@ -11,6 +11,8 @@
  * refusal and exit 1.
  *
  *	ysubmit uri interface ...
+ *	ysubmit uri --if-set interface mtu description [jail]
+ *		submit one safe, persistent interface change
  */
 
 #include <err.h>
@@ -58,6 +60,7 @@ int
 main(int argc, char **argv)
 {
 	struct arcana_jobs_submit_input_change_if_state *st;
+	struct arcana_jobs_submit_input_change_if_set set = { 0 };
 	struct arcana_jobs_submit_input	 in;
 	struct arcana_jobs_submit_output out;
 	const struct cbl_ynode		*n, *nin, *nout;
@@ -67,25 +70,45 @@ main(int argc, char **argv)
 	cbl_yarena			*a;
 	ychange				*v;
 	char				 why[256];
-	int				 i, error;
+	const char			*bad;
+	int				 i, error, count;
+	bool				 ifset;
 
 	if (argc < 3)
 		errx(2, "usage: ysubmit uri interface ...");
+	ifset = strcmp(argv[2], "--if-set") == 0;
+	if (ifset && argc != 6 && argc != 7)
+		errx(2, "usage: ysubmit uri --if-set interface mtu description [jail]");
+	count = ifset ? 1 : argc - 2;
 	if ((n = rpc_node("submit", &nin, &nout)) == NULL || nin == NULL ||
 	    nout == NULL)
 		errx(1, "no arcana-jobs:submit in the tables");
-	if ((v = calloc((size_t)argc - 2, sizeof(*v))) == NULL ||
-	    (st = calloc((size_t)argc - 2, sizeof(*st))) == NULL)
+	if ((v = calloc((size_t)count, sizeof(*v))) == NULL ||
+	    (st = calloc((size_t)count, sizeof(*st))) == NULL)
 		err(1, NULL);
-	for (i = 2; i < argc; i++) {
-		st[i - 2].interface = argv[i];
-		st[i - 2].has_up = true;
-		st[i - 2].up = true;
-		v[i - 2].kind = ARCANA_JOBS_SUBMIT_INPUT_CHANGE_KIND_IF_STATE;
-		v[i - 2].if_state = &st[i - 2];
+	if (ifset) {
+		set.interface = argv[3];
+		set.has_mtu = true;
+		set.mtu = (uint32_t)strtonum(argv[4], 0, UINT32_MAX, &bad);
+		if (bad != NULL)
+			errx(2, "MTU %s", bad);
+		set.description = argv[5];
+		set.jail = argc == 7 ? argv[6] : NULL;
+		set.has_persist = set.persist = true;
+		v[0].kind = ARCANA_JOBS_SUBMIT_INPUT_CHANGE_KIND_IF_SET;
+		v[0].if_set = &set;
+		v[0].has_safe = v[0].safe = true;
+	} else {
+		for (i = 0; i < count; i++) {
+			st[i].interface = argv[i + 2];
+			st[i].has_up = true;
+			st[i].up = true;
+			v[i].kind = ARCANA_JOBS_SUBMIT_INPUT_CHANGE_KIND_IF_STATE;
+			v[i].if_state = &st[i];
+		}
 	}
 	memset(&in, 0, sizeof(in));
-	in.change.n = (size_t)argc - 2;
+	in.change.n = (size_t)count;
 	in.change.v = v;
 	if ((error = cbl_ctx_new(&ctx)) != 0 ||
 	    (error = cbl_conn_new(ctx, argv[1], 0, &c)) != 0 ||

@@ -2185,7 +2185,7 @@ submodule arcana-jobs-kinds {
           presence
             "This kind of job.";
           description
-            "A cron entry or variable of Arcana's added, deleted, replaced, set or unset, in its file or a user's crontab (destroys: verb=delete|unsetvar)";
+            "A cron entry or variable of Arcana's added, deleted, replaced, set or unset, in its file or a user's crontab; or an entry run now (destroys: verb=delete|unsetvar)";
           leaf verb {
             type enumeration {
               enum add;
@@ -2193,16 +2193,11 @@ submodule arcana-jobs-kinds {
               enum replace;
               enum setvar;
               enum unsetvar;
+              enum run;
             }
             mandatory true;
             description
               "Verb";
-          }
-          leaf text {
-            type string;
-            mandatory true;
-            description
-              "The file";
           }
           leaf jail {
             type string;
@@ -2225,6 +2220,11 @@ submodule arcana-jobs-kinds {
             description
               "Arguments";
           }
+          leaf text {
+            type string;
+            description
+              "The file";
+          }
         }
       }
       case crash {
@@ -2232,10 +2232,11 @@ submodule arcana-jobs-kinds {
           presence
             "This kind of job.";
           description
-            "A core the kernel dumped taken away (destroys: always)";
+            "A core the kernel dumped taken away, or a kernel dump savecore saved (destroys: always)";
           leaf verb {
             type enumeration {
               enum delete;
+              enum dump-delete;
             }
             mandatory true;
             description

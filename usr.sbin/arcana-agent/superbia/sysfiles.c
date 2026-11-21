@@ -196,6 +196,237 @@ svc_tell(struct work *w, const char *svc, uint8_t action, const char **errp)
 	return (-1);
 }
 
+/* onestatus exits 1 without an error diagnostic for a stopped daemon. */
+int
+service_run_scoped(struct work *w, const char *name, const char *verb,
+    bool *running, const char **errp)
+{
+	struct execres	 res;
+	char		*argv[4];
+	int		 rc;
+
+	argv[0] = (char *)(uintptr_t)opts.service_bin;
+	argv[1] = (char *)(uintptr_t)name;
+	argv[2] = (char *)(uintptr_t)verb;
+	argv[3] = NULL;
+	if (running != NULL) {
+		rc = run_read(w, scope_jexec(w, argv), &res);
+		*running = rc == 0;
+		if (rc == 0 || (res.status == 1 && res.errlen == 0))
+			return (0);
+	} else if (run_exec(w, scope_jexec(w, argv), &res) == 0)
+		return (0);
+	*errp = wtext(w, exec_error(w, &res, wfmt(w, "service %s %s", name,
+	    verb)));
+	return (-1);
+}
+
+char *
+service_file_read(struct work *w, const struct service_file_edit *edit,
+    struct service_file_change *change, const char **errp)
+{
+	const char	*e;
+	char		*text;
+	size_t		 len;
+	int		 step;
+
+	len = 0;
+	text = scope_slurp_stat(w, edit->path, &len, &change->original);
+	change->before = text;
+	change->before_len = len;
+	if (text != NULL)
+		return (text);
+	if (errno == ENOENT)
+		return (wstrdup(w, ""));
+	e = strerror(errno);
+	step = step_begin(w, STEP_FILE, "read", "%s", edit->path);
+	step_end(w, step, false, "%s", e);
+	*errp = wfmt(w, "%s: %s", edit->path, e);
+	return (NULL);
+}
+
+/* A saved version can also be checked through its backup hard link. */
+static bool
+service_file_matches(struct work *w, const char *path, const char *text,
+    size_t len, mode_t mode, const struct stat *version)
+{
+	struct stat	 sb;
+	char		*current;
+	size_t		 n;
+	bool		 same;
+
+	current = scope_slurp_stat(w, path, &n, &sb);
+	if (current == NULL)
+		return (text == NULL && errno == ENOENT);
+	same = text != NULL && n == len && memcmp(current, text, len) == 0 &&
+	    (sb.st_mode & ALLPERMS) == mode;
+	explicit_bzero(current, n);
+	if (!same || version == NULL)
+		return (same);
+	return (sb.st_dev == version->st_dev && sb.st_ino == version->st_ino &&
+	    sb.st_uid == version->st_uid && sb.st_gid == version->st_gid &&
+	    timespeccmp(&sb.st_mtim, &version->st_mtim, ==));
+}
+
+int
+service_restore_running(struct work *w, const char *name, bool was_running,
+    const char **errp)
+{
+	bool	running;
+
+	if (was_running)
+		return (service_run_scoped(w, name, "onerestart", NULL, errp));
+	if (service_run_scoped(w, name, "onestatus", &running, errp) != 0)
+		return (-1);
+	if (running)
+		return (service_run_scoped(w, name, "onestop", NULL, errp));
+	return (0);
+}
+
+/* Restore the file and boot settings independently after a safe edit. */
+int
+service_file_undo(struct work *w, const struct service_file_change *change,
+    const char **errp)
+{
+	const struct arc_variable	*saved;
+	const char			*base, *backup, *current, *value, *e;
+	size_t				 i;
+	int				 step, rc;
+
+	*errp = NULL;
+	if (change->after == NULL)
+		return (0);
+	base = strrchr(change->path, '/');
+	base = base != NULL ? base + 1 : change->path;
+	backup = wfmt(w, "%.*s%s", (int)(base - change->path), change->path,
+	    change->backup);
+	step = step_begin(w, STEP_FILE, "restore", "%s", change->path);
+	if (!work_dry(w, step)) {
+		if (!service_file_matches(w, change->path, change->after,
+		    strlen(change->after), change->mode, change->observed ?
+		    &change->installed : NULL))
+			*errp = wfmt(w, "%s changed since the job's edit",
+			    change->path);
+		else if (change->before != NULL && !service_file_matches(w,
+		    backup, change->before, change->before_len,
+		    change->original.st_mode & ALLPERMS, &change->original))
+			*errp = wfmt(w, "%s's rollback copy changed", change->path);
+		else if (scope_rename(w, change->path, change->before != NULL ?
+		    change->backup : base, change->before != NULL ? base :
+		    NULL) != 0)
+			*errp = wfmt(w, "%s: %s", change->path, strerror(errno));
+		step_end(w, step, *errp == NULL, *errp != NULL ? "%s" : NULL,
+		    *errp);
+	}
+	for (i = change->attempted; i > 0; i--) {
+		saved = &change->saved[i - 1];
+		e = NULL;
+		rc = rc_read_override(w, saved->key, &value, &current, &e);
+		if (rc == 0 && !rc_same(current, saved->value)) {
+			if (rc_same(current, change->assigned[i - 1]))
+				rc = rc_restore_value(w, saved->key, saved->value, &e);
+			else {
+				e = wfmt(w, "%s changed since the job's edit",
+				    saved->key);
+				rc = -1;
+			}
+		}
+		if (rc != 0 && *errp == NULL)
+			*errp = e;
+	}
+	if (*errp != NULL)
+		return (-1);
+	if (change->told)
+		return (service_restore_running(w, change->service,
+		    change->was_running, errp));
+	return (0);
+}
+
+/* Keep the old file, settings and daemon state for an immediate or safe undo. */
+int
+service_file_update(struct work *w, const struct service_file_edit *edit,
+    const char *text, struct service_file_change *change, bool safe,
+    const char **errp)
+{
+	struct arc_variable *saved;
+	const char	*value, *enabled, *verb, *base, *e, *rollback;
+	mode_t		 mode;
+	size_t		 n, i;
+	int		 dfd, step;
+	bool		 stop;
+
+	if (service_run_scoped(w, edit->service, "onestatus",
+	    &change->was_running, errp) != 0)
+		return (-1);
+	for (n = 0; n < nitems(edit->settings) && edit->settings[n].key != NULL;
+	    n++) {
+		saved = &change->saved[n];
+		saved->key = edit->settings[n].key;
+		if (rc_read_override(w, saved->key, &value, &saved->value, errp) != 0)
+			return (-1);
+		if (edit->verify_settings && !rc_same(value,
+		    edit->settings[n].expected)) {
+			*errp = wfmt(w, "%s changed before the job's edit", saved->key);
+			return (-1);
+		}
+		change->assigned[n] = edit->settings[n].value;
+	}
+	mode = change->before != NULL ? change->original.st_mode & ALLPERMS :
+	    0644;
+	if (!service_file_matches(w, edit->path, change->before,
+	    change->before_len, mode, &change->original) || w->oom) {
+		*errp = wfmt(w, "%s changed before the job's edit", edit->path);
+		return (-1);
+	}
+	change->path = edit->path;
+	change->service = edit->service;
+	change->backup = edit->backup;
+	change->mode = mode;
+	step = step_begin(w, STEP_FILE, "write", "%s", edit->path);
+	if (scope_replace(w, edit->path, text, strlen(text), mode,
+	    edit->backup) != 0) {
+		e = strerror(errno);
+		step_end(w, step, false, "%s", e);
+		*errp = wfmt(w, "%s: %s", edit->path, e);
+		return (-1);
+	}
+	change->after = text;
+	if (!w->dry && (dfd = scope_open_dir(w, edit->path, &base)) != -1) {
+		change->observed = fstatat(dfd, base, &change->installed,
+		    AT_SYMLINK_NOFOLLOW) == 0;
+		close(dfd);
+	}
+	step_end(w, step, true, NULL);
+	for (i = 0; i < n; i++) {
+		/* sysrc can write the value before reporting failure. */
+		change->attempted = i + 1;
+		if (rc_set(w, change->saved[i].key, "=", change->assigned[i],
+		    errp) != 0)
+			goto undo;
+	}
+	if (edit->action == SERVICE_FILE_RESTART_IF_RUNNING && !change->was_running)
+		return (0);
+	stop = edit->action == SERVICE_FILE_STOP;
+	enabled = NULL;
+	if (!stop && rc_read(w, wfmt(w, "%s_enable", edit->service),
+	    &enabled, errp) != 0)
+		goto undo;
+	stop |= edit->action == SERVICE_FILE_STOP_IF_DISABLED &&
+	    (enabled == NULL || strcasecmp(enabled, "YES") != 0);
+	if (stop && !change->was_running)
+		return (0);
+	verb = stop ? "onestop" : enabled != NULL &&
+	    strcasecmp(enabled, "YES") == 0 ? "restart" : "onerestart";
+	change->told = true;
+	if (service_run_scoped(w, edit->service, verb, NULL, errp) == 0)
+		return (0);
+undo:
+	if (!safe && !w->dry && service_file_undo(w, change, &rollback) != 0)
+		*errp = wfmt(w, "%s; could not restore %s: %s", *errp,
+		    edit->service, rollback);
+	return (-1);
+}
+
 static void
 put_s(ucl_object_t *o, const char *k, const char *v)
 {
@@ -1041,68 +1272,172 @@ sysfile_title(const struct arc_job_spec *sp)
 
 /* Is a file there, of the host or beneath the jail's root (a link
  * counts, not followed)? */
-static bool
-there(struct work *w, const char *path)
+static int
+file_present(struct work *w, const char *path, bool *present)
 {
 	struct stat	 sb;
 	const char	*base;
-	int		 dfd;
-	bool		 is;
+	int		 dfd, rc, error;
 
 	if ((dfd = scope_open_dir(w, path, &base)) == -1)
-		return (false);
-	is = fstatat(dfd, base, &sb, AT_SYMLINK_NOFOLLOW) == 0;
+		return (-1);
+	rc = fstatat(dfd, base, &sb, AT_SYMLINK_NOFOLLOW);
+	error = errno;
 	close(dfd);
-	return (is);
+	if (rc != 0 && error != ENOENT) {
+		errno = error;
+		return (-1);
+	}
+	*present = rc == 0;
+	return (0);
 }
 
 /*
- * f's file written at path: its daemon told, where it runs; refusing,
- * it gets the file before it back (kept beside it as old, where it had
- * one) and is told again.  The host's old is a path, a jail's a name in
- * the file's directory.
+ * Tell the daemon about the replacement. If it refuses the file,
+ * restore the previous name or remove a file that was newly created.
  */
 static int
 told(struct work *w, const struct sysfile *f, const char *path,
-    const char *old, bool had, const char **errp)
+    const char *old, bool had, const char *installed, const char **errp)
 {
-	const char	*e, *base = strrchr(path, '/') + 1;
-	bool		 enabled, running, back;
+	struct stat	 sb;
+	const char	*e, *refusal, *base;
+	char		*current;
+	size_t		 len;
+	int		 rc;
+	bool		 enabled, running, owned;
 
 	if (f->service != NULL) {
 		enabled = running = false;
 		svc_state(w, f->service, &running, &enabled);
 		if ((running || enabled) && svc_tell(w, f->service, f->action,
 		    &e) != 0) {
-			*errp = wfmt(w, "%s%s%s did not take it%s%s; the file "
-			    "before it is %s", f->service, w->jail != NULL ?
+			refusal = wfmt(w, "%s%s%s did not take it%s%s",
+			    f->service, w->jail != NULL ?
 			    " in " : "", w->jail != NULL ? w->jail : "", e !=
-			    NULL ? ": " : "", e != NULL ? e : "", had ?
-			    "put back" : "gone");
-			back = had && (w->jail != NULL ? scope_rename(w, path,
-			    old, base) : rename(old, path)) == 0;
-			if (back)
-				(void)svc_tell(w, f->service, f->action, &e);
+			    NULL ? ": " : "", e != NULL ? e : "");
+			current = scope_slurp_stat(w, path, &len, &sb);
+			owned = current != NULL && len == strlen(installed) &&
+			    (sb.st_mode & ALLPERMS) == f->mode &&
+			    memcmp(current, installed, len) == 0;
+			if (current != NULL)
+				explicit_bzero(current, len);
+			if (!owned) {
+				*errp = wfmt(w, "%s. %s changed or could not "
+				    "be checked for rollback", refusal, path);
+				return (-1);
+			}
+			base = strrchr(path, '/') + 1;
+			rc = had ? scope_rename(w, path, old, base) :
+			    scope_unlink(w, path);
+			if (rc != 0 && (had || errno != ENOENT))
+				*errp = wfmt(w, "%s; could not %s %s: %s",
+				    refusal, had ? "restore" : "remove", path,
+				    strerror(errno));
+			else
+				*errp = wfmt(w, "%s; %s", refusal, had ?
+				    "the previous file was put back" :
+				    "the new file was removed");
+			if (rc == 0 && had && svc_tell(w, f->service, f->action,
+			    &e) != 0)
+				*errp = wfmt(w, "%s. Applying the previous file "
+				    "failed%s%s", *errp, e != NULL ? ": " : "",
+				    e != NULL ? e : "");
 			return (-1);
 		}
 	}
-	if (had && w->jail != NULL)
+	if (had)
 		(void)scope_rename(w, path, old, NULL);
-	else if (had)
-		(void)unlink(old);
 	return (0);
+}
+
+static int
+periodic_settings(struct work *w, const struct arc_job_spec *sp,
+    const char *path, const char **errp)
+{
+	struct execres	 res;
+	char		*argv[5];
+	size_t		 i;
+
+	argv[0] = (char *)(uintptr_t)opts.sysrc_bin;
+	argv[1] = (char *)(uintptr_t)"-f";
+	argv[2] = (char *)(uintptr_t)path;
+	argv[4] = NULL;
+	for (i = 0; i < sp->names.n; i++) {
+		argv[3] = (char *)(uintptr_t)sp->names.v[i];
+		if (run_exec(w, argv, &res) != 0) {
+			*errp = wtext(w, exec_error(w, &res, "sysrc"));
+			return (-1);
+		}
+	}
+	return (0);
+}
+
+/* Let sysrc edit a private copy. Publish only after every setting succeeds. */
+static int
+periodic_safe(struct work *w, const struct arc_job_spec *sp, const char *path,
+    struct sysfile_change *change, const char **errp)
+{
+	struct stat	 sb;
+	const char	*base, *candidate;
+	char		 tmp[] = ".periodic.conf.XXXXXX", *text;
+	size_t		 len;
+	int		 dfd, fd, rc;
+
+	if ((dfd = scope_open_dir(w, path, &base)) == -1) {
+		*errp = wfmt(w, "%s: %s", path, strerror(errno));
+		return (-1);
+	}
+	rc = -1;
+	if ((fd = mkostempsat(dfd, tmp, 0, O_CLOEXEC)) == -1) {
+		*errp = wfmt(w, "%s: %s", path, strerror(errno));
+		close(dfd);
+		return (-1);
+	}
+	candidate = rooted(w, wfmt(w, "/etc/%s", tmp));
+	if (change->before_len != 0 && write(fd, change->periodic_before,
+	    change->before_len) != (ssize_t)change->before_len) {
+		*errp = wfmt(w, "could not copy %s for the periodic edit", path);
+		close(fd);
+		goto out;
+	}
+	if (close(fd) != 0) {
+		*errp = wfmt(w, "%s: %s", candidate, strerror(errno));
+		goto out;
+	}
+	if (periodic_settings(w, sp, candidate, errp) != 0)
+		goto out;
+	if ((text = scope_slurp_stat(w, candidate, &len, &sb)) == NULL) {
+		*errp = wfmt(w, "%s: %s", candidate, strerror(errno));
+		goto out;
+	}
+	if (!service_file_matches(w, path, change->periodic_before,
+	    change->before_len, change->mode, NULL)) {
+		*errp = wfmt(w, "%s changed before the periodic edit", path);
+		goto out;
+	}
+	if (scope_replace(w, path, text, len, change->mode, NULL) != 0) {
+		*errp = wfmt(w, "%s: %s", path, strerror(errno));
+		goto out;
+	}
+	change->periodic_after = text;
+	change->periodic_len = len;
+	change->writes = sp->names.n;
+	rc = 0;
+out:
+	(void)unlinkat(dfd, tmp, 0);
+	close(dfd);
+	return (rc);
 }
 
 int
 do_sysfile_job(struct work *w, const struct arc_job_spec *sp,
-    const char **errp)
+    struct sysfile_change *change, const char **errp)
 {
 	const struct sysfile		*f;
-	struct execres			 res;
-	const char			*path, *tmp, *old, *base;
-	char				*argv[6], *dir;
-	size_t				 i, len;
-	int				 fd;
+	const char			*path, *old, *slash;
+	char				*dir, *p;
+	size_t				 i;
 	bool				 had;
 
 	if ((*errp = sysfile_check(sp)) != NULL)
@@ -1113,56 +1448,35 @@ do_sysfile_job(struct work *w, const struct arc_job_spec *sp,
 
 			eq = strchr(name, '=');
 			*eq = '\0';
+			if (!w->dry)
+				change->attempted = i + 1;
 			if (rc_set(w, name, "=", eq + 1, errp) != 0)
 				return (-1);
+			if (!w->dry)
+				change->writes++;
 		}
 		return (0);
 	}
 	if (strcmp(sp->verb, "dma") == 0)
 		return (dma_job(w, sp, errp));
 	if (strcmp(sp->verb, "periodic") == 0) {
-		/* sysrc -f periodic.conf: each variable, the rest kept. */
-		for (i = 0; i < sp->names.n; i++) {
-			argv[0] = (char *)(uintptr_t)opts.sysrc_bin;
-			argv[1] = (char *)(uintptr_t)"-f";
-			argv[2] = (char *)(uintptr_t)rooted(w,
-			    "/etc/periodic.conf");
-			argv[3] = (char *)(uintptr_t)sp->names.v[i];
-			argv[4] = NULL;
-			if (run_exec(w, argv, &res) != 0) {
-				*errp = wtext(w, exec_error(w, &res, "sysrc"));
-				return (-1);
-			}
-		}
-		return (0);
+		path = rooted(w, "/etc/periodic.conf");
+		if (sp->safe && !w->dry)
+			return (periodic_safe(w, sp, path, change, errp));
+		return (periodic_settings(w, sp, path, errp));
 	}
 	f = file_of(sp->verb);
 	if ((*errp = jail_may(w, f)) != NULL)
 		return (-1);
 	path = rooted(w, f->path);
-	base = strrchr(path, '/') + 1;
-	old = wfmt(w, "%s.arcana-old", base);
-	/* A jail's: beneath its root, never through a link out of it,
-	 * what was there kept beside it under old. */
+	slash = strrchr(path, '/');
+	old = wfmt(w, "%s.arcana-old", slash + 1);
+	dir = slash == path ? wstrdup(w, "/") :
+	    wstrndup(w, path, (size_t)(slash - path));
 	if (w->jail != NULL) {
-		dir = wstrndup(w, path, (size_t)(base - path));
-		had = there(w, path);
-		if (scope_mkdirs(w, dir) != 0 || scope_replace(w, path,
-		    sp->text, strlen(sp->text), f->mode, had ? old : NULL) !=
-		    0) {
-			*errp = wfmt(w, "%s in %s: %s", path, w->jail,
-			    strerror(errno));
-			return (-1);
-		}
-		return (told(w, f, path, old, had, errp));
-	}
-	old = wfmt(w, "%s.arcana-old", path);
-	/* Its directory, and those above it, where they are not. */
-	dir = wstrdup(w, path);
-	if (strrchr(dir, '/') != NULL) {
-		char	*p;
-
-		*strrchr(dir, '/') = '\0';
+		if (scope_mkdirs(w, dir) != 0)
+			goto fail;
+	} else {
 		for (p = dir + 1; (p = strchr(p, '/')) != NULL; p++) {
 			*p = '\0';
 			(void)mkdir_mode(dir, 0755);
@@ -1170,27 +1484,21 @@ do_sysfile_job(struct work *w, const struct arc_job_spec *sp,
 		}
 		(void)mkdir_mode(dir, 0755);
 	}
-	tmp = wfmt(w, "%s.arcana-new", path);
-	len = strlen(sp->text);
-	if ((fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC |
-	    O_NOFOLLOW, f->mode)) == -1 || fchmod(fd, f->mode) != 0 || write(fd,
-	    sp->text, len) != (ssize_t)len || fsync(fd) != 0) {
-		*errp = wfmt(w, "%s: %s", path, strerror(errno));
-		if (fd != -1)
-			(void)close(fd);
-		(void)unlink(tmp);
+	if (file_present(w, path, &had) != 0 || scope_replace(w, path,
+	    sp->text, strlen(sp->text), f->mode, had ? old : NULL) != 0)
+		goto fail;
+	if (told(w, f, path, old, had, sp->text, errp) != 0)
 		return (-1);
-	}
-	/* What was there kept beside, to be put back when its daemon
-	 * refuses the new; closed once. */
-	had = link(path, old) == 0;
-	if (close(fd) != 0 || rename(tmp, path) != 0) {
+	change->wrote_file = !w->dry;
+	change->mode = f->mode;
+	return (0);
+
+fail:
+	if (w->jail != NULL)
+		*errp = wfmt(w, "%s in %s: %s", path, w->jail, strerror(errno));
+	else
 		*errp = wfmt(w, "%s: %s", path, strerror(errno));
-		(void)unlink(tmp);
-		(void)unlink(old);
-		return (-1);
-	}
-	return (told(w, f, path, old, had, errp));
+	return (-1);
 }
 
 /*

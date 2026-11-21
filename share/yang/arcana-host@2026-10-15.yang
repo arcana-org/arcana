@@ -329,6 +329,19 @@ module arcana-host {
            StrictModes check (root's, 0600, no link, in directories
            only root writes).  Its lines are not read for it.";
       }
+      leaf tls-not-after {
+        type yang:date-and-time;
+        description
+          "When the agent's own TLS certificate (-C's, the one it shows
+           the console) runs out; none without TLS.  renew-tls makes a
+           new request.";
+      }
+      leaf tls-days-left {
+        type int32;
+        units "days";
+        description
+          "Whole days until then: below 0 once it has run out.";
+      }
     }
     leaf-list plugin {
       type identityref {

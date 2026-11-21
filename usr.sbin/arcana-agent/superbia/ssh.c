@@ -14,8 +14,9 @@
  *
  * A change to sshd_config is read by sshd -t before it is put in place,
  * the file before it kept beside it (sshd_config.arcana-before), and
- * sshd reloaded; in safe mode, that file is put back unless the change
- * is confirmed.  A CA key given to sign the host keys is on the disk
+ * sshd reloaded. A failed configuration job or an unconfirmed safe
+ * change restores the files it wrote. A CA key given to sign host keys
+ * is on the disk
  * only while ssh-keygen reads it, in /etc/ssh, readable by root alone.
  * A key authorized is every line of what is given, each one public key
  * and its comment, options apart (options), written as checked.
@@ -909,6 +910,9 @@ ssh_check(const struct arc_job_spec *sp)
 		return (NULL);
 	}
 	if (strcmp(sp->verb, "sign") == 0) {
+		if (sp->safe)
+			return ("ssh: host certificate signing requires "
+			    "regular mode");
 		if (sp->text == NULL || strstr(sp->text, "PRIVATE KEY") == NULL)
 			return ("ssh: the CA's private key, as ssh-keygen wrote "
 			    "it");
@@ -1009,9 +1013,66 @@ reload(struct work *w, const char **errp)
 	return (-1);
 }
 
+/* Snapshot the file itself and keep its original mode. */
+static int
+ssh_file_snap(struct work *w, struct ssh_file_change *file, const char *path,
+    const char **errp)
+{
+	struct stat	sb;
+
+	file->path = at(w, path);
+	file->before = scope_slurp_stat(w, file->path, &file->before_len, &sb);
+	if (file->before == NULL && errno != ENOENT) {
+		*errp = wfmt(w, "%s: %s", file->path, strerror(errno));
+		return (-1);
+	}
+	file->mode = file->before != NULL ? sb.st_mode & ALLPERMS : 0644;
+	return (0);
+}
+
+static bool
+ssh_file_matches(const char *text, size_t len, const char *expected,
+    size_t expected_len)
+{
+
+	if (text == NULL || expected == NULL)
+		return (text == expected);
+	return (len == expected_len && memcmp(text, expected, len) == 0);
+}
+
+static int
+ssh_file_put(struct work *w, struct ssh_file_change *file, const char *text,
+    const char *backup, const char **errp)
+{
+	struct stat	 sb;
+	const char	*current;
+	size_t		 len;
+
+	len = 0;
+	current = scope_slurp_stat(w, file->path, &len, &sb);
+	if (current == NULL && errno != ENOENT)
+		goto failed;
+	if (!ssh_file_matches(current, len, file->before, file->before_len) ||
+	    (current != NULL && (sb.st_mode & ALLPERMS) != file->mode)) {
+		*errp = wfmt(w, "%s changed before the SSH edit", file->path);
+		return (-1);
+	}
+	file->after = text;
+	file->after_len = strlen(text);
+	if (scope_replace(w, file->path, text, file->after_len, file->mode,
+	    backup) != 0)
+		goto failed;
+	file->written = true;
+	return (0);
+failed:
+	*errp = wfmt(w, "%s: %s", file->path, strerror(errno));
+	return (-1);
+}
+
 /* text as sshd_config, once sshd -t has read it, and sshd reloaded. */
 static int
-conf_put(struct work *w, const char *text, const char **errp)
+conf_put(struct work *w, const char *text, struct ssh_change *change,
+    const char **errp)
 {
 	struct execres	 res;
 	const char	*prog, *check;
@@ -1040,30 +1101,74 @@ conf_put(struct work *w, const char *text, const char **errp)
 		    &res, "sshd -t"));
 		return (-1);
 	}
-	if (scope_replace(w, at(w, SSHD_CONFIG), text, strlen(text), 0644,
-	    BEFORE) != 0) {
+	if (change != NULL) {
+		if (ssh_file_put(w, &change->config, text, BEFORE, errp) != 0)
+			return (-1);
+		change->reload_attempted = true;
+	} else if (scope_replace(w, at(w, SSHD_CONFIG), text, strlen(text),
+	    0644, BEFORE) != 0) {
 		*errp = wfmt(w, "%s: %s", SSHD_CONFIG, strerror(errno));
 		return (-1);
 	}
 	return (reload(w, errp));
 }
 
-/* The safe change taken back: the file before it, and sshd reloaded. */
-int
-ssh_undo(struct work *w, const struct arc_job_spec *sp, const char **errp)
+static int
+ssh_file_back(struct work *w, const struct ssh_file_change *file,
+    const char **errp)
 {
+	struct stat	 sb;
+	const char	*current;
+	size_t		 len;
 
-	if (scope_rename(w, at(w, SSHD_CONFIG), BEFORE, "sshd_config") != 0) {
-		*errp = wfmt(w, "%s/%s: %s", SSH_DIR, BEFORE, strerror(errno));
+	if (!file->written)
+		return (0);
+	len = 0;
+	current = scope_slurp_stat(w, file->path, &len, &sb);
+	if (current == NULL && errno != ENOENT)
+		goto failed;
+	if (current != NULL && (sb.st_mode & ALLPERMS) != file->mode)
+		goto changed;
+	if (ssh_file_matches(current, len, file->before, file->before_len))
+		return (0);
+	if (!ssh_file_matches(current, len, file->after, file->after_len))
+		goto changed;
+	if (file->before == NULL) {
+		if (scope_unlink(w, file->path) == 0 || errno == ENOENT)
+			return (0);
+	} else if (scope_replace(w, file->path, file->before, file->before_len,
+	    file->mode, NULL) == 0)
+		return (0);
+failed:
+	*errp = wfmt(w, "%s: %s", file->path, strerror(errno));
+	return (-1);
+changed:
+	*errp = wfmt(w, "%s changed since the SSH edit", file->path);
+	return (-1);
+}
+
+/* Restore both files independently. Reload only the fully restored set. */
+int
+ssh_undo(struct work *w, const struct ssh_change *change, const char **errp)
+{
+	struct jinfo	 ji;
+	const char	*e;
+
+	if (!change->config.written && !change->companion.written)
+		return (0);
+	if (w->jail != NULL && (jail_named(w, w->jail, &ji) < 0 ||
+	    ji.jid != w->jid || strcmp(ji.path, w->jroot) != 0)) {
+		*errp = wfmt(w, "jail %s changed during the SSH job", w->jail);
 		return (-1);
 	}
-	if (strcmp(sp->verb, "banner") == 0)
-		(void)scope_rename(w, at(w, BANNER), "banner.arcana-before",
-		    "banner");
-	if (strcmp(sp->verb, "user-cas") == 0)
-		(void)scope_rename(w, at(w, USER_CAS),
-		    "trusted_user_ca_keys.arcana-before", "trusted_user_ca_keys");
-	return (reload(w, errp));
+	*errp = NULL;
+	if (ssh_file_back(w, &change->companion, &e) != 0)
+		*errp = e;
+	if (ssh_file_back(w, &change->config, &e) != 0 && *errp == NULL)
+		*errp = e;
+	if (*errp != NULL)
+		return (-1);
+	return (change->reload_attempted ? reload(w, errp) : 0);
 }
 
 /* A file in dfd, written whole and moved in, the user's own. */
@@ -1717,7 +1822,7 @@ sign(struct work *w, const struct arc_job_spec *sp, const char **errp)
 			    "%s-cert.pub", p), true);
 	}
 	ucl_object_unref(set);
-	return (conf_put(w, text, errp));
+	return (conf_put(w, text, NULL, errp));
 }
 
 /*
@@ -1726,7 +1831,7 @@ sign(struct work *w, const struct arc_job_spec *sp, const char **errp)
  */
 static int
 user_cas(struct work *w, const char *text, const char *conf,
-    const char **errp)
+    struct ssh_change *change, const char **errp)
 {
 	ucl_object_t	*k;
 	const char	*l, *e;
@@ -1735,7 +1840,7 @@ user_cas(struct work *w, const char *text, const char *conf,
 
 	if (text == NULL || text[strspn(text, " \t\r\n")] == '\0')
 		return (conf_put(w, conf_edit(w, conf, "TrustedUserCAKeys",
-		    NULL, false), errp));
+		    NULL, false), change, errp));
 	nkeys = 0;
 	for (l = text; *l != '\0'; l = *e != '\0' ? e + 1 : e) {
 		e = l + strcspn(l, "\n");
@@ -1762,67 +1867,41 @@ user_cas(struct work *w, const char *text, const char *conf,
 	}
 	if (text[strlen(text) - 1] != '\n')
 		text = wfmt(w, "%s\n", text);
-	if (scope_replace(w, at(w, USER_CAS), text, strlen(text), 0644,
-	    "trusted_user_ca_keys.arcana-before") != 0) {
-		*errp = wfmt(w, "%s: %s", USER_CAS, strerror(errno));
+	if (ssh_file_snap(w, &change->companion, USER_CAS, errp) != 0 ||
+	    ssh_file_put(w, &change->companion, text,
+	    "trusted_user_ca_keys.arcana-before", errp) != 0)
 		return (-1);
-	}
-	if (conf_put(w, conf_edit(w, conf, "TrustedUserCAKeys", USER_CAS,
-	    false), errp) != 0) {
-		(void)scope_rename(w, at(w, USER_CAS),
-		    "trusted_user_ca_keys.arcana-before", "trusted_user_ca_keys");
-		return (-1);
-	}
-	return (0);
+	return (conf_put(w, conf_edit(w, conf, "TrustedUserCAKeys", USER_CAS,
+	    false), change, errp));
 }
 
-int
-do_ssh_job(struct work *w, const struct arc_job_spec *sp, const char **errp)
+static int
+ssh_config_job(struct work *w, const struct arc_job_spec *sp,
+    struct ssh_change *change, const char **errp)
 {
 	const char	*text, *v;
 	size_t		 i;
 	int		 k;
 
-	if ((*errp = ssh_check(sp)) != NULL)
+	if (ssh_file_snap(w, &change->config, SSHD_CONFIG, errp) != 0)
 		return (-1);
-	if (strcmp(sp->verb, "authorize") == 0)
-		return (authorize(w, sp, AK_ADD, errp));
-	if (strcmp(sp->verb, "unauthorize") == 0)
-		return (authorize(w, sp, AK_REMOVE, errp));
-	if (strcmp(sp->verb, "options") == 0)
-		return (authorize(w, sp, AK_OPTIONS, errp));
-	if (strcmp(sp->verb, "sign") == 0) {
-		int	rc;
-
-		rc = sign(w, sp, errp);
-		/* The CA's key is not kept with the job, which is. */
-		explicit_bzero((char *)(uintptr_t)sp->text, strlen(sp->text));
-		return (rc);
-	}
-	if ((text = scope_slurp(w, at(w, SSHD_CONFIG), NULL)) == NULL) {
-		*errp = wfmt(w, "%s: %s", SSHD_CONFIG, strerror(errno));
+	if ((text = change->config.before) == NULL) {
+		*errp = wfmt(w, "%s: %s", change->config.path, strerror(ENOENT));
 		return (-1);
 	}
 	if (strcmp(sp->verb, "user-cas") == 0)
-		return (user_cas(w, sp->text, text, errp));
+		return (user_cas(w, sp->text, text, change, errp));
 	if (strcmp(sp->verb, "banner") == 0) {
 		if (sp->text == NULL || sp->text[0] == '\0')
 			text = conf_edit(w, text, "Banner", "none", false);
 		else {
-			if (scope_replace(w, at(w, BANNER), sp->text,
-			    strlen(sp->text), 0644, "banner.arcana-before") != 0) {
-				*errp = wfmt(w, "%s: %s", BANNER, strerror(errno));
+			if (ssh_file_snap(w, &change->companion, BANNER, errp) !=
+			    0 || ssh_file_put(w, &change->companion, sp->text,
+			    "banner.arcana-before", errp) != 0)
 				return (-1);
-			}
 			text = conf_edit(w, text, "Banner", BANNER, false);
-			if (conf_put(w, text, errp) != 0) {
-				(void)scope_rename(w, at(w, BANNER),
-				    "banner.arcana-before", "banner");
-				return (-1);
-			}
-			return (0);
 		}
-		return (conf_put(w, text, errp));
+		return (conf_put(w, text, change, errp));
 	}
 	/* set */
 	k = settable_of(sp->path);
@@ -1837,5 +1916,32 @@ do_ssh_job(struct work *w, const struct arc_job_spec *sp, const char **errp)
 			text = conf_edit(w, text, "Port", sp->names.v[i], true);
 	} else
 		text = conf_edit(w, text, settable[k].name, v, false);
-	return (conf_put(w, text, errp));
+	return (conf_put(w, text, change, errp));
+}
+
+int
+do_ssh_job(struct work *w, const struct arc_job_spec *sp,
+    struct ssh_change *change, const char **errp)
+{
+	const char	*e;
+	int		 rc;
+
+	if ((*errp = ssh_check(sp)) != NULL)
+		return (-1);
+	if (strcmp(sp->verb, "authorize") == 0)
+		return (authorize(w, sp, AK_ADD, errp));
+	if (strcmp(sp->verb, "unauthorize") == 0)
+		return (authorize(w, sp, AK_REMOVE, errp));
+	if (strcmp(sp->verb, "options") == 0)
+		return (authorize(w, sp, AK_OPTIONS, errp));
+	if (strcmp(sp->verb, "sign") == 0) {
+		rc = sign(w, sp, errp);
+		/* The CA's key is not kept with the job, which is. */
+		explicit_bzero((char *)(uintptr_t)sp->text, strlen(sp->text));
+		return (rc);
+	}
+	rc = ssh_config_job(w, sp, change, errp);
+	if (rc != 0 && !sp->safe && ssh_undo(w, change, &e) != 0)
+		*errp = wfmt(w, "%s. SSH rollback failed (%s)", *errp, e);
+	return (rc);
 }

@@ -34,6 +34,7 @@
 #include "console.h"
 
 #define	SETTINGS_FILE	"settings.json"
+#define	SETTINGS_LOCK	"settings.lock"
 
 /* K_SECRET: text kept, and never sent back: only whether it is set.
  * K_CASES: a way's cases, an object by type in settings.json and its
@@ -750,46 +751,67 @@ value(const char *key)
 	return (s->over != NULL ? s->over : s->base != NULL ? s->base : "");
 }
 
+/* A saved override or a proposed one, as text owned by its caller. */
+static char *
+override_text(const struct setting *s, const ucl_object_t *v, bool edit,
+    const char **why)
+{
+	const char	*val;
+	bool		 empty_ok;
+
+	*why = NULL;
+	if (v == NULL)
+		return (NULL);
+	if (s->kind == K_CASES)
+		return (cases_text(v, why));
+	val = s->kind == K_BOOL ? (ucl_object_toboolean(v) ? "true" :
+	    "false") : ucl_object_tostring_forced(v);
+	empty_ok = val[0] == '\0' && (!edit || s->valid == v_source ||
+	    s->valid == v_ref || s->valid == v_keypath);
+	if (s->valid != NULL && !empty_ok && (*why = s->valid(val)) != NULL)
+		return (NULL);
+	if (edit && strcmp(val, s->base != NULL ? s->base : "") == 0)
+		return (NULL);
+	return (xstrdup(val));
+}
+
 /*
- * What a setting is now, for a thread that is not the worker's (mail's):
- * read from settings.json itself, else web.conf's, nothing shared
- * changed.  To be freed.
+ * One view of the saved overrides, for readers on any thread. Files
+ * are replaced whole, so all the values come from the same version.
  */
+ucl_object_t *
+settings_snapshot(void)
+{
+
+	return (store_load(SETTINGS_FILE));
+}
+
+/* A copy of a setting in the snapshot, with its web.conf default. */
+char *
+settings_peek_in(const ucl_object_t *o, const char *key)
+{
+	const struct setting	*s;
+	const char		*why;
+	char			*r;
+
+	if ((s = find(key)) == NULL)
+		return (xstrdup(""));
+	r = override_text(s, ucl_object_lookup(o, key), false, &why);
+	if (r == NULL)
+		r = xstrdup(s->base != NULL ? s->base : "");
+	return (r);
+}
+
+/* What a setting is now, for readers on any thread. To be freed. */
 char *
 settings_peek(const char *key)
 {
-	struct ucl_parser	*p;
-	struct setting		*s;
-	ucl_object_t		*o;
-	const ucl_object_t	*v;
-	const char		*t, *why;
-	char			 path[1024], *r;
+	ucl_object_t	*o;
+	char		*r;
 
-	if ((s = find(key)) == NULL)
-		return (strdup(""));
-	r = NULL;
-	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, SETTINGS_FILE);
-	p = ucl_parser_new(UCL_PARSER_NO_IMPLICIT_ARRAYS |
-	    UCL_PARSER_DISABLE_MACRO);
-	if (access(path, R_OK) == 0 && ucl_parser_add_file(p, path) &&
-	    (o = ucl_parser_get_object(p)) != NULL) {
-		if ((v = ucl_object_lookup(o, key)) != NULL && s->kind ==
-		    K_CASES)
-			r = cases_text(v, &why);
-		else if (v != NULL) {
-			t = s->kind == K_BOOL ? (ucl_object_toboolean(v) ?
-			    "true" : "false") : ucl_object_tostring_forced(v);
-			if (t[0] == '\0' || s->valid == NULL || s->valid(t) ==
-			    NULL)
-				r = strdup(t);
-		}
-		ucl_object_unref(o);
-	}
-	ucl_parser_free(p);
-	if (r == NULL)
-		r = strdup(s->base != NULL ? s->base : "");
-	if (r == NULL)
-		abort();
+	o = settings_snapshot();
+	r = settings_peek_in(o, key);
+	ucl_object_unref(o);
 	return (r);
 }
 
@@ -830,7 +852,6 @@ static void
 load(void)
 {
 	ucl_object_t		*o;
-	const ucl_object_t	*v;
 	struct stat		 sb;
 	const char		*why;
 	char			 path[1024];
@@ -842,28 +863,11 @@ load(void)
 		loaded = sb.st_mtim;
 	o = store_load(SETTINGS_FILE);
 	for (i = 0; i < nitems(settings); i++) {
-		settings[i].over = NULL;
-		if (o == NULL || (v = ucl_object_lookup(o,
-		    settings[i].key)) == NULL)
-			continue;
-		if (settings[i].kind == K_CASES) {
-			if ((settings[i].over = cases_text(v, &why)) == NULL &&
-			    why != NULL)
-				log_msg(LOG_WARNING, "%s: %s: not %s; ignored",
-				    path, settings[i].key, why);
-			continue;
-		}
-		settings[i].over = xstrdup(settings[i].kind == K_BOOL ?
-		    (ucl_object_toboolean(v) ? "true" : "false") :
-		    ucl_object_tostring_forced(v));
-		/* A hand-edited file is checked as a request is. */
-		if (settings[i].valid != NULL && settings[i].over[0] != '\0' &&
-		    settings[i].valid(settings[i].over) != NULL) {
+		settings[i].over = override_text(&settings[i], ucl_object_lookup(
+		    o, settings[i].key), false, &why);
+		if (why != NULL)
 			log_msg(LOG_WARNING, "%s: %s: not %s; ignored", path,
-			    settings[i].key,
-			    settings[i].valid(settings[i].over));
-			settings[i].over = NULL;
-		}
+			    settings[i].key, why);
 	}
 	if (o != NULL)
 		ucl_object_unref(o);
@@ -930,82 +934,76 @@ put(ucl_object_t *o, const char *key, ucl_object_t *v)
 }
 
 /*
- * What set says ({"key": value or null}) checked whole and kept: 0, or
- * the HTTP status and why.  A value equal to web.conf's, or null, drops
- * the override; a secret left empty is left as it is.
+ * Merge the edit into the latest saved overrides under the store lock.
+ * The worker saves only after validating all the changes.
  */
 int
-settings_set(const ucl_object_t *set, char *why, size_t len)
+settings_save(const ucl_object_t *set, char *why, size_t len)
 {
-	ucl_object_t		*out;
+	struct store_lock	 lock;
+	ucl_object_t		*saved, *out;
 	const ucl_object_t	*v;
-	ucl_object_iter_t	 it;
-	struct setting		*s;
-	const char		*val, *bad;
-	char			*next[nitems(settings)];
+	const struct setting	*s;
+	const char		*bad;
+	char			*val;
 	size_t			 i;
+	bool			 edit;
+	int			 rc;
 
-	/* All of it is checked before any of it is kept. */
-	for (i = 0; i < nitems(settings); i++)
-		next[i] = settings[i].over;
-	it = NULL;
-	while ((v = ucl_object_iterate(set, &it, true)) != NULL) {
-		if ((s = find(ucl_object_key(v))) == NULL) {
-			snprintf(why, len, "%s cannot be set here",
-			    ucl_object_key(v));
-			return (400);
-		}
-		i = (size_t)(s - settings);
-		if (ucl_object_type(v) == UCL_NULL) {
-			next[i] = NULL;
-			continue;
-		}
-		/* The cases: those not the default, none an override. */
-		if (s->kind == K_CASES) {
-			if ((next[i] = cases_text(v, &bad)) == NULL && bad !=
-			    NULL) {
-				snprintf(why, len, "%s: not %s", s->label, bad);
-				return (400);
-			}
-			continue;
-		}
-		val = s->kind == K_BOOL ? (ucl_object_toboolean(v) ? "true" :
-		    "false") : ucl_object_tostring_forced(v);
-		/* A secret left empty is left as it is; null clears it. */
-		if (s->kind == K_SECRET && val[0] == '\0')
-			continue;
-		/* Empty means none, where there can be none. */
-		bad = s->valid != NULL && !(val[0] == '\0' && (s->valid ==
-		    v_source || s->valid == v_ref || s->valid == v_keypath)) ?
-		    s->valid(val) : NULL;
-		if (bad != NULL) {
-			snprintf(why, len, "%s: not %s", s->label, bad);
-			return (400);
-		}
-		next[i] = strcmp(val, s->base != NULL ? s->base : "") == 0 ?
-		    NULL : xstrdup(val);
+	if (!store_lock_take(&lock, SETTINGS_LOCK)) {
+		snprintf(why, len, "could not lock the settings");
+		return (503);
 	}
-
-	out = ucl_object_typed_new(UCL_OBJECT);
-	for (i = 0; i < nitems(settings); i++) {
-		if (next[i] == NULL)
-			continue;
-		put(out, settings[i].key, settings[i].kind == K_BOOL ?
-		    ucl_object_frombool(truth(next[i])) : settings[i].kind ==
-		    K_CASES ? cases_parse(next[i]) :
-		    ucl_object_fromstring(next[i]));
-	}
-	if (store_save(SETTINGS_FILE, out) == -1) {
-		ucl_object_unref(out);
-		snprintf(why, len, "cannot write %s in the data directory",
-		    SETTINGS_FILE);
+	if ((saved = store_load_map(SETTINGS_FILE, NULL)) == NULL) {
+		store_lock_give(&lock);
+		snprintf(why, len, "cannot read the saved settings");
 		return (500);
 	}
+	out = ucl_object_typed_new(UCL_OBJECT);
+	rc = 0;
+	for (i = 0; i < nitems(settings); i++) {
+		s = &settings[i];
+		v = ucl_object_lookup(set, s->key);
+		if (v != NULL && ucl_object_type(v) == UCL_NULL)
+			continue;
+		edit = v != NULL && (s->kind != K_SECRET ||
+		    ucl_object_tostring_forced(v)[0] != '\0');
+		if (!edit)
+			v = ucl_object_lookup(saved, s->key);
+		val = override_text(s, v, edit, &bad);
+		if (edit && bad != NULL) {
+			snprintf(why, len, "%s: not %s", s->label, bad);
+			rc = 400;
+			break;
+		}
+		if (val == NULL)
+			continue;
+		put(out, s->key, s->kind == K_BOOL ?
+		    ucl_object_frombool(truth(val)) : s->kind == K_CASES ?
+		    cases_parse(val) : ucl_object_fromstring(val));
+		if (s->kind == K_SECRET)
+			explicit_bzero(val, strlen(val));
+		free(val);
+	}
+	if (rc == 0 && store_lock_save(&lock, SETTINGS_FILE, out) != 0) {
+		snprintf(why, len, "cannot write %s in the data directory",
+		    SETTINGS_FILE);
+		rc = 500;
+	}
 	ucl_object_unref(out);
+	ucl_object_unref(saved);
+	store_lock_give(&lock);
+	return (rc);
+}
+
+/* Publish the running configuration from the loop after the save. */
+void
+settings_saved(void)
+{
+
 	log_msg(LOG_NOTICE, "settings changed from the console");
 	load();
 	cyang_changed("settings");
-	return (0);
 }
 
 /* ---- arcana-console's settings (cyang.c) ----------------------------- */
@@ -1136,24 +1134,23 @@ settings_yang(void)
 }
 
 /*
- * The settings changed from was to now, kept by settings_set(): a leaf
+ * The settings changed from was to now, passed to the worker: a leaf
  * left out null (web.conf's again); a secret left out as it is, an
  * empty one null.  0, or the HTTP status and why.
  */
 int
-settings_yang_set(const ucl_object_t *was, const ucl_object_t *now,
-    char *why, size_t len)
+settings_yang_changes(struct http_request *req __unused,
+    const ucl_object_t *was, const ucl_object_t *now, ucl_object_t **changes,
+    char *why __unused, size_t len __unused)
 {
 	ucl_object_t		*set;
 	const ucl_object_t	*a, *b;
 	const char		*bad;
 	char			 name[64], *ta, *tb;
 	size_t			 i;
-	int			 rc;
-	bool			 any, same;
+	bool			 same;
 
 	set = ucl_object_typed_new(UCL_OBJECT);
-	any = false;
 	for (i = 0; i < nitems(settings); i++) {
 		yname(settings[i].key, name, sizeof(name));
 		a = ucl_object_lookup(was, name);
@@ -1172,7 +1169,6 @@ settings_yang_set(const ucl_object_t *was, const ucl_object_t *now,
 			yput(set, settings[i].key, b == NULL ?
 			    ucl_object_typed_new(UCL_NULL) :
 			    ucl_object_copy(b));
-			any = true;
 			continue;
 		}
 		if (settings[i].kind == K_SECRET) {
@@ -1182,7 +1178,6 @@ settings_yang_set(const ucl_object_t *was, const ucl_object_t *now,
 			    b)[0] == '\0' ? ucl_object_typed_new(UCL_NULL) :
 			    ucl_object_fromstring(ucl_object_tostring_forced(
 			    b)));
-			any = true;
 			continue;
 		}
 		if ((a == NULL && b == NULL) || (a != NULL && b != NULL &&
@@ -1193,9 +1188,7 @@ settings_yang_set(const ucl_object_t *was, const ucl_object_t *now,
 		    UCL_NULL) : settings[i].kind == K_BOOL ?
 		    ucl_object_frombool(ucl_object_toboolean(b)) :
 		    ucl_object_fromstring(ucl_object_tostring_forced(b)));
-		any = true;
 	}
-	rc = any ? settings_set(set, why, len) : 0;
-	ucl_object_unref(set);
-	return (rc);
+	*changes = set;
+	return (0);
 }

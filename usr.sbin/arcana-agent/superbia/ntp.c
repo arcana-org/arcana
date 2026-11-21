@@ -13,7 +13,6 @@
 #include <sys/param.h>
 
 #include <ctype.h>
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,13 +41,19 @@ ntp_server_ok(const char *s)
  */
 int
 do_ntp(struct work *w, const char *const *servers, size_t n, bool remove,
-    bool persist, const char **errp)
+    bool persist, struct service_file_change *change, const char **errp)
 {
-	struct execres	 res;
-	char		*old, *out, *body, *argv[4];
-	size_t		 len, i;
-	int		 step;
-	bool		 enabled;
+	struct service_file_edit edit = {
+		.service = "ntpd",
+		.path = opts.ntp_conf,
+		.backup = ".ntp.conf.was",
+		.action = remove ? SERVICE_FILE_STOP_IF_DISABLED :
+		    SERVICE_FILE_RESTART,
+	};
+	struct service_file_change local = { 0 };
+	char		*old, *out, *body;
+	size_t		 i;
+	bool		 safe = change != NULL;
 
 	if (!remove && n == 0) {
 		*errp = "name a server at least, or say remove";
@@ -60,15 +65,10 @@ do_ntp(struct work *w, const char *const *servers, size_t n, bool remove,
 			    servers[i]);
 			return (-1);
 		}
-	step = step_begin(w, STEP_FILE, "write", "%s", opts.ntp_conf);
-	if ((old = scope_slurp(w, opts.ntp_conf, &len)) == NULL) {
-		if (errno != ENOENT) {
-			step_end(w, step, false, "%s", strerror(errno));
-			*errp = wfmt(w, "%s: %s", opts.ntp_conf, strerror(errno));
-			return (-1);
-		}
-		old = wstrdup(w, "");
-	}
+	if (!safe)
+		change = &local;
+	if ((old = service_file_read(w, &edit, change, errp)) == NULL)
+		return (-1);
 	/* The block as it was, out; the new one at the end. */
 	out = block_cut(w, old, BEGIN, END, NULL);
 	if (!remove) {
@@ -77,26 +77,9 @@ do_ntp(struct work *w, const char *const *servers, size_t n, bool remove,
 			body = wfmt(w, "%sserver %s iburst\n", body, servers[i]);
 		out = block_add(w, out, BEGIN, END, body);
 	}
-	if (scope_replace(w, opts.ntp_conf, out, strlen(out), 0644,
-	    ".ntp.conf.was") != 0) {
-		step_end(w, step, false, "%s", strerror(errno));
-		*errp = wfmt(w, "%s: %s", opts.ntp_conf, strerror(errno));
-		return (-1);
+	if (persist && !remove) {
+		edit.settings[0].key = "ntpd_enable";
+		edit.settings[0].value = "YES";
 	}
-	step_end(w, step, true, NULL);
-	if (persist && !remove && rc_set(w, "ntpd_enable", "=", "YES", errp) !=
-	    0)
-		return (-1);
-	enabled = rc_get(w, "ntpd_enable") != NULL && strcasecmp(rc_get(w,
-	    "ntpd_enable"), "YES") == 0;
-	argv[0] = (char *)(uintptr_t)opts.service_bin;
-	argv[1] = (char *)(uintptr_t)"ntpd";
-	argv[2] = (char *)(uintptr_t)(remove && !enabled ? "onestop" :
-	    enabled ? "restart" : "onerestart");
-	argv[3] = NULL;
-	if (run_exec(w, argv, &res) != 0 && !remove) {
-		*errp = wtext(w, exec_error(w, &res, "service ntpd"));
-		return (-1);
-	}
-	return (0);
+	return (service_file_update(w, &edit, out, change, safe, errp));
 }

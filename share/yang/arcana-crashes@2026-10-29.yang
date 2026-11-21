@@ -19,8 +19,10 @@ module arcana-crashes {
      directories), the host's and each running jail's beneath its
      root, and a core's backtrace as lldb(1), and gdb where it is
      installed, read it, a jail's with the jail's own program and
-     libraries.  Nothing is changed.  The crashes operation of
-     arcana.yaml converted (Y-3).";
+     libraries; and the kernel's own dumps savecore(8) put in its
+     directory (dumpdir, /var/crash), each with its info.N summary.
+     Nothing is changed: a core or a dump is taken away by the crash
+     job.  The crashes operation of arcana.yaml converted (Y-3).";
 
   revision 2026-10-29 {
     description
@@ -149,6 +151,87 @@ module arcana-crashes {
           type string;
           description
             "With backtrace, the jail whose core was read.";
+        }
+      }
+    }
+    action dumps {
+      description
+        "The kernel's dumps savecore(8) saved: the host's alone, a
+         jail having none of its own.";
+      output {
+        leaf directory {
+          type string;
+          description
+            "savecore's directory: rc.conf's dumpdir.";
+        }
+        leaf bounds {
+          type uint32;
+          description
+            "The number savecore gives the next dump (its bounds
+             file).";
+        }
+        list dump {
+          key "number";
+          description
+            "Each dump, by its number: vmcore.N or textdump.tar.N, and
+             info.N.";
+          leaf number {
+            type uint32;
+            description
+              "N.";
+          }
+          leaf-list file {
+            type string;
+            description
+              "Its files in the directory.";
+          }
+          leaf size {
+            type uint64;
+            units "bytes";
+            description
+              "Its files' sizes added up.";
+          }
+          leaf time {
+            type yang:date-and-time;
+            description
+              "When savecore wrote its info.N.";
+          }
+          leaf panic {
+            type string;
+            description
+              "The panic's string, as info.N has it.";
+          }
+          leaf version {
+            type string;
+            description
+              "The kernel that panicked, as info.N has it.";
+          }
+          leaf dumped {
+            type string;
+            description
+              "When the kernel dumped, as info.N has it.";
+          }
+          leaf status {
+            type string;
+            description
+              "Dump Status, as info.N has it (good, bad).";
+          }
+          leaf textdump {
+            type boolean;
+            description
+              "A textdump(4) (ddb's text), not a whole core.";
+          }
+          leaf info {
+            type string;
+            description
+              "info.N whole, 16 KiB at most.";
+          }
+        }
+        leaf-list note {
+          type string;
+          description
+            "What the reader should know: the directory unread, a file
+             that is no dump's.";
         }
       }
     }

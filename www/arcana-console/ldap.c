@@ -529,7 +529,7 @@ starttls(struct lconn *c, const char *host, const char *cafile)
 	struct ber	b;
 	struct tlv	op;
 	unsigned char	*buf;
-	char		diag[200];
+	char		diag[200] = "";
 	long		code;
 	int		id;
 
@@ -557,10 +557,11 @@ bind_as(struct lconn *c, const char *dn, const char *password, long *codep)
 	struct ber	b;
 	struct tlv	op;
 	unsigned char	*buf;
-	char		diag[200];
+	char		diag[200] = "";
 	long		code;
 	int		id;
 
+	*codep = -1;
 	memset(&b, 0, sizeof(b));
 	ber_int(&b, T_INT, 3);
 	ber_str(&b, T_OCTETS, dn);
@@ -863,10 +864,13 @@ url_parts(const char *url, bool *tlsp, char *host, size_t hlen, int *portp)
 bool
 ldap_enabled(void)
 {
-	const char	*url;
+	char	*url;
+	bool	 enabled;
 
 	url = settings_peek("ldap_url");
-	return (url != NULL && url[0] != '\0');
+	enabled = url[0] != '\0';
+	free(url);
+	return (enabled);
 }
 
 /*
@@ -884,23 +888,20 @@ ldap_login(const char *user, const char *password,
     char *who, size_t wholen, char *err, size_t errlen, const char **roles,
     int *nroles, int maxroles, bool *failp)
 {
-	int		 ri;
-	struct lconn	 c;
+	struct lconn	 c = { .fd = -1 };
 	struct ber	 f;
-	const char	*url, *base, *attr, *group, *bind_dn, *bind_pw, *cafile;
+	ucl_object_t	*settings;
+	char		*url, *base, *attr, *group, *bind_dn, *bind_pw, *cafile;
+	const char	*user_attr;
 	char		 host[256], dn[512], gdn[512];
 	long		 code;
 	size_t		 i;
-	int		 port, n, fmark;
+	int		 port, n, fmark, ri;
 	bool		 tls, ok;
 
 	err[0] = '\0';
 	who[0] = '\0';
 	*failp = false;
-	if (!ldap_enabled()) {
-		snprintf(err, errlen, "sign-in by LDAP is not set up");
-		return (false);
-	}
 	if (user == NULL || user[0] == '\0' || strlen(user) > 64) {
 		snprintf(err, errlen, "a user name is 1 to 64 characters");
 		return (false);
@@ -916,51 +917,55 @@ ldap_login(const char *user, const char *password,
 		    "empty one would be an anonymous bind");
 		return (false);
 	}
-	url = settings_peek("ldap_url");
-	base = settings_peek("ldap_base");
-	attr = settings_peek("ldap_user_attr");
-	group = settings_peek("ldap_group");
-	bind_dn = settings_peek("ldap_bind_dn");
-	bind_pw = settings_peek("ldap_bind_password");
-	cafile = settings_peek("ldap_ca");
-	if (attr == NULL || attr[0] == '\0')
-		attr = "uid";
-	if (base == NULL || base[0] == '\0') {
+	settings = settings_snapshot();
+	url = settings_peek_in(settings, "ldap_url");
+	base = settings_peek_in(settings, "ldap_base");
+	attr = settings_peek_in(settings, "ldap_user_attr");
+	group = settings_peek_in(settings, "ldap_group");
+	bind_dn = settings_peek_in(settings, "ldap_bind_dn");
+	bind_pw = settings_peek_in(settings, "ldap_bind_password");
+	cafile = settings_peek_in(settings, "ldap_ca");
+	ucl_object_unref(settings);
+	ok = false;
+	n = -1;
+	if (url[0] == '\0') {
+		snprintf(err, errlen, "sign-in by LDAP is not set up");
+		goto out;
+	}
+	user_attr = attr[0] == '\0' ? "uid" : attr;
+	if (base[0] == '\0') {
 		snprintf(err, errlen, "LDAP: the search base is not set");
-		return (false);
+		goto out;
 	}
 	if (!url_parts(url, &tls, host, sizeof(host), &port)) {
 		snprintf(err, errlen, "LDAP: the URL is not ldap://host[:port] "
 		    "or ldaps://host[:port]");
-		return (false);
+		goto out;
 	}
-	memset(&c, 0, sizeof(c));
 	c.err = err;
 	c.errlen = errlen;
 	c.id = 1;
-	ok = false;
 	if ((c.fd = dial(host, port, err, errlen)) == -1)
 		goto out;
 	if (tls ? tls_start(&c, host, cafile) : starttls(&c, host, cafile))
 		goto out;
 	/* The console's own reader, or anonymous, finds the entry. */
-	if (bind_as(&c, bind_dn != NULL ? bind_dn : "", bind_dn != NULL &&
-	    bind_dn[0] != '\0' && bind_pw != NULL ? bind_pw : "", &code) != 0)
+	if (bind_as(&c, bind_dn, bind_dn[0] != '\0' ? bind_pw : "", &code) != 0)
 		goto out;
 	memset(&f, 0, sizeof(f));
-	filter_eq(&f, attr, user);
+	filter_eq(&f, user_attr, user);
 	if (search(&c, base, 2, &f, dn, sizeof(dn), &n) != 0)
 		goto out;
 	if (n == 0) {
 		snprintf(err, errlen, "no such user, or a wrong password");
 		log_msg(LOG_NOTICE, "LDAP sign-in of %s refused: no entry with "
-		    "%s=%s under %s", user, attr, user, base);
+		    "%s=%s under %s", user, user_attr, user, base);
 		*failp = true;
 		goto out;
 	}
 	if (n > 1) {
 		snprintf(err, errlen, "more than one entry has %s=%s: the "
-		    "directory is ambiguous", attr, user);
+		    "directory is ambiguous", user_attr, user);
 		*failp = true;
 		goto out;
 	}
@@ -977,7 +982,7 @@ ldap_login(const char *user, const char *password,
 		*failp = true;
 		goto out;
 	}
-	if (group != NULL && group[0] != '\0') {
+	if (group[0] != '\0') {
 		/* Of the group, by any of the ways a group names a member. */
 		memset(&f, 0, sizeof(f));
 		fmark = 0;
@@ -1024,5 +1029,13 @@ out:
 	if (!ok && c.fd != -1 && !(n == 0 && err[0] != '\0'))
 		log_msg(LOG_NOTICE, "LDAP sign-in of %s failed: %s", user, err);
 	lconn_close(&c);
+	free(url);
+	free(base);
+	free(attr);
+	free(group);
+	free(bind_dn);
+	explicit_bzero(bind_pw, strlen(bind_pw));
+	free(bind_pw);
+	free(cafile);
 	return (ok);
 }

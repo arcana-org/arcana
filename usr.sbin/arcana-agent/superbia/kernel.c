@@ -340,74 +340,55 @@ kld_same(const char *a, const char *b)
 	return (n == m && strncmp(a, b, n) == 0);
 }
 
-/* Is the module named in rc.conf's kld_list, with or without its .ko? */
-bool
-kld_listed(struct work *w, const char *name)
-{
-	const char	*v;
-	char		*words, *word, *rest;
-
-	if ((v = rc_get(w, "kld_list")) == NULL)
-		return (false);
-	words = wstrdup(w, v);
-	for (rest = words; (word = strsep(&rest, " \t")) != NULL; )
-		if (word[0] != '\0' && kld_same(word, name))
-			return (true);
-	return (false);
-}
-
 /*
- * The module put in kld_list (keep) or taken out of it, however it is
- * spelt there: kept once, foo or foo.ko, and forgotten in every
- * spelling, the other words left as they were.
+ * The module put in kld_list or taken out in every spelling, foo or
+ * foo.ko. Return the original value when there is nothing to change.
  */
-static int
-kld_list_set(struct work *w, const char *name, bool keep, const char **errp)
+static const char *
+kld_list_edit(struct work *w, const char *old, const char *name, bool keep)
 {
-	const char	*v, *out;
+	const char	*out;
 	char		*words, *word, *rest;
+	bool		 found;
 
-	if (keep && kld_listed(w, name))
-		return (0);
-	v = rc_get(w, "kld_list");
-	words = wstrdup(w, v != NULL ? v : "");
+	words = wstrdup(w, old != NULL ? old : "");
 	out = "";
+	found = false;
 	for (rest = words; (word = strsep(&rest, " \t")) != NULL; ) {
-		if (word[0] == '\0' || (!keep && kld_same(word, name)))
+		if (word[0] == '\0')
 			continue;
+		if (kld_same(word, name)) {
+			if (keep)
+				return (old);
+			found = true;
+			continue;
+		}
 		out = wfmt(w, "%s%s%s", out, out[0] != '\0' ? " " : "", word);
 	}
+	if (!keep && !found)
+		return (old);
 	if (keep)
 		out = wfmt(w, "%s%s%s", out, out[0] != '\0' ? " " : "", name);
-	/* Whole or not at all: rc.conf is read by sh(1), not cut. */
-	if (strlen(out) > KLD_LIST_MAX) {
-		*errp = "kld_list would be too long";
-		return (-1);
-	}
-	if (out[0] == '\0') {
-		rc_unset(w, "kld_list");
-		return (0);
-	}
-	return (rc_set(w, "kld_list", "=", out, errp) != 0 ? -1 : 0);
+	return (out[0] != '\0' ? out : NULL);
 }
 
 /*
- * Load a module, or unload one.  Kept, it is in rc.conf's kld_list, or
- * out of it: what rc(8) loads when the host starts.  keep and forget
- * change kld_list alone, the kernel as it is.
+ * Load or unload a module. Keep and forget edit only the boot list.
+ * A safe job records the live change and the boot write independently.
  */
 int
-do_kmod(struct work *w, const char *verb, const char *name, bool persist,
-    const char **errp)
+do_kmod_tracked(struct work *w, const char *verb, const char *name,
+    bool persist, struct kmod_change *change, const char **errp)
 {
 	struct execres	 res;
+	const char	*before, *after;
 	char		*argv[4];
-	bool		 load;
+	bool		 load, boot_only, edit, loaded;
 	int		 n;
 
 	load = strcmp(verb, "load") == 0;
-	if (!load && strcmp(verb, "unload") != 0 && strcmp(verb, "keep") !=
-	    0 && strcmp(verb, "forget") != 0) {
+	boot_only = strcmp(verb, "keep") == 0 || strcmp(verb, "forget") == 0;
+	if (!load && !boot_only && strcmp(verb, "unload") != 0) {
 		*errp = "a module is loaded, unloaded, kept or forgotten: "
 		    "load, unload, keep, forget";
 		return (-1);
@@ -417,29 +398,91 @@ do_kmod(struct work *w, const char *verb, const char *name, bool persist,
 		    "path: letters, digits and . _ -";
 		return (-1);
 	}
-	/* kld_list alone: loaded at the next boot, or not. */
-	if (strcmp(verb, "keep") == 0 || strcmp(verb, "forget") == 0)
-		return (kld_list_set(w, name, verb[0] == 'k', errp));
-	if (!load && (strcmp(name, "kernel") == 0 || strcmp(name,
+	if (!boot_only && !load && (strcmp(name, "kernel") == 0 || strcmp(name,
 	    "kernel.ko") == 0)) {
 		*errp = "the kernel itself is not unloaded";
 		return (-1);
 	}
-	n = 0;
-	argv[n++] = (char *)(uintptr_t)(load ? opts.kldload_bin :
-	    opts.kldunload_bin);
-	/* One that is there already is no failure. */
-	if (load)
-		argv[n++] = (char *)(uintptr_t)"-n";
-	argv[n++] = (char *)(uintptr_t)name;
-	argv[n] = NULL;
-	if (run_exec(w, argv, &res) != 0) {
-		*errp = wtext(w, exec_error(w, &res, load ? "kldload" :
-		    "kldunload"));
-		return (-1);
+	edit = boot_only || (change != NULL && persist);
+	before = after = NULL;
+	if (edit) {
+		if (change != NULL) {
+			if (rc_read_override(w, "kld_list", &before,
+			    &change->saved, errp) != 0)
+				return (-1);
+		} else if (rc_read(w, "kld_list", &before, errp) != 0)
+			return (-1);
+		after = kld_list_edit(w, before, name, load || verb[0] == 'k');
+		if (after != before && after != NULL &&
+		    strlen(after) > KLD_LIST_MAX) {
+			*errp = "kld_list would be too long";
+			return (-1);
+		}
+		if (change != NULL && after != before && !rc_value_ok(after)) {
+			*errp = "kld_list cannot be written through sysrc";
+			return (-1);
+		}
 	}
-	if (persist && rc_set(w, "kld_list", load ? "+=" : "-=", name,
-	    errp) != 0)
-		return (-1);
+	if (!boot_only) {
+		loaded = change != NULL && kmod_loaded(name);
+		n = 0;
+		argv[n++] = (char *)(uintptr_t)(load ? opts.kldload_bin :
+		    opts.kldunload_bin);
+		/* One that is there already is no failure. */
+		if (load)
+			argv[n++] = (char *)(uintptr_t)"-n";
+		argv[n++] = (char *)(uintptr_t)name;
+		argv[n] = NULL;
+		if (run_exec(w, argv, &res) != 0) {
+			*errp = wtext(w, exec_error(w, &res, load ? "kldload" :
+			    "kldunload"));
+			return (-1);
+		}
+		if (change != NULL && !w->dry && loaded != load)
+			change->undo_verb = load ? "unload" : "load";
+	}
+	if (edit && after != before) {
+		/* sysrc -x deletes every definition. Keep the empty list in
+		 * the file sysrc edited so the old override can go back. */
+		if (change != NULL && after == NULL)
+			after = "";
+		if (rc_restore_value(w, "kld_list", after, errp) != 0)
+			return (-1);
+		if (change != NULL && !w->dry)
+			change->written = after;
+	} else if (!edit && persist)
+		return (rc_set(w, "kld_list", load ? "+=" : "-=", name, errp));
 	return (0);
+}
+
+int
+do_kmod(struct work *w, const char *verb, const char *name, bool persist,
+    const char **errp)
+{
+
+	return (do_kmod_tracked(w, verb, name, persist, NULL, errp));
+}
+
+/* Restore the boot list and the live module independently. */
+int
+kmod_undo(struct work *w, const char *name, const struct kmod_change *change,
+    const char **errp)
+{
+	const char	*value, *current, *boot_err, *live_err;
+
+	boot_err = live_err = NULL;
+	if (change->written != NULL && rc_read_override(w, "kld_list", &value,
+	    &current, &boot_err) == 0) {
+		if (current == NULL || strcmp(current, change->written) != 0)
+			boot_err = "kld_list changed after the job wrote it";
+		else
+			(void)rc_restore_value(w, "kld_list", change->saved,
+			    &boot_err);
+	}
+	if (change->undo_verb != NULL)
+		(void)do_kmod(w, change->undo_verb, name, false, &live_err);
+	*errp = boot_err != NULL && live_err != NULL ?
+	    wfmt(w, "%s; %s", boot_err, live_err) :
+	    boot_err != NULL ? boot_err : live_err;
+	return (*errp == NULL ? 0 : -1);
 }

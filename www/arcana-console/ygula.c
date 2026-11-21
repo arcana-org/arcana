@@ -298,7 +298,8 @@ logline_of(const struct arcana_log_logs_read_output_line *l)
 int
 ygula_log(cbl_conn *conn, const char *name, const char *filter,
     bool has_position, uint64_t position, uint32_t lines, const char *jail,
-    ucl_object_t **data, char *err, size_t errlen)
+    const char *tag, int severity, ucl_object_t **data, char *err,
+    size_t errlen)
 {
 	struct arcana_log_logs_read_input	 in;
 	struct arcana_log_logs_read_output	 out;
@@ -322,6 +323,9 @@ ygula_log(cbl_conn *conn, const char *name, const char *filter,
 	in.has_lines = lines > 0;
 	in.lines = (uint16_t)lines;
 	in.jail = jail != NULL && jail[0] != '\0' ? jail : NULL;
+	in.tag = tag != NULL && tag[0] != '\0' ? tag : NULL;
+	if ((in.has_severity = severity >= 0 && severity <= 7))
+		in.severity = (enum arcana_log_logs_read_input_severity)severity;
 	if ((a = cbl_yarena_new()) == NULL)
 		return (ENOMEM);
 	memset(&out, 0, sizeof(out));
@@ -337,6 +341,7 @@ ygula_log(cbl_conn *conn, const char *name, const char *filter,
 		PUT_NUM(top, "position", &out, position);
 		if (out.has_rotated && out.rotated)
 			put(top, "rotated", ucl_object_frombool(true));
+		PUT_NUM(top, "unleveled", &out, unleveled);
 		*data = top;
 	}
 	cbl_yarena_free(a);

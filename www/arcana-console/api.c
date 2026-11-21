@@ -276,11 +276,13 @@ ucl_flag(const ucl_object_t *o, const char *key)
 int
 api_health(struct http_request *req)
 {
-	ucl_object_t	*o;
-	const char	*build;
-	bool		 known;
+	struct agent_info	 info;
+	ucl_object_t		*o;
+	bool			 known;
 
 	config_refresh();
+	if (!agent_health_info(req, &info))
+		return (WEB_RETRY);
 	o = ucl_object_typed_new(UCL_OBJECT);
 	ucl_object_insert_key(o, ucl_object_frombool(true), "ok", 0, false);
 	ucl_object_insert_key(o, ucl_object_fromstring(ARCW_VERSION),
@@ -292,11 +294,11 @@ api_health(struct http_request *req)
 	ucl_object_insert_key(o, ucl_object_frombool(CLUSTER_BUILT),
 	    "cluster", 0, false);
 	/* The build of the arcana-agent this console hands to hosts. */
-	if ((build = agent_build()) != NULL)
-		ucl_object_insert_key(o, ucl_object_fromstring(build),
+	if (info.sha[0] != '\0')
+		ucl_object_insert_key(o, ucl_object_fromstring(info.sha),
 		    "agent_build", 0, false);
-	if ((build = agent_version()) != NULL)
-		ucl_object_insert_key(o, ucl_object_fromstring(build),
+	if (info.version[0] != '\0')
+		ucl_object_insert_key(o, ucl_object_fromstring(info.version),
 		    "agent_version", 0, false);
 	/*
 	 * Where a host can be asked to build it from: for those who are
@@ -376,19 +378,21 @@ thread_log(int prio, const char *fmt, ...)
 
 /* A store another node of the cluster wrote, read again by what keeps
  * it; NULL: every one. */
-static void
+static bool
 reload_one(const char *name)
 {
+	bool	ok = true;
 
 	if (name == NULL || strcmp(name, "credentials.json") == 0 ||
 	    strncmp(name, SESSIONS_DIR "/", sizeof(SESSIONS_DIR)) == 0)
 		auth_reload(name);
 	if (name == NULL || strcmp(name, "users.json") == 0)
-		users_reload();
+		ok = users_reload();
 	if (name == NULL || strcmp(name, "servers.json") == 0)
-		servers_reload();
+		ok = servers_reload() && ok;
 	if (name == NULL || strcmp(name, "push.json") == 0)
 		push_reload();
+	return (ok);
 }
 
 /* On the worker, which those stores are of. */
@@ -396,25 +400,33 @@ static void
 cluster_tick(void *arg __unused, uint64_t now __unused)
 {
 
-	cluster_changes(reload_one);
+	cluster_changes(reload_one, servers_reload_ready());
 #ifdef ARCANA_CLUSTER
 	/* The setup token, made by the leader alone. */
 	auth_cluster_tick();
 #endif
 }
 
-/*
- * A node of a cluster that has not yet written a change of its own the
- * cluster committed: what it reads may be older than what it said was
- * accepted, and every reply says so (RFC 9111's 110, response is stale).
- */
+/* Keep cluster diagnostics reachable during snapshot installation. */
+bool
+arcw_available(struct http_request *req)
+{
+
+	if (!cluster_installing() || (req->method == HTTP_METHOD_GET &&
+	    path_is(req, "cluster")))
+		return (true);
+	reply_error(req, 503, "cluster", "this console is installing a "
+	    "cluster snapshot");
+	return (false);
+}
+
+/* Report stale state while the replica applies the cluster's writes. */
 const char *
 arcw_warning(void)
 {
 
-	return (cluster_behind() ? "110 - \"this console has not yet written "
-	    "a change the cluster accepted from it: what it reads may be "
-	    "older\"" : NULL);
+	return (cluster_behind() ? "110 - \"this console is catching up with "
+	    "the cluster: its response may be stale\"" : NULL);
 }
 
 /* Called by the server in its worker, once it listens as its user. */

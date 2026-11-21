@@ -123,7 +123,7 @@ on the wire.
 | 72 400 | 200 | `arcana-builder` | `share/yang/arcana-builder@2026-10-17.sid` (182 used, 77 obsolete: the builder's state, its read action's output now, which takes the host's jail poudriere runs in) |
 | 72 600 | 100 | `arcana-notify` | `share/yang/arcana-notify@2026-10-17.sid` (7 used) |
 | 73 000 | 4 000 | `arcana`, once the wire of the interim family, now the structures the programs keep (`share/arcana/arcana.yaml`, written by `share/arcana/wire.awk`: a jail, a service, a job and its change) | `share/yang/arcana@2026-10-22.sid` (1 840 used, 1 724 obsolete: every rpc, notification and stream payload of the family, retired with it (0.238.0/0.336.0), and the sets nothing keeps; `make regen-wire` numbers a new item, `make check-wire` holds the rest) |
-| 77 000 | 200 | `arcana-cluster`, the consoles' own family (`share/arcana/cluster.yaml`) | `share/yang/arcana-cluster@2026-10-22.sid` (84 used) |
+| 77 000 | 200 | `arcana-cluster`, the consoles' own family (`share/arcana/cluster.yaml`) | `share/yang/arcana-cluster@2026-10-22.sid` (94 used) |
 | 77 200 | 100 | `ietf-yang-library@2019-01-04`, RFC 8525 (no IETF range) | `share/yang/ietf-yang-library@2019-01-04.sid` (51 used) |
 | 77 300 | 100 | `ietf-datastores@2018-02-14`, RFC 8342 (no IETF range; its identities used) | `share/yang/ietf-datastores@2018-02-14.sid` (9 used) |
 | 77 400 | 200 | `ietf-alarms@2019-09-11`, RFC 8632 (no IETF range) | `share/yang/ietf-alarms@2019-09-11.sid` (183 used) |
@@ -204,7 +204,8 @@ on the wire.
 | 95 920 | 20 | `arcana-console`, its fourth range: a host's inspection-ca | `share/yang/arcana-console@2026-11-05.sid` (5 used) |
 | 95 940 | 10 | `arcana-host`, its next range: the sslproxy plugin's identity | `share/yang/arcana-host@2026-10-15.sid` (1 used) |
 | 96 600 | 100 | `arcana-sdwan`, its fifth range: the Suricata instances' form (spec, ids-form), SD-WAN's and the Security section's; then the rest of the jails' edges' unbound instances and the state's jail of a dnsmasq and an unbound instance; then the rest of the jails' edges' Squid instances; then the record's jail (a vnet jail's own routing socket); then a Squid instance's icap-conf (its c-icap's file) | `share/yang/arcana-sdwan@2026-10-15.sid` (99 used) |
-| 97 200 | 100 | `arcana-sdwan`, its sixth range (listed first in its file, so that new items go there): the Security section's instances' jail, in the configuration and the state, and each jail's ClamAV (clamav-jail); then the jails' edges' Suricata instances and the first of their Squid instances | `share/yang/arcana-sdwan@2026-10-15.sid` (100 used) |
+| 97 200 | 100 | `arcana-sdwan`, its sixth range: the Security section's instances' jail, in the configuration and the state, and each jail's ClamAV (clamav-jail); then the jails' edges' Suricata instances and the first of their Squid instances | `share/yang/arcana-sdwan@2026-10-15.sid` (100 used) |
+| 97 300 | 20 | `arcana-sdwan`, its seventh range (listed first): Squid's DNF report settings in host and jail proxy forms | `share/yang/arcana-sdwan@2026-10-15.sid` (6 used) |
 | 96 000 | 20 | `arcana-console`, its fifth range: a host's mapped logins (terminal-login) and its password prompt switch (terminal-prompt) | `share/yang/arcana-console@2026-11-05.sid` (7 used) |
 | 96 020 | 10 | `arcana-alarms`, its second range: empty-password | `share/yang/arcana-alarms@2026-10-27.sid` (1 used) |
 | 97 100 | 100 | `arcana-services`, its second range (listed first in its file, so that new items go there): a running jail's services, on arcana-jails' jail | `share/yang/arcana-services@2026-10-14.sid` (32 used) |

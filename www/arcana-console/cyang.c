@@ -50,7 +50,7 @@
  * datastore (restconf_run_own(): GET, POST, PUT, PATCH, YANG Patch,
  * DELETE, each change checked as RFC 7950 says), and what changed is
  * kept through the stores' setters, with their checks, their log lines
- * and their refusals (settings_yang_set() and the others).  Who may is
+ * and their refusals (settings_yang_changes() and the others). Who may is
  * cnodes.c's table on the path, the list above its words, and the
  * stores' own checks of an entry (whose it is).  The actions (a token
  * made, an invitation, an enrolment token, a workflow run, a step
@@ -80,29 +80,118 @@
 
 #define	MODULE		"arcana-console"
 
+struct cyang_writes;
+
+struct cyang_write {
+	struct task		 task;
+	struct users_turn	 accounts;
+	TAILQ_ENTRY(cyang_write) link;
+	struct cyang_writes	*queue;
+	struct http_request	*req;
+	struct rcreq		*rc;
+	ucl_object_t		*changes;
+	ucl_object_t		*output;
+	char			*json;
+	int			 status;
+	bool			 action;
+	bool			 published;
+	char			 why[256];
+};
+
+/* On the loop. Only the head may read or change the document. */
+struct cyang_writes {
+	TAILQ_HEAD(, cyang_write) pending;
+	int	(*prepare)(struct http_request *, const ucl_object_t *,
+	    const ucl_object_t *, ucl_object_t **, char *, size_t);
+	int	(*save)(const ucl_object_t *, char *, size_t);
+	void	(*publish)(void);
+	int	(*save_action)(const ucl_object_t *, ucl_object_t **, char *, size_t);
+};
+
+static int	prefix_changes(struct http_request *, const ucl_object_t *,
+		    const ucl_object_t *, ucl_object_t **, char *, size_t);
+static int	start_save(struct cyang_write *);
+
+static struct cyang_writes settings_writes = {
+	TAILQ_HEAD_INITIALIZER(settings_writes.pending), settings_yang_changes,
+	settings_save, settings_saved, NULL
+};
+static struct cyang_writes template_writes = {
+	TAILQ_HEAD_INITIALIZER(template_writes.pending), templates_yang_changes,
+	templates_save, NULL, NULL
+};
+static struct cyang_writes labels_writes = {
+	TAILQ_HEAD_INITIALIZER(labels_writes.pending), labels_yang_changes,
+	labels_save, NULL, NULL
+};
+static struct cyang_writes prefix_writes = {
+	TAILQ_HEAD_INITIALIZER(prefix_writes.pending), prefix_changes,
+	pfxlists_save, NULL, NULL
+};
+static struct cyang_writes push_writes = {
+	TAILQ_HEAD_INITIALIZER(push_writes.pending), push_yang_changes,
+	push_save, push_reload, NULL
+};
+static struct cyang_writes feeds_writes = {
+	TAILQ_HEAD_INITIALIZER(feeds_writes.pending), feeds_yang_changes,
+	feeds_save, NULL, NULL
+};
+static struct cyang_writes tokens_writes = {
+	TAILQ_HEAD_INITIALIZER(tokens_writes.pending), tokens_yang_changes,
+	tokens_save, tokens_saved, tokens_create
+};
+static struct cyang_writes users_writes = {
+	TAILQ_HEAD_INITIALIZER(users_writes.pending), users_yang_changes,
+	users_save, NULL, NULL
+};
+static struct cyang_writes server_writes = {
+	TAILQ_HEAD_INITIALIZER(server_writes.pending), servers_yang_changes,
+	servers_save, NULL, NULL
+};
+static struct cyang_writes credential_writes = {
+	TAILQ_HEAD_INITIALIZER(credential_writes.pending), credentials_yang_changes,
+	credentials_save, credentials_reload, NULL
+};
+static struct cyang_writes plugin_writes = {
+	TAILQ_HEAD_INITIALIZER(plugin_writes.pending), cplugs_yang_changes,
+	cplugs_save, cplugs_refresh, NULL
+};
+static struct cyang_writes workflow_writes = {
+	TAILQ_HEAD_INITIALIZER(workflow_writes.pending), workflows_yang_changes,
+	workflows_save, workflows_refresh, workflows_run_save
+};
+static struct cyang_writes run_writes = {
+	TAILQ_HEAD_INITIALIZER(run_writes.pending), NULL, NULL, NULL, runs_save
+};
+static struct cyang_writes transfer_writes = {
+	TAILQ_HEAD_INITIALIZER(transfer_writes.pending), NULL, NULL, NULL,
+	transfers_save
+};
+
 /* The parts: the module's top-level containers, each a store's. */
 static const struct part {
-	const char	*name;
-	bool		 trio;		/* users, roles, groups: one store */
-	bool		 config;
+	const char		*name;
+	bool			 trio;	/* users, roles, groups: one store */
+	bool			 config;
+	struct cyang_writes	*writes;
 } parts[] = {
-	{ "settings", false, true },
-	{ "tokens", false, true },
-	{ "users", true, true },
-	{ "roles", true, true },
-	{ "groups", true, true },
-	{ "enrolment", false, false },
-	{ "workflows", false, true },
-	{ "runs", false, false },
-	{ "templates", false, true },
-	{ "labels", false, true },
-	{ "prefix-lists", false, true },
-	{ "threat-feeds", false, true },
-	{ "transfers", false, false },
-	{ "push", false, true },
-	{ "hosts", false, true },
-	{ "plugins", false, true },
-	{ "credentials", false, true },
+	{ "settings", false, true, &settings_writes },
+	{ "tokens", false, true, &tokens_writes },
+	{ "users", true, true, &users_writes },
+	{ "roles", true, true, &users_writes },
+	{ "groups", true, true, &users_writes },
+	{ "enrolment", false, false, NULL },
+	{ "workflows", false, true, &workflow_writes },
+	{ "runs", false, false, &run_writes },
+	{ "templates", false, true, &template_writes },
+	{ "labels", false, true, &labels_writes },
+	{ "prefix-lists", false, true, &prefix_writes },
+	{ "threat-feeds", false, true, &feeds_writes },
+	{ "transfers", false, false, &transfer_writes },
+	{ "push", false, true, &push_writes },
+	{ "hosts", false, true, &server_writes },
+	{ "plugins", false, true, &plugin_writes },
+	{ "credentials", false, true, &credential_writes },
 };
 
 static void	put(ucl_object_t *, const char *, ucl_object_t *);
@@ -514,19 +603,34 @@ value_of(struct http_request *req, const struct part *p, uint32_t one)
 	return (o);
 }
 
+/* Keep the cached view current before using it to make a response. */
+static void
+refresh_view(const struct part *p)
+{
+
+	if (p->writes == &plugin_writes)
+		cplugs_refresh();
+	else if (p->writes == &workflow_writes)
+		workflows_refresh();
+}
+
 /* /restconf/data's: each part the request may read, into top. */
-void
+bool
 cyang_into(struct http_request *req, ucl_object_t *top)
 {
 	char	path[128], key[64];
 
+	if (may(req, CYANG_DATA "hosts", false) && !servers_local(req))
+		return (false);
 	for (size_t i = 0; i < nitems(parts); i++) {
 		snprintf(path, sizeof(path), CYANG_DATA "%s", parts[i].name);
 		if (!may(req, path, false))
 			continue;
+		refresh_view(&parts[i]);
 		snprintf(key, sizeof(key), MODULE ":%s", parts[i].name);
 		put(top, key, value_of(req, &parts[i], 0));
 	}
+	return (true);
 }
 
 static const struct cbl_ynode *
@@ -632,60 +736,6 @@ values_in(const cbl_dtree *t)
 	return (o);
 }
 
-/*
- * The change of part p from was to now kept through its store's
- * setters: 0, or the HTTP status and why.
- */
-static int
-keep(struct http_request *req, const struct part *p, const ucl_object_t *was,
-    const ucl_object_t *now, char *why, size_t len)
-{
-
-	if (strcmp(p->name, "settings") == 0)
-		return (settings_yang_set(ucl_object_lookup(was, "settings"),
-		    ucl_object_lookup(now, "settings"), why, len));
-	if (strcmp(p->name, "tokens") == 0)
-		return (tokens_yang_set(ucl_object_lookup(was, "tokens"),
-		    ucl_object_lookup(now, "tokens"), why, len));
-	if (strcmp(p->name, "workflows") == 0)
-		return (workflows_yang_set(req, ucl_object_lookup(was,
-		    "workflows"), ucl_object_lookup(now, "workflows"), why,
-		    len));
-	if (p->trio)
-		return (users_yang_set(was, now, session_who(req), req_tenant(req),
-		    why, len));
-	if (strcmp(p->name, "templates") == 0)
-		return (templates_yang_set(req, ucl_object_lookup(was,
-		    "templates"), ucl_object_lookup(now, "templates"), why,
-		    len));
-	if (strcmp(p->name, "labels") == 0)
-		return (labels_yang_set(req, ucl_object_lookup(was, "labels"),
-		    ucl_object_lookup(now, "labels"), why, len));
-	if (strcmp(p->name, "prefix-lists") == 0)
-		return (pfxlists_yang_set(ucl_object_lookup(was,
-		    "prefix-lists"), ucl_object_lookup(now, "prefix-lists"), why,
-		    len));
-	if (strcmp(p->name, "threat-feeds") == 0)
-		return (feeds_yang_set(req, ucl_object_lookup(was,
-		    "threat-feeds"), ucl_object_lookup(now, "threat-feeds"), why,
-		    len));
-	if (strcmp(p->name, "push") == 0)
-		return (push_yang_set(req, ucl_object_lookup(was, "push"),
-		    ucl_object_lookup(now, "push"), why, len));
-	if (strcmp(p->name, "hosts") == 0)
-		return (servers_yang_set(req, ucl_object_lookup(was, "hosts"),
-		    ucl_object_lookup(now, "hosts"), why, len));
-	if (strcmp(p->name, "plugins") == 0)
-		return (cplugs_yang_set(req, ucl_object_lookup(was,
-		    "plugins"), ucl_object_lookup(now, "plugins"), why, len));
-	if (strcmp(p->name, "credentials") == 0)
-		return (credentials_yang_set(req, ucl_object_lookup(was,
-		    "credentials"), ucl_object_lookup(now, "credentials"), why,
-		    len));
-	snprintf(why, len, "%s is not configuration", p->name);
-	return (405);
-}
-
 /* Whether path is CYANG_DATA part "/" list "=" key "/" action: the key
  * into key. */
 static bool
@@ -730,14 +780,12 @@ cyang_output(struct http_request *req, ucl_object_t *out)
  * {"arcana-console:input": {...}}, or no body.  -1: path names none.
  */
 static int
-action(struct http_request *req)
+action(struct http_request *req, struct cyang_write *w)
 {
 	ucl_object_t		*body, *out;
 	const ucl_object_t	*in;
-	char			 key[72], why[256], value[TOKEN_LEN], id[17];
-	char			 token[80];
-	time_t			 exp;
-	uint32_t		 n;
+	const char		*feed_verb = NULL;
+	char			 key[72], why[256];
 	int			 rc;
 
 	if (strcmp(req->path, CYANG_DATA "tokens/create") != 0 &&
@@ -760,7 +808,7 @@ action(struct http_request *req)
 	    !action_at(req->path, "threat-feeds", "feed", "take", key,
 	    sizeof(key)))
 		return (-1);
-	if (!guard(req, true))
+	if (w == NULL && !guard(req, true))
 		return (WEB_OK);
 	body = read_json(req);
 	if (req->http_body != NULL && req->http_body->length > 0 &&
@@ -777,16 +825,10 @@ action(struct http_request *req)
 	rc = 0;
 	why[0] = '\0';
 	if (strcmp(req->path, CYANG_DATA "tokens/create") == 0) {
-		struct principal	maker;
-
-		req_principal(req, &maker);
-		if ((rc = token_new(ucl_str(in, "name"), ucl_str(in, "kind"),
-		    &maker, id, value, why, sizeof(why))) == 0) {
-			out = ucl_object_typed_new(UCL_OBJECT);
-			put(out, "id", ucl_object_fromstring(id));
-			put(out, "token", ucl_object_fromstring(value));
-			explicit_bzero(value, sizeof(value));
-		}
+		w->changes = tokens_yang_create(req, in);
+		w->action = true;
+		ucl_object_unref(body);
+		return (start_save(w));
 	} else if (strcmp(req->path, CYANG_DATA "enrolment/create-token") ==
 	    0) {
 		ucl_object_t	*o;
@@ -804,57 +846,90 @@ action(struct http_request *req)
 			    "command")));
 			ucl_object_unref(o);
 		}
-	} else if (strcmp(req->path, CYANG_DATA "runs/clear") == 0) {
-		out = ucl_object_typed_new(UCL_OBJECT);
-		put(out, "cleared", ucl_object_fromint(runs_yang_clear(req,
-		    ucl_str(in, "workflow"), session_user(req))));
+	} else if (w != NULL && w->queue == &run_writes) {
+		struct principal	 p;
+		const char		*who, *step, *workflow;
+		bool			 clear, approve;
+
+		clear = strcmp(req->path, CYANG_DATA "runs/clear") == 0;
+		approve = strstr(req->path, "/approve") != NULL;
+		step = approve ? ucl_str(in, "step") : NULL;
+		if (approve && step == NULL) {
+			ucl_object_unref(body);
+			return (restconf_error(req, 400, "say the step"));
+		}
+		req_principal(req, &p);
+		acl_refresh();
+		w->changes = ucl_object_typed_new(UCL_OBJECT);
+		who = session_user(req);
+		put(w->changes, "who", ucl_object_fromstring(who != NULL ?
+		    who : clear ? "a token" : "?"));
+		put(w->changes, "tenant-user", ucl_object_frombool(
+		    p.kind == P_USER && user_tenant(p.name)[0] != '\0'));
+		put(w->changes, "acl", ucl_object_fromint(
+		    (int64_t)acl_generation()));
+		if (clear) {
+			put(w->changes, "clear", ucl_object_frombool(true));
+			if ((workflow = ucl_str(in, "workflow")) != NULL)
+				put(w->changes, "workflow",
+				    ucl_object_fromstring(workflow));
+		} else {
+			put(w->changes, "run", ucl_object_fromint(
+			    (uint32_t)strtoul(key, NULL, 10)));
+			if (step != NULL)
+				put(w->changes, "step", ucl_object_fromstring(step));
+		}
+		w->action = true;
+		ucl_object_unref(body);
+		return (start_save(w));
 	} else if (action_at(req->path, "users", "user", "invite", key,
 	    sizeof(key))) {
-		if ((rc = users_yang_invite(key, session_who(req), token,
-		    sizeof(token), &exp, why, sizeof(why))) == 0) {
-			out = ucl_object_typed_new(UCL_OBJECT);
-			put(out, "token", ucl_object_fromstring(token));
-			put(out, "expires", yang_time((double)exp));
-			explicit_bzero(token, sizeof(token));
+		if ((rc = users_yang_invite(req, key, &w->changes, &w->output,
+		    why, sizeof(why))) == 0) {
+			w->action = true;
+			ucl_object_unref(body);
+			return (start_save(w));
 		}
-	} else if (strcmp(req->path, CYANG_DATA "transfers/start") == 0) {
-		if ((rc = transfers_yang_start(req, in, &n, why,
-		    sizeof(why))) == 0) {
-			out = ucl_object_typed_new(UCL_OBJECT);
-			put(out, "id", ucl_object_fromint(n));
+	} else if (w != NULL && w->queue == &transfer_writes) {
+		w->changes = ucl_object_typed_new(UCL_OBJECT);
+		acl_refresh();
+		if (strcmp(req->path, CYANG_DATA "transfers/start") == 0) {
+			host_refs();
+			put(w->changes, "acl", ucl_object_fromint(
+			    (int64_t)acl_generation()));
+			put(w->changes, "start", in != NULL ?
+			    ucl_object_copy(in) : ucl_object_typed_new(UCL_OBJECT));
+		} else {
+			put(w->changes, "stop", ucl_object_fromint(
+			    (uint32_t)strtoul(key, NULL, 10)));
 		}
-	} else if (action_at(req->path, "transfers", "transfer", "stop", key,
-	    sizeof(key))) {
-		rc = transfers_yang_stop(req, (uint32_t)strtoul(key, NULL,
-		    10), why, sizeof(why));
+		w->action = true;
+		ucl_object_unref(body);
+		return (start_save(w));
 	} else if (action_at(req->path, "threat-feeds", "feed", "fetch", key,
 	    sizeof(key))) {
-		rc = feeds_yang_ask(req, key, "fetch", why, sizeof(why));
+		feed_verb = "fetch";
 	} else if (action_at(req->path, "threat-feeds", "feed", "preview", key,
 	    sizeof(key))) {
-		rc = feeds_yang_ask(req, key, "preview", why, sizeof(why));
+		feed_verb = "preview";
 	} else if (action_at(req->path, "threat-feeds", "feed", "take", key,
 	    sizeof(key))) {
-		rc = feeds_yang_ask(req, key, "take", why, sizeof(why));
+		feed_verb = "take";
 	} else if (action_at(req->path, "workflows", "workflow", "run", key,
 	    sizeof(key))) {
-		if ((rc = workflows_yang_run(req, key, in, &n, why,
+		if ((rc = workflows_run_changes(req, key, in, &w->changes, why,
 		    sizeof(why))) == 0) {
-			out = ucl_object_typed_new(UCL_OBJECT);
-			put(out, "run", ucl_object_fromint(n));
+			w->action = true;
+			ucl_object_unref(body);
+			return (start_save(w));
 		}
-	} else {
-		n = (uint32_t)strtoul(key, NULL, 10);
-		if (strstr(req->path, "/approve") != NULL && ucl_str(in,
-		    "step") == NULL) {
-			rc = 400;
-			snprintf(why, sizeof(why), "say the step");
-		} else
-			rc = runs_yang_mark(req, n, strstr(req->path,
-			    "/approve") != NULL ? ucl_str(in, "step") : NULL,
-			    session_user(req), why, sizeof(why));
 	}
 	ucl_object_unref(body);
+	if (feed_verb != NULL) {
+		w->changes = feeds_yang_action(req, key, feed_verb);
+		w->action = true;
+		return (start_save(w));
+	}
 	if (rc != 0)
 		return (restconf_error(req, rc, why));
 	return (cyang_output(req, out));
@@ -874,10 +949,42 @@ reply(struct http_request *req, struct rcreq *r, const char *uri,
 	return (WEB_OK);
 }
 
-int
-api_cyang(struct http_request *req)
+static int
+save_run(struct task *task)
 {
-	const struct part	*p;
+	struct cyang_write *w = (struct cyang_write *)task;
+
+	if (w->action && w->queue->save_action != NULL)
+		return (w->queue->save_action(w->changes, &w->output, w->why,
+		    sizeof(w->why)));
+	return (w->queue->save(w->changes, w->why, sizeof(w->why)));
+}
+
+static int
+start_save(struct cyang_write *w)
+{
+
+	task_create(&w->task, save_run);
+	task_bind_request(&w->task, w->req);
+	http_request_sleep(w->req);
+	task_run(&w->task);
+	return (WEB_RETRY);
+}
+
+static int
+prefix_changes(struct http_request *req __unused, const ucl_object_t *was,
+    const ucl_object_t *now, ucl_object_t **changes, char *why __unused,
+    size_t len __unused)
+{
+
+	*changes = pfxlists_yang_changes(was, now);
+	return (0);
+}
+
+static int
+serve_data(struct http_request *req, const struct part *p,
+    struct cyang_write *w)
+{
 	struct rcreq		*r;
 	ucl_object_t		*body = NULL, *doc, *was, *now;
 	cbl_dtree		*t;
@@ -888,17 +995,6 @@ api_cyang(struct http_request *req)
 	bool			 changed;
 	int			 st, status;
 
-	if ((p = part_of(req->path)) == NULL)
-		return (restconf_error(req, 404, "no such resource: "
-		    MODULE "'s are settings, tokens, users, roles, groups, "
-		    "enrolment, workflows, runs, templates, labels, "
-		    "prefix-lists, threat-feeds, transfers, push, hosts, "
-		    "plugins and credentials; the others, sdwan's, ca's, "
-		    "update, update-notes and cluster, read at their nodes"));
-	if (req->method == HTTP_METHOD_POST && (st = action(req)) != -1)
-		return (st);
-	if (!guard(req, req->method != HTTP_METHOD_GET))
-		return (WEB_OK);
 	if (!p->config && req->method != HTTP_METHOD_GET) {
 		http_response_header(req, "allow", "GET, OPTIONS");
 		return (restconf_error(req, 405, "it is read, and changed by "
@@ -906,7 +1002,8 @@ api_cyang(struct http_request *req)
 	}
 	if (req->method != HTTP_METHOD_GET && req->method !=
 	    HTTP_METHOD_DELETE) {
-		body = read_json(req);
+		body = strcmp(p->name, "hosts") == 0 ? servers_dns_json(req) :
+		    read_json(req);
 		if (body == NULL && req->http_body != NULL &&
 		    req->http_body->length > 0)
 			return (restconf_error_tag(req, 400,
@@ -956,9 +1053,25 @@ api_cyang(struct http_request *req)
 		if (was == NULL || now == NULL) {
 			st = 500;
 			snprintf(err, sizeof(err), "out of memory");
-		} else
-			st = keep(req, p, was, now, err, sizeof(err));
+		} else if (w != NULL)
+			st = w->queue->prepare(req, p->trio ? was :
+			    ucl_object_lookup(was, p->name), p->trio ? now :
+			    ucl_object_lookup(now, p->name), &w->changes, err,
+			    sizeof(err));
+		else {
+			st = 405;
+			snprintf(err, sizeof(err), "%s is not configuration",
+			    p->name);
+		}
 		ucl_object_unref(now);
+		if (st == SERVERS_DNS_WAIT) {
+			free(json);
+			ucl_object_unref(was);
+			cbl_dtree_free(t);
+			cbl_yarena_free(a);
+			restconf_free(r);
+			return (WEB_RETRY);
+		}
 		if (st != 0) {
 			free(json);
 			json = restconf_errors(st, err);
@@ -972,7 +1085,229 @@ api_cyang(struct http_request *req)
 		json = restconf_errors(500, "out of memory");
 		status = 500;
 	}
+	if (w != NULL && w->changes != NULL && w->changes->len > 0) {
+		w->rc = r;
+		w->json = json;
+		w->status = status;
+		return (start_save(w));
+	}
 	st = reply(req, r, uri, status, json);
 	restconf_free(r);
 	return (st);
+}
+
+/* A locally cached store takes effect even if its client went away. */
+static void
+publish_write(struct cyang_write *w)
+{
+
+	if (w->published)
+		return;
+	w->published = true;
+	if (w->queue == &users_writes)
+		users_saved(w->changes, w->task.result == 0);
+	else if (w->queue == &server_writes && w->task.result == 0)
+		servers_saved(w->req, w->changes);
+	else if (w->task.result == 0 && w->queue->publish != NULL)
+		w->queue->publish();
+}
+
+/* Advance the document's queue after publishing the completed write. */
+static void
+finish_write(struct cyang_write *w)
+{
+	struct cyang_write	*head;
+
+	if (w->req == NULL || w->rc != NULL || w->action) {
+		publish_write(w);
+		task_destroy(&w->task);
+	}
+	users_leave(&w->accounts);
+	if (w->queue == &server_writes) {
+		if (w->rc != NULL && (w->task.result == 409 ||
+		    w->task.result == 412))
+			servers_reload();
+		servers_dns_free(w->req);
+	} else {
+		head = TAILQ_FIRST(&w->queue->pending);
+		TAILQ_REMOVE(&w->queue->pending, w, link);
+		if (head == w && (head = TAILQ_FIRST(&w->queue->pending)) !=
+		    NULL) {
+			if (head->req != NULL)
+				http_request_wakeup(head->req);
+			else
+				task_run(&head->task);
+		}
+	}
+	if (w->rc != NULL)
+		restconf_free(w->rc);
+	ucl_object_unref(w->changes);
+	ucl_object_unref(w->output);
+	free(w->json);
+	free(w);
+}
+
+void
+api_cyang_free(struct http_request *req)
+{
+	struct cyang_write	*w = req->hdlr_extra;
+
+	if (w == NULL) {
+		servers_dns_free(req);
+		return;
+	}
+	if ((w->rc != NULL || w->action) && !task_finished(&w->task))
+		return;
+	finish_write(w);
+	req->hdlr_extra = NULL;
+}
+
+static void
+expire_done(struct task *t)
+{
+	struct cyang_write	*w = (struct cyang_write *)t;
+
+	if (t->result != 0)
+		log_msg(LOG_WARNING, "push subscription cleanup: %s", w->why);
+	finish_write(w);
+}
+
+static void
+queue_background(struct cyang_writes *queue, ucl_object_t *changes,
+    task_cb *done, bool wait_reply)
+{
+	struct cyang_write	*w;
+
+	w = xcalloc(1, sizeof(*w));
+	w->queue = queue;
+	w->changes = changes;
+	task_create(&w->task, save_run);
+	if (wait_reply)
+		task_bind_reply(&w->task, done);
+	else
+		task_bind_callback(&w->task, done);
+	TAILQ_INSERT_TAIL(&w->queue->pending, w, link);
+	if (TAILQ_FIRST(&w->queue->pending) == w)
+		task_run(&w->task);
+}
+
+/* Order expiry with subscription requests, even if the sender left. */
+void
+cyang_push_expire(ucl_object_t *expired)
+{
+	ucl_object_t	*changes;
+
+	changes = ucl_object_typed_new(UCL_OBJECT);
+	put(changes, "expired", expired);
+	queue_background(&push_writes, changes, expire_done, true);
+}
+
+static void
+usage_done(struct task *t)
+{
+	struct cyang_write	*w = (struct cyang_write *)t;
+
+	if (t->result != 0) {
+		log_msg(LOG_WARNING, "token usage: %s", w->why);
+	} else {
+		/* A new last-used timestamp leaves the token's access alone. */
+		acl_refresh();
+		w->published = true;
+	}
+	tokens_usage_done();
+	finish_write(w);
+}
+
+void
+cyang_tokens_used(ucl_object_t *used)
+{
+	ucl_object_t	*changes;
+
+	changes = ucl_object_typed_new(UCL_OBJECT);
+	put(changes, "used", used);
+	queue_background(&tokens_writes, changes, usage_done, false);
+}
+
+/* Queue before reading the ETag or the tree, including for GET. */
+static int
+serve_ordered(struct http_request *req, const struct part *p)
+{
+	struct cyang_write	*w = req->hdlr_extra;
+	char			 uri[64], *json;
+	int			 rc, status;
+
+	if (w == NULL) {
+		w = xcalloc(1, sizeof(*w));
+		w->queue = p->writes;
+		w->req = req;
+		req->hdlr_extra = w;
+		if (w->queue != &server_writes)
+			TAILQ_INSERT_TAIL(&w->queue->pending, w, link);
+	}
+	/* Host edits join their shared queue after DNS validation. */
+	if ((w->queue != &server_writes &&
+	    TAILQ_FIRST(&w->queue->pending) != w) ||
+	    ((w->rc != NULL || w->action) && !task_finished(&w->task))) {
+		http_request_sleep(req);
+		return (WEB_RETRY);
+	}
+	if (w->queue == &users_writes && !users_enter(&w->accounts, req))
+		return (WEB_RETRY);
+	if (w->action) {
+		publish_write(w);
+		if (w->task.result == 0) {
+			rc = cyang_output(req, w->output);
+			w->output = NULL;
+		} else
+			rc = restconf_error(req, w->task.result, w->why);
+	} else if (w->rc == NULL) {
+		if (w->queue == &server_writes && !servers_local(req))
+			return (WEB_RETRY);
+		if (p->writes == &tokens_writes)
+			tokens_refresh();
+		refresh_view(p);
+		rc = req->method == HTTP_METHOD_POST ? action(req, w) : -1;
+		if (rc == -1)
+			rc = serve_data(req, p, w);
+	} else {
+		publish_write(w);
+		snprintf(uri, sizeof(uri), "console:%s", p->name);
+		status = w->task.result != 0 ? w->task.result : w->status;
+		if (w->task.result != 0)
+			json = restconf_errors(status, w->why);
+		else {
+			json = w->json;
+			w->json = NULL;
+		}
+		rc = reply(req, w->rc, uri, status, json);
+	}
+	if (rc != WEB_RETRY)
+		api_cyang_free(req);
+	return (rc);
+}
+
+int
+api_cyang(struct http_request *req)
+{
+	const struct part	*p;
+	int			 st;
+	bool			 write;
+
+	if ((p = part_of(req->path)) == NULL)
+		return (restconf_error(req, 404, "no such resource: "
+		    MODULE "'s are settings, tokens, users, roles, groups, "
+		    "enrolment, workflows, runs, templates, labels, "
+		    "prefix-lists, threat-feeds, transfers, push, hosts, "
+		    "plugins and credentials; the others, sdwan's, ca's, "
+		    "update, update-notes and cluster, read at their nodes"));
+	if (req->method == HTTP_METHOD_POST && p->writes == NULL &&
+	    (st = action(req, NULL)) != -1)
+		return (st);
+	if (!servers_dns_resume(req))
+		return (WEB_RETRY);
+	write = req->method != HTTP_METHOD_GET;
+	if (!guard(req, write))
+		return (WEB_OK);
+	return (p->writes != NULL ? serve_ordered(req, p) :
+	    serve_data(req, p, NULL));
 }

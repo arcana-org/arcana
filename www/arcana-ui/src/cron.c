@@ -33,6 +33,10 @@ static struct {
 	char		 where[256];	/* of which: "" the host, or a jail */
 	char		 filter[64];
 	char		 vfilter[64];	/* the variables' */
+	char		 run_host[9];
+	char		 run_jail[256];
+	char		 run_title[300];
+	char		*run_json;
 	int		 edit;		/* the entry edited, -2 a new one,
 					 * -1 none */
 	int		 vedit;		/* the variable edited, likewise */
@@ -566,6 +570,11 @@ view_cron(struct html *h, struct server *s)
 		if (strcmp(src, "user") == 0)
 			h_raw(h, " <span class=\"chip\">crontab</span>");
 		h_raw(h, "</td><td class=\"acts\">");
+		/* Run now, as cron would: a job, its output its trace's. */
+		h_fmt(h, "<button class=\"ghost small\" data-act=\"cronrun-ask"
+		    "\" data-arg=\"%d\" title=\"Run its command now, as its "
+		    "user, with cron's environment\">Run now</button>",
+		    (int)jint(e, "i", -1));
 		if (jbool(e, "arcana")) {
 			h_fmt(h, "<button class=\"ghost small\" data-act=\""
 			    "cr-edit\" data-arg=\"%d\">Edit</button><button "
@@ -699,6 +708,48 @@ cron_action(const char *act, const char *arg, const char *value)
 		snprintf(cr.vfilter, sizeof(cr.vfilter), "%s", value != NULL ?
 		    value : "");
 		render();
+		return (true);
+	}
+	/* Run now: cronrun-, a prefix of its own (cr- is the form's). */
+	if (strncmp(act, "cronrun-", 8) == 0) {
+		s = cur_server();
+		if (strcmp(act, "cronrun-ask") == 0) {
+			const char	*args[2];
+			char		 num[16];
+
+			if (s == NULL || strcmp(cr.r.sid, s->id) != 0 ||
+			    strcmp(cr.where, sysview_jail(s)) != 0 || arg ==
+			    NULL || (e = cr_entry(atoi(arg))) == NULL ||
+			    jstr(e, "file") == NULL)
+				return (true);
+			line = cr_line(e);
+			snprintf(num, sizeof(num), "%d", (int)jint(e, "line",
+			    0));
+			args[0] = jstr(e, "file");
+			args[1] = num;
+			extra = cr_extra(s, NULL, NULL);
+			free(cr.run_json);
+			cr.run_json = job_json("cron", "run", args, 2, line, extra);
+			snprintf(cr.run_host, sizeof(cr.run_host), "%s", s->id);
+			snprintf(cr.run_jail, sizeof(cr.run_jail), "%s",
+			    sysview_jail(s));
+			snprintf(cr.run_title, sizeof(cr.run_title),
+			    "cron entry run: %s", line);
+			confirm("Run this cron entry now?", line, "Run", false,
+			    NULL, "cronrun-go", "", "");
+			free(line);
+			free(extra);
+		} else if (strcmp(act, "cronrun-go") == 0 && cr.run_json !=
+		    NULL) {
+			if (s != NULL && strcmp(cr.run_host, s->id) == 0 &&
+			    strcmp(cr.run_jail, sysview_jail(s)) == 0)
+				cr_send(s, cr.run_json, cr.run_title);
+			else {
+				free(cr.run_json);
+				toast(true, "The selected host or jail changed");
+			}
+			cr.run_json = NULL;
+		}
 		return (true);
 	}
 	if (strncmp(act, "cr-", 3) != 0)

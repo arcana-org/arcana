@@ -139,7 +139,12 @@ static regex_t		*route_re;
 #define	F_QUEUED	0x04
 #define	F_UPGRADE	0x08
 #define	F_WAITS		0x10	/* its HTTP/2 connection kept meanwhile */
+#define	F_REPLY_WAIT	0x20	/* its reply waits for background work */
 static TAILQ_HEAD(, http_request) runq = TAILQ_HEAD_INITIALIZER(runq);
+static TAILQ_HEAD(, http_request) reply_waitq =
+    TAILQ_HEAD_INITIALIZER(reply_waitq);
+static pthread_mutex_t wake_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool wakes_enabled;
 
 /* What libwebsockets keeps per connection for us. */
 struct pss {
@@ -447,13 +452,33 @@ task_ready(struct task *t)
 		TAILQ_INSERT_TAIL(&ready_q, t, list);
 	}
 	pthread_mutex_unlock(&ready_lock);
-	if (ctx != NULL)
-		lws_cancel_service(ctx);
+	web_wake();
 }
 
 /* What this thread runs for: a request's handler, or a task. */
 static _Thread_local struct http_request	*acting_req;
 static _Thread_local const struct task		*acting_task;
+static _Thread_local bool			on_loop;
+
+/* File work may wait on a thread, while the event loop keeps serving. */
+bool
+web_audit_defer(uint64_t ticket)
+{
+
+	if (on_loop && acting_req != NULL)
+		acting_req->audit_ticket = ticket;
+	return (on_loop);
+}
+
+void
+web_wake(void)
+{
+
+	pthread_mutex_lock(&wake_lock);
+	if (wakes_enabled)
+		lws_cancel_service(ctx);
+	pthread_mutex_unlock(&wake_lock);
+}
 
 void
 web_acting_words(char *who, size_t wlen, char *from, size_t flen)
@@ -504,7 +529,7 @@ pool_thread(void *arg)
 			TAILQ_INSERT_TAIL(&ready_q, t, list);
 		}
 		pthread_mutex_unlock(&ready_lock);
-		lws_cancel_service(ctx);
+		web_wake();
 	}
 	return (NULL);
 }
@@ -536,6 +561,16 @@ task_bind_callback(struct task *t, task_cb *cb)
 {
 
 	t->cb = cb;
+}
+
+void
+task_bind_reply(struct task *t, task_cb *cb)
+{
+
+	t->cb = cb;
+	t->reply_to = acting_req;
+	if (t->reply_to != NULL)
+		t->reply_to->reply_pending++;
 }
 
 /* A task not of a request acts for whom it is given; for no one else. */
@@ -743,8 +778,14 @@ req_free(struct http_request *req)
 		TAILQ_REMOVE(&runq, req, list);
 		req->flags &= ~F_QUEUED;
 	}
+	if (req->flags & F_REPLY_WAIT) {
+		TAILQ_REMOVE(&reply_waitq, req, reply_link);
+		req->flags &= ~F_REPLY_WAIT;
+	}
 	if (req->rt != NULL && req->rt->on_free != NULL)
 		req->rt->on_free(req);
+	if (req->reply_pending != 0)
+		return;
 	LIST_FOREACH(t, &req->tasks, rlist)
 		if (!task_finished(t))
 			return;
@@ -788,7 +829,7 @@ runq_add(struct http_request *req)
 		return;
 	req->flags |= F_QUEUED;
 	TAILQ_INSERT_TAIL(&runq, req, list);
-	lws_cancel_service(ctx);
+	web_wake();
 }
 
 void
@@ -808,11 +849,18 @@ http_request_wakeup(struct http_request *req)
 	}
 }
 
+static bool
+reply_ready(const struct http_request *req)
+{
+
+	return (req->reply_pending == 0 && audit_done(req->audit_ticket));
+}
+
 /* On the loop: what the tasks finished or wrote. */
 static void
 tasks_drain(void)
 {
-	struct http_request	*req;
+	struct http_request	*req, *next;
 	struct task		*t;
 
 	for (;;) {
@@ -825,7 +873,16 @@ tasks_drain(void)
 		if (t == NULL)
 			break;
 		if (t->cb != NULL) {
+			req = t->reply_to;
+			if (req != NULL && !task_finished(t))
+				continue;
+			t->reply_to = NULL;
 			t->cb(t);	/* may destroy and free t */
+			if (req != NULL) {
+				req->reply_pending--;
+				if (req->flags & F_DELETED)
+					req_free(req);
+			}
 			continue;
 		}
 		if ((req = t->req) == NULL || !task_finished(t))
@@ -841,6 +898,14 @@ tasks_drain(void)
 		TAILQ_REMOVE(&runq, req, list);
 		req->flags &= ~F_QUEUED;
 		req_run(req);
+	}
+	TAILQ_FOREACH_SAFE(req, &reply_waitq, reply_link, next) {
+		if (!reply_ready(req))
+			continue;
+		TAILQ_REMOVE(&reply_waitq, req, reply_link);
+		req->flags &= ~F_REPLY_WAIT;
+		if (req->wsi != NULL)
+			lws_callback_on_writable(req->wsi);
 	}
 }
 
@@ -867,6 +932,22 @@ http_response(struct http_request *req, int status, const void *d,
 	req->resp_len = len;
 	if (req->wsi != NULL && !(req->flags & F_UPGRADE))
 		lws_callback_on_writable(req->wsi);
+}
+
+/* Replace an unsent reply after deferred work refuses it. */
+bool
+http_response_reset(struct http_request *req)
+{
+
+	if (req->wsi == NULL || req->headers_sent || req->stream != NULL)
+		return (false);
+	hdrs_free(&req->resp_headers);
+	free(req->resp);
+	req->resp = NULL;
+	req->resp_len = 0;
+	req->resp_off = 0;
+	req->status = 0;
+	return (true);
 }
 
 void
@@ -1165,6 +1246,8 @@ req_run(struct http_request *req)
 	if (req->flags & F_DELETED)
 		return;
 	req->flags &= ~F_SLEEPING;
+	if (!arcw_available(req))
+		return;
 	/* What it asks the hosts, and the threads it starts, its user's. */
 	web_principal(req, &p);
 	web_act(&p);
@@ -1490,6 +1573,17 @@ req_write(struct lws *wsi, struct pss *pss)
 
 	if (req == NULL || req->status == 0)
 		return (0);
+	if (!reply_ready(req)) {
+		if (!(req->flags & F_REPLY_WAIT)) {
+			req->flags |= F_REPLY_WAIT;
+			TAILQ_INSERT_TAIL(&reply_waitq, req, reply_link);
+		}
+		if (!(req->flags & F_WAITS) && lws_get_network_wsi(wsi) != wsi) {
+			req->flags |= F_WAITS;
+			(void)lws_http_mark_sse(wsi);
+		}
+		return (0);
+	}
 	if (!req->headers_sent) {
 		/* A reply without a body is its last piece too. */
 		if (req->resp_len == 0 && lws_send_pipe_choked(wsi)) {
@@ -1757,10 +1851,12 @@ ws_filter(struct lws *wsi, struct pss *pss)
 	STAILQ_INIT(&c->out);
 	req->owner = c;
 	req->flags |= F_UPGRADE;	/* a refusal is not written */
-	web_principal(req, &p);
-	web_act(&p);
-	(void)req->rt->handler(req);
-	web_act(NULL);
+	if (arcw_available(req)) {
+		web_principal(req, &p);
+		web_act(&p);
+		(void)req->rt->handler(req);
+		web_act(NULL);
+	}
 	ok = c->on_message != NULL && req->status == 0;
 	req->wsi = NULL;
 	req->owner = NULL;
@@ -2432,13 +2528,27 @@ worker(void)
 	for (k = 0; k < srv.task_threads; k++)
 		if (pthread_create(&th, NULL, pool_thread, NULL) != 0)
 			fatalx("cannot start the task threads");
+	if (audit_init() != 0)
+		fatalx("cannot start the audit writer");
+	pthread_mutex_lock(&wake_lock);
+	wakes_enabled = true;
+	pthread_mutex_unlock(&wake_lock);
+	on_loop = true;
 	if (arcw_init() != WEB_OK)
 		fatalx("arcana: not starting, see above");
 	while (!quit)
 		if (lws_service(ctx, 0) < 0)
 			break;
 	hosts_tally_log();
+	pthread_mutex_lock(&wake_lock);
+	wakes_enabled = false;
+	pthread_mutex_unlock(&wake_lock);
 	lws_context_destroy(ctx);
+	audit_quiesce();
+	cplug_store_quiesce();
+	feeds_signins_quiesce();
+	credentials_quiesce();
+	auth_sessions_quiesce();
 	/* A store's write under way on a thread finishes first. */
 	store_quiesce();
 	_exit(0);

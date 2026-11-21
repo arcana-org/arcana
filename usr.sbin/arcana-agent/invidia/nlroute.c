@@ -20,6 +20,9 @@
  *		the routes the table has.
  *	route-get address fib
  *		the route the kernel would take to the address, one object.
+ *	route-snapshot family fib prefixlen cover
+ *		the paths of a single prefix with the source and weight of
+ *		each member taken from the kernel's nexthop tables.
  *	route-add destination gateway interface fib metric weight source
  *		gateway may be several, "a@3,b@1": the route is then one
  *		with as many next hops, each with its share after the @.
@@ -31,11 +34,20 @@
 #include <sys/event.h>
 #include <sys/queue.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
 
 #include <net/if.h>
+#include <net/route.h>
+#include <net/route/nhop.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
+/* Use the netlink spellings below. The routing socket ones differ. */
+#undef RTM_NEWADDR
+#undef RTM_DELADDR
+#undef RTA_DST
+#undef RTA_GATEWAY
+#undef RTA_IFA
 #include <netlink/netlink.h>
 #include <netlink/netlink_route.h>
 #include <netlink/netlink_snl.h>
@@ -68,6 +80,17 @@ struct ifnames {
 	}	*v;
 };
 
+struct nh_table {
+	unsigned char	*data;
+	size_t		 len;
+};
+
+struct nh_snapshot {
+	struct nh_table	 groups;
+	struct nh_table	 hops;
+	bool		 tried;
+};
+
 /* One listing: where its rows go, and what it keeps count of. */
 struct rl {
 	FILE		*out;
@@ -78,6 +101,9 @@ struct rl {
 	int		 cover_af;
 	uint64_t	 total;
 	uint32_t	 paths, path;	/* of the route being written */
+	bool		 snapshot;
+	int		 snapshot_plen;
+	struct nh_snapshot nh[2];
 };
 
 /* A string as JSON has one. */
@@ -193,11 +219,207 @@ covers(struct rl *c, const struct snl_parsed_route *r)
 	    8))) == 0);
 }
 
+static void
+nh_table_read(struct nh_table *table, uint32_t fib, int af, int kind)
+{
+	int		 mib[] = { CTL_NET, PF_ROUTE, 0, af, kind, 0, (int)fib };
+	unsigned char	*data;
+	size_t		 len;
+
+	if (sysctl(mib, nitems(mib), NULL, &len, NULL, 0) != 0 || len == 0 ||
+	    (data = malloc(len)) == NULL)
+		return;
+	if (sysctl(mib, nitems(mib), data, &len, NULL, 0) != 0) {
+		free(data);
+		return;
+	}
+	table->data = data;
+	table->len = len;
+}
+
+/* Records can end on an unaligned address after a sockaddr. */
+static const unsigned char *
+nh_table_find(const struct nh_table *table, size_t id_offset, uint32_t id,
+    size_t *lenp)
+{
+	const unsigned char	*record;
+	struct rt_msghdr	 header;
+	size_t			 off, len;
+	uint32_t		 index;
+
+	for (off = 0; table->len - off >= sizeof(header);
+	    off += header.rtm_msglen) {
+		record = table->data + off;
+		memcpy(&header, record, sizeof(header));
+		if (header.rtm_msglen < sizeof(header) ||
+		    header.rtm_msglen > table->len - off)
+			break;
+		len = header.rtm_msglen - sizeof(header);
+		if (header.rtm_version != RTM_VERSION ||
+		    len < id_offset + sizeof(index))
+			continue;
+		record += sizeof(header);
+		memcpy(&index, record + id_offset, sizeof(index));
+		if (index == id) {
+			*lenp = len;
+			return (record);
+		}
+	}
+	return (NULL);
+}
+
+static bool
+nh_group_member(const struct nh_table *table, uint32_t id, uint32_t n,
+    uint32_t i, struct nhgrp_nhop_external *member)
+{
+	const unsigned char	*record;
+	struct nhgrp_container	 group;
+	size_t			 len;
+
+	record = nh_table_find(table, offsetof(struct nhgrp_external, nhg_idx),
+	    id, &len);
+	if (record == NULL || len < sizeof(struct nhgrp_external) + sizeof(group))
+		return (false);
+	record += sizeof(struct nhgrp_external);
+	len -= sizeof(struct nhgrp_external);
+	memcpy(&group, record, sizeof(group));
+	if (group.nhgc_type != NHG_C_TYPE_CNHOPS || group.nhgc_count != n ||
+	    i >= n || group.nhgc_len > len ||
+	    group.nhgc_len < sizeof(group) + n * sizeof(*member))
+		return (false);
+	memcpy(member, record + sizeof(group) + i * sizeof(*member),
+	    sizeof(*member));
+	return (true);
+}
+
+static bool
+nh_address(const unsigned char *record, size_t len, uint16_t off,
+    struct sockaddr_storage *addr)
+{
+	struct sockaddr	 sa;
+
+	if (off < sizeof(struct nhop_addrs) || off > len ||
+	    len - off < offsetof(struct sockaddr, sa_data))
+		return (false);
+	memcpy(&sa, record + off, offsetof(struct sockaddr, sa_data));
+	if (sa.sa_len < offsetof(struct sockaddr, sa_data) ||
+	    sa.sa_len > len - off || sa.sa_len > sizeof(*addr))
+		return (false);
+	if ((sa.sa_family == AF_INET && sa.sa_len < sizeof(struct sockaddr_in)) ||
+	    (sa.sa_family == AF_INET6 && sa.sa_len < sizeof(struct sockaddr_in6)))
+		return (false);
+	memset(addr, 0, sizeof(*addr));
+	memcpy(addr, record + off, sa.sa_len);
+	return (true);
+}
+
+static const void *
+nh_ip(const struct sockaddr *sa, struct in6_addr *ip6, size_t *len)
+{
+	const struct sockaddr_in6	*s6;
+
+	if (sa->sa_family == AF_INET) {
+		*len = sizeof(struct in_addr);
+		return (&((const struct sockaddr_in *)(const void *)sa)->sin_addr);
+	}
+	if (sa->sa_family != AF_INET6)
+		return (NULL);
+	s6 = (const struct sockaddr_in6 *)(const void *)sa;
+	*ip6 = s6->sin6_addr;
+	if (IN6_IS_ADDR_LINKLOCAL(ip6))
+		ip6->s6_addr[2] = ip6->s6_addr[3] = 0;
+	*len = sizeof(*ip6);
+	return (ip6);
+}
+
+static bool
+nh_same_gateway(const struct sockaddr_storage *gateway,
+    const struct sockaddr *expected)
+{
+	const struct sockaddr	*sa = (const struct sockaddr *)gateway;
+	struct in6_addr		 ip6, other6;
+	const void		*a, *b;
+	size_t			 alen, blen;
+
+	if (expected == NULL)
+		return (sa->sa_family == AF_LINK);
+	if (sa->sa_family != expected->sa_family)
+		return (false);
+	a = nh_ip(sa, &ip6, &alen);
+	b = nh_ip(expected, &other6, &blen);
+	return (a != NULL && b != NULL && alen == blen &&
+	    memcmp(a, b, alen) == 0);
+}
+
+/*
+ * The netlink dump describes the same control-plane order as NET_RT_NHGRP.
+ * Its outer source refers to one member, and inline weights have eight
+ * bits. Look up the individual member to recover its full weight and
+ * whether it has a preferred source.
+ */
+static bool
+nh_snapshot_path(struct rl *c, const struct snl_parsed_route *r,
+    const struct rta_mpath_nh *path, uint32_t i, uint32_t *weight,
+    struct sockaddr_storage *source)
+{
+	struct nhgrp_nhop_external	 member;
+	struct sockaddr_storage		 gateway;
+	struct nh_snapshot		*s;
+	struct nhop_external		 hop;
+	struct nhop_addrs		 addrs;
+	const unsigned char		*record;
+	size_t				 len;
+	int				 af;
+
+	af = path->gw != NULL ? path->gw->sa_family : r->rtm_family;
+	s = &c->nh[af == AF_INET6];
+	if (!s->tried) {
+		s->tried = true;
+		nh_table_read(&s->groups, r->rta_table, af, NET_RT_NHGRP);
+		nh_table_read(&s->hops, r->rta_table, af, NET_RT_NHOP);
+	}
+	if (!nh_group_member(&s->groups, r->rta_knh_id, r->rta_multipath.count,
+	    i, &member) || MIN(member.nh_weight, UINT8_MAX) != path->rtnh_weight)
+		return (false);
+	record = nh_table_find(&s->hops, offsetof(struct nhop_external, nh_idx),
+	    member.nh_idx, &len);
+	if (record == NULL || len < sizeof(hop))
+		return (false);
+	memcpy(&hop, record, sizeof(hop));
+	if (hop.nh_len < sizeof(hop) || hop.nh_len > len ||
+	    len - hop.nh_len < sizeof(addrs) || hop.nh_fib != r->rta_table ||
+	    hop.ifindex != path->ifindex || hop.nh_family != r->rtm_family)
+		return (false);
+	record += hop.nh_len;
+	len -= hop.nh_len;
+	memcpy(&addrs, record, sizeof(addrs));
+	if (addrs.na_len > len || !nh_address(record, addrs.na_len,
+	    addrs.gw_sa_off, &gateway) || !nh_same_gateway(&gateway, path->gw))
+		return (false);
+	memset(source, 0, sizeof(*source));
+	if ((hop.nh_flags & NHF_PREFSRC) != 0) {
+		if (!nh_address(record, addrs.na_len, addrs.src_sa_off, source) ||
+		    source->ss_family != r->rtm_family)
+			return (false);
+		if (source->ss_family == AF_INET6) {
+			struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)source;
+
+			if (IN6_IS_ADDR_LINKLOCAL(&s6->sin6_addr))
+				s6->sin6_addr.s6_addr[2] =
+				    s6->sin6_addr.s6_addr[3] = 0;
+			s6->sin6_scope_id = 0;
+		}
+	}
+	*weight = member.nh_weight;
+	return (true);
+}
+
 /* One route by one next hop, as a line. */
 static void
 row(struct rl *c, const struct snl_parsed_route *r, const struct sockaddr *gw,
     uint32_t ifindex, uint32_t flags, uint32_t weight, uint32_t metric,
-    uint32_t mtu, uint32_t expire)
+    uint32_t mtu, uint32_t expire, const struct sockaddr *source,
+    bool details_missing)
 {
 	char	dst[INET6_ADDRSTRLEN + IF_NAMESIZE + 8], gwt[INET6_ADDRSTRLEN +
 		    IF_NAMESIZE + 8], src[INET6_ADDRSTRLEN + IF_NAMESIZE + 8],
@@ -239,10 +461,11 @@ row(struct rl *c, const struct snl_parsed_route *r, const struct sockaddr *gw,
 	jstring(c, ifn);
 	fprintf(c->out, ",\"metric\":%u,\"weight\":%u,\"fib\":%u,\"prefixlen\":%u",
 	    metric, weight, r->rta_table, r->rtm_dst_len);
-	if (r->rta_pref_src != NULL) {
+	if (details_missing)
+		fprintf(c->out, ",\"path-details-missing\":true");
+	if (source != NULL) {
 		fprintf(c->out, ",\"source\":");
-		jstring(c, addr_text(c->ifs, r->rta_pref_src, src,
-		    sizeof(src)));
+		jstring(c, addr_text(c->ifs, source, src, sizeof(src)));
 	}
 	/* One of several ways the route has: which, of how many. */
 	if (c->paths > 1)
@@ -256,28 +479,40 @@ static void
 route_rows(struct rl *c, struct snl_state *ss, struct nlmsghdr *hdr)
 {
 	struct snl_parsed_route	 r = { .rtax_weight = RT_DEFAULT_WEIGHT };
-	const struct rta_mpath_nh *nh;
-	uint32_t		 i;
+	struct sockaddr_storage	 src;
+	const struct rta_mpath_nh	*nh;
+	const struct sockaddr		*source;
+	uint32_t			 i, weight, metric;
+	bool				 missing;
 
 	if (!snl_parse_nlmsg(ss, hdr, &snl_rtm_route_parser, &r))
 		return;
-	if (!covers(c, &r)) {
+	if (!covers(c, &r) || (c->snapshot && r.rtm_dst_len != c->snapshot_plen)) {
 		c->total++;
 		return;
 	}
 	c->paths = r.rta_multipath.count;
 	if (r.rta_multipath.count == 0) {
 		row(c, &r, r.rta_gw, r.rta_oif, r.rta_rtflags, r.rtax_weight,
-		    r.rta_metric, r.rtax_mtu, r.rta_expire);
+		    r.rta_metric, r.rtax_mtu, r.rta_expire, r.rta_pref_src, false);
 		return;
 	}
 	for (i = 0; i < r.rta_multipath.count; i++) {
 		nh = (const struct rta_mpath_nh *)r.rta_multipath.items[i];
 		c->path = i + 1;
+		weight = nh->rtnh_weight;
+		metric = nh->rta_metric != 0 ? nh->rta_metric : r.rta_metric;
+		source = r.rta_pref_src;
+		missing = false;
+		if (c->snapshot) {
+			metric = nh->rta_metric;
+			missing = !nh_snapshot_path(c, &r, nh, i, &weight, &src);
+			source = !missing && src.ss_family != AF_UNSPEC ?
+			    (const struct sockaddr *)&src : NULL;
+		}
 		row(c, &r, nh->gw, nh->ifindex, nh->rta_rtflags != 0 ?
-		    nh->rta_rtflags : r.rta_rtflags, nh->rtnh_weight,
-		    nh->rta_metric != 0 ? nh->rta_metric : r.rta_metric,
-		    nh->rtax_mtu, nh->rta_expire);
+		    nh->rta_rtflags : r.rta_rtflags, weight, metric,
+		    nh->rtax_mtu, nh->rta_expire, source, missing);
 		/* One route, however many ways it has. */
 		if (i > 0)
 			c->total--;
@@ -590,17 +825,29 @@ route_change(struct snl_state *ss, bool del, int argc, char **argv)
  */
 int
 route_list(FILE *out, int fam, uint32_t fib, const char *filter,
-    const char *cover)
+    const char *cover, bool snapshot)
 {
 	struct snl_state	ss;
 	struct rl		c;
 	int			rc;
+	size_t			i;
+	const char		*e;
 
+	memset(&c, 0, sizeof(c));
+	c.snapshot = snapshot;
+	if (snapshot) {
+		if (filter == NULL || cover == NULL)
+			return (2);
+		c.snapshot_plen = (int)strtonum(filter, 0,
+		    fam == 4 ? 32 : 128, &e);
+		if (e != NULL)
+			return (2);
+		filter = NULL;
+	}
 	if (!snl_init(&ss, NETLINK_ROUTE)) {
 		fprintf(stderr, "netlink(4): %s\n", strerror(errno));
 		return (1);
 	}
-	memset(&c, 0, sizeof(c));
 	c.out = out;
 	c.filter = filter;
 	if (cover != NULL) {
@@ -616,10 +863,14 @@ route_list(FILE *out, int fam, uint32_t fib, const char *filter,
 	/* The other family's table is marked where it begins. */
 	if (fam == 0)
 		fprintf(out, "#family 6\n");
-	if (fam == 0 || fam == 6)
-		rc = routes(&c, &ss, AF_INET6, fib) != 0 && rc != 0;
+	if ((fam == 0 || fam == 6) && routes(&c, &ss, AF_INET6, fib) != 0)
+		rc = 1;
 	fprintf(out, "#total %ju\n", (uintmax_t)c.total);
 	snl_free(&ss);
+	for (i = 0; i < nitems(c.nh); i++) {
+		free(c.nh[i].groups.data);
+		free(c.nh[i].hops.data);
+	}
 	return (rc);
 }
 
@@ -848,11 +1099,13 @@ route_helper(int argc, char **argv)
 {
 	struct snl_state	ss;
 	int			rc;
+	bool			snapshot;
 
-	if (strcmp(argv[0], "routes") == 0 && argc == 5)
+	snapshot = strcmp(argv[0], "route-snapshot") == 0;
+	if ((strcmp(argv[0], "routes") == 0 || snapshot) && argc == 5)
 		return (route_list(stdout, atoi(argv[1]), (uint32_t)strtoul(
 		    argv[2], NULL, 10), strcmp(argv[3], "-") != 0 ? argv[3] :
-		    NULL, strcmp(argv[4], "-") != 0 ? argv[4] : NULL));
+		    NULL, strcmp(argv[4], "-") != 0 ? argv[4] : NULL, snapshot));
 	if (strcmp(argv[0], "route-get") == 0 && argc == 3)
 		return (route_lookup(stdout, argv[1], (uint32_t)strtoul(
 		    argv[2], NULL, 10)));

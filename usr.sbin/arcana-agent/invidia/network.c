@@ -19,7 +19,9 @@
 
 #include <ctype.h>
 #include <err.h>
+#include <errno.h>
 #include <inttypes.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ucl.h>
@@ -764,6 +766,333 @@ do_traceroute(struct work *w, const char *address,
 	    strcmp(last, address) == 0), "reached", 0, false);
 	json = ucl_object_emit(top, UCL_EMIT_JSON_COMPACT);
 	ucl_object_unref(top);
+	rsp->json = wtext(w, wadopt(w, json));
+	rsp->ok = true;
+	return (0);
+}
+
+/* key=value's value in a word of ping's ("icmp_seq=3"), or NULL. */
+static const char *
+ping_word(const char *line, const char *key)
+{
+	const char	*p;
+	size_t		 n;
+
+	n = strlen(key);
+	for (p = line; (p = strstr(p, key)) != NULL; p += n)
+		if ((p == line || p[-1] == ' ' || p[-1] == ',') && p[n] == '=')
+			return (p + n + 1);
+	return (NULL);
+}
+
+/*
+ * ping(8) of an address: count requests a second apart, size bytes of
+ * data each, a second's wait for each reply; from source, in FIB fib
+ * (setfib(1)) when has_fib, and from the jail w works in (its own ping
+ * and setfib, by jexec).  "64 bytes from 10.0.0.1: icmp_seq=0 ttl=64
+ * time=0.045 ms" a reply (IPv6's "16 bytes from ::1, icmp_seq=0 hlim=64
+ * time=0.068 ms"); the statistics' two lines at the end.
+ */
+int
+do_ping(struct work *w, const char *address, unsigned int count,
+    unsigned int size, const char *source, bool has_fib, unsigned int fib,
+    struct json_rsp *rsp)
+{
+	struct execres	 res;
+	ucl_object_t	*top, *replies, *notes, *o;
+	unsigned char	*json;
+	const char	*ping, *setfib, *v, *e;
+	char		*argv[18], *text, *line, *from;
+	uint8_t		 raw[16];
+	double		 a, b, c, d;
+	unsigned int	 tx, rx;
+	int		 af, n, status;
+
+	rsp->has_ok = true;
+	rsp->ok = false;
+	if (inet_pton(AF_INET, address, raw) == 1)
+		af = AF_INET;
+	else if (inet_pton(AF_INET6, address, raw) == 1)
+		af = AF_INET6;
+	else {
+		rsp->error = wfmt(w, "%s is not an IPv4 or IPv6 address",
+		    address);
+		return (0);
+	}
+	if (source != NULL && source[0] != '\0' && inet_pton(af, source,
+	    raw) != 1) {
+		rsp->error = wfmt(w, "the source %s is no %s address", source,
+		    af == AF_INET ? "IPv4" : "IPv6");
+		return (0);
+	}
+	if (count < 1 || count > 10 || size > 8972) {
+		rsp->error = "1 to 10 requests, of 8972 bytes at most";
+		return (0);
+	}
+	if ((ping = tool(w, "ping")) == NULL) {
+		rsp->error = "the host has no ping";
+		return (0);
+	}
+	n = 0;
+	if (has_fib) {
+		if ((setfib = tool(w, "setfib")) == NULL) {
+			rsp->error = "the host has no setfib";
+			return (0);
+		}
+		argv[n++] = (char *)(uintptr_t)setfib;
+		argv[n++] = (char *)(uintptr_t)"-F";
+		argv[n++] = wfmt(w, "%u", fib);
+	}
+	argv[n++] = (char *)(uintptr_t)ping;
+	argv[n++] = (char *)(uintptr_t)(af == AF_INET ? "-4" : "-6");
+	argv[n++] = (char *)(uintptr_t)"-n";
+	argv[n++] = (char *)(uintptr_t)"-c";
+	argv[n++] = wfmt(w, "%u", count);
+	argv[n++] = (char *)(uintptr_t)"-s";
+	argv[n++] = wfmt(w, "%u", size);
+	argv[n++] = (char *)(uintptr_t)"-W";
+	argv[n++] = (char *)(uintptr_t)"1000";
+	if (source != NULL && source[0] != '\0') {
+		argv[n++] = (char *)(uintptr_t)"-S";
+		argv[n++] = (char *)(uintptr_t)source;
+	}
+	argv[n++] = (char *)(uintptr_t)address;
+	argv[n] = NULL;
+	/* A second a request, and some for the last reply. */
+	exec_set_limit((int)count + 5);
+	/* No reply is ping's exit status 2, and still its statistics. */
+	status = run_read(w, scope_jexec(w, argv), &res);
+	if (status != 0 && (status != 2 || res.outlen == 0)) {
+		rsp->error = wtext(w, exec_error(w, &res, "ping"));
+		return (0);
+	}
+	top = ucl_object_typed_new(UCL_OBJECT);
+	ucl_object_insert_key(top, ucl_object_fromstring(address), "address", 0,
+	    false);
+	ucl_object_insert_key(top, ucl_object_fromstring(af == AF_INET ?
+	    "ipv4" : "ipv6"), "family", 0, false);
+	replies = ucl_object_typed_new(UCL_ARRAY);
+	notes = ucl_object_typed_new(UCL_ARRAY);
+	text = wstrndup(w, res.out != NULL ? res.out : "", res.outlen);
+	while ((line = strsep(&text, "\n")) != NULL) {
+		if (line[0] == '\0' || strncmp(line, "PING", 4) == 0 ||
+		    strncmp(line, "--- ", 4) == 0 || strncmp(line, "Request "
+		    "timeout", 15) == 0)
+			continue;
+		if (sscanf(line, "%u packets transmitted, %u packets received",
+		    &tx, &rx) == 2) {
+			ucl_object_insert_key(top, ucl_object_fromint(tx),
+			    "transmitted", 0, false);
+			ucl_object_insert_key(top, ucl_object_fromint(rx),
+			    "received", 0, false);
+			if ((v = strstr(line, "% packet loss")) != NULL) {
+				for (e = v; e > line && (isdigit((unsigned char)
+				    e[-1]) || e[-1] == '.'); e--)
+					;
+				ucl_object_insert_key(top, ucl_object_fromdouble(
+				    strtod(e, NULL)), "loss", 0, false);
+			}
+			continue;
+		}
+		if (strncmp(line, "round-trip ", 11) == 0 && (v = strchr(line,
+		    '=')) != NULL && sscanf(v + 1, " %lf/%lf/%lf/%lf", &a, &b,
+		    &c, &d) == 4) {
+			ucl_object_insert_key(top, ucl_object_fromdouble(a),
+			    "rtt_min", 0, false);
+			ucl_object_insert_key(top, ucl_object_fromdouble(b),
+			    "rtt_avg", 0, false);
+			ucl_object_insert_key(top, ucl_object_fromdouble(c),
+			    "rtt_max", 0, false);
+			ucl_object_insert_key(top, ucl_object_fromdouble(d),
+			    "rtt_stddev", 0, false);
+			continue;
+		}
+		if ((v = ping_word(line, "icmp_seq")) != NULL && (from =
+		    strstr(line, " bytes from ")) != NULL) {
+			o = ucl_object_typed_new(UCL_OBJECT);
+			ucl_object_insert_key(o, ucl_object_fromint(strtol(v,
+			    NULL, 10)), "sequence", 0, false);
+			ucl_object_insert_key(o, ucl_object_fromint(strtol(line,
+			    NULL, 10)), "bytes", 0, false);
+			/* "10.0.0.1: icmp_seq", "::1, icmp_seq": an IPv6
+			 * address has colons of its own. */
+			from += 12;
+			n = (int)strcspn(from, ", ");
+			if (af == AF_INET && n > 0 && from[n - 1] == ':')
+				n--;
+			ucl_object_insert_key(o, ucl_object_fromstring_common(
+			    from, (size_t)n, 0), "from", 0, false);
+			if ((v = ping_word(line, "ttl")) != NULL || (v =
+			    ping_word(line, "hlim")) != NULL)
+				ucl_object_insert_key(o, ucl_object_fromint(
+				    strtol(v, NULL, 10)), "ttl", 0, false);
+			if ((v = ping_word(line, "time")) != NULL)
+				ucl_object_insert_key(o, ucl_object_fromdouble(
+				    strtod(v, NULL)), "rtt", 0, false);
+			ucl_array_append(replies, o);
+			continue;
+		}
+		ucl_array_append(notes, ucl_object_fromstring(line));
+	}
+	/* What it said on its standard error: no route, a bad source. */
+	if (res.errlen > 0) {
+		text = wstrndup(w, res.err, res.errlen);
+		while ((line = strsep(&text, "\n")) != NULL)
+			if (line[0] != '\0')
+				ucl_array_append(notes, ucl_object_fromstring(
+				    line));
+	}
+	ucl_object_insert_key(top, replies, "reply", 0, false);
+	ucl_object_insert_key(top, notes, "note", 0, false);
+	json = ucl_object_emit(top, UCL_EMIT_JSON_COMPACT);
+	ucl_object_unref(top);
+	if (json == NULL) {
+		rsp->error = "out of memory";
+		return (0);
+	}
+	rsp->json = wtext(w, wadopt(w, json));
+	rsp->ok = true;
+	return (0);
+}
+
+#define	RESOLV_CONF	"/etc/resolv.conf"
+#define	UNBOUND_CONF	"/var/unbound/unbound.conf"
+#define	UNBOUND_FWD	"/var/unbound/forward.conf"
+
+/* A file of the host's (under --root's root), or a jail's own path,
+ * which scope.c opens beneath the jail's root. */
+static const char *
+rooted(struct work *w, const char *path)
+{
+
+	if (w->jail != NULL || opts.root == NULL)
+		return (path);
+	return (wfmt(w, "%s%s", opts.root, path));
+}
+
+/* A line's words after its keyword, each into arr. */
+static void
+words_into(ucl_object_t *arr, char *rest)
+{
+	char	*t;
+
+	while ((t = strsep(&rest, " \t")) != NULL)
+		if (t[0] != '\0' && t[0] != '#' && t[0] != ';')
+			ucl_array_append(arr, ucl_object_fromstring(t));
+		else if (t[0] == '#' || t[0] == ';')
+			break;
+}
+
+/*
+ * The DNS resolvers configured where w works, the host or a jail's
+ * files beneath its root: resolv.conf(5)'s nameservers, search list
+ * (or domain) and options; and where it names a resolver on this
+ * host's loopback, local-unbound(8)'s forwarders, as local-unbound-setup
+ * writes them in forward.conf.  Only read.
+ */
+int
+do_resolvers(struct work *w, struct json_rsp *rsp)
+{
+	ucl_object_t	*top, *ns, *search, *opt, *fwd, *notes;
+	const ucl_object_t *x;
+	ucl_object_iter_t it;
+	unsigned char	*json;
+	char		*text, *line, *kw, *v;
+	size_t		 len;
+	bool		 loop, tls;
+	int		 step;
+
+	rsp->has_ok = true;
+	rsp->ok = false;
+	top = ucl_object_typed_new(UCL_OBJECT);
+	ns = ucl_object_typed_new(UCL_ARRAY);
+	search = ucl_object_typed_new(UCL_ARRAY);
+	opt = ucl_object_typed_new(UCL_ARRAY);
+	fwd = ucl_object_typed_new(UCL_ARRAY);
+	notes = ucl_object_typed_new(UCL_ARRAY);
+	step = step_begin(w, STEP_FILE, "read", "%s%s%s", RESOLV_CONF,
+	    w->jail != NULL ? " in " : "", w->jail != NULL ? w->jail : "");
+	errno = 0;
+	if ((text = scope_slurp(w, rooted(w, RESOLV_CONF), &len)) == NULL) {
+		step_end(w, step, false, "%s", strerror(errno));
+		ucl_array_append(notes, ucl_object_fromstring(wfmt(w, "%s: %s",
+		    RESOLV_CONF, errno == ENOENT ? "not there: the resolver "
+		    "asks 127.0.0.1" : strerror(errno))));
+		text = wstrdup(w, "");
+	} else
+		step_end(w, step, true, NULL);
+	while ((line = strsep(&text, "\n")) != NULL) {
+		line += strspn(line, " \t");
+		if ((kw = strsep(&line, " \t")) == NULL || kw[0] == '\0' ||
+		    kw[0] == '#' || kw[0] == ';' || line == NULL)
+			continue;
+		if (strcmp(kw, "nameserver") == 0)
+			words_into(ns, line);
+		else if (strcmp(kw, "search") == 0 || strcmp(kw, "domain") ==
+		    0) {
+			/* The last of them is what the resolver takes. */
+			ucl_object_unref(search);
+			search = ucl_object_typed_new(UCL_ARRAY);
+			words_into(search, line);
+		} else if (strcmp(kw, "options") == 0)
+			words_into(opt, line);
+	}
+	loop = false;
+	it = NULL;
+	while ((x = ucl_object_iterate(ns, &it, true)) != NULL)
+		if (strcmp(ucl_object_tostring(x), "127.0.0.1") == 0 ||
+		    strcmp(ucl_object_tostring(x), "::1") == 0)
+			loop = true;
+	/* None named: the resolver asks this host's own. */
+	if (ucl_array_size(ns) == 0)
+		loop = true;
+	tls = false;
+	if (loop && scope_access(w, rooted(w, UNBOUND_CONF), false)) {
+		ucl_object_insert_key(top, ucl_object_frombool(true),
+		    "local_unbound", 0, false);
+		step = step_begin(w, STEP_FILE, "read", "%s", UNBOUND_FWD);
+		errno = 0;
+		if ((text = scope_slurp(w, rooted(w, UNBOUND_FWD), &len)) == NULL) {
+			step_end(w, step, false, "%s", strerror(errno));
+			ucl_array_append(notes, ucl_object_fromstring(wfmt(w,
+			    "%s: %s", UNBOUND_FWD, errno == ENOENT ? "not "
+			    "there: local-unbound asks the root servers itself" :
+			    strerror(errno))));
+			text = wstrdup(w, "");
+		} else
+			step_end(w, step, true, NULL);
+		while ((line = strsep(&text, "\n")) != NULL) {
+			line += strspn(line, " \t");
+			if (strncmp(line, "forward-addr:", 13) == 0) {
+				/* "192.0.2.53@853#dns.example": the # its TLS name. */
+				v = line + 13 + strspn(line + 13, " \t");
+				v[strcspn(v, " \t")] = '\0';
+				if (v[0] != '\0')
+					ucl_array_append(fwd,
+					    ucl_object_fromstring(v));
+			} else if (strncmp(line, "forward-tls-upstream:", 21) ==
+			    0) {
+				v = line + 21 + strspn(line + 21, " \t");
+				v[strcspn(v, " \t#")] = '\0';
+				tls = strcmp(v, "yes") == 0;
+			}
+		}
+		ucl_object_insert_key(top, ucl_object_frombool(tls),
+		    "forward_tls", 0, false);
+	} else
+		ucl_object_insert_key(top, ucl_object_frombool(false),
+		    "local_unbound", 0, false);
+	ucl_object_insert_key(top, ns, "nameserver", 0, false);
+	ucl_object_insert_key(top, search, "search", 0, false);
+	ucl_object_insert_key(top, opt, "option", 0, false);
+	ucl_object_insert_key(top, fwd, "forwarder", 0, false);
+	ucl_object_insert_key(top, notes, "note", 0, false);
+	json = ucl_object_emit(top, UCL_EMIT_JSON_COMPACT);
+	ucl_object_unref(top);
+	if (json == NULL) {
+		rsp->error = "out of memory";
+		return (0);
+	}
 	rsp->json = wtext(w, wadopt(w, json));
 	rsp->ok = true;
 	return (0);

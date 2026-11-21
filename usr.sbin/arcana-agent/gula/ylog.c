@@ -236,6 +236,7 @@ ylog_read_from_json(const char *json, cbl_yarena *a,
 	YJ_NUM(top, "size", out, size);
 	YJ_NUM(top, "position", out, position);
 	out->rotated = yj_yes(top, "rotated", &out->has_rotated);
+	YJ_NUM(top, "unleveled", out, unleveled);
 	if ((v = cbl_yarena_alloc(a, (yj_count(ucl_object_lookup(top,
 	    "lines")) + 1) * sizeof(*v))) == NULL) {
 		ucl_object_unref(top);

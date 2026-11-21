@@ -72,7 +72,6 @@
 #define	ARC_SYNC	300		/* s between two fsyncs */
 #define	ARC_DAY		86400
 #define	ARC_READ_MAX	100000		/* points a read gives, all told */
-#define	ARC_FILE_MAX	(64 * 1024 * 1024)	/* a day's file read whole */
 
 enum { AG_MEAN, AG_MIN, AG_MAX, AG_SUM };
 
@@ -224,6 +223,8 @@ get_uvar(const unsigned char **pp, const unsigned char *end, uint64_t *v)
 
 	*v = 0;
 	for (shift = 0; p < end && shift < 64; shift += 7) {
+		if (shift == 63 && *p > 1)
+			return (false);
 		*v |= (uint64_t)(*p & 0x7f) << shift;
 		if ((*p++ & 0x80) == 0) {
 			*pp = p;
@@ -309,12 +310,6 @@ name_day(const char *name)
 	return ((long)(t / ARC_DAY));
 }
 
-/*
- * What a file's bytes say, read through: each series named, and each
- * bucket's points given to fn (its series' number and name, the time,
- * the integers kept).  The length of what is whole, from the start;
- * the magic not there, -1; no memory to read it, -2.
- */
 struct adec {
 	char		*names[ARC_SERIES_MAX];
 	int64_t		(*last)[ARC_COLS_MAX];
@@ -322,6 +317,11 @@ struct adec {
 };
 
 typedef void	adec_fn(void *, int, const char *, time_t, const int64_t *);
+
+struct apoint {
+	int		 id;
+	int64_t		 q[ARC_COLS_MAX];
+};
 
 static void
 adec_free(struct adec *d)
@@ -333,97 +333,151 @@ adec_free(struct adec *d)
 	memset(d, 0, sizeof(*d));
 }
 
-static ssize_t
-decode(const unsigned char *buf, size_t len, int c, long day,
-    struct adec *d, adec_fn *fn, void *arg)
+/* Read a frame within the size observed when the file was opened. */
+static int
+frame_read(FILE *fp, off_t left, unsigned char *buf, size_t *len,
+    off_t *size)
 {
-	const unsigned char	*p, *rec, *pl, *end;
-	uint64_t		 plen, id, nlen, t, n;
-	int64_t			 dv, q[ARC_COLS_MAX];
-	uint32_t		 crc;
-	size_t			 k, ncols = cdefs[c].ncols;
-	char			*name;
+	unsigned char	 raw[4];
+	uint64_t	 plen;
+	uint32_t	 crc;
+	off_t		 avail;
+	int		 byte;
+	unsigned int	 shift;
 
-	memset(d, 0, sizeof(*d));
-	if ((d->last = calloc(ARC_SERIES_MAX, sizeof(*d->last))) == NULL)
-		return (-2);
-	if (len < ARC_MAGIC_LEN || memcmp(buf, ARC_MAGIC, ARC_MAGIC_LEN) != 0)
-		return (-1);
-	p = buf + ARC_MAGIC_LEN;
-	end = buf + len;
-	while (p < end) {
-		rec = p;
-		if (!get_uvar(&p, end, &plen) || plen == 0 || plen >
-		    ARC_REC_MAX || (size_t)(end - p) < plen + 4)
-			return (rec - buf);
-		pl = p;
-		p += plen;
-		crc = (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] <<
-		    16 | (uint32_t)p[3] << 24;
-		if (crc != (uint32_t)crc32(0L, pl, (uInt)plen))
-			return (rec - buf);
-		p += 4;
-		switch (*pl++) {
-		case 'S':
-			if (!get_uvar(&pl, p - 4, &id) || id != (uint64_t)d->nid ||
-			    id >= ARC_SERIES_MAX || !get_uvar(&pl, p - 4, &nlen) ||
-			    nlen == 0 || nlen > ARC_NAME_MAX || (size_t)(p - 4 -
-			    pl) != nlen)
-				return (rec - buf);
-			if ((name = malloc(nlen + 1)) == NULL)
-				return (rec - buf);
-			memcpy(name, pl, nlen);
-			name[nlen] = '\0';
-			d->names[d->nid++] = name;
+	for (plen = 0, avail = left, shift = 0; ; shift += 7) {
+		if (avail == 0 || shift > 63)
+			return (EBADMSG);
+		if ((byte = getc(fp)) == EOF)
+			return (EIO);
+		if (shift == 63 && byte > 1)
+			return (EBADMSG);
+		avail--;
+		plen |= (uint64_t)(byte & 0x7f) << shift;
+		if ((byte & 0x80) == 0)
 			break;
-		case 'B':
-			if (!get_uvar(&pl, p - 4, &t) || t >= ARC_DAY ||
-			    !get_uvar(&pl, p - 4, &n) || n > (uint64_t)d->nid)
-				return (rec - buf);
-			while (n-- > 0) {
-				if (!get_uvar(&pl, p - 4, &id) || id >=
-				    (uint64_t)d->nid)
-					return (rec - buf);
-				for (k = 0; k < ncols; k++) {
-					if (!get_svar(&pl, p - 4, &dv))
-						return (rec - buf);
-					d->last[id][k] += dv;
-					q[k] = d->last[id][k];
-				}
-				if (fn != NULL)
-					fn(arg, (int)id, d->names[id],
-					    (time_t)(day * ARC_DAY + (long)t), q);
-			}
-			if (pl != p - 4)
-				return (rec - buf);
-			break;
-		default:
-			return (rec - buf);
-		}
 	}
-	return (p - buf);
+	if (plen == 0 || plen > ARC_REC_MAX || avail < (off_t)plen + 4)
+		return (EBADMSG);
+	if (fread(buf, 1, (size_t)plen, fp) != plen ||
+	    fread(raw, 1, sizeof(raw), fp) != sizeof(raw))
+		return (EIO);
+	crc = (uint32_t)raw[0] | (uint32_t)raw[1] << 8 |
+	    (uint32_t)raw[2] << 16 | (uint32_t)raw[3] << 24;
+	if (crc != (uint32_t)crc32(0L, buf, (uInt)plen))
+		return (EBADMSG);
+	*len = (size_t)plen;
+	*size = left - avail + (off_t)plen + 4;
+	return (0);
 }
 
-/* A file read whole into memory, at most ARC_FILE_MAX; NULL none. */
-static unsigned char *
-slurp_fd(int fd, size_t *lenp)
+/* Validate the entire bucket before advancing any series or reporting it. */
+static int
+bucket_decode(const unsigned char *p, const unsigned char *end, size_t ncols,
+    long day, struct adec *d, struct apoint *rows, adec_fn *fn, void *arg)
 {
-	struct stat	 st;
-	unsigned char	*buf;
-	ssize_t		 r;
-	size_t		 got;
+	bool		 seen[ARC_SERIES_MAX] = { false };
+	uint64_t	 t, n, id;
+	int64_t		 dv;
+	size_t		 i, k;
 
-	if (fstat(fd, &st) == -1 || st.st_size < 0 || st.st_size >
-	    ARC_FILE_MAX)
-		return (NULL);
-	if ((buf = malloc((size_t)st.st_size + 1)) == NULL)
-		return (NULL);
-	for (got = 0; got < (size_t)st.st_size; got += (size_t)r)
-		if ((r = pread(fd, buf + got, (size_t)st.st_size - got,
-		    (off_t)got)) <= 0)
+	if (!get_uvar(&p, end, &t) || t >= ARC_DAY ||
+	    !get_uvar(&p, end, &n) || n > (uint64_t)d->nid)
+		return (EBADMSG);
+	for (i = 0; i < n; i++) {
+		if (!get_uvar(&p, end, &id) || id >= (uint64_t)d->nid ||
+		    seen[id])
+			return (EBADMSG);
+		seen[id] = true;
+		rows[i].id = (int)id;
+		for (k = 0; k < ncols; k++)
+			if (!get_svar(&p, end, &dv) || __builtin_add_overflow(
+			    d->last[id][k], dv, &rows[i].q[k]))
+				return (EBADMSG);
+	}
+	if (p != end)
+		return (EBADMSG);
+	for (i = 0; i < n; i++) {
+		id = (uint64_t)rows[i].id;
+		memcpy(d->last[id], rows[i].q, ncols * sizeof(rows[i].q[0]));
+		if (fn != NULL)
+			fn(arg, rows[i].id, d->names[id],
+			    (time_t)(day * ARC_DAY + (long)t), rows[i].q);
+	}
+	return (0);
+}
+
+/*
+ * Read complete records and report the valid prefix. A short or damaged
+ * trailing record can be removed when reopening for writes. A read or
+ * allocation error leaves the file alone.
+ */
+static int
+decode(int fd, off_t len, int c, long day, struct adec *d, adec_fn *fn,
+    void *arg, off_t *whole)
+{
+	struct apoint		*rows = NULL;
+	unsigned char		*buf = NULL, magic[ARC_MAGIC_LEN];
+	const unsigned char	*p, *end;
+	char			*name;
+	FILE			*fp;
+	uint64_t		 id, nlen;
+	off_t			 frame;
+	size_t			 plen;
+	int			 copy, error;
+
+	memset(d, 0, sizeof(*d));
+	*whole = 0;
+	if (len < ARC_MAGIC_LEN)
+		return (len == 0 ? 0 : EINVAL);
+	if ((copy = fcntl(fd, F_DUPFD_CLOEXEC, 0)) == -1)
+		return (errno);
+	if ((fp = fdopen(copy, "r")) == NULL) {
+		error = errno;
+		close(copy);
+		return (error);
+	}
+	error = 0;
+	if (fread(magic, 1, sizeof(magic), fp) != sizeof(magic))
+		error = EIO;
+	else if (memcmp(magic, ARC_MAGIC, sizeof(magic)) != 0)
+		error = EINVAL;
+	else if ((buf = malloc(ARC_REC_MAX)) == NULL ||
+	    (rows = malloc(ARC_SERIES_MAX * sizeof(*rows))) == NULL ||
+	    (d->last = calloc(ARC_SERIES_MAX, sizeof(*d->last))) == NULL)
+		error = ENOMEM;
+	if (error != 0)
+		goto out;
+	for (*whole = ARC_MAGIC_LEN; *whole < len; *whole += frame) {
+		error = frame_read(fp, len - *whole, buf, &plen, &frame);
+		if (error != 0)
 			break;
-	*lenp = got;
-	return (buf);
+		p = buf + 1;
+		end = buf + plen;
+		if (buf[0] == 'B') {
+			error = bucket_decode(p, end, cdefs[c].ncols, day, d,
+			    rows, fn, arg);
+			if (error != 0)
+				break;
+			continue;
+		}
+		if (buf[0] != 'S' || !get_uvar(&p, end, &id) ||
+		    id != (uint64_t)d->nid || id >= ARC_SERIES_MAX ||
+		    !get_uvar(&p, end, &nlen) || nlen == 0 ||
+		    nlen > ARC_NAME_MAX || (size_t)(end - p) != nlen ||
+		    memchr(p, '\0', (size_t)nlen) != NULL)
+			break;
+		if ((name = strndup((const char *)p, (size_t)nlen)) == NULL) {
+			error = ENOMEM;
+			break;
+		}
+		d->names[d->nid++] = name;
+	}
+out:
+	free(rows);
+	free(buf);
+	fclose(fp);
+	return (error == EBADMSG ? 0 : error);
 }
 
 /* The series of c named, made when there is room; NULL else. */
@@ -485,11 +539,11 @@ file_open(int c, long day)
 	struct aclass	*k = &classes[c];
 	struct adec	 d;
 	struct aseries	*s;
-	unsigned char	*buf;
+	struct stat	 st;
 	char		 path[MAXPATHLEN], bad[MAXPATHLEN + 4];
-	size_t		 len, i, n;
-	ssize_t		 whole;
-	int		 fd;
+	size_t		 i, n;
+	off_t		 whole;
+	int		 error, fd;
 
 	file_close(k);
 	for (i = n = 0; i < k->ns; i++) {
@@ -506,17 +560,17 @@ file_open(int c, long day)
 	k->nid = 0;
 	k->day = day;
 	day_path(path, sizeof(path), c, day);
-	if ((fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600)) == -1) {
+	if ((fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW |
+	    O_NONBLOCK, 0600)) == -1) {
 		logmsg(LOG_WARNING, "archive: %s: %s", path, strerror(errno));
 		return (false);
 	}
-	if ((buf = slurp_fd(fd, &len)) == NULL) {
+	if (fstat(fd, &st) == -1 || !S_ISREG(st.st_mode)) {
 		logmsg(LOG_WARNING, "archive: %s: not read", path);
 		(void)close(fd);
 		return (false);
 	}
-	if (len == 0) {
-		free(buf);
+	if (st.st_size == 0) {
 		if (write(fd, ARC_MAGIC, ARC_MAGIC_LEN) != ARC_MAGIC_LEN) {
 			logmsg(LOG_WARNING, "archive: %s: %s", path,
 			    strerror(errno));
@@ -528,37 +582,36 @@ file_open(int c, long day)
 		k->dirty = true;
 		return (true);
 	}
-	whole = decode(buf, len, c, day, &d, NULL, NULL);
-	free(buf);
-	if (whole == -2) {
-		logmsg(LOG_WARNING, "archive: %s: out of memory", path);
+	error = decode(fd, st.st_size, c, day, &d, NULL, NULL, &whole);
+	if (error != 0 && error != EINVAL) {
+		logmsg(LOG_WARNING, "archive: %s: %s", path, strerror(error));
 		adec_free(&d);
 		(void)close(fd);
 		return (false);
 	}
-	if (whole == -1) {
+	if (error == EINVAL) {
 		adec_free(&d);
 		(void)close(fd);
 		snprintf(bad, sizeof(bad), "%s.bad", path);
-		total -= MIN(total, len);
 		if (rename(path, bad) == -1) {
 			logmsg(LOG_WARNING, "archive: %s is not one; not put "
 			    "aside: %s", path, strerror(errno));
 			return (false);
 		}
+		total -= MIN(total, (uint64_t)st.st_size);
 		logmsg(LOG_WARNING, "archive: %s is not one: put aside as %s",
 		    path, bad);
 		return (file_open(c, day));
 	}
-	if ((size_t)whole < len) {
-		logmsg(LOG_WARNING, "archive: %s: %zu bytes at its end not "
-		    "whole, cut off", path, len - (size_t)whole);
-		if (ftruncate(fd, (off_t)whole) == -1) {
+	if (whole < st.st_size) {
+		logmsg(LOG_WARNING, "archive: %s: %jd bytes at its end not "
+		    "whole, cut off", path, (intmax_t)(st.st_size - whole));
+		if (ftruncate(fd, whole) == -1) {
 			adec_free(&d);
 			(void)close(fd);
 			return (false);
 		}
-		total -= MIN(total, len - (size_t)whole);
+		total -= MIN(total, (uint64_t)(st.st_size - whole));
 	}
 	for (i = 0; i < (size_t)d.nid; i++) {
 		if ((s = series(k, d.names[i])) == NULL)
@@ -573,6 +626,7 @@ file_open(int c, long day)
 		return (false);
 	}
 	k->fd = fd;
+	k->dirty = whole < st.st_size;
 	return (true);
 }
 
@@ -783,6 +837,8 @@ flush(int c, bool now)
 	put_record(&out, &blk);
 	if (out.bad || blk.bad || pl.bad) {
 		logmsg(LOG_WARNING, "archive: %s: out of memory", d->name);
+		/* Reload the series and their last values from the file. */
+		file_close(k);
 		goto out;
 	}
 	if ((w = write(k->fd, out.p, out.len)) != (ssize_t)out.len) {
@@ -1242,10 +1298,11 @@ archive_read(int c, const char *name, time_t from, time_t to,
 	struct rctx		 r;
 	struct adec		 d;
 	const struct cdef	*cd;
-	unsigned char		*buf;
+	struct stat		 st;
 	char			 path[MAXPATHLEN];
 	time_t			 span, base;
-	size_t			 len, i, b, j, k, np;
+	off_t			 whole;
+	size_t			 i, b, j, k, np;
 	long			 day;
 	int			 fd, error = 0;
 
@@ -1282,16 +1339,24 @@ archive_read(int c, const char *name, time_t from, time_t to,
 	for (day = (long)(r.from / ARC_DAY); day <= (long)(to / ARC_DAY);
 	    day++) {
 		day_path(path, sizeof(path), c, day);
-		if ((fd = open(path, O_RDONLY | O_CLOEXEC)) == -1)
+		fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+		if (fd == -1)
 			continue;
-		buf = slurp_fd(fd, &len);
-		(void)close(fd);
-		if (buf == NULL)
+		if (fstat(fd, &st) == -1 || !S_ISREG(st.st_mode)) {
+			(void)close(fd);
 			continue;
+		}
 		memset(r.map, 0xff, sizeof(r.map));
-		(void)decode(buf, len, c, day, &d, read_point, &r);
+		error = decode(fd, st.st_size, c, day, &d, read_point, &r,
+		    &whole);
 		adec_free(&d);
-		free(buf);
+		(void)close(fd);
+		if (error != 0 && error != EINVAL) {
+			if (error != ENOMEM)
+				*why = "could not read an archive file";
+			goto out;
+		}
+		error = 0;
 		if (r.over || r.nomem)
 			break;
 	}

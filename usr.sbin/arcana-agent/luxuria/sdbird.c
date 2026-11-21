@@ -15,8 +15,9 @@
  * all.  Its faults (bird-instance and bgp-neighbor by "bird", bfd by
  * "bfd") are held to what it watches (fault_reconcile()): the sessions
  * at its first look and whenever the instances change, the instances
- * and their neighbours whenever either changes; birdwatch.c's of the
- * host's BIRD ("host:", "jail:") are not its.
+ * and their neighbours after each protocol poll. A failed poll leaves
+ * that instance's neighbour faults open. The host and jail BIRD faults
+ * from birdwatch.c ("host:", "jail:") have their own scope.
  */
 
 #include <sys/param.h>
@@ -603,10 +604,7 @@ bfd_read(struct work *w, const struct instance *in, struct bfd *out,
  * The faults held to what is watched (fault_reconcile()), so that one
  * of an instance, a neighbour or a session gone, or one an agent before
  * raised whose cause went with the restart, does not stay open.
- * birdwatch.c's of the host's BIRD share the owner "bird" ("host:" and
- * "jail:" objects): not these.
  */
-static const char *const bird_scope[] = { "!host:", "!jail:", NULL };
 
 /* The BFD sessions listed now (now, m of them), each by its tunnel or
  * address, one up well: at the first look and whenever the instances
@@ -638,41 +636,36 @@ bfd_reconcile(const struct bfd *now, int m)
 	free(obj);
 }
 
-/* The instances (in, n of them) and the BGP neighbours their last look
- * listed (bgp, nb of them): when either changed, or at the first. */
+/*
+ * Reconcile the configured instances and the neighbours they reported.
+ * Exclude neighbours of instances whose list is unavailable or partial.
+ */
 static void
-bird_reconcile(const struct instance *in, int n, char (*bgp)[160], int nb)
+bird_reconcile(const struct instance *in, int n, const bool *complete,
+    char (*bgp)[160], int nb)
 {
-	static char		 said[8192];
-	static bool		 once;
 	struct fault_live	*v;
-	char			 now[sizeof(said)];
-	size_t			 off;
-	int			 i;
+	const char		*scope[INSTANCES_MAX + 3] = { "!host:", "!jail:" };
+	char			 unread[INSTANCES_MAX][sizeof(in[0].name) + 2];
+	int			 i, ns;
 
-	for (i = 0, off = 0; i < n && off < sizeof(now); i++)
-		off += (size_t)snprintf(now + off, sizeof(now) - off, "%s\n",
-		    in[i].name);
-	for (i = 0; i < nb && off < sizeof(now); i++)
-		off += (size_t)snprintf(now + off, sizeof(now) - off, "%s\n",
-		    bgp[i]);
-	if (once && strcmp(now, said) == 0)
-		return;
 	if ((v = calloc((size_t)(n + nb) + 1, sizeof(*v))) == NULL)
 		return;
-	for (i = 0; i < n; i++) {
+	for (i = 0, ns = 2; i < n; i++) {
 		v[i].type = "bird-instance";
 		v[i].object = in[i].name;
+		if (!complete[i]) {
+			snprintf(unread[i], sizeof(unread[i]), "!%s/", in[i].name);
+			scope[ns++] = unread[i];
+		}
 	}
 	for (i = 0; i < nb; i++) {
 		v[n + i].type = "bgp-neighbor";
 		v[n + i].object = bgp[i];
 	}
-	(void)fault_reconcile("bird", NULL, bird_scope, v, (size_t)(n + nb),
+	(void)fault_reconcile("bird", NULL, scope, v, (size_t)(n + nb),
 	    "the SD-WAN BIRD instance or its neighbour is taken away");
 	free(v);
-	(void)strlcpy(said, now, sizeof(said));
-	once = true;
 }
 
 /* The instances' names, a line each: whether they changed. */
@@ -710,7 +703,7 @@ bfd_watch(void *arg __unused)
 	struct bfd	*now, *chg;
 	char		 (*bgp)[160];
 	int		 n, i, k, m, r, was, nchg, round, nb;
-	bool		 changed, whole;
+	bool		 changed, complete[INSTANCES_MAX];
 
 	if ((now = calloc(BFD_MAX, sizeof(*now))) == NULL || (chg = calloc(
 	    BFD_MAX, sizeof(*chg))) == NULL || (bgp = calloc(SEEN_MAX,
@@ -727,7 +720,7 @@ bfd_watch(void *arg __unused)
 		if (n == 0) {
 			if (insts_changed(in, 0)) {
 				bfd_reconcile(now, 0);
-				bird_reconcile(in, 0, bgp, 0);
+				bird_reconcile(in, 0, NULL, NULL, 0);
 			}
 			continue;
 		}
@@ -829,15 +822,12 @@ bfd_watch(void *arg __unused)
 		 * when the instances change. */
 		if (insts_changed(in, n) || round == 0)
 			bfd_reconcile(now, m);
-		/* Every five seconds, the instances and their BGP neighbours;
-		 * every one answering, a full view of them. */
+		/* Every five seconds, the instances and their BGP neighbours. */
 		if (++round % 5 == 0) {
-			whole = true;
 			nb = 0;
 			for (i = 0; i < n; i++)
-				whole &= protocols_watch(&w, &in[i], bgp, &nb);
-			if (whole)
-				bird_reconcile(in, n, bgp, nb);
+				complete[i] = protocols_watch(&w, &in[i], bgp, &nb);
+			bird_reconcile(in, n, complete, bgp, nb);
 		}
 		work_free(&w);
 	}
@@ -869,8 +859,8 @@ bird_said(struct work *w, const char *s, size_t max)
  * An instance that does not answer is a fault (Critical: nothing is
  * routed by it), and each BGP neighbour of it that is not up is one
  * (Major), cleared when it is (Table 4).  Each neighbour listed added
- * to bgp (*nb of them, SEEN_MAX at most); false when the instance did
- * not answer.
+ * to bgp (*nb of them, SEEN_MAX at most). Return whether the complete
+ * neighbour list was read and kept.
  */
 static bool
 protocols_watch(struct work *w, const struct instance *in, char (*bgp)[160],
@@ -880,6 +870,7 @@ protocols_watch(struct work *w, const struct instance *in, char (*bgp)[160],
 	const char	*name = in->name, *e;
 	char		*text, *line, *word, *rest, obj[160];
 	int		 k;
+	bool		 complete;
 
 	if (inst_birdc(w, in, "show", "protocols", &res) != 0 &&
 	    res.timedout) {
@@ -926,6 +917,9 @@ protocols_watch(struct work *w, const struct instance *in, char (*bgp)[160],
 	    name);
 	/* Its station listening, if it could not before. */
 	bmp_rejail(in->jail, name, in->jail[0] != '\0' ? in->jid : 0);
+	if (res.truncated)
+		return (false);
+	complete = true;
 	text = wstrdup(w, res.out);
 	while ((line = strsep(&text, "\n")) != NULL) {
 		char	*f[4];
@@ -948,6 +942,8 @@ protocols_watch(struct work *w, const struct instance *in, char (*bgp)[160],
 		snprintf(obj, sizeof(obj), "%s/%s", name, f[0]);
 		if (*nb < SEEN_MAX)
 			(void)strlcpy(bgp[(*nb)++], obj, sizeof(bgp[0]));
+		else
+			complete = false;
 		if (strcmp(f[3], "up") == 0) {
 			(void)was_up(obj, true);
 			fault_clear("bgp-neighbor", obj, "BGP %s of %s is up", f[0],
@@ -957,7 +953,7 @@ protocols_watch(struct work *w, const struct instance *in, char (*bgp)[160],
 			    "is %s%s%s", f[0], name, f[3], rest != NULL && rest[0]
 			    != '\0' ? ": " : "", rest != NULL ? rest : "");
 	}
-	return (true);
+	return (complete);
 }
 
 /* What BFD says of the tunnel whose far address this is; NONE without. */

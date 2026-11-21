@@ -189,8 +189,24 @@ module arcana-cluster {
       type uint64;
       description
         "The lock's fencing token: the sequence of the write that gave
-         it to its holder, kept while the holder renews it.
-         ";
+         it to its holder, kept while the holder renews it.";
+    }
+    leaf leases {
+      type binary {
+        length "0..65536";
+      }
+      description
+        "The live leases at last-seq, in the last snapshot part. JSON
+         carries seq, the sender's monotonic clock in milliseconds, and
+         locks, each with slot, name, holder, token and remaining milliseconds.
+         A receiver starts the remaining interval on its own clock.";
+    }
+    leaf account-state {
+      type binary {
+        length "0..32";
+      }
+      description
+        "SHA-256 of the saved account document checked by the writer.";
     }
   }
 
@@ -372,8 +388,30 @@ module arcana-cluster {
       type uint64;
       description
         "The lock's fencing token: the sequence of the write that gave
-         it to its holder, kept while the holder renews it.
-         ";
+         it to its holder, kept while the holder renews it.";
+    }
+  }
+
+  grouping attr-leases {
+    leaf leases {
+      type binary {
+        length "0..65536";
+      }
+      description
+        "The live leases at last-seq, in the last snapshot part. JSON
+         carries seq, the sender's monotonic clock in milliseconds, and
+         locks, each with slot, name, holder, token and remaining milliseconds.
+         A receiver starts the remaining interval on its own clock.";
+    }
+  }
+
+  grouping attr-account-state {
+    leaf account-state {
+      type binary {
+        length "0..32";
+      }
+      description
+        "SHA-256 of the saved account document checked by the writer.";
     }
   }
 
@@ -449,7 +487,8 @@ module arcana-cluster {
     description
       "The leader of term, to a follower too far behind for the writes it
        keeps: every document as it is up to last-seq of last-term, in
-       parts, first to last; the follower's own taken away for them.";
+       parts, first to last; the follower's own taken away for them. The
+       last part carries the live leases, including an empty set.";
     input {
       uses attr-node {
         refine node {
@@ -474,6 +513,7 @@ module arcana-cluster {
       uses attr-first;
       uses attr-last;
       uses attr-doc;
+      uses attr-leases;
     }
     output {
       uses attr-term;
@@ -487,7 +527,17 @@ module arcana-cluster {
     fam:auth;
     description
       "A follower, to the leader: a document as it is now to be, written
-       by the leader once a majority holds it; the version it took.";
+       by the leader once a majority holds it; the version it took. If
+       lock, holder and token are supplied, the leader proposes the
+       write only while that holder's lease and token are still valid.
+       A write authorized against saved accounts prefixes the lock with
+       a reserved marker and carries account-state. The leader checks
+       this state before appending the write. An older leader refuses
+       the reserved lock because it has not granted a lease for it.
+       A reserved host-registry replacement carries its expected document
+       and access state. The leader checks those before proposing the
+       replacement of servers.json. A peer sending servers.json directly
+       must first upgrade to the conditional replacement.";
     input {
       uses attr-node {
         refine node {
@@ -499,6 +549,10 @@ module arcana-cluster {
           min-elements 1;
         }
       }
+      uses attr-lock;
+      uses attr-holder;
+      uses attr-token;
+      uses attr-account-state;
     }
     output {
       uses attr-ok;

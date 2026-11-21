@@ -202,7 +202,7 @@ named_of(cbl_yarena *a, const ucl_object_t *o, size_t *np,
  */
 static const char *const form_words[] = { "end-point", "router-id",
     "hold-time", "route-monitoring", "as-path", "next-hop", "cluster-id",
-    "dnf-id", "upstream-tls", "stats-interval", "max-pending",
+    "dnf-id", "dnf-report", "upstream-tls", "stats-interval", "max-pending",
     "autofp-scheduler", "management-cpus", "worker-cpus", "flow-memcap",
     "stream-memcap", "reassembly-memcap", "defrag-memcap", "host-memcap",
     "http-memcap", "reassembly-depth", "http-request-body",

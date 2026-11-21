@@ -448,7 +448,7 @@ routes(int fib, cbl_yarena *a)
 	char why[256];
 	int error;
 
-	if ((error = yrt_routing(&data, fib, a)) != 0)
+	if ((error = yrt_routing(&data, fib, true, a)) != 0)
 		errc(1, error, "yrt_routing");
 	for (size_t i = 0; i < data.routing->ribs->rib.n; i++) {
 		const struct ietf_routing_routing_ribs_rib *rib =
