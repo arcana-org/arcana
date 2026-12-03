@@ -12955,7 +12955,7 @@ safe_if_destroy_head()
 }
 safe_if_destroy_body()
 {
-	local name n r
+	local id name n r
 
 	cat > fake-ifconfig <<'EOF'
 #!/bin/sh
@@ -13234,6 +13234,35 @@ EOF
 	atf_check -s exit:1 -o match:'jail gateway changed during the interface removal' \
 	    "$JGC" -s -j gateway -c "$SOCK" interface gre9 destroy
 	atf_check -o inline:'-j 4 gre9 destroy\n' cat ifconfig.log
+
+	# Cancel after the jail restarts and its original ID is reused.
+	rm refuse-live-destroy
+	touch gre9.live
+	mkdir -p "$r/etc" replacement-jail/etc
+	printf 'gateway 4 new %s\n' "$r" > jails
+	printf 'cloned_interfaces="gre9 tun9"\nifconfig_gre9="mtu 1372"\n' \
+	    > "$r/etc/rc.conf"
+	printf 'cloned_interfaces="tun9"\n' > replacement-jail/etc/rc.conf
+	cp replacement-jail/etc/rc.conf replacement.before
+	atf_check -o save:q.out "$JGC" -q -s -p -W 30 -j gateway -c "$SOCK" \
+	    interface gre9 destroy
+	id=$(queued_id q.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the interface removal did not reach confirmation"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	atf_check cmp replacement.before "$r/etc/rc.conf"
+	atf_check -s exit:1 test -f gre9.live
+	printf 'gateway 5 new %s\nreplacement 4 new %s/replacement-jail\n' \
+	    "$r" "$(pwd)" > jails
+	: > ifconfig.log
+	: > sysrc.log
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 \
+	    -o match:'could not be undone: jail gateway changed during the interface removal' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check -o empty cat ifconfig.log
+	atf_check -o empty cat sysrc.log
+	atf_check cmp replacement.before replacement-jail/etc/rc.conf
 }
 safe_if_destroy_cleanup()
 {

@@ -93,6 +93,11 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.6
+
+- Safe clone removal checks jail identity before rolling back live and
+  boot settings. A restarted jail or a reused jail ID stops the rollback.
+
 ### Agent 0.352.5
 
 - Safe clone removal recreates a missing interface if `ifconfig` reported

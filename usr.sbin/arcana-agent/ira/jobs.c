@@ -1939,8 +1939,6 @@ undo_if_destroy_live(struct qjob *j, struct work *w, const char **errp)
 		return (0);
 	name = j->spec.interface;
 	if ((j->if_destroy_changes & IF_DESTROY_LIVE_FAILED) != 0) {
-		if (undo_jail_scope(w, "interface removal", errp) != 0)
-			return (-1);
 		if (if_snapshot(w, name, &current) != 0) {
 			*errp = "the current interface inventory could not be read";
 			return (-1);
@@ -1971,6 +1969,9 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 	case ARC_JOB_KIND_IF_DESTROY: {
 		const char	*ce;
 
+		if (j->if_destroy_changes != 0 &&
+		    (rc = undo_jail_scope(w, "interface removal", &e)) != 0)
+			break;
 		rc = undo_if_destroy_live(j, w, &e);
 		if ((j->if_destroy_changes & IF_DESTROY_CLONE_LIST) != 0 &&
 		    undo_rc_override(w, &j->undo_rc[0], j->if_destroy_list_after,

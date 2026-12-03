@@ -775,7 +775,8 @@ Written and tested with stand-ins only:
   Rollback also restores a `cloned_interfaces` removal that took effect
   before sysrc reported failure, and preserves an intervening list edit.
   A failed live destroy restores the clone when the current inventory
-  confirms it is gone from the original scope.
+  confirms it is gone from the original scope. Live and boot rollback
+  both check jail identity before using the original jail ID.
 - Safe route jobs track live changes and boot writes independently.
   `agent_test:safe_route_persist` checks failed list updates on the host
   and in a vnet jail, a failed deletion, and an unconfirmed rename of a
