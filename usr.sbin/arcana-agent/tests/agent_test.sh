@@ -13263,6 +13263,27 @@ EOF
 	atf_check -o empty cat ifconfig.log
 	atf_check -o empty cat sysrc.log
 	atf_check cmp replacement.before replacement-jail/etc/rc.conf
+
+	# Keep a description written while removal waited for confirmation.
+	mv fake-sysrc.original fake-sysrc
+	cp rc.before rc.conf
+	atf_check -o save:q.out "$JGC" -q -s -p -W 30 -c "$SOCK" \
+	    interface lo0 destroy
+	id=$(queued_id q.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the loopback removal did not reach confirmation"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	atf_check -o match:'^cloned_interfaces="tap9"$' \
+	    -o not-match:'^ifconfig_lo0' cat rc.conf
+	./fake-sysrc 'ifconfig_lo0_descr=edited while waiting'
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: ifconfig_lo0_descr changed' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	sed 's/^ifconfig_lo0_descr=.*/ifconfig_lo0_descr="edited while waiting"/' \
+	    rc.before > rc.edited
+	sort rc.conf > rc.after
+	atf_check cmp rc.edited rc.after
+	atf_check test -f lo0.live
 }
 safe_if_destroy_cleanup()
 {

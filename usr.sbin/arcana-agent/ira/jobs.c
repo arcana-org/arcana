@@ -1005,11 +1005,12 @@ do_reboot(struct work *w, const char **errp)
 }
 
 static const char *
-undo_clone_vars(struct qjob *j, const char *const *boot, size_t nboot)
+undo_clone_vars(struct qjob *j, const char *const *boot, size_t nboot,
+    bool overrides)
 {
 	struct work	*w = &j->w;
 	const char	*ifname = j->spec.interface;
-	const char	**names, *name, *value, *e;
+	const char	**names, *name, *value, *effective, *e;
 	size_t		 i, n;
 	int		 error;
 
@@ -1021,7 +1022,8 @@ undo_clone_vars(struct qjob *j, const char *const *boot, size_t nboot)
 	for (i = 0; i < n + nboot; i++) {
 		name = i < nboot ? boot[i] : names[i - nboot];
 		exec_set_secret(true);
-		error = rc_read(w, name, &value, &e);
+		error = overrides ? rc_read_override(w, name, &effective, &value,
+		    &e) : rc_read(w, name, &value, &e);
 		exec_set_secret(false);
 		if (error != 0)
 			return (wfmt(w, "not changed: %s could not be read: %s",
@@ -1044,7 +1046,7 @@ undo_destroy_rc_prepare(struct qjob *j)
 	char *after;
 	int error;
 
-	if ((e = undo_clone_vars(j, NULL, 0)) != NULL)
+	if ((e = undo_clone_vars(j, NULL, 0, true)) != NULL)
 		return (e);
 	exec_set_secret(true);
 	error = rc_read_override(w, "cloned_interfaces", &value, &override, &e);
@@ -1081,7 +1083,7 @@ undo_wg_prepare(struct qjob *j)
 	if (!undo_snap_file(j, path))
 		return (wfmt(w, "not changed: %s could not be read, so it "
 		    "could not be put back: %s", path, strerror(errno)));
-	return (undo_clone_vars(j, boot, nitems(boot)));
+	return (undo_clone_vars(j, boot, nitems(boot), false));
 }
 
 /* Keep the original values in assignment order for partial rollback. */
@@ -1135,6 +1137,21 @@ undo_rc_override(struct work *w, const struct arc_variable *saved,
 	}
 	exec_set_secret(false);
 	return (rc);
+}
+
+static int
+undo_destroy_rc_vars(struct qjob *j, struct work *w, const char **errp)
+{
+	const char	*e;
+	size_t		 i;
+
+	*errp = NULL;
+	for (i = 0; i < j->undo_nvars; i++) {
+		if (undo_rc_override(w, &j->undo_vars[i], NULL, NULL,
+		    "interface removal", &e) != 0 && *errp == NULL)
+			*errp = e;
+	}
+	return (*errp == NULL ? 0 : -1);
 }
 
 /* Compare each override with the last assignment that actually ran. */
@@ -1981,7 +1998,7 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 			rc = -1;
 		}
 		if ((j->if_destroy_changes & IF_DESTROY_RC) != 0 &&
-		    rc_restore_vars(w, j->undo_vars, j->undo_nvars, &ce) != 0) {
+		    undo_destroy_rc_vars(j, w, &ce) != 0) {
 			if (rc == 0)
 				e = ce;
 			rc = -1;

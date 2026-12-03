@@ -93,6 +93,12 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.7
+
+- Safe clone removal preserves interface boot settings edited while the
+  job waits for confirmation. Rollback still restores the live clone and
+  the remaining saved settings.
+
 ### Agent 0.352.6
 
 - Safe clone removal checks jail identity before rolling back live and

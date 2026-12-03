@@ -777,6 +777,8 @@ Written and tested with stand-ins only:
   A failed live destroy restores the clone when the current inventory
   confirms it is gone from the original scope. Live and boot rollback
   both check jail identity before using the original jail ID.
+  Clone boot rollback preserves edits to individual interface settings
+  made while deletion is waiting for confirmation.
 - Safe route jobs track live changes and boot writes independently.
   `agent_test:safe_route_persist` checks failed list updates on the host
   and in a vnet jail, a failed deletion, and an unconfirmed rename of a
