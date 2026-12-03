@@ -12989,7 +12989,7 @@ EOF
 	# lo0 is here to be read; ifconfig is a fake, so nothing happens
 	# to it: what the undo would run is in its log.
 	touch lo0.live
-	printf 'cloned_interfaces="lo0"\nifconfig_lo0="inet 127.0.0.1/8 mtu 16384 up"\nifconfig_lo0_descr="the loopback"\n' >> rc.conf
+	printf 'cloned_interfaces="lo0 tap9"\nifconfig_lo0="inet 127.0.0.1/8 mtu 16384 up"\nifconfig_lo0_descr="the loopback"\n' >> rc.conf
 	for n in $(seq 0 5); do
 		printf 'ifconfig_lo0_alias%d="inet 192.0.2.%d/32"\n' "$n" "$((n + 1))"
 	done >> rc.conf
@@ -13005,7 +13005,7 @@ EOF
 	atf_check -o match:'^lo0 destroy$' -o match:'^lo0 create$' \
 	    -o match:'^lo0 inet6? [0-9a-f.:]+\/[0-9]+$' -o match:'^lo0 inet6? [0-9a-f.:]+\/[0-9]+ alias$' \
 	    -o match:'^lo0 mtu [0-9]+$' -o match:'^lo0 up$' cat ifconfig.log
-	atf_check -o match:'^cloned_interfaces="lo0"$' \
+	atf_check -o match:'^cloned_interfaces="lo0 tap9"$' \
 	    -o match:'^ifconfig_lo0="inet 127.0.0.1/8 mtu 16384 up"$' \
 	    -o match:'^ifconfig_lo0_descr="the loopback"$' cat rc.conf
 	atf_check test -f lo0.live
@@ -13125,6 +13125,60 @@ EOF
 	    -o match:'^-j 4 tun9 destroy$' -o match:'^-j 4 tun9 create$' cat ifconfig.log
 	atf_check -s exit:1 -o match:'a tunnel needs both its ends' \
 	    "$JGC" -c "$SOCK" interface gre8 create
+
+	# Removing the clone from the boot list can take effect before
+	# sysrc reports a failure. Restore the list as well as the clone.
+	rm refuse-recreate
+	touch lo0.live
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+sysrc=${0%/*}/fake-sysrc.original
+if [ "$*" = 'cloned_interfaces-=lo0' ]; then
+	if [ ! -f refuse-before ]; then
+		if [ -f last-clone ]; then
+			# sysrc leaves an explicit empty assignment.
+			"$sysrc" cloned_interfaces= || exit 1
+		else
+			"$sysrc" "$@" || exit 1
+		fi
+	fi
+	if [ -f late-boot-edit ]; then
+		"$sysrc" cloned_interfaces=lo9 || exit 1
+	fi
+	echo 'clone list removal refused' >&2
+	exit 1
+fi
+exec "$sysrc" "$@"
+EOF
+	chmod +x fake-sysrc
+	atf_check -s exit:1 -o match:'clone list removal refused.*undone' \
+	    "$JGC" -s -p -c "$SOCK" interface lo0 destroy
+	atf_check test -f lo0.live
+	sort rc.conf > rc.after
+	atf_check cmp rc.before rc.after
+
+	# No write back is needed when the saved list already holds the old
+	# value, and an intervening edit to the list belongs to the operator.
+	touch refuse-before
+	: > sysrc.log
+	atf_check -s exit:1 -o ignore "$JGC" -s -p -c "$SOCK" interface lo0 destroy
+	atf_check -o not-match:'^cloned_interfaces=' cat sysrc.log
+	atf_check test -f lo0.live
+	rm refuse-before
+	touch late-boot-edit
+	atf_check -s exit:1 -o match:'could not be undone: cloned_interfaces changed' \
+	    "$JGC" -s -p -c "$SOCK" interface lo0 destroy
+	atf_check -o match:'^cloned_interfaces="lo9"$' cat rc.conf
+	atf_check test -f lo0.live
+
+	rm late-boot-edit
+	touch last-clone
+	./fake-sysrc cloned_interfaces=lo0
+	atf_check -s exit:1 -o match:'clone list removal refused.*undone' \
+	    "$JGC" -s -p -c "$SOCK" interface lo0 destroy
+	atf_check -o match:'^cloned_interfaces="lo0"$' cat rc.conf
+	atf_check test -f lo0.live
 }
 safe_if_destroy_cleanup()
 {

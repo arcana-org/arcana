@@ -1380,6 +1380,8 @@ do_if_destroy_tracked(struct work *w, const char *ifname, bool persist,
 		*changed |= IF_DESTROY_LIVE;
 	if (persist) {
 		e = NULL;
+		if (changed != NULL && !w->dry)
+			*changed |= IF_DESTROY_CLONE_LIST;
 		if (rc_set(w, "cloned_interfaces", "-=", base, &e) != 0 &&
 		    rcerr != NULL) {
 			*errp = e;

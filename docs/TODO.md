@@ -772,6 +772,8 @@ Written and tested with stand-ins only:
   inventory cannot be read. Boot restoration still runs if live
   recreation fails. Live recreation handles clones with unset tunnel
   endpoints and preserves IPv4 and IPv6 point-to-point destinations.
+  Rollback also restores a `cloned_interfaces` removal that took effect
+  before sysrc reported failure, and preserves an intervening list edit.
 - Safe route jobs track live changes and boot writes independently.
   `agent_test:safe_route_persist` checks failed list updates on the host
   and in a vnet jail, a failed deletion, and an unconfirmed rename of a

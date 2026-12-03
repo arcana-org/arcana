@@ -34,6 +34,7 @@
 #include <ucl.h>
 
 #include "agent.h"
+#include "collect.h"
 
 #define	JOBS_KEPT	64	/* finished jobs remembered */
 
@@ -55,6 +56,7 @@ struct qjob {
 	const char		*undo_descr_rc;
 	unsigned int		 if_set_changes;
 	unsigned int		 if_destroy_changes;
+	const char		*if_destroy_list_after;
 	struct if_create_change if_create_change;
 	struct if_vnet_change	 vnet_change;
 	struct arc_variable	 vnet_bridge;
@@ -1035,6 +1037,32 @@ undo_clone_vars(struct qjob *j, const char *const *boot, size_t nboot)
 }
 
 static const char *
+undo_destroy_rc_prepare(struct qjob *j)
+{
+	struct work *w = &j->w;
+	const char *e, *base, *value, *override;
+	char *after;
+	int error;
+
+	if ((e = undo_clone_vars(j, NULL, 0)) != NULL)
+		return (e);
+	exec_set_secret(true);
+	error = rc_read_override(w, "cloned_interfaces", &value, &override, &e);
+	exec_set_secret(false);
+	if (error != 0)
+		return (wfmt(w, "not changed: cloned_interfaces could not be "
+		    "read for rollback: %s", e));
+	(void)if_clonable(w, j->spec.interface, &base);
+	if ((after = cf_minus(value != NULL ? value : "", base)) == NULL)
+		return ("not changed: could not prepare the clone list rollback");
+	j->if_destroy_list_after = wadopt(w, after);
+	j->undo_rc[0] = (struct arc_variable){ .key = "cloned_interfaces",
+	    .value = override };
+	j->undo_nrc = 1;
+	return (NULL);
+}
+
+static const char *
 undo_wg_prepare(struct qjob *j)
 {
 	static const char *const boot[] = {
@@ -1271,9 +1299,7 @@ undo_prepare(struct qjob *j)
 		break;
 	case ARC_JOB_KIND_WIREGUARD:
 		return (undo_wg_prepare(j));
-	case ARC_JOB_KIND_IF_DESTROY: {
-		static const char *const boot[] = { "cloned_interfaces" };
-
+	case ARC_JOB_KIND_IF_DESTROY:
 		if (if_snapshot(&j->w, sp->interface, &j->undo_if) != 0)
 			return ("not changed: the interface inventory could not "
 			    "be read");
@@ -1287,9 +1313,8 @@ undo_prepare(struct qjob *j)
 		j->undo_tunnelfib = (int)ucl_object_toint(ucl_object_lookup(j->undo_if,
 		    "tunnelfib"));
 		if (sp->persist)
-			return (undo_clone_vars(j, boot, nitems(boot)));
+			return (undo_destroy_rc_prepare(j));
 		break;
-	}
 	case ARC_JOB_KIND_SYSFILE:
 		/* The file as it is, or rc.conf's variables as they are. */
 		if (strcmp(sp->verb, "rc") == 0)
@@ -1925,6 +1950,13 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 		    j->undo_if != NULL)
 			rc = if_recreate(w, sp->interface, j->undo_if, j->undo_fib,
 			    j->undo_tunnelfib, &e);
+		if ((j->if_destroy_changes & IF_DESTROY_CLONE_LIST) != 0 &&
+		    undo_rc_override(w, &j->undo_rc[0], j->if_destroy_list_after,
+		    NULL, "interface removal", &ce) != 0) {
+			if (rc == 0)
+				e = ce;
+			rc = -1;
+		}
 		if ((j->if_destroy_changes & IF_DESTROY_RC) != 0 &&
 		    rc_restore_vars(w, j->undo_vars, j->undo_nvars, &ce) != 0) {
 			if (rc == 0)

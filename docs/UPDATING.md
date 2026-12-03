@@ -93,6 +93,12 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.4
+
+- Safe clone removal restores the boot list if `sysrc` changes it
+  before reporting failure. Rollback preserves intervening edits to
+  the list and still restores the live interface independently.
+
 ### Agent 0.352.3
 
 - Safe interface up/down jobs restore the previous state if a command

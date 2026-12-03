@@ -24,7 +24,7 @@
 
 #include "textfit.h"
 
-#define	ARCANA_AGENT_VERSION	"0.352.3"
+#define	ARCANA_AGENT_VERSION	"0.352.4"
 
 /* The nice(1) value of a program a read runs. */
 #define	READ_NICE		10
@@ -945,7 +945,7 @@ int		 if_create_undo(struct work *, const char *,
 		    const struct if_create_change *, const char **);
 int		 do_if_destroy(struct work *, const char *, bool, const char **);
 enum if_destroy_changes {
-	IF_DESTROY_LIVE = 1, IF_DESTROY_RC = 2,
+	IF_DESTROY_LIVE = 1, IF_DESTROY_RC = 2, IF_DESTROY_CLONE_LIST = 4,
 };
 int		 do_if_destroy_tracked(struct work *, const char *, bool,
 		    unsigned int *, const char **);
