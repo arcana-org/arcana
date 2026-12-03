@@ -55,7 +55,7 @@ struct qjob {
 	const char		*undo_descr;
 	const char		*undo_descr_rc;
 	unsigned int		 if_set_changes;
-	unsigned int		 if_destroy_changes;
+	struct if_destroy_change if_destroy_change;
 	const char		*if_destroy_list_after;
 	struct if_create_change if_create_change;
 	struct if_vnet_change	 vnet_change;
@@ -1048,6 +1048,8 @@ undo_destroy_rc_prepare(struct qjob *j)
 
 	if ((e = undo_clone_vars(j, NULL, 0, true)) != NULL)
 		return (e);
+	j->if_destroy_change.saved = j->undo_vars;
+	j->if_destroy_change.nsaved = j->undo_nvars;
 	exec_set_secret(true);
 	error = rc_read_override(w, "cloned_interfaces", &value, &override, &e);
 	exec_set_secret(false);
@@ -1140,14 +1142,15 @@ undo_rc_override(struct work *w, const struct arc_variable *saved,
 }
 
 static int
-undo_destroy_rc_vars(struct qjob *j, struct work *w, const char **errp)
+undo_destroy_rc_vars(struct work *w, const struct if_destroy_change *change,
+    const char **errp)
 {
 	const char	*e;
 	size_t		 i;
 
 	*errp = NULL;
-	for (i = 0; i < j->undo_nvars; i++) {
-		if (undo_rc_override(w, &j->undo_vars[i], NULL, NULL,
+	for (i = 0; i < change->attempted; i++) {
+		if (undo_rc_override(w, &change->saved[i], NULL, NULL,
 		    "interface removal", &e) != 0 && *errp == NULL)
 			*errp = e;
 	}
@@ -1951,11 +1954,11 @@ undo_if_destroy_live(struct qjob *j, struct work *w, const char **errp)
 	ucl_object_t	*current;
 	const char	*name;
 
-	if ((j->if_destroy_changes & (IF_DESTROY_LIVE |
+	if ((j->if_destroy_change.flags & (IF_DESTROY_LIVE |
 	    IF_DESTROY_LIVE_FAILED)) == 0 || j->undo_if == NULL)
 		return (0);
 	name = j->spec.interface;
-	if ((j->if_destroy_changes & IF_DESTROY_LIVE_FAILED) != 0) {
+	if ((j->if_destroy_change.flags & IF_DESTROY_LIVE_FAILED) != 0) {
 		if (if_snapshot(w, name, &current) != 0) {
 			*errp = "the current interface inventory could not be read";
 			return (-1);
@@ -1986,19 +1989,18 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 	case ARC_JOB_KIND_IF_DESTROY: {
 		const char	*ce;
 
-		if (j->if_destroy_changes != 0 &&
+		if (j->if_destroy_change.flags != 0 &&
 		    (rc = undo_jail_scope(w, "interface removal", &e)) != 0)
 			break;
 		rc = undo_if_destroy_live(j, w, &e);
-		if ((j->if_destroy_changes & IF_DESTROY_CLONE_LIST) != 0 &&
+		if ((j->if_destroy_change.flags & IF_DESTROY_CLONE_LIST) != 0 &&
 		    undo_rc_override(w, &j->undo_rc[0], j->if_destroy_list_after,
 		    NULL, "interface removal", &ce) != 0) {
 			if (rc == 0)
 				e = ce;
 			rc = -1;
 		}
-		if ((j->if_destroy_changes & IF_DESTROY_RC) != 0 &&
-		    undo_destroy_rc_vars(j, w, &ce) != 0) {
+		if (undo_destroy_rc_vars(w, &j->if_destroy_change, &ce) != 0) {
 			if (rc == 0)
 				e = ce;
 			rc = -1;
@@ -2316,7 +2318,7 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 	case ARC_JOB_KIND_IF_DESTROY:
 		error = NULL;
 		ok = do_if_destroy_tracked(w, sp->interface, sp->persist,
-		    sp->safe ? &j->if_destroy_changes : NULL, &error) == 0;
+		    sp->safe ? &j->if_destroy_change : NULL, &error) == 0;
 		break;
 	case ARC_JOB_KIND_NETGRAPH:
 		error = NULL;
@@ -2680,7 +2682,7 @@ run(struct qjob *j, bool lane)
 	} else if (!ok && go && sp->safe && (j->if_set_changes != 0 ||
 	    j->if_state_failed ||
 	    j->sysctl_change.live || j->wg_changes != 0 ||
-	    j->if_destroy_changes != 0 ||
+	    j->if_destroy_change.flags != 0 ||
 	    j->route_change.live || j->route_change.nsaved != 0 ||
 	    j->alias_change.live || j->alias_change.kept.nsaved != 0 ||
 	    jail_address_changed(j->jail_address) || j->l2_change.bridge_live ||

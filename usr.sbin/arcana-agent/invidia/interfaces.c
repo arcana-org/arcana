@@ -1353,15 +1353,18 @@ if_clonable(struct work *w, const char *name, const char **basep)
 /* Destroy a cloned interface; with persist, forget it in rc.conf. */
 int
 do_if_destroy_tracked(struct work *w, const char *ifname, bool persist,
-    unsigned int *changed, const char **errp)
+    struct if_destroy_change *change, const char **errp)
 {
 	struct execres	 res;
 	const char	*base, *e, **rcerr;
 	char		*argv[4];
+	size_t		 i;
 
-	if (changed != NULL)
-		*changed = 0;
-	rcerr = changed != NULL ? errp : NULL;
+	if (change != NULL) {
+		change->attempted = 0;
+		change->flags = 0;
+	}
+	rcerr = change != NULL ? errp : NULL;
 	base = clone_base(w, ifname);
 	if (cloner_of(base) == -1) {
 		*errp = wfmt(w, "%s is not an interface that was made: only "
@@ -1373,25 +1376,33 @@ do_if_destroy_tracked(struct work *w, const char *ifname, bool persist,
 	argv[2] = (char *)(uintptr_t)"destroy";
 	argv[3] = NULL;
 	if (run_exec(w, argv, &res) != 0) {
-		if (changed != NULL && res.status > 0)
-			*changed |= IF_DESTROY_LIVE_FAILED;
+		if (change != NULL && res.status > 0)
+			change->flags |= IF_DESTROY_LIVE_FAILED;
 		*errp = wtext(w, exec_error(w, &res, "ifconfig"));
 		return (-1);
 	}
-	if (changed != NULL && !w->dry)
-		*changed |= IF_DESTROY_LIVE;
+	if (change != NULL && !w->dry)
+		change->flags |= IF_DESTROY_LIVE;
 	if (persist) {
 		e = NULL;
-		if (changed != NULL && !w->dry)
-			*changed |= IF_DESTROY_CLONE_LIST;
+		if (change != NULL && !w->dry)
+			change->flags |= IF_DESTROY_CLONE_LIST;
 		if (rc_set(w, "cloned_interfaces", "-=", base, &e) != 0 &&
 		    rcerr != NULL) {
 			*errp = e;
 			return (-1);
 		}
-		if (changed != NULL && !w->dry)
-			*changed |= IF_DESTROY_RC;
 		wg_forget(w, ifname);
+		/* A safe job forgets only the variables it can restore. */
+		if (change != NULL && !w->dry) {
+			for (i = 0; i < change->nsaved; i++) {
+				change->attempted = i + 1;
+				if (if_rc_unset(w, change->saved[i].key,
+				    errp) != 0)
+					return (-1);
+			}
+			return (0);
+		}
 		/* Of a pair, both sides: whichever was named. */
 		if (base != ifname) {
 			if (rc_forget_if(w, wfmt(w, "%sa", base), rcerr) != 0 ||

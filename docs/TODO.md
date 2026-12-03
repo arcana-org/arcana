@@ -779,6 +779,7 @@ Written and tested with stand-ins only:
   both check jail identity before using the original jail ID.
   Clone boot rollback preserves edits to individual interface settings
   made while deletion is waiting for confirmation.
+  After a failed unset, it restores only the settings cleanup reached.
 - Safe route jobs track live changes and boot writes independently.
   `agent_test:safe_route_persist` checks failed list updates on the host
   and in a vnet jail, a failed deletion, and an unconfirmed rename of a

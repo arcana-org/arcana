@@ -93,6 +93,11 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.8
+
+- After a partial boot cleanup failure, safe clone removal rolls back
+  only the settings it attempted to remove.
+
 ### Agent 0.352.7
 
 - Safe clone removal preserves interface boot settings edited while the

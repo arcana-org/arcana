@@ -13044,10 +13044,14 @@ EOF
 	mv fake-sysrc fake-sysrc.original
 	cat > fake-sysrc <<'EOF'
 #!/bin/sh
+sysrc=${0%/*}/fake-sysrc.original
 if [ "$*" = '-i -x ifconfig_lo0_descr' ]; then
+	if [ -f remove-later-alias ]; then
+		"$sysrc" -i -x ifconfig_lo0_alias5 || exit 1
+	fi
 	exit 1
 fi
-exec "${0%/*}/fake-sysrc.original" "$@"
+exec "$sysrc" "$@"
 EOF
 	chmod +x fake-sysrc
 	: > ifconfig.log
@@ -13057,6 +13061,18 @@ EOF
 	atf_check test -f lo0.live
 	sort rc.conf > rc.after
 	atf_check cmp rc.before rc.after
+
+	# Rollback must leave an operator's removal of a later alias in place
+	# when cleanup failed before reaching that alias.
+	touch remove-later-alias
+	atf_check -s exit:1 -o match:'could not unset ifconfig_lo0_descr: undone' \
+	    "$JGC" -s -p -c "$SOCK" interface lo0 destroy
+	atf_check test -f lo0.live
+	sed '/^ifconfig_lo0_alias5=/d' rc.before > rc.edited
+	sort rc.conf > rc.after
+	atf_check cmp rc.edited rc.after
+	rm remove-later-alias
+	cp rc.before rc.conf
 	mv fake-sysrc.original fake-sysrc
 
 	# Restore the boot settings even if the live recreation is refused.
@@ -13068,7 +13084,7 @@ EOF
 		sleep 0.1
 	done
 	atf_check -s exit:1 -o match:'could not be undone:.*refused to recreate' \
-	    "$JGC" -c "$SOCK" job 4
+	    "$JGC" -c "$SOCK" job 5
 	atf_check -s exit:1 test -f lo0.live
 	sort rc.conf > rc.after
 	atf_check cmp rc.before rc.after
@@ -13126,7 +13142,7 @@ EOF
 		sleep 0.1
 	done
 	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
-	    "$JGC" -c "$SOCK" job 7
+	    "$JGC" -c "$SOCK" job 8
 	cat > tun9.after <<'EOF'
 inet 192.0.2.1/32 192.0.2.2
 mtu 1400
@@ -13137,7 +13153,7 @@ up
 EOF
 	atf_check cmp tun9.after tun9.live
 	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
-	    "$JGC" -c "$SOCK" job 6
+	    "$JGC" -c "$SOCK" job 7
 	atf_check -o inline:'fib 1\ntunnelfib 2\nmtu 1372\ndown\n' cat gre9.live
 	atf_check -o match:'^-j 4 gre9 destroy$' -o match:'^-j 4 gre9 create$' \
 	    -o match:'^-j 4 tun9 destroy$' -o match:'^-j 4 tun9 create$' cat ifconfig.log
