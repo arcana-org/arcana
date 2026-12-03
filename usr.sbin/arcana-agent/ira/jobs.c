@@ -102,6 +102,7 @@ struct qjob {
 	size_t			 undo_nrc;
 	ucl_object_t		*undo_if;	/* if-destroy: as it was */
 	bool			 undo_none;	/* it changed nothing: as it was */
+	bool			 if_state_failed;	/* a live change was attempted */
 	char			*title;
 	char			*peer;
 	char			*user;		/* NACM's; NULL: recovery */
@@ -1989,6 +1990,22 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 		rc = undo_if_alias(j, w, &e);
 		break;
 	case ARC_JOB_KIND_IF_STATE:
+		if (j->if_state_failed) {
+			bool up;
+
+			if ((rc = undo_jail_scope(w, "interface state change",
+			    &e)) != 0)
+				break;
+			if (!if_is_up(w, sp->interface, &up)) {
+				e = "the current interface state could not be read";
+				rc = -1;
+				break;
+			}
+			if (up != sp->up) {
+				rc = 0;
+				break;
+			}
+		}
 		rc = do_if_state(w, sp->interface, !sp->up, &e);
 		break;
 	case ARC_JOB_KIND_CARP: {
@@ -2456,7 +2473,11 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 		break;
 	case ARC_JOB_KIND_IF_STATE:
 		error = NULL;
-		ok = do_if_state(w, sp->interface, sp->up, &error) == 0;
+		ok = do_if_state_tracked(w, sp->interface, sp->up,
+		    sp->safe && !j->undo_none ? &j->if_state_failed : NULL,
+		    &error) == 0;
+		if (ok)
+			j->if_state_failed = false;
 		break;
 	case ARC_JOB_KIND_ROUTE:
 		error = NULL;
@@ -2585,6 +2606,7 @@ run(struct qjob *j, bool lane)
 			error = "out of memory";
 		go = false;
 	} else if (!ok && go && sp->safe && (j->if_set_changes != 0 ||
+	    j->if_state_failed ||
 	    j->sysctl_change.live || j->wg_changes != 0 ||
 	    j->if_destroy_changes != 0 ||
 	    j->route_change.live || j->route_change.nsaved != 0 ||

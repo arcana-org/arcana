@@ -24,7 +24,7 @@
 
 #include "textfit.h"
 
-#define	ARCANA_AGENT_VERSION	"0.352.2"
+#define	ARCANA_AGENT_VERSION	"0.352.3"
 
 /* The nice(1) value of a program a read runs. */
 #define	READ_NICE		10
@@ -899,6 +899,8 @@ int		 if_alias_snapshot(struct work *, const char *, const char *,
 bool		 if_alias_differs(struct work *, const char *, const char *,
 		    const char *);
 int		 do_if_state(struct work *, const char *, bool, const char **);
+int		 do_if_state_tracked(struct work *, const char *, bool, bool *,
+		    const char **);
 /* What an if-set changes: 0, -1 and NULL leave each as it is. */
 struct if_change {
 	unsigned int	 mtu;

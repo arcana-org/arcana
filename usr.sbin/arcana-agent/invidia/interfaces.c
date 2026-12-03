@@ -624,7 +624,8 @@ if_alias_undo_live(struct work *w, const char *ifname,
 
 /* Bring an interface up or down. */
 int
-do_if_state(struct work *w, const char *ifname, bool up, const char **errp)
+do_if_state_tracked(struct work *w, const char *ifname, bool up,
+    bool *attempted, const char **errp)
 {
 	struct execres	 res;
 	char		*argv[4];
@@ -638,11 +639,20 @@ do_if_state(struct work *w, const char *ifname, bool up, const char **errp)
 	argv[1] = (char *)(uintptr_t)ifname;
 	argv[2] = (char *)(uintptr_t)(up ? "up" : "down");
 	argv[3] = NULL;
+	if (attempted != NULL)
+		*attempted = true;
 	if (run_exec(w, argv, &res) != 0) {
 		*errp = wtext(w, exec_error(w, &res, "ifconfig"));
 		return (-1);
 	}
 	return (0);
+}
+
+int
+do_if_state(struct work *w, const char *ifname, bool up, const char **errp)
+{
+
+	return (do_if_state_tracked(w, ifname, up, NULL, errp));
 }
 
 /* The MTU and the description an interface has now, here. */

@@ -93,6 +93,12 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.3
+
+- Safe interface up/down jobs restore the previous state if a command
+  changes it and then reports failure. Refused restores are reported
+  in the job result.
+
 ### Agent 0.352.2, console 0.495.2
 
 - Static-route commits preserve other FIBs' saved routes, apply large

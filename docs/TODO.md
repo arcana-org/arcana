@@ -810,6 +810,9 @@ Written and tested with stand-ins only:
   file restore and a replacement jail with the same name.
 - `agent_test:safe_if_state_read_failure` checks that an unreadable live
   up/down state stops a safe interface job before it changes anything.
+  `agent_test:safe_if_state_partial` checks the live state after a failed
+  command and restores it only when it changed. A refused restore is
+  reported in the job result.
 - The `safe_clone_*` cases check that clone creation restores the
   original boot settings after a failed save or cancellation. They
   cover auto-assigned units and a refused live clone removal.

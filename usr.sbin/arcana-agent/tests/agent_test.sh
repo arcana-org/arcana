@@ -14143,6 +14143,70 @@ safe_if_state_read_failure_cleanup()
 	stop_daemon
 }
 
+atf_test_case safe_if_state_partial cleanup
+safe_if_state_partial_head()
+{
+	atf_set descr "A safe interface job restores state after a command that changed it then failed"
+}
+safe_if_state_partial_body()
+{
+	local root
+
+	root=$(pwd)/edge-root
+	mkdir -p "$root/etc"
+	printf 'edge 4 new %s\n' "$root" > jails
+	echo 0 > live-state
+	cat > fake-helper <<'EOF'
+#!/bin/sh
+[ "$2" = 4 ] || exit 1
+case "$3 $4" in
+"exists tap9") echo 1 ;;
+"up tap9") cat live-state ;;
+esac
+EOF
+	cat > fake-ifconfig <<'EOF'
+#!/bin/sh
+case "$*" in
+'-j 4 tap9 up')
+	echo up >> state.calls
+	if [ ! -f refuse-before ]; then echo 1 > live-state; fi
+	echo 'interface change refused' >&2
+	exit 1 ;;
+'-j 4 tap9 down')
+	echo down >> state.calls
+	if [ -f refuse-undo ]; then
+		echo 'restore refused' >&2
+		exit 1
+	fi
+	echo 0 > live-state ;;
+esac
+EOF
+	chmod +x fake-helper fake-ifconfig
+	start_daemon
+	atf_check -s exit:1 -o save:job.out "$JGC" -s -j edge -c "$SOCK" \
+	    interface tap9 up
+	atf_check -o inline:'0\n' cat live-state
+	atf_check -o inline:'up\ndown\n' cat state.calls
+	atf_check -o match:'interface change refused.*undone' cat job.out
+
+	: > state.calls
+	touch refuse-before
+	atf_check -s exit:1 -o ignore "$JGC" -s -j edge -c "$SOCK" \
+	    interface tap9 up
+	atf_check -o inline:'0\n' cat live-state
+	atf_check -o inline:'up\n' cat state.calls
+
+	rm refuse-before
+	touch refuse-undo
+	atf_check -s exit:1 -o match:'could not be undone.*restore refused' \
+	    "$JGC" -s -j edge -c "$SOCK" interface tap9 up
+	atf_check -o inline:'1\n' cat live-state
+}
+safe_if_state_partial_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case safe_mode_confirm cleanup
 safe_mode_confirm_head()
 {
@@ -31701,6 +31765,7 @@ atf_init_test_cases()
 	atf_add_test_case safe_epair_give_cancel
 	atf_add_test_case safe_vnet_move
 	atf_add_test_case safe_if_state_read_failure
+	atf_add_test_case safe_if_state_partial
 	atf_add_test_case safe_mode_confirm
 	atf_add_test_case sdwan_ids_pcap
 	atf_add_test_case safe_mode_queue
