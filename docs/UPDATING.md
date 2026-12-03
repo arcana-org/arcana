@@ -93,6 +93,11 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.9
+
+- Safe interface up/down rollback checks that the original jail still
+  owns its ID before restoring the interface state.
+
 ### Agent 0.352.8
 
 - After a partial boot cleanup failure, safe clone removal rolls back

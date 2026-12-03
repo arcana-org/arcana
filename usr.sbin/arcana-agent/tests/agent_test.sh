@@ -14325,7 +14325,7 @@ safe_if_state_partial_head()
 }
 safe_if_state_partial_body()
 {
-	local root
+	local id root
 
 	root=$(pwd)/edge-root
 	mkdir -p "$root/etc"
@@ -14345,6 +14345,7 @@ case "$*" in
 '-j 4 tap9 up')
 	echo up >> state.calls
 	if [ ! -f refuse-before ]; then echo 1 > live-state; fi
+	[ ! -f allow-up ] || exit 0
 	echo 'interface change refused' >&2
 	exit 1 ;;
 '-j 4 tap9 down')
@@ -14375,6 +14376,27 @@ EOF
 	touch refuse-undo
 	atf_check -s exit:1 -o match:'could not be undone.*restore refused' \
 	    "$JGC" -s -j edge -c "$SOCK" interface tap9 up
+	atf_check -o inline:'1\n' cat live-state
+
+	# A successful change must not be undone in a replacement jail either.
+	rm refuse-undo
+	touch allow-up
+	echo 0 > live-state
+	: > state.calls
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -j edge -c "$SOCK" \
+	    interface tap9 up
+	id=$(queued_id q.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the interface change did not reach confirmation"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	mkdir replacement-jail
+	printf 'edge 5 new %s\nreplacement 4 new %s/replacement-jail\n' \
+	    "$root" "$(pwd)" > jails
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 \
+	    -o match:'could not be undone: jail edge changed during the interface state change' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check -o inline:'up\n' cat state.calls
 	atf_check -o inline:'1\n' cat live-state
 }
 safe_if_state_partial_cleanup()

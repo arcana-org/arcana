@@ -2064,12 +2064,11 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 		rc = undo_if_alias(j, w, &e);
 		break;
 	case ARC_JOB_KIND_IF_STATE:
+		if ((rc = undo_jail_scope(w, "interface state change", &e)) != 0)
+			break;
 		if (j->if_state_failed) {
 			bool up;
 
-			if ((rc = undo_jail_scope(w, "interface state change",
-			    &e)) != 0)
-				break;
 			if (!if_is_up(w, sp->interface, &up)) {
 				e = "the current interface state could not be read";
 				rc = -1;

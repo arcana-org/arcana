@@ -820,7 +820,8 @@ Written and tested with stand-ins only:
   up/down state stops a safe interface job before it changes anything.
   `agent_test:safe_if_state_partial` checks the live state after a failed
   command and restores it only when it changed. A refused restore is
-  reported in the job result.
+  reported in the job result. Rollback checks jail identity even after
+  a successful state change that was canceled while unconfirmed.
 - The `safe_clone_*` cases check that clone creation restores the
   original boot settings after a failed save or cancellation. They
   cover auto-assigned units and a refused live clone removal.
