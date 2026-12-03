@@ -1145,6 +1145,118 @@ EOF
 	atf_check cmp frag frag1
 }
 
+atf_test_case yang_rc_routes_fibs
+yang_rc_routes_fibs_head()
+{
+	atf_set "descr" "Writing one FIB preserves the other FIB's saved routes"
+}
+yang_rc_routes_fibs_body()
+{
+	local y="$(atf_get_srcdir)/yrcroutes"
+
+	# Old fragments used the same generated names in every FIB.
+	cat > frag <<'EOF'
+static_routes="stale arc_10_8_0_0_24:em1 opaque missing"
+route_stale="-host 10.9.0.1 192.0.2.1"
+route_arc_10_8_0_0_24="-net 10.8.0.0/24 198.51.100.1 -fib 1"
+route_opaque="-host 203.0.113.1 192.0.2.1 -mtu 1400"
+defaultrouter_fib1="198.51.100.254"
+ipv6_static_routes="arc_2001_db8_8___48"
+ipv6_route_arc_2001_db8_8___48="-net 2001:db8:8::/48 2001:db8:1::1 -fib 1"
+ipv6_defaultrouter_fib1="2001:db8:1::fe"
+EOF
+	cat > fib0 <<'EOF'
+static_routes="lan"
+route_lan="-net 10.8.0.0/24 192.0.2.1"
+ipv6_static_routes="lan"
+ipv6_route_lan="-net 2001:db8:8::/48 2001:db8::1"
+EOF
+	cat > want0 <<'EOF'
+inet 10.8.0.0/24 192.0.2.1 - - -
+inet6 2001:db8:8::/48 2001:db8::1 - - -
+EOF
+	cat > want1 <<'EOF'
+inet 10.8.0.0/24 198.51.100.1 - - rc.conf: only with em1
+inet 0.0.0.0/0 198.51.100.254 - - -
+inet6 2001:db8:8::/48 2001:db8:1::1 - - -
+inet6 ::/0 2001:db8:1::fe - - -
+EOF
+	cat > unread <<'EOF'
+unread route_opaque: a route(8) option the model has no leaf for
+unread route_missing: not set
+EOF
+	cat want0 unread > all0
+	cat want1 unread > all1
+	atf_check -o file:all1 "$y" 1 frag
+	atf_check -o file:all0 "$y" -w 0 frag fib0
+	atf_check -o file:all1 "$y" 1 frag
+	atf_check -o not-match:'^route_stale=' cat frag
+	cp frag before
+	atf_check -o file:all0 "$y" -w 0 frag fib0
+	atf_check cmp before frag
+
+	# Rewriting and clearing FIB 1 each leave FIB 0's routes alone.
+	cp frag fib1
+	atf_check -o file:all1 "$y" -w 1 frag fib1
+	atf_check -o file:all0 "$y" 0 frag
+	touch empty
+	atf_check -o file:unread "$y" -w 1 frag empty
+	atf_check -o file:all0 "$y" 0 frag
+
+	printf 'static_routes="$other_routes"\n' > computed
+	cp computed before
+	atf_check -s exit:1 -e match:'static_routes: cannot determine' \
+	    "$y" -w 0 computed fib0
+	atf_check cmp computed before
+}
+
+many_rc_routes()
+{
+	awk -v last="$1" 'BEGIN {
+		printf "static_routes=\""
+		for (i = 0; i < 1080; i++)
+			printf "%sr%d", i ? " " : "", i
+		print "\""
+		for (i = 0; i < 1080; i++) {
+			gateway = i == 1079 ? last : "192.0.2.1"
+			printf "route_r%d=\"-host 10.0.%d.%d %s\"\n", i,
+			    int(i / 256), i % 256, gateway
+		}
+	}'
+}
+
+atf_test_case yang_rc_routes_large
+yang_rc_routes_large_head()
+{
+	atf_set "descr" "A large static route list survives writing and reading"
+}
+yang_rc_routes_large_body()
+{
+	local y="$(atf_get_srcdir)/yrcroutes"
+
+	many_rc_routes 192.0.2.1 > rc.conf || atf_fail "could not make routes"
+	atf_check -o save:want "$y" 0 rc.conf
+	atf_check -o match:'^inet 10\.0\.4\.55/32 192\.0\.2\.1 - - -$' cat want
+	atf_check -o file:want "$y" -w 0 fragment rc.conf
+	atf_check -o file:want "$y" -w 0 again fragment
+	atf_check cmp fragment again
+}
+
+atf_test_case yang_rc_route_apply_large
+yang_rc_route_apply_large_head()
+{
+	atf_set "descr" "Route changes beyond the first 1024 hops reach the kernel helper"
+}
+yang_rc_route_apply_large_body()
+{
+	local y="$(atf_get_srcdir)/yrcroutes"
+
+	many_rc_routes 192.0.2.1 > old.conf || atf_fail "could not make old routes"
+	many_rc_routes 192.0.2.2 > new.conf || atf_fail "could not make new routes"
+	atf_check -o inline:"0 del 10.0.4.55/32 192.0.2.1 -\n0 add 10.0.4.55/32 192.0.2.2 -\n" \
+	    "$y" -n 0 old.conf new.conf
+}
+
 atf_test_case yang_pmd
 yang_pmd_head()
 {
@@ -19271,14 +19383,17 @@ EOS
 	    -o match:'^	local-zone: "ok.ads.example." always_transparent$' cat "$c"
 	atf_check -o ignore local-unbound-checkconf "$c"
 	# The PDNS's answers by response-ip, the Default zone's view by all
-	# its prefixes.
+	# its prefixes. An explicit Allow for the whole IPv6 family
+	# takes precedence over No-match Block.
 	cat > dns.json <<'EOS'
-{"instances":[{"name":"sw1","fib":1,"host":"a","spec":{"service":"acme","fib":1,"unis":[{"id":"uni-hq","address":"10.1.0.1","prefix":"10.1.0.0/24"}],"zones":[{"name":"z0","prefixes":["10.1.0.0/16","10.30.0.2/32","10.30.0.64/32"],"dnf":{"no-match":"allow","block":["ads.example"],"allow":["ok.ads.example"]},"pdns":{"no-match":"allow","block":[{"type":"A","value":"192.0.2.66"}],"allow":[{"type":"AAAA","value":"any"}]}},{"name":"z1","prefixes":["0.0.0.0/0","::/0"],"dnf":{"no-match":"allow","block":["ads.example"],"allow":["ok.ads.example"]},"pdns":{"no-match":"allow","block":[{"type":"A","value":"192.0.2.66"}],"allow":[{"type":"AAAA","value":"any"}]}}]}}]}
+{"instances":[{"name":"sw1","fib":1,"host":"a","spec":{"service":"acme","fib":1,"unis":[{"id":"uni-hq","address":"10.1.0.1","prefix":"10.1.0.0/24"}],"zones":[{"name":"z0","prefixes":["10.1.0.0/16","10.30.0.2/32","10.30.0.64/32"],"dnf":{"no-match":"allow","block":["ads.example"],"allow":["ok.ads.example"]},"pdns":{"no-match":"block","block":[{"type":"A","value":"192.0.2.66"}],"allow":[{"type":"AAAA","value":"any"}]}},{"name":"z1","prefixes":["0.0.0.0/0","::/0"],"dnf":{"no-match":"allow","block":["ads.example"],"allow":["ok.ads.example"]},"pdns":{"no-match":"block","block":[{"type":"A","value":"192.0.2.66"}],"allow":[{"type":"AAAA","value":"0:0:0:0:0:0:0:0/0"}]}}]}}]}
 EOS
 	atf_check -o empty "$JGC" -c "$SOCK" sdwan dns "$(cat dns.json)"
 	atf_check -o match:'^	access-control-view: 0.0.0.0/0 z1$' \
 	    -o match:'^	response-ip: 192.0.2.66/32 always_nxdomain$' \
-	    -o match:'^	response-ip: ::/0 always_transparent$' cat "$c"
+	    -o match:'^	response-ip: 0[.]0[.]0[.]0/0 always_nxdomain$' \
+	    -o match:'^	response-ip: ::/0 always_transparent$' \
+	    -o not-match:'^	response-ip: ::/0 always_nxdomain$' cat "$c"
 	atf_check -o ignore local-unbound-checkconf "$c"
 	# The PDNS's CNAME and NS entries (R104) by a response policy zone
 	# of the zone's, for the zone's prefixes alone (a tag); DNS over
@@ -29870,8 +29985,12 @@ datastores_body()
 {
 	mkdir -p root/etc/defaults root/usr/local/etc
 	cp /etc/defaults/rc.conf root/etc/defaults/
-	printf 'hostname="lab"\nstatic_routes="r1"\nroute_r1="-net 198.51.100.0/24 127.0.0.1"\n' \
-	    > root/etc/rc.conf
+	cat > root/etc/rc.conf <<'EOF'
+hostname="lab"
+static_routes="r1 r2"
+route_r1="-net 198.51.100.0/24 127.0.0.1"
+route_r2="-net 198.51.100.0/24 192.0.2.1 -fib 1"
+EOF
 	cp root/etc/rc.conf rc.conf.before
 	DAEMON_ARGS="--root $(pwd)/root"
 	export FAKEROUTEDUMP=1
@@ -29926,6 +30045,21 @@ datastores_body()
 	    cat root/usr/local/etc/rc.conf.d/arcana
 	atf_check -o match:'^static_routes=' -o not-match:'taken by Arcana' cat root/etc/rc.conf
 	atf_check -o match:'"203.0.113.0/24"' "$JGC" -c "$SOCK" get -d running routing
+	# A merged list can name a route whose arguments remain in rc.conf.
+	# The next commit can remove that route from this FIB.
+	sed -e 's|,{"destination-prefix":"198\.51\.100\.0/24","next-hop":{"next-hop-address":"127\.0\.0\.1"}}||' \
+	    new.json > drop.json
+	atf_check -o not-match:'198\.51\.100\.0/24' cat drop.json
+	atf_check "$JGC" -c "$SOCK" edit routing @drop.json
+	atf_check -o not-match:'"198\.51\.100\.0/24"' \
+	    "$JGC" -c "$SOCK" get -d candidate routing
+	atf_check "$JGC" -c "$SOCK" commit -a rc-conf-conflict
+	atf_check -o not-match:'"198\.51\.100\.0/24"' \
+	    "$JGC" -c "$SOCK" get -d running routing
+	atf_check -o match:'^route_r1=' cat root/etc/rc.conf
+	atf_check -o inline:'inet 198.51.100.0/24 192.0.2.1 - - -\n' \
+	    "$(atf_get_srcdir)/yrcroutes" 1 root/etc/rc.conf \
+	    root/usr/local/etc/rc.conf.d/arcana
 	# Only the static routes are changed so far.
 	sed -e 's|"name":"ipv4-master"|"name":"v4"|' run.json > ribs.json
 	atf_check "$JGC" -c "$SOCK" edit routing @ribs.json
@@ -29933,6 +30067,100 @@ datastores_body()
 	    "$JGC" -c "$SOCK" commit
 }
 datastores_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case datastores_route_rollback cleanup
+datastores_route_rollback_head()
+{
+	atf_set "descr" "Route commit rollback restores only completed live changes"
+}
+datastores_route_rollback_body()
+{
+	local frag=root/usr/local/etc/rc.conf.d/arcana
+
+	mkdir -p root/etc/defaults "$(dirname "$frag")"
+	cp /etc/defaults/rc.conf root/etc/defaults/
+	cat > root/etc/rc.conf <<'EOF'
+rc_conf_files="/etc/rc.conf /usr/local/etc/rc.conf.d/arcana"
+EOF
+	cat > "$frag" <<'EOF'
+static_routes="old"
+route_old="-net 198.51.100.0/24 127.0.0.1"
+EOF
+	cp "$frag" frag.before
+	DAEMON_ARGS="--root $(pwd)/root"
+	start_daemon
+	cat > fake-helper <<'EOF'
+#!/bin/sh
+shift 2
+case "$1 $2" in
+'route-del 198.51.100.0/24')
+	echo 'delete old' >> route.log
+	if [ ! -f live.old ]; then
+		echo 'there is no such route' >&2
+		exit 1
+	fi
+	rm live.old ;;
+'route-add 198.51.100.0/24')
+	echo 'add old' >> route.log
+	if [ -f refuse.undo ]; then
+		echo 'restore refused' >&2
+		exit 1
+	fi
+	touch live.old ;;
+'route-add 203.0.113.0/24')
+	echo 'add new' >> route.log
+	if [ -f edit.kept ]; then
+		printf '# operator edit\n' >> root/usr/local/etc/rc.conf.d/arcana
+		rm edit.kept
+	fi
+	echo 'new route refused' >&2
+	exit 1 ;;
+esac
+EOF
+	"$JGC" -c "$SOCK" get -d running routing > run.json
+	sed 's|198\.51\.100\.0/24|203.0.113.0/24|' run.json > new.json
+	atf_check "$JGC" -c "$SOCK" edit routing @new.json
+
+	# The kept route was already absent in the kernel. Failure of the
+	# replacement keeps it absent and restores the kept configuration.
+	atf_check -s exit:1 -e match:'new route refused' \
+	    "$JGC" -c "$SOCK" commit
+	atf_check -o inline:'delete old\nadd new\ndelete old\nadd new\n' \
+	    cat route.log
+	atf_check test ! -e live.old
+	atf_check cmp "$frag" frag.before
+
+	# When the deletion changed the live table, put the hop back before
+	# retrying, and again if the retry fails.
+	: > route.log
+	touch live.old
+	atf_check -s exit:1 -e match:'new route refused' \
+	    "$JGC" -c "$SOCK" commit
+	atf_check -o inline:'delete old\nadd new\nadd old\ndelete old\nadd new\nadd old\n' \
+	    cat route.log
+	atf_check test -f live.old
+	atf_check cmp "$frag" frag.before
+
+	# The old route is present this time. If restoring it fails, report
+	# that failure and do not retry on the changed live table.
+	: > route.log
+	touch refuse.undo
+	atf_check -s exit:1 -e match:'new route refused.*[Rr]ollback.*restore refused' \
+	    "$JGC" -c "$SOCK" commit
+	atf_check -o inline:'delete old\nadd new\nadd old\n' cat route.log
+	atf_check test ! -e live.old
+	atf_check cmp "$frag" frag.before
+
+	# A later configuration edit survives a failed live apply.
+	touch edit.kept
+	atf_check -s exit:1 -e match:'new route refused.*Saved route rollback failed' \
+	    "$JGC" -c "$SOCK" commit
+	atf_check -o match:'^# operator edit$' cat "$frag"
+}
+datastores_route_rollback_cleanup()
 {
 	stop_daemon
 }
@@ -31510,6 +31738,7 @@ atf_init_test_cases()
 	atf_add_test_case datastores_instances
 	atf_add_test_case datastores_interfaces
 	atf_add_test_case datastores
+	atf_add_test_case datastores_route_rollback
 	atf_add_test_case reboot
 	atf_add_test_case jail_boot
 	atf_add_test_case bird_watch
@@ -31696,6 +31925,9 @@ atf_init_test_cases()
 	atf_add_test_case yang_origins
 	atf_add_test_case yang_pmd
 	atf_add_test_case yang_rc_routes
+	atf_add_test_case yang_rc_routes_fibs
+	atf_add_test_case yang_rc_routes_large
+	atf_add_test_case yang_rc_route_apply_large
 	atf_add_test_case yang_rtadv_conf
 	atf_add_test_case yang_lne
 	atf_add_test_case yang_ni_conf

@@ -864,10 +864,11 @@ dns_conf_render(struct work *w, const ucl_object_t *spec, const char *host,
 {
 	static const char *const zt[] = { "always_nxdomain",
 	    "always_nxdomain", "always_transparent" };
+	static const char *const catchall[] = { "0.0.0.0/0", "::/0" };
 	const ucl_object_t	*u, *zone, *df, *pd, *e;
 	ucl_object_iter_t	 it, zit;
 	ucl_object_t		*seen, *names;
-	const char		*val, *n;
+	const char		*val, *n, *slash;
 	FILE			*b, *t;
 	char			*buf, *tb, *zt_text;
 	size_t			 len, tl;
@@ -1010,9 +1011,6 @@ dns_conf_render(struct work *w, const ucl_object_t *spec, const char *host,
 		}
 		ucl_object_unref(seen);
 		/* PDNS: the answers' addresses; its lists' prefixes too. */
-		if (pd != NULL && strcmp(sval(pd, "no-match"), "block") == 0)
-			fprintf(b, "\tresponse-ip: 0.0.0.0/0 always_nxdomain\n"
-			    "\tresponse-ip: ::/0 always_nxdomain\n");
 		seen = ucl_object_typed_new(UCL_OBJECT);
 		for (k = 0; pd != NULL && k < 3; k++) {
 			names = ucl_object_typed_new(UCL_ARRAY);
@@ -1023,8 +1021,7 @@ dns_conf_render(struct work *w, const ucl_object_t *spec, const char *host,
 					continue;
 				val = sstr(e, "value");
 				if (val != NULL && strcmp(val, "any") == 0)
-					val = strcmp(sval(e, "type"), "A") == 0 ?
-					    "0.0.0.0/0" : "::/0";
+					val = catchall[pdns_type(e, "AAAA")];
 				if (val != NULL)
 					ucl_array_append(names,
 					    ucl_object_fromstring(val));
@@ -1033,19 +1030,28 @@ dns_conf_render(struct work *w, const ucl_object_t *spec, const char *host,
 			it = NULL;
 			while ((e = ucl_object_iterate(names, &it, true)) != NULL) {
 				n = ucl_object_tostring(e);
+				if (!prefix_ok(n))
+					continue;
+				slash = strchr(n, '/');
+				if (slash != NULL && strtol(slash + 1, NULL, 10) == 0)
+					n = catchall[strchr(n, ':') != NULL];
 				if (ucl_object_lookup(seen, n) != NULL)
 					continue;
 				ucl_object_insert_key(seen, ucl_object_frombool(
 				    true), n, 0, true);
-				/* Bare: an address or a prefix alone. */
-				if (!prefix_ok(n))
-					continue;
-				fprintf(b, "\tresponse-ip: %s%s %s\n", n, strchr(n,
-				    '/') == NULL ? (strchr(n, ':') != NULL ? "/128" :
+				fprintf(b, "\tresponse-ip: %s%s %s\n", n, slash ==
+				    NULL ? (strchr(n, ':') != NULL ? "/128" :
 				    "/32") : "", zt[k]);
 			}
 			ucl_object_unref(names);
 		}
+		/* Unbound keeps the first duplicate prefix. Use No-match only
+		 * for address families without an explicit catch-all. */
+		if (pd != NULL && strcmp(sval(pd, "no-match"), "block") == 0)
+			for (k = 0; k < (int)nitems(catchall); k++)
+				if (ucl_object_lookup(seen, catchall[k]) == NULL)
+					fprintf(b, "\tresponse-ip: %s %s\n",
+					    catchall[k], zt[0]);
 		ucl_object_unref(seen);
 	}
 	/* The zones' response policy zones, each for its tag alone; told

@@ -815,6 +815,66 @@ settings_peek(const char *key)
 	return (r);
 }
 
+/* NULL saved means the settings already published on the request loop. */
+static bool
+same_ldap_settings(const ucl_object_t *seen, const ucl_object_t *saved)
+{
+	for (size_t i = 0; i < nitems(settings); i++) {
+		const struct setting *s = &settings[i];
+		char *before, *current;
+		bool same;
+
+		if (strncmp(s->key, "ldap_", 5) != 0)
+			continue;
+		before = settings_peek_in(seen, s->key);
+		current = saved != NULL ? settings_peek_in(saved, s->key) : NULL;
+		same = strcmp(before, current != NULL ? current : value(s->key)) == 0;
+		if (s->kind == K_SECRET) {
+			explicit_bzero(before, strlen(before));
+			if (current != NULL)
+				explicit_bzero(current, strlen(current));
+		}
+		free(before);
+		free(current);
+		if (!same)
+			return (false);
+	}
+	return (true);
+}
+
+bool
+settings_ldap_current(const ucl_object_t *seen)
+{
+
+	return (same_ldap_settings(seen, NULL));
+}
+
+/* Keep a directory change from racing the account save it authorizes. */
+int
+settings_ldap_lock(struct store_lock *lock, const ucl_object_t *seen,
+    char *why, size_t len)
+{
+	ucl_object_t *saved;
+	int status = 0;
+
+	if (!store_lock_take(lock, SETTINGS_LOCK)) {
+		snprintf(why, len, "could not lock the directory settings");
+		return (503);
+	}
+	if ((saved = store_load_map(SETTINGS_FILE, NULL)) == NULL) {
+		snprintf(why, len, "could not read the directory settings");
+		status = 500;
+	} else if (!same_ldap_settings(seen, saved)) {
+		snprintf(why, len, "the directory settings changed during sign-in, "
+		    "try again");
+		status = 409;
+	}
+	ucl_object_unref(saved);
+	if (status != 0)
+		store_lock_give(lock);
+	return (status);
+}
+
 static bool
 truth(const char *v)
 {

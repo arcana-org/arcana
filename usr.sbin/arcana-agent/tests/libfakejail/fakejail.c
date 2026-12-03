@@ -1728,6 +1728,11 @@ stat(const char *path, struct stat *sb)
 	    strcmp(base + 1, "console-plugins.json") == 0)
 		pause_once("plugin-save.hold", "plugin-save.started",
 		    "plugin-save.release");
+	if (getenv("FAKE_SDWAN_STATE_READ") != NULL &&
+	    (base = strrchr(path, '/')) != NULL &&
+	    strcmp(base + 1, "sdwan-state.json") == 0)
+		pause_once("state-read.hold", "state-read.started",
+		    "state-read.release");
 	return (getstat(path, sb));
 }
 

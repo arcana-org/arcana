@@ -263,24 +263,24 @@ int	cf_state(cbl_yarena *a,
  * ietf-routing's static control-plane-protocol (invidia/rcroutes.c).
  * rcr_read(): FIB fib's of the files rc(8) reads, in its order; what
  * the model cannot hold, or reading cannot tell, in *u (malloc'd), the
- * variable and why.  rcr_write(): sr's into fragment f, Arcana's, what
- * it wrote there before replaced; err says what is refused.
+ * variable and why.  rcr_write(): replace FIB fib's routes in fragment
+ * f. The user's files provide any values missing from the fragment.
  */
 int	rcr_read(const struct vc_file *files, size_t nfiles, int fib,
 	    cbl_yarena *a,
 	    const struct ietf_routing_routing_control_plane_protocols_control_plane_protocol_static_routes **out,
 	    struct yunread **u, size_t *nu);
-/* FIB fib's static routes made new's, the kernel's as old applied
- * them: by netlink(4), a unicast hop by by where given (the agent's
- * helper, as the route job), what was done undone on failure. */
+/* Apply a static-route change and undo completed changes on failure.
+ * A delete returns ESRCH if the hop was already absent. An undo
+ * failure is described separately in undo. */
 typedef int	rcr_hop_fn(const char *prefix, const char *gw,
 		    const char *ifn, int fib, bool add, char *err,
 		    size_t errlen);
 int	rcr_apply(int fib,
 	    const struct ietf_routing_routing_control_plane_protocols_control_plane_protocol_static_routes *old,
 	    const struct ietf_routing_routing_control_plane_protocols_control_plane_protocol_static_routes *new,
-	    rcr_hop_fn *by, char *err, size_t errlen);
-int	rcr_write(struct vc_file *f, int fib,
+	    rcr_hop_fn *by, char *err, size_t errlen, char *undo, size_t undolen);
+int	rcr_write(struct vc_file *f, char *const *paths, size_t npaths, int fib,
 	    const struct ietf_routing_routing_control_plane_protocols_control_plane_protocol_static_routes *sr,
 	    char *err, size_t errlen);
 

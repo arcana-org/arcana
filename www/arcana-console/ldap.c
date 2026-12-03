@@ -53,6 +53,7 @@
 
 #define	LDAP_WAIT_S	10
 #define	LDAP_MSG_MAX	65536		/* a message of the server's, at most */
+#define	LDAP_NO_SUCH_OBJECT	32
 
 /* Tags (RFC 4511 §4.1): universal, and the application ones. */
 #define	T_BOOL		0x01
@@ -394,7 +395,7 @@ code_words(long code)
 	case 2: return ("protocol error");
 	case 7: return ("authentication method not supported");
 	case 8: return ("a stronger authentication is required");
-	case 32: return ("no such object");
+	case LDAP_NO_SUCH_OBJECT: return ("no such object");
 	case 34: return ("invalid DN syntax");
 	case 48: return ("inappropriate authentication");
 	case 49: return ("invalid credentials");
@@ -604,9 +605,10 @@ filter_eq(struct ber *b, const char *attr, const char *value)
 /*
  * A search under base, of scope (0 base, 2 subtree), with the filter
  * already in f, for no attributes: the first entry's DN into dn, and
- * how many entries came in *np.
+ * how many entries came in *np. Returns zero for a completed search,
+ * an LDAP result code for a refusal, or -1 on a transport or parse error.
  */
-static int
+static long
 search(struct lconn *c, const char *base, int scope, struct ber *f, char *dn,
     size_t dnlen, int *np)
 {
@@ -680,7 +682,7 @@ search(struct lconn *c, const char *base, int scope, struct ber *f, char *dn,
 			snprintf(c->err, c->errlen, "search under %s: %s%s%s",
 			    base, code_words(code), diag[0] != '\0' ? ", " : "",
 			    diag);
-			return (-1);
+			return (code);
 		}
 		/* A referral or an intermediate response: passed over. */
 		free(buf);
@@ -862,14 +864,24 @@ url_parts(const char *url, bool *tlsp, char *host, size_t hlen, int *portp)
 }
 
 bool
-ldap_enabled(void)
+ldap_configured(const ucl_object_t *settings)
 {
 	char	*url;
 	bool	 enabled;
 
-	url = settings_peek("ldap_url");
+	url = settings_peek_in(settings, "ldap_url");
 	enabled = url[0] != '\0';
 	free(url);
+	return (enabled);
+}
+
+bool
+ldap_enabled(void)
+{
+	ucl_object_t *settings = settings_snapshot();
+	bool enabled = ldap_configured(settings);
+
+	ucl_object_unref(settings);
 	return (enabled);
 }
 
@@ -883,14 +895,13 @@ ldap_enabled(void)
  * user's own.  From any thread: what it reads of the console is given.
  */
 bool
-ldap_login(const char *user, const char *password,
+ldap_login(const ucl_object_t *settings, const char *user, const char *password,
     const char *const *rnames, const char *const *rgroups, int nr,
     char *who, size_t wholen, char *err, size_t errlen, const char **roles,
     int *nroles, int maxroles, bool *failp)
 {
 	struct lconn	 c = { .fd = -1 };
 	struct ber	 f;
-	ucl_object_t	*settings;
 	char		*url, *base, *attr, *group, *bind_dn, *bind_pw, *cafile;
 	const char	*user_attr;
 	char		 host[256], dn[512], gdn[512];
@@ -917,7 +928,6 @@ ldap_login(const char *user, const char *password,
 		    "empty one would be an anonymous bind");
 		return (false);
 	}
-	settings = settings_snapshot();
 	url = settings_peek_in(settings, "ldap_url");
 	base = settings_peek_in(settings, "ldap_base");
 	attr = settings_peek_in(settings, "ldap_user_attr");
@@ -925,7 +935,6 @@ ldap_login(const char *user, const char *password,
 	bind_dn = settings_peek_in(settings, "ldap_bind_dn");
 	bind_pw = settings_peek_in(settings, "ldap_bind_password");
 	cafile = settings_peek_in(settings, "ldap_ca");
-	ucl_object_unref(settings);
 	ok = false;
 	n = -1;
 	if (url[0] == '\0') {
@@ -1015,8 +1024,18 @@ ldap_login(const char *user, const char *password,
 		filter_eq(&f, "uniqueMember", dn);
 		filter_eq(&f, "memberUid", user);
 		ber_wrap(&f, T_CTXC(1), (size_t)fmark);	/* or */
-		if (search(&c, rgroups[ri], 0, &f, gdn, sizeof(gdn), &n) == 0 &&
-		    n > 0)
+		code = search(&c, rgroups[ri], 0, &f, gdn, sizeof(gdn), &n);
+		if (code == LDAP_NO_SUCH_OBJECT && n == 0) {
+			err[0] = '\0';
+			continue;
+		}
+		if (code != 0) {
+			snprintf(err, errlen, "could not verify directory role "
+			    "membership (%s)", code < 0 ? "directory response "
+			    "failed" : code_words(code));
+			goto out;
+		}
+		if (n > 0)
 			roles[(*nroles)++] = rnames[ri];
 	}
 	snprintf(who, wholen, "LDAP user %s", user);

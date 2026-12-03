@@ -583,7 +583,7 @@ rca_undo_detail(struct rca *x, char *err, size_t errlen)
 		if (e == 0)
 			continue;
 		if (e == EBUSY && x->guarded)
-			(void)snprintf(why, sizeof(why), "changed since the service edit");
+			(void)snprintf(why, sizeof(why), "changed since Arcana wrote it");
 		else
 			(void)snprintf(why, sizeof(why), "%s: %s", w->there ?
 			    "not put back as it was" : "not taken away, as it was "

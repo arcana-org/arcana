@@ -8756,6 +8756,22 @@ slapd_stop(void)
 	    "true");
 }
 
+/* Return a writer once the request being tested is waiting on the FIFO. */
+static int
+fifo_writer(const char *path)
+{
+	int fd;
+
+	for (int i = 0; i < 250; i++) {
+		fd = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+		if (fd >= 0)
+			return (fd);
+		ATF_REQUIRE(errno == ENXIO);
+		usleep(20000);
+	}
+	atf_tc_fail("no reader opened %s", path);
+}
+
 /* arcana-console's settings patched with members (YANG's names and
  * values); the answer in r. */
 static void
@@ -9143,6 +9159,116 @@ ATF_TC_BODY(ldap_names, tc)
 	slapd_stop();
 }
 
+static void
+ldap_signin_race(const atf_tc_t *tc, bool change_directory)
+{
+	static const char login[] = "{\"user\":\"alice\",\"password\":\"alicepw\"}";
+	const char *error = change_directory ? "directory settings changed" :
+	    "role mappings changed";
+	struct authn a;
+	struct resp r;
+	char cwd[MAXPATHLEN], body[2048], pem[2048];
+	size_t len;
+	FILE *ca;
+	pid_t request;
+	int port, tlsport, writer, status;
+
+	start(tc, 0, NULL);
+	if (!slapd_start(tc, &port, &tlsport))
+		atf_tc_skip("no slapd: give slapd, slapd_lib and slapd_etc");
+	enrol(&a);
+	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
+	ATF_REQUIRE(mkfifo("ldap-ca.wait", 0600) == 0);
+	snprintf(body, sizeof(body), "\"ldap-url\":\"ldaps://127.0.0.1:%d\","
+	    "\"ldap-ca\":\"%s/ldap-ca.wait\",\"ldap-base\":\"ou=people,dc=lab,"
+	    "dc=test\"", tlsport, cwd);
+	r2_settings(body, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	http("PUT", CC "roles/role=noc", "{\"arcana-console:role\":[{"
+	    "\"name\":\"noc\",\"console\":\"member\","
+	    "\"ldap-group\":\"cn=noc,ou=groups,dc=lab,dc=test\"}]}", &r);
+	EXPECT(&r, 201);
+	resp_free(&r);
+	ATF_REQUIRE((ca = fopen("lca.pem", "r")) != NULL);
+	len = fread(pem, 1, sizeof(pem), ca);
+	ATF_REQUIRE(len > 0 && feof(ca));
+	ATF_REQUIRE(fclose(ca) == 0);
+	ATF_REQUIRE((request = fork()) != -1);
+	if (request == 0) {
+		cookie[0] = '\0';
+		http("POST", "/api/auth/login/password", login, &r);
+		if (r.status != 409 || cookie[0] != '\0' ||
+		    strstr(r.body, error) == NULL) {
+			fprintf(stderr, "LDAP sign-in answered %d: %s\n", r.status,
+			    r.body);
+			_exit(1);
+		}
+		_exit(0);
+	}
+	/* Finish the edit after the sign-in took its snapshot. */
+	writer = fifo_writer("ldap-ca.wait");
+	if (change_directory)
+		r2_settings("\"ldap-url\":\"\"", &r);
+	else
+		http("PUT", CC "roles/role=noc", "{\"arcana-console:role\":[{"
+		    "\"name\":\"noc\",\"console\":\"member\"}]}", &r);
+	ATF_CHECK_EQ(204, r.status);
+	resp_free(&r);
+	ATF_REQUIRE(write(writer, pem, len) == (ssize_t)len);
+	ATF_REQUIRE(close(writer) == 0);
+	ATF_REQUIRE(waitpid(request, &status, 0) == request);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	http("GET", CC "users", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK(strstr(r.body, "\"alice\"") == NULL);
+	resp_free(&r);
+
+	snprintf(body, sizeof(body), "\"ldap-ca\":\"%s/lca.pem\"", cwd);
+	r2_settings(body, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	cookie[0] = '\0';
+	http("POST", "/api/auth/login/password", login, &r);
+	if (change_directory)
+		EXPECT(&r, 404);
+	else {
+		EXPECT(&r, 401);
+		ATF_CHECK_MSG(strstr(r.body, "no role on this console") != NULL,
+		    "%s", r.body);
+	}
+	resp_free(&r);
+}
+ATF_TC_WITH_CLEANUP(ldap_mapping_race);
+ATF_TC_HEAD(ldap_mapping_race, tc)
+{
+	atf_tc_set_md_var(tc, "descr", "LDAP sign-in rechecks its role mappings");
+}
+ATF_TC_BODY(ldap_mapping_race, tc)
+{
+	ldap_signin_race(tc, false);
+}
+ATF_TC_CLEANUP(ldap_mapping_race, tc)
+{
+	slapd_stop();
+	stop();
+}
+
+ATF_TC_WITH_CLEANUP(ldap_settings_race);
+ATF_TC_HEAD(ldap_settings_race, tc)
+{
+	atf_tc_set_md_var(tc, "descr", "LDAP sign-in rechecks directory settings");
+}
+ATF_TC_BODY(ldap_settings_race, tc)
+{
+	ldap_signin_race(tc, true);
+}
+ATF_TC_CLEANUP(ldap_settings_race, tc)
+{
+	slapd_stop();
+	stop();
+}
+
 ATF_TC_BODY(ldap, tc)
 {
 	struct authn	a;
@@ -9194,6 +9320,12 @@ ATF_TC_BODY(ldap, tc)
 	http("PUT", CC "roles/role=bad", "{\"arcana-console:role\":[{\"name\":"
 	    "\"bad\",\"ldap-group\":\"no dn here\"}]}", &r);
 	EXPECT(&r, 400);
+	resp_free(&r);
+	/* An absent group gives no role. Other mapped groups still apply. */
+	http("PUT", CC "roles/role=missing", "{\"arcana-console:role\":[{\"name\":"
+	    "\"missing\",\"ldap-group\":\"cn=missing,ou=groups,dc=lab,dc=test\"}]}",
+	    &r);
+	EXPECT(&r, 201);
 	resp_free(&r);
 	/* The key's session kept aside: the sign-ins open their own. */
 	snprintf(keycookie, sizeof(keycookie), "%s", cookie);
@@ -9293,9 +9425,25 @@ ATF_TC_BODY(ldap, tc)
 	EXPECT(&r, 200);
 	ATF_CHECK_MSG(strstr(r.body, "\"bob\"") == NULL, "%s", r.body);
 	resp_free(&r);
+	/* A directory error leaves the old membership decision intact. */
+	http("PUT", CC "roles/role=noc", "{\"arcana-console:role\":[{\"name\":"
+	    "\"noc\",\"console\":\"member\",\"ldap-group\":\"cn=broken,\"}]}", &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
 	cookie[0] = '\0';
-	/* A directory whose certificate is not trusted: refused. */
+	http("POST", "/api/auth/login/password", "{\"user\":\"alice\","
+	    "\"password\":\"alicepw\"}", &r);
+	ATF_CHECK_MSG(r.status == 401 && strstr(r.body,
+	    "could not verify directory role membership") != NULL, "%d %s",
+	    r.status, r.body);
+	ATF_CHECK(cookie[0] == '\0');
+	resp_free(&r);
 	snprintf(cookie, sizeof(cookie), "%s", keycookie);
+	http("GET", CC "users/user=alice", NULL, &r);
+	ATF_CHECK_MSG(r.status == 200, "%d %s", r.status, r.body);
+	ATF_CHECK_STREQ("noc", jstr(&r, "arcana-console:user.0.role.0"));
+	resp_free(&r);
+	/* A directory whose certificate is not trusted: refused. */
 	r2_settings("\"ldap-ca\":\"\"", &r);
 	EXPECT(&r, 204);
 	resp_free(&r);
@@ -15234,23 +15382,6 @@ ATF_TC_BODY(sapnet_attach, tc)
 	resp_free(&r);
 }
 
-/* Hold an import at its key until the test gives it the fixture PEM. */
-static int
-ca_hold_key(void)
-{
-	int	fd, i;
-
-	for (i = 0; i < 250; i++) {
-		fd = open("data/ca-next/request.key",
-		    O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-		if (fd >= 0)
-			return (fd);
-		ATF_REQUIRE(errno == ENXIO);
-		usleep(20000);
-	}
-	atf_tc_fail("CA import did not open the staged key");
-}
-
 static void
 ca_release_key(int fd)
 {
@@ -15294,7 +15425,7 @@ ATF_TC_BODY(ca_responsive, tc)
 		_exit(r.status == 200 && phase != NULL &&
 		    strcmp(phase, "staged") == 0 ? 0 : 1);
 	}
-	fd = ca_hold_key();
+	fd = fifo_writer("data/ca-next/request.key");
 	ATF_REQUIRE((probe = fork()) != -1);
 	if (probe == 0) {
 		close(fd);
@@ -15340,7 +15471,7 @@ ATF_TC_BODY(ca_responsive, tc)
 		_exit(1);
 	}
 	free(body);
-	fd = ca_hold_key();
+	fd = fifo_writer("data/ca-next/request.key");
 	ATF_REQUIRE(kill(change, SIGTERM) == 0);
 	ATF_REQUIRE(waitpid(change, &status, 0) == change);
 	ATF_CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
@@ -20965,6 +21096,71 @@ ATF_TC_BODY(sdwan_apply_state_responsive, tc)
 	sdwan_wait(&r);
 	ATF_CHECK_STREQ("done", jstr(&r, "apply.state"));
 	resp_free(&r);
+}
+
+CONSOLE_TC_LONG(sdwan_state_reads_responsive, "SD-WAN status reads do "
+    "not block health when the state file is slow")
+ATF_TC_BODY(sdwan_state_reads_responsive, tc)
+{
+	static const struct {
+		const char	*view, *field, *value;
+	} reads[] = {
+		{ "apply-state", "apply.state", "done" },
+		{ "steering", "sent.fixture", "remembered" },
+		{ "rekeys", "rekeys.fixture", "kept" },
+	};
+	struct authn	 a;
+	struct resp	 r;
+	pid_t		 reader, health;
+	int		 status;
+	bool		 responsive;
+
+	ATF_REQUIRE(setenv("FAKE_SDWAN_STATE_READ", "1", 1) == 0);
+	start(tc, 0, NULL);
+	enrol(&a);
+	put("data/sdwan-state.json", "{\"apply\":{\"state\":\"done\"},"
+	    "\"steer_sent\":{\"fixture\":\"remembered\"},"
+	    "\"rekeys\":{\"fixture\":\"kept\"}}");
+	for (size_t i = 0; i < nitems(reads); i++) {
+		if (i != 0) {
+			ATF_REQUIRE(unlink("state-read.started") == 0);
+			ATF_REQUIRE(unlink("state-read.checked") == 0);
+			ATF_REQUIRE(unlink("state-read.replied") == 0);
+			ATF_REQUIRE(unlink("state-read.release") == 0);
+		}
+		put("state-read.hold", "");
+		ATF_REQUIRE((reader = fork()) != -1);
+		if (reader == 0) {
+			const char *value;
+
+			r4_read(reads[i].view, &r);
+			value = jstr(&r, reads[i].field);
+			put("state-read.replied", "");
+			_exit(r.status == 200 && value != NULL &&
+			    strcmp(value, reads[i].value) == 0 ? 0 : 1);
+		}
+		wait_for("state-read.started");
+		ATF_REQUIRE((health = fork()) != -1);
+		if (health == 0) {
+			http("GET", "/api/health", NULL, &r);
+			if (r.status != 200)
+				_exit(1);
+			put("state-read.checked", "");
+			_exit(0);
+		}
+		for (int j = 0; j < 150 &&
+		    access("state-read.checked", F_OK) == -1; j++)
+			usleep(20000);
+		responsive = access("state-read.checked", F_OK) == 0;
+		ATF_CHECK(access("state-read.replied", F_OK) == -1);
+		put("state-read.release", "");
+		ATF_REQUIRE(waitpid(health, &status, 0) == health);
+		ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+		ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+		ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		    "%s did not return the saved value", reads[i].view);
+		ATF_CHECK_MSG(responsive, "health waited for %s", reads[i].view);
+	}
 }
 
 CONSOLE_TC_LONG(sdwan_reads_responsive, "SD-WAN and VN reads wait for "
@@ -35516,6 +35712,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, sdwan_apply_identities);
 	ATF_TP_ADD_TC(tp, sdwan_fixture_logs);
 	ATF_TP_ADD_TC(tp, sdwan_apply_state_responsive);
+	ATF_TP_ADD_TC(tp, sdwan_state_reads_responsive);
 	ATF_TP_ADD_TC(tp, sdwan_reads_responsive);
 	ATF_TP_ADD_TC(tp, sdwan_identity_store_order);
 	ATF_TP_ADD_TC(tp, notify_cooldown_again);
@@ -35721,6 +35918,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, password);
 	ATF_TP_ADD_TC(tp, password_proof);
 	ATF_TP_ADD_TC(tp, ldap);
+	ATF_TP_ADD_TC(tp, ldap_mapping_race);
+	ATF_TP_ADD_TC(tp, ldap_settings_race);
 	ATF_TP_ADD_TC(tp, ldap_starttls_reply);
 	ATF_TP_ADD_TC(tp, workflow_approval);
 	ATF_TP_ADD_TC(tp, sdwan);

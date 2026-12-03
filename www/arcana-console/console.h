@@ -49,7 +49,7 @@
 /* The longest an agent update (the program sent, put in place) is
  * waited for. */
 #define	AGENT_UPDATE_WAIT_MS	(5 * 60 * 1000)
-#define	ARCW_VERSION		"0.495.1"
+#define	ARCW_VERSION		"0.495.2"
 #define	ARCW_LOCAL_AGENT	"unix:/var/run/arcana-agent.sock"
 #define	ARCW_RELEASES		"https://api.github.com/repos/arcana-org/arcana/releases/latest"
 #define	ARCW_AGENT_BINARY	"/usr/local/sbin/arcana-agent"
@@ -157,6 +157,7 @@ void		 config_refresh(void);
 char		*settings_peek(const char *);
 ucl_object_t	*settings_snapshot(void);
 char		*settings_peek_in(const ucl_object_t *, const char *);
+bool		 settings_ldap_current(const ucl_object_t *);
 bool		 nacm_exec_deny(void);
 
 /* store.c: small JSON documents in the data directory. */
@@ -176,6 +177,8 @@ struct store_lock {
 	int		 fd;
 };
 
+int		 settings_ldap_lock(struct store_lock *, const ucl_object_t *,
+		    char *, size_t);
 int		 store_read(const char *, ucl_object_t **);
 ucl_object_t	*store_load(const char *);
 ucl_object_t	*store_load_map(const char *, const char *);
@@ -280,9 +283,10 @@ bool		 session_by_key(struct http_request *);
 
 /* ldap.c: sign-in by a directory, when Settings name one. */
 bool		 ldap_enabled(void);
-bool		 ldap_login(const char *, const char *, const char *const *,
-		    const char *const *, int, char *, size_t, char *, size_t,
-		    const char **, int *, int, bool *);
+bool		 ldap_configured(const ucl_object_t *);
+bool		 ldap_login(const ucl_object_t *, const char *, const char *,
+		    const char *const *, const char *const *, int, char *, size_t,
+		    char *, size_t, const char **, int *, int, bool *);
 #define	SIGNIN_TRIES	5		/* failures a minute of a name from
 					 * one address before a wait */
 #define	SIGNIN_TRIES_NAME 50		/* ... of a name from every address */
@@ -825,6 +829,8 @@ int		 users_yang_changes(struct http_request *, const ucl_object_t *,
 int		 users_yang_invite(struct http_request *, const char *,
 		    ucl_object_t **, ucl_object_t **, char *, size_t);
 int		 users_save(const ucl_object_t *, char *, size_t);
+int		 users_save_with_ldap(const ucl_object_t *, const ucl_object_t *,
+		    char *, size_t);
 void		 users_saved(const ucl_object_t *, bool);
 struct users_turn {
 	TAILQ_ENTRY(users_turn) link;

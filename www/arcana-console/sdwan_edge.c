@@ -12770,9 +12770,8 @@ int
 api_sdwan_rekey(struct http_request *req)
 {
 	struct rekey_start	*w;
-	ucl_object_t		*st, *body;
+	ucl_object_t		*body;
 	const char		*id;
-	bool			 busy;
 
 	if ((w = req->hdlr_extra) != NULL) {
 		if (!task_finished(&w->task)) {
@@ -12783,21 +12782,6 @@ api_sdwan_rekey(struct http_request *req)
 			return (restconf_error(req, w->task.result, w->why));
 		body = ucl_object_typed_new(UCL_OBJECT);
 		put(body, "tunnel", S(w->id));
-		return (reply_json(req, 200, body));
-	}
-	if (req->method == HTTP_METHOD_GET) {
-		if (!guard(req, false))
-			return (WEB_OK);
-		pthread_mutex_lock(&st_lock);
-		st = state_load();
-		busy = rekeying;
-		pthread_mutex_unlock(&st_lock);
-		body = ucl_object_typed_new(UCL_OBJECT);
-		put(body, "rekeys", ucl_object_lookup(st, "rekeys") != NULL ?
-		    ucl_object_copy(ucl_object_lookup(st, "rekeys")) :
-		    ucl_object_typed_new(UCL_OBJECT));
-		put(body, "rekeying", B(busy));
-		ucl_object_unref(st);
 		return (reply_json(req, 200, body));
 	}
 	if (!guard(req, true))
@@ -13995,40 +13979,54 @@ api_sdwan_apply(struct http_request *req)
 	return (WEB_RETRY);
 }
 
+static void
+state_read_member(ucl_object_t *body, const char *key, const ucl_object_t *st,
+    const char *saved, ucl_type_t empty)
+{
+	const ucl_object_t	*v;
+
+	v = ucl_object_lookup(st, saved);
+	put(body, key, v != NULL ? ucl_object_copy(v) :
+	    ucl_object_typed_new(empty));
+}
+
+static int
+state_read_run(struct task *task)
+{
+	struct sdwan_live_read	*w = (struct sdwan_live_read *)task;
+	ucl_object_t		*st, *body;
+	bool			 busy, rekeys;
+
+	body = ucl_object_typed_new(UCL_OBJECT);
+	if (path_is(task->req, "sdwan/steering")) {
+		st = state_load();
+		state_read_member(body, "sent", st, "steer_sent", UCL_OBJECT);
+		state_read_member(body, "live", st, "steer_live", UCL_OBJECT);
+	} else {
+		rekeys = path_is(task->req, "sdwan/rekeys");
+		pthread_mutex_lock(&st_lock);
+		st = state_load();
+		busy = rekeys ? rekeying : applying;
+		pthread_mutex_unlock(&st_lock);
+		if (rekeys) {
+			state_read_member(body, "rekeys", st, "rekeys", UCL_OBJECT);
+			put(body, "rekeying", B(busy));
+		} else {
+			state_read_member(body, "apply", st, "apply", UCL_NULL);
+			put(body, "applying", B(busy));
+			state_read_member(body, "history", st, "history", UCL_ARRAY);
+		}
+	}
+	ucl_object_unref(st);
+	w->body = body;
+	return (0);
+}
+
 int
 api_sdwan_edges(struct http_request *req)
 {
-	ucl_object_t	*st, *body;
-	bool		 busy;
 
-	if (!guard(req, false))
-		return (WEB_OK);
-	if (path_is(req, "sdwan/steering")) {
-		st = state_load();
-		body = ucl_object_typed_new(UCL_OBJECT);
-		put(body, "sent", ucl_object_lookup(st, "steer_sent") !=
-		    NULL ? ucl_object_copy(ucl_object_lookup(st,
-		    "steer_sent")) : ucl_object_typed_new(UCL_OBJECT));
-		put(body, "live", ucl_object_lookup(st, "steer_live") !=
-		    NULL ? ucl_object_copy(ucl_object_lookup(st,
-		    "steer_live")) : ucl_object_typed_new(UCL_OBJECT));
-		ucl_object_unref(st);
-		return (reply_json(req, 200, body));
-	}
-	pthread_mutex_lock(&st_lock);
-	st = state_load();
-	busy = applying;
-	pthread_mutex_unlock(&st_lock);
-	body = ucl_object_typed_new(UCL_OBJECT);
-	put(body, "apply", ucl_object_lookup(st, "apply") !=
-	    NULL ? ucl_object_copy(ucl_object_lookup(st, "apply")) :
-	    ucl_object_typed_new(UCL_NULL));
-	put(body, "applying", B(busy));
-	put(body, "history", ucl_object_lookup(st, "history") !=
-	    NULL ? ucl_object_copy(ucl_object_lookup(st, "history")) :
-	    ucl_object_typed_new(UCL_ARRAY));
-	ucl_object_unref(st);
-	return (reply_json(req, 200, body));
+	return (sdwan_live_view(req, state_read_run));
 }
 
 struct plan_read {

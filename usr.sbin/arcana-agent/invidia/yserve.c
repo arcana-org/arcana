@@ -463,9 +463,8 @@ but_protocols(const struct ietf_routing *r, struct cbl_ybuf *b)
  * 2.4.4): written to Arcana's rc.conf file as rc.d/routing reads them
  * (rcr_write(), rcarcana.c's rules: rc_conf_files, the user's
  * variables), then made the kernel's (rcr_apply(), a unicast hop by the
- * agent's helper as the route job's: route_by_helper()), tried again once
- * where it fails, a route the table changed meanwhile; failing still,
- * the files put back.  What else the tree changes is not done here yet.
+ * agent's helper as the route job's: route_by_helper()). Retry once if
+ * the live rollback succeeds, and undo the saved configuration on failure.
  */
 static int	statics_commit(cbl_req *, int, const struct ietf_routing *,
 		    const struct ietf_routing *);
@@ -500,10 +499,10 @@ route_by_helper(const char *prefix, const char *gw, const char *ifn, int fib,
 	    words), &res) != 0) {
 		const char	*e = exec_error(&w, &res, "route");
 
-		/* Gone with its gateway's address: deleted all the same. */
+		/* Already absent: no change to undo. */
 		if (!add && strstr(e, "no such route") != NULL) {
 			work_free(&w);
-			return (0);
+			return (ESRCH);
 		}
 		(void)snprintf(err, errlen, "%s %s%s%s: %s", add ? "add" :
 		    "delete", prefix, gw[0] != '\0' ? " via " : "", gw, e);
@@ -550,6 +549,7 @@ statics_commit(cbl_req *req, int fib, const struct ietf_routing *before,
 	struct cbl_ybuf	 b1 = { NULL, 0, 0 }, b2 = { NULL, 0, 0 };
 	struct rca	 x;
 	char		 err[512];
+	char		 live_undo[256];
 	bool		 other = false;
 	int		 error;
 
@@ -578,7 +578,17 @@ statics_commit(cbl_req *req, int fib, const struct ietf_routing *before,
 		(void)cbl_req_set_yerr(req, err, 0);
 		return (error);
 	}
-	if ((error = rcr_write(x.f, fib, new, err, sizeof(err))) != 0 ||
+	x.guarded = true;
+	/*
+	 * Record the merged list so the next merge honors deletions of
+	 * words that came from the user's configuration.
+	 */
+	if (vc_get(x.f, "static_routes") != NULL)
+		(void)rca_get(&x, "static_routes");
+	if (vc_get(x.f, "ipv6_static_routes") != NULL)
+		(void)rca_get(&x, "ipv6_static_routes");
+	if ((error = rcr_write(x.f, x.user, x.nuser, fib, new, err,
+	    sizeof(err))) != 0 ||
 	    (error = rca_write(&x, req, err, sizeof(err))) != 0) {
 		if (error != EEXIST)
 			(void)cbl_req_set_yerr(req, err, 0);
@@ -587,16 +597,24 @@ statics_commit(cbl_req *req, int fib, const struct ietf_routing *before,
 	}
 	for (int tries = 0; tries < 2; tries++) {
 		if ((error = rcr_apply(fib, old, new, route_by_helper, err,
-		    sizeof(err))) == 0)
+		    sizeof(err), live_undo, sizeof(live_undo))) == 0 ||
+		    live_undo[0] != '\0')
 			break;
 		if (tries == 0)
 			(void)usleep(200000);
 	}
 	if (error != 0) {
-		rca_undo(&x);
-		(void)cbl_req_set_yerr(req, err, 0);
-		logmsg(LOG_WARNING, "static routes: %s: rc.conf as it was",
-		    err);
+		char saved_undo[256];
+		char message[sizeof(err) + sizeof(live_undo) + sizeof(saved_undo) + 64];
+
+		if (rca_undo_detail(&x, saved_undo, sizeof(saved_undo)) == 0)
+			saved_undo[0] = '\0';
+		(void)snprintf(message, sizeof(message), "%s%s%s%s%s", err,
+		    live_undo[0] != '\0' ? ". Live route rollback failed: " : "",
+		    live_undo, saved_undo[0] != '\0' ?
+		    ". Saved route rollback failed: " : "", saved_undo);
+		(void)cbl_req_set_yerr(req, message, 0);
+		logmsg(LOG_WARNING, "static routes: %s", message);
 	}
 	rca_close(&x);
 	return (error);

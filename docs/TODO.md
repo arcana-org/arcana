@@ -205,6 +205,15 @@
   routing datastore can be read and the BGP neighbour form can commit
   while a live route dump returns ENOMEM. The browser case verifies the
   new neighbour in BIRD's saved configuration.
+- Done (agent_test:yang_rc_routes_large, yang_rc_route_apply_large):
+  large static route lists round-trip through rc.conf. The kernel apply
+  passes changes for hops beyond the first 1,024 to the route helper.
+- Done (agent_test:yang_rc_routes_fibs, datastores): a static route
+  commit preserves other FIBs' saved routes, including shared prefixes
+  and route arguments read from a different rc.conf file.
+- Done (agent_test:datastores_route_rollback): a failed static route
+  commit undoes only live changes that took effect, skips retry after
+  a failed rollback and preserves later edits to the saved routes.
 - Done (agent_test:crash_dumps): the bounded kernel-dump list keeps the
   64 highest-numbered dumps independent of directory order. It reads
   the retained headers and tells the caller when older numbers were
@@ -224,7 +233,9 @@
   The datastore engine has candidate and confirmed commits and writes
   Arcana's rc.conf fragment under the safety design in 2.3. Remaining
   datastore work includes live-only edits (2.3.6). See Y-4 for the
-  RESTCONF work.
+  RESTCONF work. Live-only edits need cblink datastore support for
+  arcana:live. The current transport defines running, candidate and
+  operational.
   The interim family is gone (3.8, 0.238.0/0.336.0): every operation
   is a YANG module's, its task's { } Schema panel showing the
   module's tree.
@@ -234,6 +245,11 @@
   left: a PDNS's A and AAAA entries and its No-match are unbound's
   response-ip, which logs only its inform actions (none of which
   answers NXDOMAIN), so they are told by no SEN.
+  An Unbound 1.26.2 loopback test logged RPZ response-address matches.
+  With those triggers in place of the view's response-ip rules, an
+  RPZ Allow on the query name let a blocked address through.
+  A No-match Block now generates a catch-all only for address families
+  without an explicit catch-all (agent_test:sdwan_forms).
   The log lines read are unbound's, from its source
   (log-local-actions, rpz-log), Squid's in the arcana format, and
   c-icap virus_scan's "VIRUS DETECTED"; only stand-ins wrote them in the
@@ -945,6 +961,8 @@ Written and tested with stand-ins only:
   tenants' groups do, said why), and the page's Roles form a field
   for it.  Until then an owner gives directory groups roles that name
   their hosts, not "*".
+  Sign-in rechecks the role mappings before saving the account or
+  opening a session (console_test:ldap_mapping_race).
 - Done (console_test:telegram_workflow): workflow history reports a
   Telegram delivery failure without exposing the sender or the chat,
   including when it reads a run saved by an older console.
@@ -1107,6 +1125,9 @@ Written and tested with stand-ins only:
   reads can proceed while it waits. The worker rechecks the applied
   tunnel and the caller's access on both edges before starting the
   rotation (console_test:cluster_rekey_lock, cluster_snapshot_lease).
+- The SD-WAN apply, steering and rekey status reads load saved state in
+  a worker. Health can respond while those reads wait for the state
+  file (console_test:sdwan_state_reads_responsive).
 - SD-WAN list edits and fetches run off the loop. An edit saves pasted
   entries and removes deleted records in one write. Manual and scheduled
   fetches publish only results whose source and saved record are still
@@ -1173,8 +1194,13 @@ Written and tested with stand-ins only:
   an import waits for its key, and refuses other CA changes until it
   finishes.
 - LDAP sign-in runs in a task. It reads one settings snapshot and
-  releases the copied settings when the attempt ends. Mail and
-  Telegram also read their settings from one snapshot.
+  releases the copied settings when the attempt ends. The account save
+  checks the directory settings under their lock, and sign-in checks the
+  published values again before opening a session
+  (console_test:ldap_settings_race). A failed group lookup refuses the
+  sign-in and preserves the saved roles. A directory reply that the group
+  is absent leaves that role unassigned (console_test:ldap).
+  Mail and Telegram also read their settings from one snapshot.
 - A workflow started by a write token confirms its safe job as the
   token's maker (`hosts_job()`, `console_test:token_safe_jobs`).
 - HTTP/2 streams (`h2_streams`, default 100): nghttp2's h2load, which

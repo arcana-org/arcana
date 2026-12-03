@@ -154,9 +154,11 @@ users_missing(void)
 /* Compare and save under the same lock as the other account writers. */
 static int
 users_store(const ucl_object_t *base, const ucl_object_t *next,
-    const struct principal *actor, bool conditional, char *why, size_t len)
+    const struct principal *actor, bool conditional, const ucl_object_t *ldap,
+    char *why, size_t len)
 {
 	struct store_lock	 lock;
+	struct store_lock	 settings_lock;
 	ucl_object_t		*saved;
 	int			 status;
 
@@ -177,12 +179,18 @@ users_store(const ucl_object_t *base, const ucl_object_t *next,
 	    base == NULL || ucl_object_compare(saved, base) != 0) {
 		snprintf(why, len, "the users, roles and groups changed");
 		status = conditional ? 412 : 409;
-	} else if (store_lock_save(&lock, USERS_FILE, next) != 0) {
-		snprintf(why, len, "the users, roles and groups could not be "
-		    "written");
-		status = 500;
 	} else {
-		status = 0;
+		status = ldap != NULL ? settings_ldap_lock(&settings_lock, ldap,
+		    why, len) : 0;
+		if (status == 0) {
+			if (store_lock_save(&lock, USERS_FILE, next) != 0) {
+				snprintf(why, len, "the users, roles and groups "
+				    "could not be written");
+				status = 500;
+			}
+			if (ldap != NULL)
+				store_lock_give(&settings_lock);
+		}
 	}
 	ucl_object_unref(saved);
 	store_lock_give(&lock);
@@ -282,7 +290,8 @@ users_change(struct http_request *req)
 }
 
 int
-users_save(const ucl_object_t *change, char *why, size_t len)
+users_save_with_ldap(const ucl_object_t *change, const ucl_object_t *ldap,
+    char *why, size_t len)
 {
 	const ucl_object_t	*author, *base;
 	struct principal	p;
@@ -299,7 +308,14 @@ users_save(const ucl_object_t *change, char *why, size_t len)
 		base = NULL;
 	return (users_store(base,
 	    ucl_object_lookup(change, "after"), author != NULL ? &p : NULL,
-	    ucl_flag(change, "conditional"), why, len));
+	    ucl_flag(change, "conditional"), ldap, why, len));
+}
+
+int
+users_save(const ucl_object_t *change, char *why, size_t len)
+{
+
+	return (users_save_with_ldap(change, NULL, why, len));
 }
 
 static void

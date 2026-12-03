@@ -18,9 +18,11 @@
  *					(made), read back from it alone
  *	yrcroutes -a fib old new	FIB fib's routes made the kernel's
  *					new file's, from old file's
+ *	yrcroutes -n fib old new	print the unicast changes instead
  */
 
 #include <err.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -89,16 +91,27 @@ readall(struct vc_file *files, size_t n, int fib, cbl_yarena *a, bool print)
 	return (sr);
 }
 
+static int
+show_hop(const char *prefix, const char *gw, const char *ifn, int fib,
+    bool add, char *err __unused, size_t errlen __unused)
+{
+
+	printf("%d %s %s %s %s\n", fib, add ? "add" : "del", prefix,
+	    gw[0] != '\0' ? gw : "-", ifn[0] != '\0' ? ifn : "-");
+	return (0);
+}
+
 int
 main(int argc, char **argv)
 {
 	struct vc_file *files, frag;
-	char why[256];
+	char why[256], undo[256];
 	cbl_yarena *a;
 	const char *out = NULL;
 	int fib, first;
 
-	if (argc == 5 && strcmp(argv[1], "-a") == 0) {
+	if (argc == 5 && (strcmp(argv[1], "-a") == 0 ||
+	    strcmp(argv[1], "-n") == 0)) {
 		struct vc_file of, nf;
 
 		if ((a = cbl_yarena_new()) == NULL)
@@ -108,9 +121,10 @@ main(int argc, char **argv)
 			errx(1, "%s", why);
 		fib = atoi(argv[2]);
 		if (rcr_apply(fib, readall(&of, 1, fib, a, false),
-		    readall(&nf, 1, fib, a, false), NULL, why, sizeof(why)) !=
-		    0)
-			errx(1, "%s", why);
+		    readall(&nf, 1, fib, a, false), argv[1][1] == 'n' ?
+		    show_hop : NULL, why, sizeof(why), undo, sizeof(undo)) != 0)
+			errx(1, "%s%s%s", why, undo[0] != '\0' ?
+			    ". Rollback failed: " : "", undo);
 		return (0);
 	}
 	if (argc > 1 && strcmp(argv[1], "-w") == 0) {
@@ -137,8 +151,8 @@ main(int argc, char **argv)
 		return (0);
 	}
 	if (vc_read(&frag, VC_SH, out, why, sizeof(why)) == -1 ||
-	    rcr_write(&frag, fib, readall(files, (size_t)(argc - first), fib,
-	    a, false), why, sizeof(why)) != 0 ||
+	    rcr_write(&frag, NULL, 0, fib, readall(files, (size_t)(argc - first),
+	    fib, a, false), why, sizeof(why)) != 0 ||
 	    vc_write(&frag, out, 0644, why, sizeof(why)) == -1)
 		errx(1, "%s", why);
 	vc_free(&frag);

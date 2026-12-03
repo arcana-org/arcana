@@ -93,6 +93,18 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.2, console 0.495.2
+
+- Static-route commits preserve other FIBs' saved routes, apply large
+  route lists, and report failed rollbacks. A rollback preserves later
+  edits to the saved configuration.
+- LDAP sign-in rechecks directory settings and role mappings. If a group
+  lookup fails, the Console declines sign-in and keeps the saved roles.
+- SD-WAN apply, steering and rekey status reads leave the Console
+  responsive during slow state-file reads.
+- A protective DNS No-match Block keeps explicitly configured catch-all
+  rules for each address family.
+
 ### Agent 0.352.1, console 0.495.1
 
 - Cron Run Now handles percent input, command options and HOME the same

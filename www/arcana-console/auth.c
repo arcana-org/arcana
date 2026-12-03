@@ -2291,6 +2291,7 @@ struct account_save {
 	struct task		 task;
 	struct users_turn	 turn;
 	ucl_object_t		*change;
+	ucl_object_t		*ldap_settings;
 	const uint8_t		*setup_token;
 	bool			 published;
 	char			 why[256];
@@ -2307,7 +2308,8 @@ account_run(struct task *t)
 		    ucl_object_lookup(save->change, "after"), save->why,
 		    sizeof(save->why)));
 #endif
-	return (users_save(save->change, save->why, sizeof(save->why)));
+	return (users_save_with_ldap(save->change, save->ldap_settings,
+	    save->why, sizeof(save->why)));
 }
 
 static int
@@ -2351,6 +2353,7 @@ account_free(struct account_save *save)
 		task_destroy(&save->task);
 		ucl_object_unref(save->change);
 	}
+	ucl_object_unref(save->ldap_settings);
 	users_leave(&save->turn);
 }
 
@@ -2956,9 +2959,11 @@ pwlogin_run(struct task *t)
 {
 	struct pwlogin	*pl = (struct pwlogin *)t;
 	const char	*rn[ROLES_LDAP_MAX], *rg[ROLES_LDAP_MAX];
+	ucl_object_t	*settings;
 	int		 i;
 
-	if (pl->own || !ldap_enabled()) {
+	settings = pl->own ? NULL : settings_snapshot();
+	if (pl->own || !ldap_configured(settings)) {
 		/* Compared even for a user with none, the time the same. */
 		pl->ok = user_password_ok(pl->user, pl->password);
 		if (pl->ok)
@@ -2974,10 +2979,13 @@ pwlogin_run(struct task *t)
 			rn[i] = pl->rn[i];
 			rg[i] = pl->rg[i];
 		}
-		pl->ok = ldap_login(pl->user, pl->password, rn, rg, pl->nr,
+		pl->ok = ldap_login(settings, pl->user, pl->password, rn, rg, pl->nr,
 		    pl->who, sizeof(pl->who), pl->err, sizeof(pl->err),
 		    pl->roles, &pl->nroles, ROLES_LDAP_MAX, &pl->failed);
+		if (pl->ok)
+			pl->save.ldap_settings = ucl_object_ref(settings);
 	}
+	ucl_object_unref(settings);
 	explicit_bzero(pl->password, strlen(pl->password));
 	free(pl->password);
 	pl->password = NULL;
@@ -3001,6 +3009,29 @@ api_login_password_free(struct http_request *req)
 	req->hdlr_extra = NULL;
 }
 
+/* Compare mappings without relying on the order of the saved roles. */
+static bool
+pwlogin_mappings_current(const struct pwlogin *pl)
+{
+	const char *names[ROLES_LDAP_MAX], *groups[ROLES_LDAP_MAX];
+	int n;
+
+	n = roles_ldap_groups(names, groups, ROLES_LDAP_MAX);
+	if (n != pl->nr)
+		return (false);
+	for (int i = 0; i < n; i++) {
+		int j;
+
+		for (j = 0; j < n; j++)
+			if (names[j] != NULL && strcmp(names[j], pl->rn[i]) == 0 &&
+			    strcmp(groups[j], pl->rg[i]) == 0)
+				break;
+		if (j == n)
+			return (false);
+	}
+	return (true);
+}
+
 /* The sign-in tried: a session, or why not. */
 static int
 pwlogin_done(struct http_request *req, struct pwlogin *pl)
@@ -3021,6 +3052,9 @@ pwlogin_done(struct http_request *req, struct pwlogin *pl)
 			return (reply_error(req, pl->save.task.result, "store",
 			    "%s", pl->save.why));
 	}
+	if (pl->ok && !own && !pwlogin_mappings_current(pl))
+		return (reply_error(req, 409, "login", "the directory role "
+		    "mappings changed during sign-in, try again"));
 	if (pl->ok && !own && user_exists(pl->user) && !user_ldap(pl->user)) {
 		/* The name is a local user's (the built-in owner, keys
 		 * alone, among them): the directory's account of that
@@ -3037,6 +3071,9 @@ pwlogin_done(struct http_request *req, struct pwlogin *pl)
 		if (pl->save.change == NULL && (change = users_ldap_changes(
 		    pl->user, pl->roles, pl->nroles)) != NULL)
 			return (account_start(req, &pl->save, change, NULL));
+		if (!settings_ldap_current(pl->save.ldap_settings))
+			return (reply_error(req, 409, "login", "the directory "
+			    "settings changed during sign-in, try again"));
 		if (!user_exists(pl->user) || !user_ldap(pl->user)) {
 			pl->ok = false;
 			snprintf(pl->err, sizeof(pl->err), "the directory "

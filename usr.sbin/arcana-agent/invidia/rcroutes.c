@@ -166,7 +166,8 @@ parse_args(const char *args, int af, int fib, struct rd *r, const char **why)
 	char *plen = NULL, buf[INET6_ADDRSTRLEN + 8];
 	unsigned char bin[16];
 	bool host = false, net = false, iface = false;
-	int rfib = 0, len, rc = -1;
+	long rfib = 0;
+	int len, rc = -1;
 
 	memset(r, 0, sizeof(*r));
 	r->special = -1;
@@ -217,7 +218,7 @@ parse_args(const char *args, int af, int fib, struct rd *r, const char **why)
 					*why = "-fib not a number";
 					goto out;
 				}
-				rfib = (int)f;
+				rfib = f;
 			} else
 				r->ifn = strdup(v);
 		} else if (*tok == '-') {
@@ -594,7 +595,7 @@ rcr_read(const struct vc_file *files, size_t nfiles, int fib,
 
 /* A route's name: its prefix, made a variable's ("." ":" "/" "_"). */
 static void
-route_name(char *buf, size_t len, const char *prefix, size_t k)
+route_name(char *buf, size_t len, int fib, const char *prefix, size_t k)
 {
 	char *p;
 
@@ -604,6 +605,8 @@ route_name(char *buf, size_t len, const char *prefix, size_t k)
 			*p = '_';
 	if (k > 0)
 		snprintf(buf + strlen(buf), len - strlen(buf), "_%zu", k);
+	if (fib != 0)
+		snprintf(buf + strlen(buf), len - strlen(buf), "_fib%d", fib);
 }
 
 static int
@@ -661,6 +664,11 @@ struct wvar {
 	char	 value[512];
 };
 
+struct saved_route {
+	char	 name[256];
+	bool	 replace;
+};
+
 static bool
 wv_has(const struct wvar *v, size_t n, const char *name)
 {
@@ -671,29 +679,111 @@ wv_has(const struct wvar *v, size_t n, const char *name)
 	return (false);
 }
 
+/* Only recognized routes in the edited FIB may be replaced. */
+static bool
+route_in_fib(const struct vc_file *f, const struct vc_file *user, size_t nuser,
+    const char *name, int af, int fib)
+{
+	const struct vc_assign *a;
+	const char *args, *why;
+	struct rd r;
+	bool settled;
+
+	if ((a = vc_get(f, name)) != NULL) {
+		if (!vc_settled(f, name))
+			return (false);
+		args = a->value;
+	} else
+		args = rcvar(user, nuser, name, &settled);
+	if (args == NULL || parse_args(args, af, fib, &r, &why) != 1)
+		return (false);
+	free(r.prefix);
+	free(r.gw);
+	free(r.ifn);
+	return (true);
+}
+
+/* A kept list entry reserves its name even if its value is elsewhere. */
+static bool
+route_name_taken(const struct vc_file *f, const struct vc_file *user,
+    size_t nuser, const struct saved_route *sv, size_t ns, const char *name)
+{
+	bool settled;
+
+	for (size_t i = 0; i < ns; i++)
+		if (strcmp(sv[i].name, name) == 0)
+			return (!sv[i].replace);
+	return (vc_get(f, name) != NULL || rcvar(user, nuser, name, &settled) !=
+	    NULL || !settled);
+}
+
 /*
- * A family's routes of FIB fib, written: each variable set in place
- * where it is, the ones Arcana wrote before and no longer needs taken
- * out; so writing the same twice leaves the bytes as they were.
+ * Replace a family's routes in FIB fib. The list is shared by all FIBs.
+ * Keep other entries and their arguments, including ones we cannot read.
  */
 static int
-write_family(struct vc_file *f, int fib, int af, const yr4 *rv, size_t n,
-    char *err, size_t errlen)
+write_family(struct vc_file *f, const struct vc_file *user, size_t nuser,
+    int fib, int af, const yr4 *rv, size_t n, char *err, size_t errlen)
 {
 	const char *pre = af == AF_INET ? "" : "ipv6_";
-	char list[4096] = "", var[256], dvar[64], args[512], name[128];
+	const char *rpre = af == AF_INET ? "route_" : "ipv6_route_";
+	char *copy = NULL, *list = NULL, *p, *w;
+	char var[256], dvar[64], args[512], base[96], name[128];
 	const char *dflt = NULL;
 	const struct vc_assign *old;
 	struct wvar *nv = NULL;
-	size_t nn = 0;
+	struct saved_route *sv = NULL, *grown;
+	FILE *ls;
+	size_t nn = 0, nsave = 0, list_len = 0;
+	bool have_routes = false;
 	int error = 0;
 
+	snprintf(var, sizeof(var), "%sstatic_routes", pre);
+	if (!vc_settled(f, var)) {
+		snprintf(err, errlen, "%s: cannot determine the saved route names",
+		    var);
+		return (EBUSY);
+	}
 	if (fib == 0)
 		snprintf(dvar, sizeof(dvar), "%sdefaultrouter", pre);
 	else
 		snprintf(dvar, sizeof(dvar), "%sdefaultrouter_fib%d", pre, fib);
-	if ((nv = calloc(n * 8 + 1, sizeof(*nv))) == NULL)
+	if ((nv = calloc(n != 0 ? n : 1, 8 * sizeof(*nv))) == NULL)
 		return (ENOMEM);
+	if ((ls = open_memstream(&list, &list_len)) == NULL) {
+		error = errno;
+		free(nv);
+		return (error);
+	}
+	if ((old = vc_get(f, var)) != NULL && old->value != NULL &&
+	    (copy = strdup(old->value)) == NULL)
+		error = ENOMEM;
+	for (p = copy; p != NULL && error == 0 &&
+	    (w = strsep(&p, " \t")) != NULL; ) {
+		char *colon;
+
+		if (*w == '\0')
+			continue;
+		if ((grown = reallocarray(sv, nsave + 1, sizeof(*sv))) == NULL) {
+			error = ENOMEM;
+			break;
+		}
+		sv = grown;
+		if ((colon = strchr(w, ':')) != NULL)
+			*colon = '\0';
+		varname(sv[nsave].name, sizeof(sv[nsave].name), rpre, w);
+		if (colon != NULL)
+			*colon = ':';
+		sv[nsave].replace = route_in_fib(f, user, nuser, sv[nsave].name,
+		    af, fib);
+		if (!sv[nsave].replace) {
+			if (fprintf(ls, "%s%s", have_routes ? " " : "", w) < 0)
+				error = errno;
+			have_routes = true;
+		}
+		nsave++;
+	}
+	free(copy);
 	for (size_t i = 0; i < n && error == 0; i++) {
 		const yr4 *r = &rv[i];
 		const ynh4 *nh = r->next_hop;
@@ -738,50 +828,46 @@ write_family(struct vc_file *f, int fib, int af, const yr4 *rv, size_t n,
 				error = EINVAL;
 				break;
 			}
-			route_name(name, sizeof(name), r->destination_prefix,
+			route_name(base, sizeof(base), fib, r->destination_prefix,
 			    hops > 1 ? k + 1 : 0);
-			varname(nv[nn].name, sizeof(nv[nn].name), af ==
-			    AF_INET ? "route_" : "ipv6_route_", name);
+			strlcpy(name, base, sizeof(name));
+			for (size_t j = 1; ; j++) {
+				varname(nv[nn].name, sizeof(nv[nn].name), rpre,
+				    name);
+				if (!wv_has(nv, nn, nv[nn].name) &&
+				    !route_name_taken(f, user, nuser, sv, nsave,
+				    nv[nn].name))
+					break;
+				snprintf(name, sizeof(name), "%s_%zu", base, j);
+			}
 			strlcpy(nv[nn].value, args, sizeof(nv[nn].value));
 			nn++;
-			snprintf(list + strlen(list), sizeof(list) -
-			    strlen(list), "%s%s%s%s", list[0] != '\0' ? " " :
-			    "", name, only != NULL ? ":" : "", only != NULL ?
-			    only : "");
+			if (fprintf(ls, "%s%s%s%s", have_routes ? " " : "", name,
+			    only != NULL ? ":" : "", only != NULL ? only : "")
+			    < 0) {
+				error = errno;
+				break;
+			}
+			have_routes = true;
 		}
 	}
+	if (fclose(ls) == EOF && error == 0)
+		error = errno;
 	/* Set, each where it is. */
 	for (size_t i = 0; i < nn && error == 0; i++)
 		error = put(f, nv[i].name, nv[i].value, err, errlen);
-	/* What Arcana wrote before and does not now: out. */
-	snprintf(var, sizeof(var), "%sstatic_routes", pre);
-	if (error == 0 && (old = vc_get(f, var)) != NULL &&
-	    old->value != NULL) {
-		char *copy = strdup(old->value), *p, *w;
-
-		if (copy == NULL)
-			error = ENOMEM;
-		for (p = copy; error == 0 && (w = strsep(&p, " \t")) != NULL; ) {
-			char ov[256], *colon = strchr(w, ':');
-
-			if (*w == '\0')
-				continue;
-			if (colon != NULL)
-				*colon = '\0';
-			varname(ov, sizeof(ov), af == AF_INET ? "route_" :
-			    "ipv6_route_", w);
-			if (!wv_has(nv, nn, ov) && vc_unset(f, ov, err,
-			    errlen) == -1)
-				error = errno;
-		}
-		free(copy);
-	}
+	for (size_t i = 0; i < nsave && error == 0; i++)
+		if (sv[i].replace && !wv_has(nv, nn, sv[i].name) &&
+		    vc_unset(f, sv[i].name, err, errlen) == -1)
+			error = errno;
+	free(sv);
 	free(nv);
+	if (error == 0 && (list_len == 0 ? vc_unset(f, var, err, errlen) :
+	    vc_set(f, var, list, err, errlen)) == -1)
+		error = errno;
+	free(list);
 	if (error != 0)
 		return (error);
-	if ((list[0] == '\0' ? vc_unset(f, var, err, errlen) : vc_set(f, var,
-	    list, err, errlen)) == -1)
-		return (errno);
 	if ((dflt == NULL ? vc_unset(f, dvar, err, errlen) : vc_set(f, dvar,
 	    dflt, err, errlen)) == -1)
 		return (errno);
@@ -789,19 +875,33 @@ write_family(struct vc_file *f, int fib, int af, const yr4 *rv, size_t n,
 }
 
 int
-rcr_write(struct vc_file *f, int fib, const ysr *sr, char *err,
-    size_t errlen)
+rcr_write(struct vc_file *f, char *const *paths, size_t npaths, int fib,
+    const ysr *sr, char *err, size_t errlen)
 {
+	struct vc_file *user = NULL;
 	int error;
 
-	if ((error = write_family(f, fib, AF_INET, sr->v4ur_ipv4 != NULL ?
-	    sr->v4ur_ipv4->route.v : NULL, sr->v4ur_ipv4 != NULL ?
-	    sr->v4ur_ipv4->route.n : 0, err, errlen)) != 0)
-		return (error);
-	return (write_family(f, fib, AF_INET6, sr->v6ur_ipv6 != NULL ?
-	    (const yr4 *)(const void *)sr->v6ur_ipv6->route.v : NULL,
-	    sr->v6ur_ipv6 != NULL ? sr->v6ur_ipv6->route.n : 0, err,
-	    errlen));
+	if (npaths != 0 && (user = calloc(npaths, sizeof(*user))) == NULL)
+		return (ENOMEM);
+	/* A merged list in f can name an assignment kept in a user's file. */
+	for (size_t i = 0; i < npaths; i++)
+		if (vc_read(&user[i], VC_SH, paths[i], err, errlen) == -1) {
+			error = errno != 0 ? errno : EIO;
+			goto out;
+		}
+	error = write_family(f, user, npaths, fib, AF_INET,
+	    sr->v4ur_ipv4 != NULL ? sr->v4ur_ipv4->route.v : NULL,
+	    sr->v4ur_ipv4 != NULL ? sr->v4ur_ipv4->route.n : 0, err, errlen);
+	if (error == 0)
+		error = write_family(f, user, npaths, fib, AF_INET6,
+		    sr->v6ur_ipv6 != NULL ? (const void *)sr->v6ur_ipv6->route.v :
+		    NULL, sr->v6ur_ipv6 != NULL ? sr->v6ur_ipv6->route.n : 0,
+		    err, errlen);
+out:
+	for (size_t i = 0; i < npaths; i++)
+		vc_free(&user[i]);
+	free(user);
+	return (error);
 }
 
 /*
@@ -818,8 +918,9 @@ struct hop {
 	int		 special;		/* -1 none */
 };
 
-static size_t
-hops_of(const ysr *sr, struct hop *v, size_t max)
+/* Count the hops, or fill the vector sized by an earlier count. */
+static int
+hops_of(const ysr *sr, struct hop *v, size_t *count)
 {
 	size_t n = 0;
 
@@ -833,10 +934,19 @@ hops_of(const ysr *sr, struct hop *v, size_t max)
 
 		for (size_t i = 0; i < nr; i++) {
 			const ynh4 *nh = rv[i].next_hop;
-			size_t k, m = nh->next_hop_list != NULL ?
-			    nh->next_hop_list->next_hop.n : 1;
+			size_t k, m;
 
-			for (k = 0; k < m && n < max; k++, n++) {
+			if (nh == NULL)
+				return (EINVAL);
+			m = nh->next_hop_list != NULL ?
+			    nh->next_hop_list->next_hop.n : 1;
+			if (m > SIZE_MAX - n)
+				return (EOVERFLOW);
+			if (v == NULL) {
+				n += m;
+				continue;
+			}
+			for (k = 0; k < m; k++, n++) {
 				const char *gw = nh->next_hop_list != NULL ?
 				    nh->next_hop_list->next_hop.v[k].
 				    next_hop_address : nh->next_hop_address;
@@ -858,7 +968,8 @@ hops_of(const ysr *sr, struct hop *v, size_t max)
 			}
 		}
 	}
-	return (n);
+	*count = n;
+	return (0);
 }
 
 static bool
@@ -968,6 +1079,8 @@ hop_do(struct snl_state *ss, const struct hop *h, int fib, bool add,
 	    !snl_send_message(ss, hdr))
 		return (ENOMEM);
 	if (!snl_read_reply_code(ss, hdr->nlmsg_seq, &e)) {
+		if (!add && e.error == ESRCH)
+			return (ESRCH);
 		snprintf(err, errlen, "%s %s%s%s%s: %s", add ? "add" : "delete",
 		    h->prefix, h->gw[0] != '\0' ? " via " : "", h->gw,
 		    h->ifn[0] != '\0' ? " dev" : "", e.error_str != NULL ?
@@ -977,16 +1090,15 @@ hop_do(struct snl_state *ss, const struct hop *h, int fib, bool add,
 	return (0);
 }
 
-#define	APPLY_MAX	1024
-
 /*
  * FIB fib's static routes made new's from old's, the kernel's as old
  * applied them: hops of old not in new deleted, then new's not in old
- * added; what was done undone if one fails.  0, or an errno and err.
+ * added. Undo only changes that took effect. Report the first undo
+ * failure separately from the failure that triggered the rollback.
  */
 int
 rcr_apply(int fib, const ysr *old, const ysr *new, rcr_hop_fn *by, char *err,
-    size_t errlen)
+    size_t errlen, char *undo, size_t undolen)
 {
 	struct hop *ov = NULL, *nv = NULL;
 	struct snl_state ss;
@@ -994,17 +1106,20 @@ rcr_apply(int fib, const ysr *old, const ysr *new, rcr_hop_fn *by, char *err,
 	size_t *del = NULL, *add = NULL;
 	int error = 0;
 
-	if ((ov = calloc(APPLY_MAX, sizeof(*ov))) == NULL ||
-	    (nv = calloc(APPLY_MAX, sizeof(*nv))) == NULL ||
-	    (del = calloc(APPLY_MAX, sizeof(*del))) == NULL ||
-	    (add = calloc(APPLY_MAX, sizeof(*add))) == NULL) {
-		free(ov);
-		free(nv);
-		free(del);
-		return (ENOMEM);
+	err[0] = undo[0] = '\0';
+	if ((error = hops_of(old, NULL, &no)) != 0 ||
+	    (error = hops_of(new, NULL, &nn)) != 0)
+		goto out;
+	if ((ov = calloc(no != 0 ? no : 1, sizeof(*ov))) == NULL ||
+	    (nv = calloc(nn != 0 ? nn : 1, sizeof(*nv))) == NULL ||
+	    (del = calloc(no != 0 ? no : 1, sizeof(*del))) == NULL ||
+	    (add = calloc(nn != 0 ? nn : 1, sizeof(*add))) == NULL) {
+		error = ENOMEM;
+		goto out;
 	}
-	no = hops_of(old, ov, APPLY_MAX);
-	nn = hops_of(new, nv, APPLY_MAX);
+	/* The input trees stay fixed through the apply. */
+	(void)hops_of(old, ov, &no);
+	(void)hops_of(new, nv, &nn);
 	if (!snl_init(&ss, NETLINK_ROUTE)) {
 		error = errno != 0 ? errno : EIO;
 		goto out;
@@ -1014,8 +1129,12 @@ rcr_apply(int fib, const ysr *old, const ysr *new, rcr_hop_fn *by, char *err,
 
 		for (size_t k = 0; k < nn && !keep; k++)
 			keep = hop_eq(&ov[i], &nv[k]);
-		if (!keep && (error = hop_do(&ss, &ov[i], fib, false, by, err,
-		    errlen)) == 0)
+		if (keep)
+			continue;
+		error = hop_do(&ss, &ov[i], fib, false, by, err, errlen);
+		if (error == ESRCH)
+			error = 0;
+		else if (error == 0)
 			del[ndel++] = i;
 	}
 	for (size_t i = 0; i < nn && error == 0; i++) {
@@ -1027,19 +1146,23 @@ rcr_apply(int fib, const ysr *old, const ysr *new, rcr_hop_fn *by, char *err,
 		    errlen)) == 0)
 			add[nadd++] = i;
 	}
-	if (error != 0) {
-		char ignore[128];
+	/* Undo in reverse order, even if an earlier inverse failed. */
+	while (error != 0 && (nadd > 0 || ndel > 0)) {
+		bool restore = nadd == 0;
+		const struct hop *h = restore ? &ov[del[--ndel]] :
+		    &nv[add[--nadd]];
+		char why[256] = "";
+		int e;
 
-		/* Undone, the other way round. */
-		while (nadd > 0)
-			(void)hop_do(&ss, &nv[add[--nadd]], fib, false, by,
-			    ignore, sizeof(ignore));
-		while (ndel > 0)
-			(void)hop_do(&ss, &ov[del[--ndel]], fib, true, by,
-			    ignore, sizeof(ignore));
+		e = hop_do(&ss, h, fib, restore, by, why, sizeof(why));
+		if (e != 0 && (restore || e != ESRCH) && undo[0] == '\0')
+			snprintf(undo, undolen, "%s", why[0] != '\0' ? why :
+			    strerror(e));
 	}
 	snl_free(&ss);
 out:
+	if (error != 0 && err[0] == '\0')
+		snprintf(err, errlen, "%s", strerror(error));
 	free(ov);
 	free(nv);
 	free(del);
