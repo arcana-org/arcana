@@ -12976,7 +12976,17 @@ gre9\ *|tun9\ *)
 	name=$1
 	shift
 	case "$1" in
-	destroy) rm -f "$name.live" ;;
+	destroy)
+		if [ ! -f refuse-live-before ]; then
+			rm -f "$name.live"
+		fi
+		if [ -f refuse-live-destroy ]; then
+			if [ -f successor-jails ]; then
+				mv successor-jails jails
+			fi
+			echo 'clone destroy refused' >&2
+			exit 1
+		fi ;;
 	create) : > "$name.live" ;;
 	*) [ -f "$name.live" ] || exit 1
 	   printf '%s\n' "$*" >> "$name.live" ;;
@@ -13071,7 +13081,15 @@ EOF
 	cat > fake-helper <<'EOF'
 #!/bin/sh
 case "$3" in
-interfaces) [ -f inventory.json ] || exit 1; cat inventory.json; exit ;;
+interfaces)
+	if [ -f observe-gre9 ] && [ ! -f gre9.live ]; then
+		[ ! -f refuse-inventory ] || exit 1
+		echo '{"interfaces":[]}'
+		exit
+	fi
+	[ -f inventory.json ] || exit 1
+	cat inventory.json
+	exit ;;
 exists)
 	case "$4" in gre9|tun9)
 		if [ -f "$4.live" ]; then echo 1; else echo 0; fi
@@ -13179,6 +13197,43 @@ EOF
 	    "$JGC" -s -p -c "$SOCK" interface lo0 destroy
 	atf_check -o match:'^cloned_interfaces="lo0"$' cat rc.conf
 	atf_check test -f lo0.live
+
+	# A failed live destroy can have removed the clone already.
+	cat > inventory.json <<'EOF'
+{"interfaces":[{"name":"gre9","up":false,"mtu":1372,"fib":1,"tunnelfib":2,"addresses":[]}]}
+EOF
+	touch observe-gre9 refuse-live-destroy
+	: > ifconfig.log
+	atf_check -s exit:1 -o match:'clone destroy refused.*undone' \
+	    "$JGC" -s -j gateway -c "$SOCK" interface gre9 destroy
+	atf_check -o inline:'fib 1\ntunnelfib 2\nmtu 1372\ndown\n' cat gre9.live
+
+	# Keep the existing clone when destroy did nothing.
+	touch refuse-live-before
+	: > ifconfig.log
+	atf_check -s exit:1 -o match:'clone destroy refused' \
+	    "$JGC" -s -j gateway -c "$SOCK" interface gre9 destroy
+	atf_check -o inline:'-j 4 gre9 destroy\n' cat ifconfig.log
+	atf_check -o inline:'fib 1\ntunnelfib 2\nmtu 1372\ndown\n' cat gre9.live
+
+	# Do not attempt recreation when the jail cannot report its inventory.
+	rm refuse-live-before
+	touch refuse-inventory
+	: > ifconfig.log
+	atf_check -s exit:1 \
+	    -o match:'could not be undone: the current interface inventory could not be read' \
+	    "$JGC" -s -j gateway -c "$SOCK" interface gre9 destroy
+	atf_check -o inline:'-j 4 gre9 destroy\n' cat ifconfig.log
+	atf_check -s exit:1 test -f gre9.live
+
+	# A jail with the same name can have been restarted during destroy.
+	rm refuse-inventory
+	touch gre9.live
+	printf 'gateway 5 new %s\n' "$r" > successor-jails
+	: > ifconfig.log
+	atf_check -s exit:1 -o match:'jail gateway changed during the interface removal' \
+	    "$JGC" -s -j gateway -c "$SOCK" interface gre9 destroy
+	atf_check -o inline:'-j 4 gre9 destroy\n' cat ifconfig.log
 }
 safe_if_destroy_cleanup()
 {

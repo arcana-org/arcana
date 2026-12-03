@@ -1928,6 +1928,32 @@ undo_ipfw_kept(struct qjob *j, struct work *w, const char **errp)
 	return (rc_restore_vars(w, change->modules, change->nmodules, errp));
 }
 
+static int
+undo_if_destroy_live(struct qjob *j, struct work *w, const char **errp)
+{
+	ucl_object_t	*current;
+	const char	*name;
+
+	if ((j->if_destroy_changes & (IF_DESTROY_LIVE |
+	    IF_DESTROY_LIVE_FAILED)) == 0 || j->undo_if == NULL)
+		return (0);
+	name = j->spec.interface;
+	if ((j->if_destroy_changes & IF_DESTROY_LIVE_FAILED) != 0) {
+		if (undo_jail_scope(w, "interface removal", errp) != 0)
+			return (-1);
+		if (if_snapshot(w, name, &current) != 0) {
+			*errp = "the current interface inventory could not be read";
+			return (-1);
+		}
+		if (current != NULL) {
+			ucl_object_unref(current);
+			return (0);
+		}
+	}
+	return (if_recreate(w, name, j->undo_if, j->undo_fib, j->undo_tunnelfib,
+	    errp));
+}
+
 /*
  * The steps that take j's change back, in w: the job's own, or a dry
  * run's that says them (jobs_undo_preview()).  -1 and *ep: failed.
@@ -1945,11 +1971,7 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 	case ARC_JOB_KIND_IF_DESTROY: {
 		const char	*ce;
 
-		rc = 0;
-		if ((j->if_destroy_changes & IF_DESTROY_LIVE) != 0 &&
-		    j->undo_if != NULL)
-			rc = if_recreate(w, sp->interface, j->undo_if, j->undo_fib,
-			    j->undo_tunnelfib, &e);
+		rc = undo_if_destroy_live(j, w, &e);
 		if ((j->if_destroy_changes & IF_DESTROY_CLONE_LIST) != 0 &&
 		    undo_rc_override(w, &j->undo_rc[0], j->if_destroy_list_after,
 		    NULL, "interface removal", &ce) != 0) {

@@ -93,6 +93,12 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.5
+
+- Safe clone removal recreates a missing interface if `ifconfig` reported
+  failure after removing it. Rollback checks that the jail is still the
+  same and that its interface inventory can confirm the removal.
+
 ### Agent 0.352.4
 
 - Safe clone removal restores the boot list if `sysrc` changes it

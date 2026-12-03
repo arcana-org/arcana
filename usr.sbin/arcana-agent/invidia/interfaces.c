@@ -1373,6 +1373,8 @@ do_if_destroy_tracked(struct work *w, const char *ifname, bool persist,
 	argv[2] = (char *)(uintptr_t)"destroy";
 	argv[3] = NULL;
 	if (run_exec(w, argv, &res) != 0) {
+		if (changed != NULL && res.status > 0)
+			*changed |= IF_DESTROY_LIVE_FAILED;
 		*errp = wtext(w, exec_error(w, &res, "ifconfig"));
 		return (-1);
 	}
