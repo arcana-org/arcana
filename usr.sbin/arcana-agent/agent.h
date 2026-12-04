@@ -832,12 +832,23 @@ const char	*service_rcvar(struct work *, const char *, const char **);
 bool		 valid_var_name(const char *);
 int		 do_service_action(struct work *, const char *, uint8_t,
 		    struct service_action_rsp *);
-struct service_config_progress {
-	size_t	attempted, completed;
+struct service_boot_change {
+	struct service_boot_var *vars;
+	const char		*files;
+	size_t			 n;
+	bool			 attempted;
 };
+int		 do_service_action_tracked(struct work *, const char *, uint8_t,
+		    struct service_action_rsp *, struct service_boot_change *);
+int		 service_boot_prepare(struct work *, struct service_boot_change *,
+		    const struct arc_variable *, size_t, const char **);
+int		 service_boot_apply(struct work *, struct service_boot_change *,
+		    const char *, const char *, const char **);
+int		 service_boot_undo(struct work *, struct service_boot_change *,
+		    const char **);
 int		 do_service_config(struct work *,
 		    const struct service_config_req *,
-		    struct service_config_rsp *, struct service_config_progress *);
+		    struct service_config_rsp *, struct service_boot_change *);
 int		 service_read(struct work *, const char *,
 		    struct service_config_rsp *);
 bool		 service_state(struct work *, const char *, bool *, bool *);

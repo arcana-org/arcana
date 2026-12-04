@@ -815,7 +815,7 @@ rc_alias_file(struct work *w, const char *path, struct vc_file *f,
 }
 
 static int
-rc_alias_literal(const struct vc_file *f, const char *key, const char **value)
+rc_file_literal(const struct vc_file *f, const char *key, const char **value)
 {
 	const struct vc_assign *a;
 	size_t			 i;
@@ -832,6 +832,311 @@ rc_alias_literal(const struct vc_file *f, const char *key, const char **value)
 		*value = a->value;
 	}
 	return (0);
+}
+
+struct service_boot_layer {
+	const char	*file, *before, *assigned, *prior;
+	bool		 attempted, failed;
+};
+
+struct service_boot_var {
+	const char		   *key;
+	struct service_boot_layer *layers;
+	size_t			    n;
+	bool			    removes;
+};
+
+/* The parser supplies the value span. Recognize a single parameter read. */
+static bool
+service_boot_depends(const struct vc_file *f, const struct vc_assign *a,
+    const char *key)
+{
+	const char *p, *end;
+	size_t	    n;
+
+	p = f->text + a->voff;
+	end = f->text + a->vend;
+	if (end - p >= 2 && *p == '"' && end[-1] == '"') {
+		p++;
+		end--;
+	}
+	if (p == end || *p++ != '$')
+		return (true);
+	if (end - p >= 2 && *p == '{' && end[-1] == '}') {
+		p++;
+		end--;
+	}
+	n = strspn(p, "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	    "abcdefghijklmnopqrstuvwxyz0123456789_");
+	return (n == 0 || n != (size_t)(end - p) || isdigit((unsigned char)*p) ||
+	    (n == strlen(key) && strncmp(p, key, n) == 0));
+}
+
+/* Only assignments that sysrc can remove and put back individually. */
+static int
+service_boot_read(struct work *w, const char *file, const char *key,
+    const char **value, bool missing_ok, bool may_remove)
+{
+	struct work		 read;
+	struct vc_file		 f;
+	const struct vc_assign	*a;
+	const char		*raw, *line;
+	char			*buf;
+	size_t			 i, length;
+	bool			 found;
+	int			 rc;
+
+	*value = NULL;
+	work_init(&read);
+	read.jail = w->jail;
+	read.jid = w->jid;
+	read.jroot = w->jroot;
+	buf = scope_slurp(&read, file, &length);
+	if (buf == NULL) {
+		rc = missing_ok && errno == ENOENT ? 0 : -1;
+		work_free(&read);
+		return (rc);
+	}
+	rc = vc_parse(&f, VC_SH, buf, length, NULL, 0);
+	explicit_bzero(buf, length);
+	work_free(&read);
+	if (rc != 0)
+		return (-1);
+	rc = rc_file_literal(&f, key, &raw);
+	found = false;
+	for (i = 0; rc == 0 && i < f.na; i++) {
+		a = &f.a[i];
+		if (strcmp(a->name, key) != 0) {
+			/* sysrc would append the restored assignment after this. */
+			if (may_remove && found && (a->flags & VC_COMPUTED) != 0 &&
+			    service_boot_depends(&f, a, key))
+				rc = -1;
+			continue;
+		}
+		found = true;
+		line = f.text + a->soff;
+		line += strspn(line, " \t");
+		length = strlen(key);
+		if (strncmp(line, key, length) != 0 || line[length] != '=' ||
+		    a->send <= a->soff || memchr(f.text + a->soff, '\n',
+		    a->send - a->soff - 1) != NULL)
+			rc = -1;
+	}
+	if (rc == 0 && raw != NULL)
+		*value = wstrdup(w, raw);
+	explicit_bzero(f.text, f.len);
+	vc_free(&f);
+	return (rc);
+}
+
+static char *
+service_boot_files(struct work *w)
+{
+	struct execres	 res;
+
+	if (rc_boot_run(w, NULL, "-n", "rc_conf_files", true, &res) != 0)
+		return (NULL);
+	return (rc_boot_line(w, &res));
+}
+
+static struct service_boot_var *
+service_boot_find(struct service_boot_change *change, const char *key)
+{
+	size_t	 i;
+
+	for (i = 0; i < change->n; i++)
+		if (strcmp(change->vars[i].key, key) == 0)
+			return (&change->vars[i]);
+	return (NULL);
+}
+
+int
+service_boot_prepare(struct work *w, struct service_boot_change *change,
+    const struct arc_variable *vars, size_t n, const char **errp)
+{
+	struct service_boot_var	*var;
+	struct service_boot_layer *layer;
+	const char		*key, *native, *effective, *winning, *origin, *e;
+	char			*list, *file, **paths;
+	size_t			 i, j, nf, cap;
+	int			 rc;
+
+	change->files = service_boot_files(w);
+	if (change->files == NULL)
+		goto files_unknown;
+	list = wstrdup(w, change->files);
+	paths = NULL;
+	nf = cap = 0;
+	while ((file = strsep(&list, " \t")) != NULL) {
+		if (*file == '\0')
+			continue;
+		if (*file != '/' || file[strlen(file) - 1] == '/' ||
+		    !rc_value_ok(file) || strpbrk(file, "*?[") != NULL ||
+		    strstr(file, "//") != NULL || strstr(file, "/./") != NULL ||
+		    strstr(file, "/../") != NULL ||
+		    strcmp(strrchr(file, '/'), "/.") == 0 ||
+		    strcmp(strrchr(file, '/'), "/..") == 0 ||
+		    strcmp(file, "/etc/defaults/rc.conf") == 0)
+			goto files_unknown;
+		for (j = 0; j < nf && strcmp(paths[j], file) != 0; j++)
+			;
+		if (j == nf) {
+			paths = wgrow(w, paths, nf, &cap, sizeof(*paths));
+			paths[nf++] = file;
+		}
+	}
+	if (nf == 0)
+		goto files_unknown;
+	change->vars = wcalloc(w, n, sizeof(*change->vars));
+	for (i = 0; i < n; i++) {
+		key = vars[i].key;
+		if (service_boot_find(change, key) != NULL)
+			continue;
+		var = &change->vars[change->n++];
+		var->key = key;
+		for (j = i; j < n; j++)
+			if (vars[j].remove && strcmp(vars[j].key, key) == 0) {
+				var->removes = true;
+				break;
+			}
+		var->n = nf;
+		var->layers = wcalloc(w, nf, sizeof(*var->layers));
+		winning = NULL;
+		file = NULL;
+		for (j = 0; j < nf; j++) {
+			layer = &var->layers[j];
+			layer->file = paths[j];
+			if (service_boot_read(w, layer->file, key, &layer->before,
+			    true, var->removes) != 0 || !rc_value_ok(layer->before))
+				goto unrestorable;
+			if (layer->before != NULL) {
+				file = paths[j];
+				winning = layer->before;
+			}
+		}
+		exec_set_secret(true);
+		rc = rc_read_raw_override(w, key, &effective, &native, &e);
+		exec_set_secret(false);
+		if (rc != 0 || rc_boot_origin(w, NULL, key, &origin) != 0)
+			goto unrestorable;
+		if (!rc_same(winning, native) || !rc_same(file, origin) ||
+		    (native != NULL && !rc_same(native, effective)))
+			goto unrestorable;
+	}
+	return (0);
+unrestorable:
+	*errp = wfmt(w, "not changed: %s cannot be put back through sysrc", key);
+	return (-1);
+files_unknown:
+	*errp = "not changed: could not establish the jail's boot files";
+	return (-1);
+}
+
+static int
+service_boot_write(struct work *w, const char *key, const char *file,
+    const char *value, const char **errp)
+{
+	struct execres	 res;
+
+	if (undo_jail_scope(w, "service job", errp) != 0)
+		return (-1);
+	if (rc_boot_run(w, file, value == NULL ? "-x" : NULL, value == NULL ?
+	    key : wfmt(w, "%s=%s", key, value), false, &res) == 0)
+		return (0);
+	*errp = value == NULL ? wfmt(w, "could not unset %s in %s", key, file) :
+	    wtext(w, wmask(w, exec_error(w, &res, "sysrc")));
+	return (-1);
+}
+
+int
+service_boot_apply(struct work *w, struct service_boot_change *change,
+    const char *key, const char *value, const char **errp)
+{
+	struct service_boot_var	*var;
+	struct service_boot_layer *layer, *target;
+	const char		*raw, *expected;
+	size_t			 i;
+
+	var = service_boot_find(change, key);
+	if (undo_jail_scope(w, "service job", errp) != 0)
+		return (-1);
+	if (var == NULL || !rc_same(change->files, service_boot_files(w))) {
+		*errp = wfmt(w, "the boot files for %s changed before writing", key);
+		return (-1);
+	}
+	target = &var->layers[0];
+	for (i = 0; i < var->n; i++) {
+		layer = &var->layers[i];
+		expected = layer->attempted ? layer->assigned : layer->before;
+		if (service_boot_read(w, layer->file, key, &raw,
+		    layer->before == NULL, value == NULL && layer->before != NULL)
+		    != 0 || !rc_same(raw, expected))
+			goto conflict;
+		if (raw != NULL)
+			target = layer;
+	}
+	for (i = 0; i < var->n; i++) {
+		layer = &var->layers[i];
+		expected = layer->attempted ? layer->assigned : layer->before;
+		if (value != NULL ? layer != target : expected == NULL)
+			continue;
+		if (service_boot_read(w, layer->file, key, &raw,
+		    layer->before == NULL, value == NULL && layer->before != NULL)
+		    != 0 || !rc_same(raw, expected))
+			goto conflict;
+		layer->prior = expected;
+		layer->assigned = value;
+		layer->attempted = change->attempted = true;
+		layer->failed = service_boot_write(w, key, layer->file, value,
+		    errp) != 0;
+		if (layer->failed)
+			return (-1);
+	}
+	return (0);
+conflict:
+	*errp = wfmt(w, "%s in %s changed before writing", key, layer->file);
+	return (-1);
+}
+
+int
+service_boot_undo(struct work *w, struct service_boot_change *change,
+    const char **errp)
+{
+	struct service_boot_var	*var;
+	struct service_boot_layer *layer;
+	const char		*raw, *e;
+	size_t			 i, j;
+
+	*errp = NULL;
+	if (!change->attempted)
+		return (0);
+	if (undo_jail_scope(w, "service job", errp) != 0)
+		return (-1);
+	for (i = 0; i < change->n; i++) {
+		var = &change->vars[i];
+		for (j = 0; j < var->n; j++) {
+			layer = &var->layers[j];
+			if (!layer->attempted)
+				continue;
+			if (service_boot_read(w, layer->file, var->key, &raw,
+			    layer->before == NULL, false) != 0)
+				e = wfmt(w, "%s changed in %s", var->key,
+				    layer->file);
+			else if (rc_same(raw, layer->before))
+				continue;
+			else if (rc_same(raw, layer->assigned) ||
+			    (layer->failed && rc_same(raw, layer->prior))) {
+				if (service_boot_write(w, var->key, layer->file,
+				    layer->before, &e) == 0)
+					continue;
+			} else
+				e = wfmt(w, "%s changed in %s", var->key,
+				    layer->file);
+			if (*errp == NULL)
+				*errp = e;
+		}
+	}
+	return (*errp == NULL ? 0 : -1);
 }
 
 /* Unsetting one local literal must not expose a second assignment. */
@@ -863,7 +1168,7 @@ rc_alias_sparse_literal(struct work *w, const char *key, const char **value,
 				continue;
 			goto ambiguous;
 		}
-		valid = rc_alias_literal(&f, key, &v) == 0 &&
+		valid = rc_file_literal(&f, key, &v) == 0 &&
 		    (v == NULL || (canonical && !seen));
 		if (canonical && valid && v != NULL)
 			*value = wstrdup(w, v);
@@ -1048,7 +1353,7 @@ rc_alias_sparse_edit(struct work *w, const struct arc_variable *saved,
 		return (-1);
 	}
 	rc = -1;
-	if (rc_alias_literal(&f, saved->key, &current) != 0 ||
+	if (rc_file_literal(&f, saved->key, &current) != 0 ||
 	    !rc_same(current, restore ? NULL : saved->value)) {
 		*errp = wfmt(w, "%s changed before the address edit", saved->key);
 		goto done;

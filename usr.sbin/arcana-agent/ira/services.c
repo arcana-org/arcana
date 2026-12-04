@@ -1283,13 +1283,13 @@ svc_current(struct work *w, const struct script *sc)
 }
 
 int
-do_service_action(struct work *w, const char *name, uint8_t action,
-    struct service_action_rsp *rsp)
+do_service_action_tracked(struct work *w, const char *name, uint8_t action,
+    struct service_action_rsp *rsp, struct service_boot_change *change)
 {
 	const struct script	*sc;
 	struct script		*all;
 	struct execres		 res;
-	const char		*verb, *rcvar, *e;
+	const char		*verb, *rcvar, *e, *value;
 	char			*argv[3];
 	size_t			 n;
 
@@ -1312,10 +1312,15 @@ do_service_action(struct work *w, const char *name, uint8_t action,
 			rsp->error = e;
 			goto out;
 		}
+		value = action == ARC_SERVICE_ACTION_ENABLE ? "YES" : "NO";
+		if (change != NULL) {
+			rsp->ok = service_boot_apply(w, change, rcvar, value,
+			    &rsp->error) == 0;
+			break;
+		}
 		/* A jail's rc.conf: sysrc -j <jid> (run_exec()'s scope). */
 		argv[0] = (char *)(uintptr_t)opts.sysrc_bin;
-		argv[1] = wfmt(w, "%s=%s", rcvar,
-		    action == ARC_SERVICE_ACTION_ENABLE ? "YES" : "NO");
+		argv[1] = wfmt(w, "%s=%s", rcvar, value);
 		argv[2] = NULL;
 		if (run_exec(w, argv, &res) == 0)
 			rsp->ok = true;
@@ -1363,6 +1368,14 @@ out:
 	return (0);
 }
 
+int
+do_service_action(struct work *w, const char *name, uint8_t action,
+    struct service_action_rsp *rsp)
+{
+
+	return (do_service_action_tracked(w, name, action, rsp, NULL));
+}
+
 /* What service name's script says of itself, and its extra commands. */
 static void
 svc_about(struct work *w, const char *name, struct service_config_rsp *rsp)
@@ -1393,12 +1406,11 @@ svc_about(struct work *w, const char *name, struct service_config_rsp *rsp)
 /*
  * The variables of a service: those in rc.conf whose name starts with
  * the script's name or with its rcvar's stem, as "sysrc -a" lists them.
- * Variables in the request are set or unset first. A safe job keeps
- * the number attempted so it can check them after a failed write.
+ * Variables in the request are set or unset first.
  */
 int
 do_service_config(struct work *w, const struct service_config_req *rq,
-    struct service_config_rsp *rsp, struct service_config_progress *progress)
+    struct service_config_rsp *rsp, struct service_boot_change *change)
 {
 	const struct script	*sc;
 	struct script		*all;
@@ -1409,8 +1421,6 @@ do_service_config(struct work *w, const struct service_config_req *rq,
 	size_t			 n, i, nv, cap, stemlen, namelen;
 	int			 rc;
 
-	if (progress != NULL)
-		memset(progress, 0, sizeof(*progress));
 	name = rq->service;
 	rsp->has_ok = true;
 	rsp->ok = false;
@@ -1455,12 +1465,11 @@ do_service_config(struct work *w, const struct service_config_req *rq,
 
 		value = var->remove ? NULL : var->value != NULL ? var->value :
 		    "";
-		if (progress != NULL)
-			progress->attempted++;
-		if (rc_restore_value(w, var->key, value, &rsp->error) != 0)
+		rc = change != NULL ? service_boot_apply(w, change, var->key,
+		    value, &rsp->error) : rc_restore_value(w, var->key, value,
+		    &rsp->error);
+		if (rc != 0)
 			goto out;
-		if (progress != NULL)
-			progress->completed++;
 	}
 
 	/* What rc.conf holds now. */

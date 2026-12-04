@@ -71,7 +71,7 @@ struct qjob {
 	size_t			 undo_nvars;
 	struct sysfile_change	 sysfile_change;
 	struct service_file_change service_file_change;
-	struct service_config_progress service_config_progress;
+	struct service_boot_change service_boot_change;
 	bool			 service_action_attempted;
 	bool			 service_was_running;
 	struct wg_change	 wg_change;
@@ -906,30 +906,6 @@ undo_files_back(struct qjob *j, struct work *w, const char **errp)
 	return (rc);
 }
 
-/* Save the jail's literal override, distinct from an inherited value. */
-static const char *
-undo_snap_rc(struct qjob *j, const char *name)
-{
-	struct arc_variable	*var;
-	const char		*effective, *e;
-	int			 rc;
-
-	var = &j->undo_rc[j->undo_nrc];
-	exec_set_secret(true);
-	rc = rc_read_raw_override(&j->w, name, &effective, &var->value, &e);
-	exec_set_secret(false);
-	if (rc != 0)
-		return (wfmt(&j->w, "not changed: %s could not be read for "
-		    "rollback", name));
-	if (!rc_value_ok(var->value) || (var->value != NULL &&
-	    !rc_same(var->value, effective)))
-		return (wfmt(&j->w, "not changed: %s cannot be put back "
-		    "through sysrc", name));
-	var->key = name;
-	j->undo_nrc++;
-	return (NULL);
-}
-
 /* What a safe change kept to put things back: gone, keys zeroed. */
 static void
 undo_forget(struct qjob *j)
@@ -1195,39 +1171,10 @@ undo_sysfile(struct qjob *j, struct work *w, const char **errp)
 static int
 undo_service_config(struct qjob *j, struct work *w, const char **errp)
 {
-	const struct arc_variable	*vars, *previous;
-	const char			*e;
-	size_t				 i, k, n;
 
 	if (j->undo_rca != NULL)
 		return (service_job_undo(w, j->undo_rca, errp));
-	n = j->service_config_progress.attempted;
-	if (n == 0)
-		return (0);
-	if (undo_jail_scope(w, "service job", errp) != 0)
-		return (-1);
-	*errp = NULL;
-	vars = j->spec.variables.v;
-	for (i = 0; i < n; i++) {
-		for (k = i + 1; k < n; k++)
-			if (strcmp(vars[i].key, vars[k].key) == 0)
-				break;
-		if (k != n)
-			continue;
-		/* A failed unset can leave the value from an earlier set. */
-		previous = NULL;
-		if (i >= j->service_config_progress.completed)
-			for (k = i; k > 0; k--)
-				if (strcmp(vars[i].key, vars[k - 1].key) == 0) {
-					previous = &vars[k - 1];
-					break;
-				}
-		if (rc_restore_raw_override(w, &j->undo_rc[i],
-		    rc_assigned(&vars[i]), previous != NULL ? rc_assigned(previous) :
-		    NULL, "service configuration edit", &e) != 0 && *errp == NULL)
-			*errp = e;
-	}
-	return (*errp == NULL ? 0 : -1);
+	return (service_boot_undo(w, &j->service_boot_change, errp));
 }
 
 static int
@@ -1239,16 +1186,14 @@ undo_service_action(struct qjob *j, struct work *w, const char **errp)
 
 	if (j->undo_rca != NULL)
 		return (service_job_undo(w, j->undo_rca, errp));
+	sp = &j->spec;
+	if (sp->service_action == ARC_SERVICE_ACTION_ENABLE ||
+	    sp->service_action == ARC_SERVICE_ACTION_DISABLE)
+		return (service_boot_undo(w, &j->service_boot_change, errp));
 	if (!j->service_action_attempted)
 		return (0);
 	if (undo_jail_scope(w, "service job", errp) != 0)
 		return (-1);
-	sp = &j->spec;
-	if (sp->service_action == ARC_SERVICE_ACTION_ENABLE ||
-	    sp->service_action == ARC_SERVICE_ACTION_DISABLE)
-		return (rc_restore_raw_override(w, &j->undo_rc[0],
-		    sp->service_action == ARC_SERVICE_ACTION_ENABLE ? "YES" :
-		    "NO", NULL, "service action", errp));
 	if (service_rollback_state(w, sp->service, j->service_was_running,
 	    &restored, errp) != 0)
 		return (-1);
@@ -1268,9 +1213,9 @@ static const char *
 undo_prepare(struct qjob *j)
 {
 	const struct arc_job_spec	*sp;
+	struct arc_variable		 var;
 	const char			*e, *rcv;
 	char				 descr[256];
-	size_t				 i;
 	bool				 running, up;
 
 	/*
@@ -1380,7 +1325,9 @@ undo_prepare(struct qjob *j)
 			    NULL)
 				return (wfmt(&j->w, "not changed: %s",
 				    e != NULL ? e : "no rcvar"));
-			return (undo_snap_rc(j, rcv));
+			var = (struct arc_variable){ .key = rcv };
+			return (service_boot_prepare(&j->w, &j->service_boot_change,
+			    &var, 1, &e) == 0 ? NULL : e);
 		}
 		if (sp->service_action == ARC_SERVICE_ACTION_ENABLE ||
 		    sp->service_action == ARC_SERVICE_ACTION_DISABLE)
@@ -1403,10 +1350,8 @@ undo_prepare(struct qjob *j)
 			return (wfmt(&j->w, "not changed: a safe change of a "
 			    "jail's service puts back %zu variables at most",
 			    nitems(j->undo_rc)));
-		for (i = 0; i < sp->variables.n; i++)
-			if ((e = undo_snap_rc(j, sp->variables.v[i].key)) != NULL)
-				return (e);
-		break;
+		return (service_boot_prepare(&j->w, &j->service_boot_change,
+		    sp->variables.v, sp->variables.n, &e) == 0 ? NULL : e);
 	case ARC_JOB_KIND_IPFW:
 		if (strcmp(sp->verb, "enable") == 0 ||
 		    strcmp(sp->verb, "disable") == 0) {
@@ -2309,7 +2254,9 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 		}
 		memset(&sar, 0, sizeof(sar));
 		j->service_action_attempted = sp->safe && !w->dry;
-		do_service_action(w, sp->service, sp->service_action, &sar);
+		do_service_action_tracked(w, sp->service, sp->service_action, &sar,
+		    !w->dry && j->service_boot_change.vars != NULL ?
+		    &j->service_boot_change : NULL);
 		ok = sar.ok;
 		if (!ok && j->service_action_attempted)
 			j->undo_none = false;
@@ -2606,7 +2553,7 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 			cq.variables.v = sp->variables.v;
 			cq.variables.n = sp->variables.n;
 			(void)do_service_config(w, &cq, &cr,
-			    sp->safe && !w->dry ? &j->service_config_progress :
+			    sp->safe && !w->dry ? &j->service_boot_change :
 			    NULL);
 			ok = cr.ok;
 			error = cr.error;
@@ -2718,7 +2665,7 @@ run(struct qjob *j, bool lane)
 	    jail_address_changed(j->jail_address) || l2_changed(&j->l2_change) ||
 	    j->sysfile_change.attempted != 0 ||
 	    j->service_file_change.after != NULL ||
-	    j->service_config_progress.attempted != 0 ||
+	    j->service_boot_change.attempted ||
 	    j->service_action_attempted ||
 	    j->firewall_change.live ||
 	    j->firewall_change.kept != NULL ||

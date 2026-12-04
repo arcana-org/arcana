@@ -120,7 +120,9 @@ if [ "\$1" = -j ]; then
 	shift 2
 fi
 # -f: beneath the jail's root, with -j.
-[ "\$1" = -f ] && { conf=\$jr\$2; touch "\$conf"; shift 2; }
+[ "\$1" = -f ] && { conf=\$jr\$2; shift 2; }
+[ -n "\$jr" ] && [ "\$*" = '-i -n rc_conf_files' ] &&
+    { echo '/etc/rc.conf'; exit; }
 ign=no
 [ "\$1" = -i ] && { ign=yes; shift; }
 if [ "\$*" = '-n ifconfig_lo0_alias0' ] && [ -f $(pwd)/fail-carp-read ]; then
@@ -144,15 +146,18 @@ put()
 }
 case "\$1" in
 -a|-A)	sed -e 's/="\(.*\)"\$/: \1/' "\$conf" ;;
--F)	[ "\$2" = -n ] || exit 2
-	if grep -q "^\$3=" "\$conf"; then
-		echo "\$conf"
-	elif [ -f rc.defaults ] && grep -q "^\$3=" rc.defaults; then
+-F|-Fn)
+	if [ "\$1" = -F ]; then
+		[ "\$2" = -n ] || exit 2
+		shift
+	fi
+	grep -qs "^\$2=" "\$conf" && { echo "\${conf#\$jr}"; exit; }
+	if [ -f rc.defaults ] && grep -q "^\$2=" rc.defaults; then
 		echo /etc/defaults/rc.conf
 	else
 		exit 1
 	fi ;;
--n|-rn)	grep -q "^\$2=" "\$conf" || conf=rc.defaults
+-n|-rn)	grep -qs "^\$2=" "\$conf" || conf=rc.defaults
 	[ -f "\$conf" ] && grep -q "^\$2=" "\$conf" || exit 1
 	sed -n "s/^\$2=\"\(.*\)\"\\\$/\1/p" "\$conf" ;;
 -x)	grep -q "^\$2=" "\$conf" || { [ \$ign = yes ] && exit 0; exit 1; }
@@ -167,6 +172,7 @@ case "\$1" in
 	new=\$(echo " \$old " | sed -e "s/ \$val / /" -e 's/^ *//' -e 's/ *\$//')
 	put "\$key" "\$new" ;;
 *=*)	key=\${1%%=*}; val=\${1#*=}
+	touch "\$conf"
 	grep -v "^\$key=" "\$conf" > "\$conf.new"
 	printf '%s="%s"\n' "\$key" "\$val" >> "\$conf.new"
 	mv "\$conf.new" "\$conf"; echo "\$key: \$val" ;;
@@ -16907,12 +16913,12 @@ services_jail_rollback_body()
 	mv fake-sysrc fake-sysrc.original
 	cat > fake-sysrc <<'EOF'
 #!/bin/sh
-if [ "$*" = '-j 7 sshd_extra=partial' ]; then
+if [ "$*" = '-j 7 -f /etc/rc.conf sshd_extra=partial' ]; then
 	./fake-sysrc.original "$@"
 	echo 'service setting failed after writing' >&2
 	exit 1
 fi
-if [ "$*" = '-j 7 -i -x sshd_flags' ]; then
+if [ "$*" = '-j 7 -f /etc/rc.conf -i -x sshd_flags' ]; then
 	echo 'service setting removal refused' >&2
 	exit 1
 fi
@@ -16924,7 +16930,7 @@ EOF
 	    sshd_extra=partial
 	atf_check -o match:'^sshd_flags="-u"$' \
 	    -o match:'^sshd_extra="kept"$' cat jroot/etc/rc.conf
-	atf_check -s exit:1 -o match:'could not unset sshd_flags: undone' \
+	atf_check -s exit:1 -o match:'could not unset sshd_flags in /etc/rc.conf: undone' \
 	    "$JGC" -s -c "$SOCK" service -j edge sshd config sshd_flags=-6 \
 	    -x sshd_flags
 	atf_check -o match:'^sshd_flags="-u"$' cat jroot/etc/rc.conf
@@ -17040,7 +17046,7 @@ EOF
 	atf_check -s exit:1 -o match:'not changed: sshd_flags cannot be put back' \
 	    "$JGC" -s -c "$SOCK" service -j edge sshd config sshd_extra=new \
 	    sshd_flags=-6
-	atf_check -o not-match:'^-j 7 sshd_.*=' cat sysrc.log
+	atf_check -o not-match:'^-j 7 .*sshd_.*=' cat sysrc.log
 	atf_check cmp rc.before jroot/etc/rc.conf
 
 	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" \
@@ -17060,10 +17066,226 @@ EOF
 	: > sysrc.log
 	atf_check -s exit:1 -o match:'not changed: sshd_enable cannot be put back' \
 	    "$JGC" -s -c "$SOCK" service -j edge sshd disable
-	atf_check -o not-match:'^-j 7 sshd_enable=' cat sysrc.log
+	atf_check -o not-match:'^-j 7 .*sshd_enable=' cat sysrc.log
 	atf_check cmp rc.before jroot/etc/rc.conf
 }
 services_jail_rc_expressions_cleanup()
+{
+	stop_daemon
+}
+
+service_layers_setup()
+{
+	mkdir -p jroot/etc/rc.d replacement/etc/rc.d
+	printf '#!/bin/sh\n' > jroot/etc/rc.d/sshd
+	chmod +x jroot/etc/rc.d/sshd
+	cp -p jroot/etc/rc.d/sshd replacement/etc/rc.d/sshd
+	printf 'edge 7 new %s/jroot\n' "$(pwd)" > jails
+	printf '#!/bin/sh\nexit 0\n' > fake-jexec
+	chmod +x fake-jexec
+	start_daemon
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'FAKE'
+#!/bin/sh
+[ "$1" = -j ] || exec ./fake-sysrc.original "$@"
+case "$*" in
+*sshd_*|*rc_conf_files*) ;;
+*) exec ./fake-sysrc.original "$@" ;;
+esac
+printf '%s\n' "$*" >> layer-ops
+root=$(awk -v jid="$2" '$2 == jid { print $4 }' jails)
+[ -n "$root" ] || exit 1
+shift 2
+layers="/etc/rc.conf /etc/rc.conf.local"
+file=
+if [ "$1" = -f ]; then
+	file=$2
+	shift 2
+fi
+[ "$1" != -i ] || shift
+case "$*" in
+'-n rc_conf_files') printf '%s\n' "$layers"; exit ;;
+esac
+mode=$1
+case "$mode" in
+-F) shift; [ "$1" = -n ] || exit 2; mode=origin ;;
+-Fn) mode=origin ;;
+-rn|-n|-x) ;;
+*) mode=set ;;
+esac
+[ "$mode" = set ] || shift
+key=${1%%=*}
+origin=
+for layer in ${file:-$layers}; do
+	grep -qs "^[[:space:]]*$key=" "$root$layer" && origin=$layer
+done
+case "$mode" in
+origin)
+	if [ "$key" = sshd_flags ] && [ -f fail-layer-origin ]; then
+		echo 'boot origin read refused' >&2
+		exit 1
+	fi
+	[ -n "$origin" ] || exit 1
+	printf '%s\n' "$origin"
+	;;
+-rn|-n)
+	[ -n "$origin" ] || exit 1
+	sed -n "s/^[[:space:]]*${key}=\"\(.*\)\"$/\1/p" "$root$origin" | tail -1
+	;;
+-x)
+	[ -n "$origin" ] || exit 1
+	for layer in ${file:-$layers}; do
+		path=$root$layer
+		grep -qs "^[[:space:]]*$key=" "$path" || continue
+		grep -v "^[[:space:]]*$key=" "$path" > "$path.new"
+		mv "$path.new" "$path" || exit 1
+		if [ "$key" = sshd_flags ] && [ "$layer" = /etc/rc.conf.local ] &&
+		    [ -f fail-after-removal ]; then
+			printf 'sshd_flags="operator"\n' >> "$root/etc/rc.conf"
+			echo 'second layer failed after removing its assignment' >&2
+			exit 1
+		fi
+	done
+	;;
+set)
+	path="$root${file:-${origin:-/etc/rc.conf}}"
+	touch "$path" || exit 1
+	grep -v "^[[:space:]]*$key=" "$path" > "$path.new"
+	printf '%s="%s"\n' "$key" "${1#*=}" >> "$path.new"
+	mv "$path.new" "$path"
+	;;
+esac
+FAKE
+	chmod +x fake-sysrc
+}
+
+atf_test_case services_jail_rc_layers cleanup
+services_jail_rc_layers_head()
+{
+	atf_set descr "Safe jail service unset restores each original boot layer"
+}
+services_jail_rc_layers_body()
+{
+	local id
+
+	service_layers_setup
+	printf 'hostname="lab"\nsshd_flags="-4"\nsshd_label="${hostname}"\n' \
+	    > jroot/etc/rc.conf
+	printf 'sshd_flags="-6"\nsshd_comments="keep"\nsshd_extra=""\n' 	    > jroot/etc/rc.conf.local
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" 	    service -j edge sshd config -x sshd_flags -x sshd_extra
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the layered unset did not reach confirmation"
+	atf_check -o inline:'hostname="lab"\nsshd_label="${hostname}"\n' \
+	    cat jroot/etc/rc.conf
+	atf_check -o inline:'sshd_comments="keep"\n' cat jroot/etc/rc.conf.local
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone' 	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o inline:'sshd_flags="-4"\n' grep '^sshd_flags=' jroot/etc/rc.conf
+	atf_check -o inline:'sshd_flags="-6"\n' grep '^sshd_flags=' jroot/etc/rc.conf.local
+	atf_check -o inline:'sshd_extra=""\n' grep '^sshd_extra=' jroot/etc/rc.conf.local
+	atf_check -s exit:1 grep '^sshd_extra=' jroot/etc/rc.conf
+
+	atf_check -o match:'confirmed: it stays' "$JGC" -s -c "$SOCK" 	    service -j edge sshd config -x sshd_flags -x sshd_extra
+	atf_check -o inline:'hostname="lab"\nsshd_label="${hostname}"\n' \
+	    cat jroot/etc/rc.conf
+	atf_check -o inline:'sshd_comments="keep"\n' cat jroot/etc/rc.conf.local
+}
+services_jail_rc_layers_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case services_jail_rc_layer_conflict cleanup
+services_jail_rc_layer_conflict_head()
+{
+	atf_set descr "Safe service rollback preserves other files and recovers a partial unset"
+}
+services_jail_rc_layer_conflict_body()
+{
+	local id
+
+	service_layers_setup
+	printf 'sshd_enable="NO"\n' > jroot/etc/rc.conf.local
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" 	    service -j edge sshd config sshd_flags=-6
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the service set did not reach confirmation"
+	printf 'sshd_flags="-6"\n' >> jroot/etc/rc.conf.local
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone' 	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -s exit:1 grep '^sshd_flags=' jroot/etc/rc.conf
+	atf_check -o inline:'sshd_flags="-6"\n' grep '^sshd_flags=' jroot/etc/rc.conf.local
+
+	printf 'sshd_flags="-4"\n' > jroot/etc/rc.conf
+	touch fail-after-removal
+	atf_check -s exit:1 -o match:'could not be undone: sshd_flags changed' 	    "$JGC" -s -c "$SOCK" service -j edge sshd config -x sshd_flags
+	atf_check -o inline:'sshd_flags="operator"\n' grep '^sshd_flags=' 	    jroot/etc/rc.conf
+	atf_check -o inline:'sshd_flags="-6"\n' grep '^sshd_flags=' jroot/etc/rc.conf.local
+}
+services_jail_rc_layer_conflict_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case services_jail_rc_layer_guard cleanup
+services_jail_rc_layer_guard_head()
+{
+	atf_set descr "Safe service rollback refuses duplicate assignments and a different jail"
+}
+services_jail_rc_layer_guard_body()
+{
+	local id
+
+	service_layers_setup
+	printf 'sshd_flags="-4"\nsshd_flags="-6"\n' > jroot/etc/rc.conf
+	printf 'sshd_extra=""\n' > jroot/etc/rc.conf.local
+	cp jroot/etc/rc.conf before
+	atf_check -s exit:1 -o match:'not changed: sshd_flags cannot be put back' 	    "$JGC" -s -c "$SOCK" service -j edge sshd config sshd_extra=new -x sshd_flags
+	atf_check cmp before jroot/etc/rc.conf
+	atf_check -o inline:'sshd_extra=""\n' cat jroot/etc/rc.conf.local
+
+	printf 'sshd_flags="-4"\n' > jroot/etc/rc.conf
+	cp jroot/etc/rc.conf before
+	touch fail-layer-origin
+	atf_check -s exit:1 -o match:'not changed: sshd_flags cannot be put back' \
+	    "$JGC" -s -c "$SOCK" service -j edge sshd config sshd_extra=new -x sshd_flags
+	atf_check cmp before jroot/etc/rc.conf
+	atf_check -o inline:'sshd_extra=""\n' cat jroot/etc/rc.conf.local
+	rm fail-layer-origin
+
+	# Recreating the literal at EOF would change the dependent assignment.
+	printf 'sshd_dependent="$sshd_flags"\n' >> jroot/etc/rc.conf
+	cp jroot/etc/rc.conf before
+	atf_check -s exit:1 -o match:'not changed: sshd_flags cannot be put back' \
+	    "$JGC" -s -c "$SOCK" service -j edge sshd config -x sshd_flags
+	atf_check cmp before jroot/etc/rc.conf
+	printf 'sshd_flags="-4"\n' > jroot/etc/rc.conf
+
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" 	    service -j edge sshd config -x sshd_flags
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the original jail did not reach confirmation"
+	printf 'edge 7 new %s/replacement\n' "$(pwd)" > jails
+	: > replacement/etc/rc.conf
+	: > layer-ops
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: jail edge changed' 	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o empty cat replacement/etc/rc.conf layer-ops
+
+	printf 'edge 7 new %s/jroot\n' "$(pwd)" > jails
+	printf 'sshd_flags="-4"\n' > jroot/etc/rc.conf
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" 	    service -j edge sshd config -x sshd_flags
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the original jail did not reach confirmation"
+	: > jails
+	: > layer-ops
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: jail edge changed' 	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o empty cat jroot/etc/rc.conf layer-ops
+}
+services_jail_rc_layer_guard_cleanup()
 {
 	stop_daemon
 }
@@ -17182,7 +17404,7 @@ services_jail_body()
 	cat > fake-sysrc <<'EOF'
 #!/bin/sh
 case "$*" in
-"-j 7 crowdsec_extra=refused")
+"-j 7 -f /etc/rc.conf crowdsec_extra=refused")
 	echo "second service write refused" >&2
 	exit 1
 	;;
@@ -17195,7 +17417,7 @@ case "$*" in
 "-j 7 -i -x crowdsec_missing")
 	exit 1
 	;;
-"-j 7 -i -x crowdsec_saved")
+"-j 7 -f /etc/rc.conf -i -x crowdsec_saved")
 	echo "service setting removal refused" >&2
 	exit 1
 	;;
@@ -17207,13 +17429,13 @@ EOF
 	    "$JGC" -s -c "$SOCK" service -j svcj crowdsec config \
 	    crowdsec_flags=-v crowdsec_extra=refused crowdsec_untouched=yes
 	atf_check -o file:jail.rc.sorted sort jroot/etc/rc.conf
-	atf_check -o match:'^-j 7 crowdsec_flags=-v$' \
-	    -o not-match:'^-j 7 (crowdsec_untouched=|-i -x crowdsec_untouched)' \
+	atf_check -o match:'^-j 7 -f /etc/rc.conf crowdsec_flags=-v$' \
+	    -o not-match:'^-j 7 -f /etc/rc.conf (crowdsec_untouched=|-i -x crowdsec_untouched)' \
 	    cat sysrc.log
 	# Native sysrc reports an absent variable with status 1 and no output.
 	atf_check -o match:'confirmed: it stays' "$JGC" -s -c "$SOCK" service \
 	    -j svcj crowdsec config -x crowdsec_missing
-	atf_check -s exit:1 -o match:'could not unset crowdsec_saved: undone' \
+	atf_check -s exit:1 -o match:'could not unset crowdsec_saved in /etc/rc.conf: undone' \
 	    "$JGC" -s -c "$SOCK" service -j svcj crowdsec config \
 	    crowdsec_flags=-v -x crowdsec_saved
 	atf_check -o file:jail.rc.sorted sort jroot/etc/rc.conf
@@ -35425,6 +35647,9 @@ atf_init_test_cases()
 	atf_add_test_case services_jail
 	atf_add_test_case services_jail_rollback
 	atf_add_test_case services_jail_rc_expressions
+	atf_add_test_case services_jail_rc_layers
+	atf_add_test_case services_jail_rc_layer_conflict
+	atf_add_test_case services_jail_rc_layer_guard
 	atf_add_test_case services_jail_watch
 	atf_add_test_case services_status_retry
 	atf_add_test_case services_status_interrupted
