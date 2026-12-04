@@ -32,20 +32,33 @@ CBLINK_YANG_DIR?= ${CBLINK_PREFIX}/share/cblink/yang
 .endif
 
 _arc_mods=	${ARC_YANG}
-_arc_sids=	-s ${ARC_SIDS}
+_arc_sids=	${ARC_SIDS}
 .if ${ARC_CLUSTER:Uno} == "yes"
 _arc_mods+=	${ARC_CLUSTER_YANG}
-_arc_sids+=	-s ${ARC_CLUSTER_SIDS}
+_arc_sids+=	${ARC_CLUSTER_SIDS}
 .endif
 
 SRCS+=		arcana_v2.h arcana_v2_schema.c arcana.h
 CLEANFILES+=	arcana_v2.h arcana_v2_schema.c arcana.h arcana.h.tmp
-# One generator run makes the header and the tables: the header stands
-# for both.
+# The header is the common producer. A missing companion forces that
+# producer even when the header is current.
+_arc_generated_missing: .PHONY
+.if !exists(${.OBJDIR}/arcana_v2_schema.c)
+arcana_v2.h: _arc_generated_missing
+.endif
 arcana_v2_schema.c: arcana_v2.h
-arcana_v2.h: ${_arc_mods} ${ARC_SIDS} ${CBLINK_GEN}
-	${CBLINK_GEN} -m h,schema -b arcana_v2 -o ${.OBJDIR} ${_arc_sids} \
-	    -p ${ARC_YANG_DIR} -p ${CBLINK_YANG_DIR} ${_arc_mods} > /dev/null
+.PRECIOUS: arcana_v2.h
+arcana_v2.h: ${_arc_mods} ${_arc_sids} ${CBLINK_GEN} \
+    ${.PARSEDIR}/arcana.wire.mk
+	set -e; stage=$$(mktemp -d "${.OBJDIR}/.arcana_v2.XXXXXX"); \
+	trap 'rm -rf "$$stage"' EXIT; trap 'exit 1' HUP INT TERM; \
+	${CBLINK_GEN} -m h,schema -b arcana_v2 -o "$$stage" \
+	    ${_arc_sids:@m@-s ${m}@} -p ${ARC_YANG_DIR} \
+	    -p ${CBLINK_YANG_DIR} ${_arc_mods} > /dev/null; \
+	test -s "$$stage/arcana_v2.h"; test -s "$$stage/arcana_v2_schema.c"; \
+	rm -f "${.TARGET}"; \
+	mv "$$stage/arcana_v2_schema.c" .; \
+	mv "$$stage/arcana_v2.h" "${.TARGET}"
 arcana.h: ${ARC_SPEC} ${ARC_WIRE_AWK} arcana_v2.h
 	awk -v out=h -v base=arcana_v2 -f ${ARC_WIRE_AWK} ${ARC_SPEC} \
 	    > ${.TARGET}.tmp

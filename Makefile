@@ -265,11 +265,13 @@ _VARIANT_CLUSTER=	no
 .else
 _VARIANT_CLUSTER=	yes
 .endif
+_VARIANT_OBJDIR=	${.OBJDIR}/variant/www/arcana-console
 check-variant: .PHONY
 .if ${MK_CONSOLE} != "no"
-	@mkdir -p ${.OBJDIR}/variant/www/arcana-console && \
-	    env MAKEOBJDIR=${.OBJDIR}/variant/www/arcana-console \
+	@mkdir -p ${_VARIANT_OBJDIR} && \
+	    env MAKEOBJDIR=${_VARIANT_OBJDIR} \
 	    ${MAKE} -j${CHECK_JOBS} -C ${.CURDIR}/www/arcana-console \
+	    _CONSOLE_VARIANT_OBJDIR=${_VARIANT_OBJDIR} \
 	    MK_CLUSTER=${_VARIANT_CLUSTER} MK_TESTS=no all > \
 	    ${.OBJDIR}/variant/build.log 2>&1 || { tail -40 \
 	    ${.OBJDIR}/variant/build.log; echo "check-variant: the console" \

@@ -19,6 +19,12 @@ MAN=		arcana-console.8
 
 .include "${.CURDIR}/../../share/mk/arcana.mk"
 
+# check-variant keeps the configured dependency paths. Override the object
+# directory after make's MAKEOBJDIRPREFIX lookup selected the normal one.
+.if defined(_CONSOLE_VARIANT_OBJDIR)
+.OBJDIR:	${_CONSOLE_VARIANT_OBJDIR}
+.endif
+
 # The consoles of a cluster to each other (nodes.c, its Raft craft.c):
 # a family served and asked both, built with WITH_CLUSTER alone; without
 # it nocluster.c answers as a console that is not one of a cluster, and

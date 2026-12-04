@@ -142,29 +142,43 @@ ARC_YMODS+=	arcana-console@2026-11-05
 # as one not named: those left out, each spec one word, quoted.
 _arc_yfeats=	${ARC_YFEATS:[*]:S/-F /-F/g:[@]:N*\:}
 
+_arc_ysources=	ymodel_schema.c
 .if ${ARC_YANG_SERVER:Uno} == "yes"
 _arc_yparts=	h,schema,server
+_arc_ysources+=	ymodel_server.c
 # The modules imported only, name@revision by commas: ietf-yang-library's
 # import-only-module list (the tables have the implemented ones alone).
 CFLAGS+=	-DARC_YIMPORT_LIST=\"${ARC_YIMPORTS:ts,}\"
 SRCS+=		ymodel_server.c
 CLEANFILES+=	ymodel_server.c
-ymodel_server.c: ymodel.h
 .else
 _arc_yparts=	h,schema
 .endif
 SRCS+=		ymodel.h ymodel_schema.c
 CLEANFILES+=	ymodel.h ymodel_schema.c
-ymodel_schema.c: ymodel.h
+.for source in ${_arc_ysources}
+.if !exists(${.OBJDIR}/${source})
+ymodel.h: _arc_generated_missing
+.endif
+.endfor
+${_arc_ysources}: ymodel.h
+.PRECIOUS: ymodel.h
 # The submodules the modules include (arcana-jobs-kinds, generated from
 # jobs.yaml), which no list names.
 _arc_ysubs!=	cd ${ARC_YANG_DIR} && grep -l '^submodule ' *.yang || true
 ymodel.h: ${ARC_YMODS:@m@${ARC_YANG_DIR}/${m}.yang ${ARC_YANG_DIR}/${m}.sid@} \
     ${ARC_YIMPORTS:@m@${ARC_YANG_DIR}/${m}.sid@} ${CBLINK_GEN} \
     ${_arc_ysubs:@m@${ARC_YANG_DIR}/${m}@} ${.PARSEDIR}/arcana.yang.mk
-	cd ${ARC_YANG_DIR} && ${CBLINK_GEN} -m ${_arc_yparts} -b ymodel \
-	    -o ${.OBJDIR} ${_arc_yfeats:@f@'${f}'@} \
+	set -e; stage=$$(mktemp -d "${.OBJDIR}/.ymodel.XXXXXX"); \
+	trap 'rm -rf "$$stage"' EXIT; trap 'exit 1' HUP INT TERM; \
+	cd ${ARC_YANG_DIR}; \
+	${CBLINK_GEN} -m ${_arc_yparts} -b ymodel -o "$$stage" \
+	    ${_arc_yfeats:@f@'${f}'@} \
 	    ${ARC_YMODS:@m@-s ${m}.sid@} ${ARC_YIMPORTS:@m@-s ${m}.sid@} \
-	    -p ${CBLINK_YANG_DIR} ${ARC_YMODS:S/$/.yang/} > /dev/null
+	    -p ${CBLINK_YANG_DIR} ${ARC_YMODS:S/$/.yang/} > /dev/null; \
+	for file in ${_arc_ysources} ymodel.h; do test -s "$$stage/$$file"; done; \
+	rm -f "${.OBJDIR}/${.TARGET}"; \
+	for file in ${_arc_ysources}; do mv "$$stage/$$file" "${.OBJDIR}/"; done; \
+	mv "$$stage/ymodel.h" "${.OBJDIR}/${.TARGET}"
 
 .endif	# !target(__<arcana.yang.mk>__)
