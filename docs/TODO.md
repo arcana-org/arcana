@@ -471,7 +471,8 @@
   says no pid while it runs and has no pidfile, or has no pidfile
   while stopped, is seen within a minute (its status run every 60 s).
   The same check retries a status command that could not run on its
-  previous attempt (agent_test:services_status_retry).
+  previous attempt. It uses elapsed timer intervals even when the
+  system clock moves backward (agent_test:services_status_retry).
   Known pidfiles on missing or unwatchable paths and those beyond the
   descriptor budget keep the 15 s polling fallback. Covered by
   agent_test:services_pidfile_late, services_pidfile_reused_root,
@@ -518,9 +519,12 @@ Written and tested with stand-ins only:
   without `--enable-profiling`; packet_stats.log is parsed from its
   format as util-profiling.c writes it (8.0), with files written by
   hand.
-- A jail's share of the CPUs and its memory from rctl_get_racct(2): the
-  lab VM's kernel has kern.racct.enable off, and turning it on needs a
-  reboot; what is read when it is off is run for real.
+- A jail's share of the CPUs and its memory from rctl_get_racct(2).
+  The disabled-accounting case ran on the earlier lab VM. Accounting
+  is enabled on both current development systems, but their jailed
+  users cannot read accounting for their own processes and have no
+  visible child jail. The remaining check needs a lab Agent with
+  permission to read counters for a disposable child jail.
 - SD-WAN: the steering by BFD on the lab, resource faults; DNS sent to
   the service's resolver by ipfw `fwd` (ipfw takes the rule; no query
   has gone through it); DHCPv6 at a UNI (dnsmasq's enable-ra) and the
@@ -532,9 +536,11 @@ Written and tested with stand-ins only:
   host's network whose devfs shows bpf(4), Squid and c-icap on a
   jail's addresses (its loopback the jail's first address), freshclam
   run there (service -j).
-- Suricata's interfaces' queue interrupts (hw.intrnames, cpuset -x) on
-  a NIC with RSS queues: the lab VM's interrupts are virtio's, named by
-  no interface.
+- Suricata's queue interrupts on a NIC with RSS queues. The current
+  development jails expose interrupt descriptions and readable IRQ
+  affinity, but none of the descriptions match a visible interface.
+  The remaining check needs a lab NIC with interface-prefixed queue
+  interrupt names and readable affinity.
 - Firefox: the console is tested in headless Chromium only.
 - The install offer on a real phone: Chrome's prompt on Android, the
   wording for Safari on iOS and for Firefox.
