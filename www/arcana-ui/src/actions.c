@@ -5503,6 +5503,15 @@ load_settings(void)
 	if (app.by_token)
 		return;
 	rc_get(rc_c(url, sizeof(url), "settings"), NULL, settings_cb, NULL);
+}
+
+void
+load_alarm_inventory(void)
+{
+	char	url[200];
+
+	if (app.by_token)
+		return;
 	for (int i = 0; i < app.nservers; i++)
 		rc_get(rc_h(url, sizeof(url), app.servers[i].id,
 		    "ietf-alarms:alarms/alarm-inventory"), NULL, inventory_cb,

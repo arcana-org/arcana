@@ -2414,6 +2414,9 @@ dispatch(const char *act, const char *arg, const char *value)
 		app.show_quiet = !app.show_quiet;
 	} else if (strcmp(act, "settings") == 0 || strcmp(act, "keys") == 0 ||
 	    strcmp(act, "set-tab") == 0 || strcmp(act, "aaa-tab") == 0) {
+		bool was_notify = app.node == NODE_SETTINGS &&
+		    app.settab == SET_NOTIFY;
+
 		/* Settings, a section: opened at its first tab, or one named. */
 		if (app.node != NODE_SETTINGS) {
 			app.node = NODE_SETTINGS;
@@ -2446,6 +2449,8 @@ dispatch(const char *act, const char *arg, const char *value)
 			    app.aaatab == AAA_GROUPS)
 				users_load();
 		}
+		if (app.settab == SET_NOTIFY && !was_notify)
+			load_alarm_inventory();
 		if ((app.settab == SET_NEWS || app.settab == SET_UPDATE) &&
 		    !app.notes_busy && (app.notes == NULL ||
 		    strcmp(app.notes_for, "console") != 0))

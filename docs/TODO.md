@@ -352,8 +352,12 @@
   the agent's fault types (gula/yalarms.c, kinds[]), by hand, for their
   labels; since console 0.442.2 a type a host's alarm inventory (RFC
   8632) has and the page does not name has a row too, by the host's
-  description. Settings has a { } Schema panel with the generated
-  arcana-console tree (pwa_test:pwa_shell).
+  description. Console 0.495.23 reads the alarm inventories on entry
+  to Notifications, including a direct link. Other Settings sections
+  and the host rollback timer avoid the fleet-wide read. Reentering
+  Notifications retries the currently visible hosts
+  (pwa_test:pwa_notify_inventory). Settings has a { } Schema panel
+  with the generated arcana-console tree (pwa_test:pwa_shell).
 - The mesh: agents joined by SCTP associations, each to at least a
   configured number of others (2 unless set), so that the console
   reaches an agent it has lost through one it still has. SCTP only,

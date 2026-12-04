@@ -891,6 +891,7 @@ bool		 service_busy(const struct server *, const char *);
 const char	*svc_key(const char *);
 bool		 packages_busy(const struct server *);
 void		 load_settings(void);
+void		 load_alarm_inventory(void);
 void		 load_push(void);
 void		 load_tokens(void);
 void		 token_new(void);

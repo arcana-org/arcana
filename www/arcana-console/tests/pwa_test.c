@@ -10395,6 +10395,119 @@ ATF_TC_CLEANUP(pwa_notify_cases, tc)
 	browser_stop();
 }
 
+static int
+inventory_count(const char *phase, int expected)
+{
+	int	count;
+
+	count = (int)js_num("inventoryReads.length");
+	printf("Alarm inventory requests at %s: %d\n", phase, count);
+	ATF_CHECK_EQ_MSG(expected, count, "alarm inventory requests at %s",
+	    phase);
+	return (count);
+}
+
+/* The Agent's dynamic alarm kinds are needed only on Notifications. */
+ATF_TC_WITH_CLEANUP(pwa_notify_inventory);
+ATF_TC_HEAD(pwa_notify_inventory, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "Settings defers Agent alarm inventory "
+	    "until Notifications and uses the current visible hosts on re-entry");
+	atf_tc_set_md_var(tc, "timeout", "120");
+}
+ATF_TC_BODY(pwa_notify_inventory, tc)
+{
+	ucl_object_t	*v;
+	char		 path[180], hash[128];
+
+	prologue(tc, 2);
+	js_str(hash, sizeof(hash), "location.hash");
+	ATF_REQUIRE(strncmp(hash, "#/hosts/", 8) == 0);
+	run("window.timerSaved = false; fetch('/restconf/data/arcana-console:"
+	    "settings', { method: 'PATCH', headers: { 'Content-Type': "
+	    "'application/yang-data+json', 'X-Arcana': '1' }, body: "
+	    "JSON.stringify({ 'arcana-console:settings': { 'safe-wait': 47 } })"
+	    " }).then(r => { window.timerSaved = r.ok; });");
+	wait_js("window.timerSaved", 10);
+	v = wd("POST", "/session/goog/cdp/execute", "{\"cmd\":\"Page."
+	    "addScriptToEvaluateOnNewDocument\",\"params\":{\"source\":\""
+	    "window.inventoryReads = []; window.visible = null; "
+	    "window.failInventory = location.search.includes('retry'); "
+	    "const realFetch = window.fetch; window.fetch = (u, o) => { "
+	    "const path = new URL(String(u.url || u), location.href).pathname; "
+	    "if (path.endsWith('/alarm-inventory')) { "
+	    "  inventoryReads.push(path.split('/').find(s => s.startsWith("
+	    "'host=')).slice(5)); if (failInventory) return Promise.resolve("
+	    "  new Response('{}', {status: 503})); } "
+	    "const resp = realFetch(u, o); if (!visible || "
+	    "!path.endsWith('arcana-console:hosts')) return resp; "
+	    "return resp.then(async r => { const j = await r.json(); "
+	    "const h = j['arcana-console:hosts']; h.host = h.host.filter("
+	    "s => s.id === visible); return new Response(JSON.stringify(j), "
+	    "{status: r.status, headers: r.headers}); }); };\"}}");
+	ATF_REQUIRE(v != NULL);
+	ucl_object_unref(v);
+
+	snprintf(path, sizeof(path), "/?inventory=host%s", hash);
+	go(path);
+	wait_js("document.querySelector('form[data-form=tr-safe]') && "
+	    "document.body.textContent.includes('This host waits 47 s')", 25);
+	inventory_count("host rollback timer", 0);
+
+	go("/?inventory=look#/settings/look");
+	wait_js("document.querySelector('button.tab.on[data-arg=look]')", 25);
+	inventory_count("Look", 0);
+	click_when("button[data-act=set-tab][data-arg=aaa]", 10);
+	inventory_count("AAA", 0);
+	click_when("button[data-act=set-tab][data-arg=console]", 10);
+	wait_js("document.querySelectorAll('table.safehosts tbody tr').length "
+	    "=== 2 && document.querySelector('table.safehosts').textContent."
+	    "includes('47 s')", 20);
+	inventory_count("Console settings", 0);
+
+	go("/?inventory=notify#/settings/notify");
+	wait_js("document.querySelector('table.tgcases "
+	    "tr[data-case=alarm-list-full]')", 25);
+	inventory_count("direct Notifications", 2);
+	click_when("button[data-act=set-tab][data-arg=notify]", 10);
+	inventory_count("active tab reselected", 2);
+
+	go("/?inventory=retry#/settings/notify");
+	wait_js("inventoryReads.length === 2 && document.querySelector("
+	    "'table.mailcases tr[data-case=ospf-neighbor]')", 25);
+	ATF_CHECK(js_true("!document.querySelector('table.mailcases "
+	    "tr[data-case=alarm-list-full]')"));
+	click_when("button[data-act=set-tab][data-arg=console]", 10);
+	run("failInventory = false; visible = inventoryReads[0]; "
+	    "const b = document.createElement('button'); b.dataset.act = "
+	    "'servers-again'; document.body.append(b); b.click(); b.remove();");
+	wait_js("document.querySelectorAll('table.safehosts tbody tr').length "
+	    "=== 1", 20);
+	inventory_count("roster changed outside Notifications", 2);
+	click_when("button[data-act=set-tab][data-arg=notify]", 10);
+	if (inventory_count("Notifications retry with one visible host", 3) ==
+	    3) {
+		ATF_CHECK(js_true("inventoryReads[2] === visible"));
+		wait_js("document.querySelector('table.mailcases "
+		    "tr[data-case=alarm-list-full]')", 20);
+	}
+	click_when("button[data-act=set-tab][data-arg=console]", 10);
+	run("visible = null; const b = document.createElement('button'); "
+	    "b.dataset.act = 'servers-again'; document.body.append(b); "
+	    "b.click(); b.remove();");
+	wait_js("document.querySelectorAll('table.safehosts tbody tr').length "
+	    "=== 2", 20);
+	inventory_count("roster restored outside Notifications", 3);
+	click_when("button[data-act=set-tab][data-arg=notify]", 10);
+	inventory_count("Notifications with both hosts visible again", 5);
+}
+ATF_TC_CLEANUP(pwa_notify_inventory, tc)
+{
+
+	browser_stop();
+}
+
 /*
  * What the page is told is text, however hostile: an alarm's type that
  * holds markup, quotes, an ampersand and a newline (the console's
@@ -19262,6 +19375,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pwa_agent_downgrade);
 	ATF_TP_ADD_TC(tp, pwa_transport_switch);
 	ATF_TP_ADD_TC(tp, pwa_notify_cases);
+	ATF_TP_ADD_TC(tp, pwa_notify_inventory);
 	ATF_TP_ADD_TC(tp, pwa_hostile);
 	ATF_TP_ADD_TC(tp, pwa_route_late);
 	ATF_TP_ADD_TC(tp, pwa_flows_wf);

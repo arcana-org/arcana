@@ -93,6 +93,13 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.23
+
+- Settings requests each visible Agent's alarm inventory when you open
+  Notifications. Look, AAA, and other Settings pages load without those
+  requests. Returning to Notifications retries discovery for the hosts
+  you can currently see.
+
 ### Console 0.495.22
 
 - After an Agent restarts and reports a lower event counter, workflow
