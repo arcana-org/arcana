@@ -1010,13 +1010,12 @@ Written and tested with stand-ins only:
 - Directory users are fleet-wide (console 0.432.0): a user the
   directory keeps is of no tenant, and a role whose directory group
   has them, with "*" for its hosts, gives them every tenant's hosts.
-  The design: a tenant beside the group in the mapping (a role's
-  `ldap_group` and an `ldap_tenant` with it, a leaf of the role in
-  arcana-console, its .sid renumbered), `users_ldap_changes()` making the
-  user of the tenant of the groups that admit them (refused when two
-  tenants' groups do, said why), and the page's Roles form a field
-  for it.  Until then an owner gives directory groups roles that name
-  their hosts, not "*".
+  The directory design in [PLAN-TENANTS.md](PLAN-TENANTS.md) uses the
+  role's own tenant for its LDAP group mapping. T-1.5 depends on the
+  tenant-scoped roles in T-1.3. Sign-in would refuse groups spanning
+  two scopes. Tenant administrators could map groups under their
+  configured directory base. Until then owners should give directory
+  groups roles that name their hosts explicitly.
   Sign-in rechecks the role mappings before saving the account or
   opening a session (console_test:ldap_mapping_race).
 - Done (console_test:telegram_workflow): workflow history reports a
