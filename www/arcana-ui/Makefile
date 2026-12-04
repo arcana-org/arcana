@@ -181,15 +181,28 @@ YANG_OUT?=	${.CURDIR}/yang
 YANG_KINDS=	arcana-jobs-kinds@2026-10-14.yang
 YANG_KINDS_OUT?=	${ARC_TOP}/share/yang
 regen-yang: .PHONY
+	@set -e; kinds=; trees=; \
+	trap 'rm -rf "$$kinds" "$$trees"' EXIT; trap 'exit 1' HUP INT TERM; \
+	kinds=$$(mktemp -d "${YANG_KINDS_OUT}/.regen-yang.XXXXXX"); \
+	mkdir -p "${YANG_OUT}"; \
+	trees=$$(mktemp -d "${YANG_OUT}/.regen-yang.XXXXXX"); \
 	awk -v out=yang -f ${ARC_TOP}/share/arcana/jobs.awk \
 	    ${ARC_TOP}/share/arcana/arcana.yaml ${ARC_TOP}/share/arcana/jobs.yaml \
-	    > ${YANG_KINDS_OUT}/${YANG_KINDS}
-	sh ${.CURDIR}/tools/yang.sh trees ${CBLINK_GEN} ${ARC_TOP}/share/yang \
-	    ${ARC_TOP}/share/arcana/yang-ops ${YANG_OUT}
+	    > "$$kinds/${YANG_KINDS}"; \
+	sh ${.CURDIR}/tools/yang.sh trees "${CBLINK_GEN}" "${ARC_TOP}/share/yang" \
+	    "${ARC_TOP}/share/arcana/yang-ops" "$$trees" "$$kinds"; \
+	cmp -s "$$kinds/${YANG_KINDS}" "${YANG_KINDS_OUT}/${YANG_KINDS}" || \
+	    mv "$$kinds/${YANG_KINDS}" "${YANG_KINDS_OUT}/${YANG_KINDS}"; \
+	for tree in "$$trees"/*.tree; do \
+	    [ -f "$$tree" ] || continue; \
+	    dest="${YANG_OUT}/$${tree##*/}"; \
+	    cmp -s "$$tree" "$$dest" || mv "$$tree" "$$dest"; \
+	done
 check-yang: .PHONY
-	@t=$$(mktemp -d) && trap 'rm -rf "$$t"' EXIT && mkdir "$$t/k" && \
+	@set -e; t=$$(mktemp -d); trap 'rm -rf "$$t"' EXIT; \
+	    trap 'exit 1' HUP INT TERM; mkdir "$$t/k"; \
 	    ${MAKE} -C ${.CURDIR} regen-yang YANG_OUT="$$t" \
-	    YANG_KINDS_OUT="$$t/k" >/dev/null && \
+	    YANG_KINDS_OUT="$$t/k" >/dev/null; \
 	    for f in $$(cd ${.CURDIR}/yang && ls) $$(cd "$$t" && ls | \
 		grep -v '^k$$'); do \
 		cmp -s "$$t/$$f" ${.CURDIR}/yang/$$f || { echo \
