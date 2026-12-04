@@ -17680,52 +17680,76 @@ services_pidfile_hot()
 	    atf_fail 'the three immediate pidfile checks did not finish'
 }
 
+services_pidfile_ticks()
+{
+
+	rm -f svc-watch.rechecked
+	echo "$1" > next-ticks
+	mv next-ticks svc-watch.ticks
+	wait_match '^settled$' cat svc-watch.rechecked ||
+	    atf_fail 'no periodic recheck'
+}
+
 atf_test_case services_status_retry cleanup
 services_status_retry_head()
 {
-	atf_set descr "An unreadable host or jail service status is retried on the unknown-state timer"
+	atf_set descr "An unreadable host or jail service is retried on elapsed time despite a wall clock step"
 }
 services_status_retry_body()
 {
-	local start
+	local start phase
 
-	mkdir -p root/etc/defaults
+	mkdir -p root/etc/defaults other-root/etc/rc.d
 	cp /etc/defaults/rc.conf root/etc/defaults/
 	printf 'hostd_enable="YES"\n' > root/etc/rc.conf
+	printf 'collectord_enable="YES"\n' > other-root/etc/rc.conf
+	printf '#!/bin/sh\n' > other-root/etc/rc.d/collectord
+	chmod +x other-root/etc/rc.d/collectord
 	DAEMON_ARGS="--root $(pwd)/root"
 	start=$(date +%s)
-	export FAKETIME_FIXED="$(pwd)/clock"
+	export FAKETIME_FIXED="$(pwd)/clock" FAKESERVICEWATCH_TICKS=yes
 	echo "$start" > clock
-	services_pidfile_fixture
+	services_pidfile_fixture defer-recheck
 	printf '#!/bin/sh\nname=hostd\n' > rc.d/hostd
 	chmod +x rc.d/hostd
-
-	# A failed spawn supplies no status, including for a stopped daemon.
-	mv fake-service fake-service.saved
-	atf_check -o match:'^hostd +enabled' \
-	    -o not-match:'^hostd +enabled +(running|stopped)' \
-	    "$JGC" -c "$SOCK" services
-	atf_check -o match:'^standd +enabled' \
-	    -o not-match:'^standd +enabled +(running|stopped)' \
-	    "$JGC" -c "$SOCK" services -j lab
-	mv fake-service.saved fake-service
-	: > service.log
-	services_pidfile_hot
-	atf_check -s exit:1 -o empty grep -E '^(hostd|standd) status$' service.log
-
-	# Only the unknown-state check is due. The collector sleeps for 300 s.
 	echo "$$" > running.hostd
-	echo "$((start + 65))" > next-clock
-	mv next-clock clock
-	rm -f svc-watch.rechecked
-	wait_match '^settled$' cat svc-watch.rechecked ||
-	    atf_fail 'no periodic recheck'
-	atf_check -o match:"^hostd +enabled +running +$$" \
-	    "$JGC" -c "$SOCK" -u viewer services
-	atf_check -o match:'^standd +enabled +stopped' \
-	    "$JGC" -c "$SOCK" -u viewer services -j lab
-	atf_check -o inline:'1\n' grep -c '^hostd status$' service.log
-	atf_check -o inline:'1\n' grep -c '^standd status$' service.log
+
+	# The next collection is 300 s away. A viewer does not run status.
+	wait_match '^collectord +enabled +stopped' \
+	    "$JGC" -c "$SOCK" -u viewer services -j other ||
+	    atf_fail 'the initial collector did not finish'
+
+	for phase in initial elapsed; do
+		# A failed spawn supplies no status, even for a stopped daemon.
+		mv fake-service fake-service.saved
+		atf_check -o match:'^hostd +enabled' \
+		    -o not-match:'^hostd +enabled +(running|stopped)' \
+		    "$JGC" -c "$SOCK" services
+		atf_check -o match:'^standd +enabled' \
+		    -o not-match:'^standd +enabled +(running|stopped)' \
+		    "$JGC" -c "$SOCK" services -j lab
+		mv fake-service.saved fake-service
+		: > service.log
+
+		if [ "$phase" = initial ]; then
+			services_pidfile_ticks 1
+		else
+			echo "$((start - 120))" > next-clock
+			mv next-clock clock
+			services_pidfile_hot
+			services_pidfile_ticks 3
+			atf_check -s exit:1 -o empty \
+			    grep -E '^(hostd|standd) status$' service.log
+			# The next expirations arrive together after a delay.
+			services_pidfile_ticks 2
+		fi
+		atf_check -o match:"^hostd +enabled +running +$$" \
+		    "$JGC" -c "$SOCK" -u viewer services
+		atf_check -o match:'^standd +enabled +stopped' \
+		    "$JGC" -c "$SOCK" -u viewer services -j lab
+		atf_check -o inline:'1\n' grep -c '^hostd status$' service.log
+		atf_check -o inline:'1\n' grep -c '^standd status$' service.log
+	done
 }
 services_status_retry_cleanup()
 {

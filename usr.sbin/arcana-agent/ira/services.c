@@ -2611,7 +2611,7 @@ svc_watcher(void *arg)
 {
 	struct kevent	 ev[16];
 	pid_t		 gone[nitems(ev)];
-	time_t		 unknown_at = 0;
+	intptr_t	 unknown_ticks = 1;
 	size_t		 ngone;
 	int		 kq = (int)(intptr_t)arg, n, i, hot = 0;
 	bool		 pidfiles, unknown, heat, rearm, file, directory, dir_due;
@@ -2655,12 +2655,15 @@ svc_watcher(void *arg)
 				pidfiles = true;
 				if (ev[i].ident == K_HOT && hot > 0)
 					hot--;
-				if (ev[i].ident == K_RECHECK)
+				if (ev[i].ident == K_RECHECK) {
 					rearm = true;
-				if (ev[i].ident == K_RECHECK &&
-				    time(NULL) >= unknown_at) {
-					unknown = true;
-					unknown_at = time(NULL) + UNKNOWN_S;
+					/* A delayed wakeup can cover several ticks. */
+					if (ev[i].data >= unknown_ticks) {
+						unknown = true;
+						unknown_ticks = howmany(UNKNOWN_S,
+						    RECHECK_S);
+					} else
+						unknown_ticks -= ev[i].data;
 				}
 				break;
 			}

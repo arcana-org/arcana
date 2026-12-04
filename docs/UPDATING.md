@@ -93,6 +93,12 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.32
+
+- Service monitoring uses elapsed time for its one-minute status
+  check. Adjusting the system clock backward no longer postpones a
+  retry on the host or in a jail.
+
 ### Console 0.495.19
 
 - Settings shows which hosts run an older, equal, newer or unknown

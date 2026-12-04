@@ -878,8 +878,12 @@ static int
 sw_kevent(kevent_fn *fn, int kq, const struct kevent *changes, int n,
     struct kevent *events, int nev, const struct timespec *timeout)
 {
-	int i, rc;
+	static const struct timespec slice = { .tv_nsec = 50000000 };
 	bool dir_due = false;
+	bool ticks = getenv("FAKESERVICEWATCH_TICKS") != NULL;
+	FILE *fp;
+	long count;
+	int i, rc;
 
 	if (n == 1 && changes[0].filter == EVFILT_USER &&
 	    changes[0].ident == SW_STARTED &&
@@ -913,7 +917,29 @@ sw_kevent(kevent_fn *fn, int kq, const struct kevent *changes, int n,
 				sw_mark("svc-watch.vnode-settled");
 		}
 	}
-	rc = fn(kq, changes, n, events, nev, timeout);
+	/*
+	 * A retry test supplies the relative timer's expiration counts.
+	 * Keep all other events on the actual service watcher's kqueue.
+	 */
+	if (ticks && n == 3 && changes[2].filter == EVFILT_TIMER &&
+	    changes[2].ident == SW_RECHECK)
+		return (fn(kq, changes, n - 1, events, nev, timeout));
+	if (ticks && n == 0 && nev > 0) {
+		do {
+			rc = fn(kq, changes, n, events, nev, &slice);
+			if (rc >= 0 && rc < nev &&
+			    (fp = fopen("svc-watch.ticks", "re")) != NULL) {
+				if (fscanf(fp, "%ld", &count) == 1 && count > 0) {
+					EV_SET(&events[rc], SW_RECHECK, EVFILT_TIMER,
+					    0, 0, count, NULL);
+					rc++;
+				}
+				fclose(fp);
+				(void)unlink("svc-watch.ticks");
+			}
+		} while (rc == 0);
+	} else
+		rc = fn(kq, changes, n, events, nev, timeout);
 	if (rc >= 0 && n == 1 && changes[0].filter == EVFILT_TIMER &&
 	    changes[0].ident == SW_HOT) {
 		if ((changes[0].flags & EV_ADD) != 0)
