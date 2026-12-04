@@ -16979,6 +16979,95 @@ services_jail_rollback_cleanup()
 	stop_daemon
 }
 
+atf_test_case services_jail_rc_expressions cleanup
+services_jail_rc_expressions_head()
+{
+	atf_set descr "Safe service jobs keep literal jail rc.conf expressions"
+}
+services_jail_rc_expressions_body()
+{
+	local id
+
+	mkdir -p jroot/etc/rc.d
+	printf '#!/bin/sh\n' > jroot/etc/rc.d/sshd
+	chmod +x jroot/etc/rc.d/sshd
+	printf 'sshd_enable="NO"\nsshd_flags="-4"\nsshd_extra="kept"\n' \
+	    > jroot/etc/rc.conf
+	printf 'edge 7 new %s/jroot\n' "$(pwd)" > jails
+	# The stand-in script has no pidfile metadata.
+	printf '#!/bin/sh\nexit 0\n' > fake-jexec
+	chmod +x fake-jexec
+	start_daemon
+
+	# The general fake treats raw and effective reads alike. Model
+	# sysrc -n expanding these two assignments without sourcing a file.
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+sysrc=${0%/*}/fake-sysrc.original
+case "$*" in
+'-j 7 -i -n sshd_flags'|'-j 7 -i -n sshd_enable')
+	case "$("$sysrc" -j 7 -i -rn "$5")" in
+	'$flags_source') exec "$sysrc" -j 7 -i -n flags_source ;;
+	'$enable_source') exec "$sysrc" -j 7 -i -n enable_source ;;
+	esac
+	;;
+esac
+exec "$sysrc" "$@"
+EOF
+	chmod +x fake-sysrc
+
+	# The edit to flags is no longer ours, though it still reads -6.
+	# Restore the other variable even when flags cannot be restored.
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" \
+	    service -j edge sshd config sshd_flags=-6 -x sshd_extra
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the service settings did not reach confirmation"
+	./fake-sysrc -j 7 flags_source=-6
+	./fake-sysrc -j 7 'sshd_flags=$flags_source'
+	atf_check -o inline:'-6\n' ./fake-sysrc -j 7 -i -n sshd_flags
+	atf_check -o inline:'$flags_source\n' ./fake-sysrc -j 7 -i -rn sshd_flags
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: sshd_flags changed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o inline:'$flags_source\n' ./fake-sysrc -j 7 -i -rn sshd_flags
+	atf_check -o inline:'kept\n' ./fake-sysrc -j 7 -i -n sshd_extra
+
+	# A job also refuses an existing expression before any assignment.
+	cp jroot/etc/rc.conf rc.before
+	: > sysrc.log
+	atf_check -s exit:1 -o match:'not changed: sshd_flags cannot be put back' \
+	    "$JGC" -s -c "$SOCK" service -j edge sshd config sshd_extra=new \
+	    sshd_flags=-6
+	atf_check -o not-match:'^-j 7 sshd_.*=' cat sysrc.log
+	atf_check cmp rc.before jroot/etc/rc.conf
+
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" \
+	    service -j edge sshd enable
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the service enable did not reach confirmation"
+	./fake-sysrc -j 7 enable_source=YES
+	./fake-sysrc -j 7 'sshd_enable=$enable_source'
+	atf_check -o inline:'YES\n' ./fake-sysrc -j 7 -i -n sshd_enable
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: sshd_enable changed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o inline:'$enable_source\n' ./fake-sysrc -j 7 -i -rn sshd_enable
+
+	cp jroot/etc/rc.conf rc.before
+	: > sysrc.log
+	atf_check -s exit:1 -o match:'not changed: sshd_enable cannot be put back' \
+	    "$JGC" -s -c "$SOCK" service -j edge sshd disable
+	atf_check -o not-match:'^-j 7 sshd_enable=' cat sysrc.log
+	atf_check cmp rc.before jroot/etc/rc.conf
+}
+services_jail_rc_expressions_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case services_jail cleanup
 services_jail_head()
 {
@@ -35335,6 +35424,7 @@ atf_init_test_cases()
 	atf_add_test_case services_watch
 	atf_add_test_case services_jail
 	atf_add_test_case services_jail_rollback
+	atf_add_test_case services_jail_rc_expressions
 	atf_add_test_case services_jail_watch
 	atf_add_test_case services_status_retry
 	atf_add_test_case services_status_interrupted

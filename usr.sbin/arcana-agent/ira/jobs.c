@@ -906,21 +906,25 @@ undo_files_back(struct qjob *j, struct work *w, const char **errp)
 	return (rc);
 }
 
-/* Save the override, keeping an empty setting distinct from no override. */
+/* Save the jail's literal override, distinct from an inherited value. */
 static const char *
 undo_snap_rc(struct qjob *j, const char *name)
 {
 	struct arc_variable	*var;
-	const char		*value, *e;
+	const char		*effective, *e;
 	int			 rc;
 
 	var = &j->undo_rc[j->undo_nrc];
 	exec_set_secret(true);
-	rc = rc_read_override(&j->w, name, &value, &var->value, &e);
+	rc = rc_read_raw_override(&j->w, name, &effective, &var->value, &e);
 	exec_set_secret(false);
 	if (rc != 0)
 		return (wfmt(&j->w, "not changed: %s could not be read for "
 		    "rollback", name));
+	if (!rc_value_ok(var->value) || (var->value != NULL &&
+	    !rc_same(var->value, effective)))
+		return (wfmt(&j->w, "not changed: %s cannot be put back "
+		    "through sysrc", name));
 	var->key = name;
 	j->undo_nrc++;
 	return (NULL);
@@ -1218,9 +1222,9 @@ undo_service_config(struct qjob *j, struct work *w, const char **errp)
 					previous = &vars[k - 1];
 					break;
 				}
-		if (rc_restore_override(w, &j->undo_rc[i], rc_assigned(&vars[i]),
-		    previous, "service configuration edit", &e) != 0 &&
-		    *errp == NULL)
+		if (rc_restore_raw_override(w, &j->undo_rc[i],
+		    rc_assigned(&vars[i]), previous != NULL ? rc_assigned(previous) :
+		    NULL, "service configuration edit", &e) != 0 && *errp == NULL)
 			*errp = e;
 	}
 	return (*errp == NULL ? 0 : -1);
@@ -1242,7 +1246,7 @@ undo_service_action(struct qjob *j, struct work *w, const char **errp)
 	sp = &j->spec;
 	if (sp->service_action == ARC_SERVICE_ACTION_ENABLE ||
 	    sp->service_action == ARC_SERVICE_ACTION_DISABLE)
-		return (rc_restore_override(w, &j->undo_rc[0],
+		return (rc_restore_raw_override(w, &j->undo_rc[0],
 		    sp->service_action == ARC_SERVICE_ACTION_ENABLE ? "YES" :
 		    "NO", NULL, "service action", errp));
 	if (service_rollback_state(w, sp->service, j->service_was_running,
