@@ -12294,23 +12294,24 @@ rekey_tick(ucl_object_t *st, time_t now)
  * The far ends the edges' targets were given halves of, each looked at:
  * what its agent told since the last look (sdwan-key), or each half read
  * when it was never looked at, its agent started again, or more happened
- * than its events keep.  An edge whose targets were given another half
- * than the one known is due, with why, into due (not again for a while
- * after one that was).
+ * than its events keep.  The event cursor can advance while an interface
+ * still needs a read.  A failed read or new reference is retried until
+ * there is a half.  An edge with all its far halves known, one different
+ * from what it was given, is due with why (not again for a while).
  */
 static void
 stamp_tick(const ucl_object_t *st, time_t now, ucl_object_t *due)
 {
-	static ucl_object_t	*cursors, *tried;
+	static ucl_object_t	*cursors, *covered, *tried;
 	const ucl_object_t	*b, *v, *e, *h, *data;
 	ucl_object_iter_t	 it, vit;
-	ucl_object_t		*fars, *ifs, *ans;
+	ucl_object_t		*fars, *ifs, *ans, *seen;
 	char			 sid[96], ifn[32], ref[160], why[400];
 	char			 uri[256], peer[256], name[128], jail[64], *json;
 	const char		*fsid;
 	int64_t			 last;
 	int			 status;
-	bool			 full;
+	bool			 full, ready;
 
 	if (cursors == NULL) {
 		cursors = ucl_object_typed_new(UCL_OBJECT);
@@ -12318,6 +12319,7 @@ stamp_tick(const ucl_object_t *st, time_t now, ucl_object_t *due)
 	}
 	/* The far ends named, each its interfaces. */
 	fars = ucl_object_typed_new(UCL_OBJECT);
+	seen = ucl_object_typed_new(UCL_OBJECT);
 	it = NULL;
 	while ((b = ucl_object_iterate(ucl_object_lookup(st, "stamp_sent"), &it,
 	    true)) != NULL) {
@@ -12347,22 +12349,13 @@ stamp_tick(const ucl_object_t *st, time_t now, ucl_object_t *due)
 		    (uint64_t)last, &status);
 		ans = parse(json);
 		free(json);
-		if (status != 200 || (data = ucl_object_lookup(ans, "data")) ==
-		    NULL) {
-			if (ans != NULL)
-				ucl_object_unref(ans);
-			continue;
-		}
-		full = v == NULL || ucl_object_toint(ucl_object_lookup(data,
-		    "first")) > last + 1 || ucl_object_toint(ucl_object_lookup(
-		    data, "last")) < last;
+		data = status == 200 ? ucl_object_lookup(ans, "data") : NULL;
+		full = data != NULL && (v == NULL || ucl_object_toint(
+		    ucl_object_lookup(data, "first")) > last + 1 ||
+		    ucl_object_toint(ucl_object_lookup(data, "last")) < last);
 		vit = NULL;
-		while (full && (e = ucl_object_iterate(ifs, &vit, true)) != NULL)
-			(void)stamp_read(fsid, ucl_object_key(e), "read from its "
-			    "agent: not the half its far end was given");
-		vit = NULL;
-		while (!full && (e = ucl_object_iterate(ucl_object_lookup(data,
-		    "events"), &vit, true)) != NULL) {
+		while (data != NULL && !full && (e = ucl_object_iterate(
+		    ucl_object_lookup(data, "events"), &vit, true)) != NULL) {
 			h = ucl_object_lookup(e, "data");
 			if (str(e, "kind") == NULL || strcmp(str(e, "kind"),
 			    "sdwan-key") != 0 || (str(e, "jail") != NULL &&
@@ -12375,20 +12368,43 @@ stamp_tick(const ucl_object_t *st, time_t now, ucl_object_t *due)
 			    "interface"));
 			stamp_known(ref, str(h, "public"), "its agent told that "
 			    "its pair changed (sdwan-key)");
+			put(seen, ref, B(true));
 		}
-		put(cursors, fsid, I(ucl_object_toint(ucl_object_lookup(data,
-		    "last"))));
-		ucl_object_unref(ans);
+		vit = NULL;
+		while ((e = ucl_object_iterate(ifs, &vit, true)) != NULL) {
+			snprintf(ref, sizeof(ref), "${stamp:%s:%s}", fsid,
+			    ucl_object_key(e));
+			if (ucl_object_lookup(seen, ref) != NULL)
+				continue;
+			if ((!full && ucl_object_lookup(covered, ref) != NULL) ||
+			    (data != NULL && stamp_read(fsid, ucl_object_key(e),
+			    "read from its agent: not the half its far end was "
+			    "given")))
+				put(seen, ref, B(true));
+		}
+		if (data != NULL)
+			put(cursors, fsid, I(ucl_object_toint(ucl_object_lookup(
+			    data, "last"))));
+		if (ans != NULL)
+			ucl_object_unref(ans);
 	}
 	ucl_object_unref(fars);
-	/* Each edge given another half than the one known. */
+	if (covered != NULL)
+		ucl_object_unref(covered);
+	covered = seen;
+	/* Each edge with all its halves known and a changed half. */
 	it = NULL;
 	while ((b = ucl_object_iterate(ucl_object_lookup(st, "stamp_sent"), &it,
 	    true)) != NULL) {
 		why[0] = '\0';
+		ready = true;
 		pthread_mutex_lock(&st_lock);
 		vit = NULL;
 		while ((v = ucl_object_iterate(b, &vit, true)) != NULL) {
+			if (ucl_object_lookup(covered, ucl_object_key(v)) == NULL) {
+				ready = false;
+				continue;
+			}
 			h = ucl_object_lookup(stamp_halves, ucl_object_key(v));
 			if (why[0] != '\0' || h == NULL || str(h, "half") ==
 			    NULL || strcmp(str(h, "half"), ucl_object_tostring(v))
@@ -12398,7 +12414,7 @@ stamp_tick(const ucl_object_t *st, time_t now, ucl_object_t *due)
 			snprintf(why, sizeof(why), "%s", str(h, "why"));
 		}
 		pthread_mutex_unlock(&st_lock);
-		if (why[0] == '\0')
+		if (!ready || why[0] == '\0')
 			continue;
 		snprintf(ref, sizeof(ref), "%s", why);
 		snprintf(why, sizeof(why), "the pair of %s's %s made again, %s",

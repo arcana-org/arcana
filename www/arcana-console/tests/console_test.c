@@ -23599,6 +23599,79 @@ ATF_TC_BODY(sdwan_apply_stamp_half, tc)
 	    "grep -q 'the apply made its pair'") == 0);
 }
 
+/* Seed the half recorded by a previous apply in the stopped Console. */
+static void
+stamp_sent_seed(const char *sid, const char *ref, const char *half)
+{
+	struct ucl_parser	*p;
+	ucl_object_t		*st, *sent;
+	unsigned char		*json;
+	FILE			*fp;
+
+	p = ucl_parser_new(UCL_PARSER_NO_IMPLICIT_ARRAYS |
+	    UCL_PARSER_DISABLE_MACRO);
+	ATF_REQUIRE(ucl_parser_add_file(p, "data/sdwan-state.json"));
+	st = ucl_parser_get_object(p);
+	ucl_parser_free(p);
+	sent = (ucl_object_t *)(uintptr_t)ucl_object_lookup(
+	    ucl_object_lookup(st, "stamp_sent"), sid);
+	ATF_REQUIRE(ucl_object_replace_key(sent, ucl_object_fromstring(half),
+	    ref, 0, true));
+	json = ucl_object_emit(st, UCL_EMIT_JSON);
+	ucl_object_unref(st);
+	ATF_REQUIRE((fp = fopen("data/sdwan-state.json.new", "w")) != NULL);
+	ATF_REQUIRE(fputs((char *)json, fp) >= 0 && fclose(fp) == 0);
+	free(json);
+	ATF_REQUIRE(rename("data/sdwan-state.json.new",
+	    "data/sdwan-state.json") == 0);
+}
+
+CONSOLE_TC_LONG(sdwan_apply_stamp_read_retry, "A failed first STAMP "
+    "public-half read is retried independently of the event cursor")
+ATF_TC_BODY(sdwan_apply_stamp_read_retry, tc)
+{
+	struct authn	a;
+	struct resp	r;
+	char		sa[16], sb[16], doc[8192], lifn[32], laddr[64];
+	char		refa[80], refb[80], ha[64], hb[64], old[64], now[64];
+
+	need_fibs(2);
+	ATF_REQUIRE(setenv("FAKE_STAMP_READ", "sdwan-key-gif103.pem", 1) == 0);
+	sdwan_apply_start(tc, &a, sa, sb, sizeof(sa), doc, sizeof(doc), lifn,
+	    sizeof(lifn), laddr, sizeof(laddr));
+	sdwan_apply_done();
+	snprintf(refa, sizeof(refa), "${stamp:%s:gif102}", sa);
+	snprintf(refb, sizeof(refb), "${stamp:%s:gif103}", sb);
+	stamp_sent_of(sa, refb, hb, sizeof(hb));
+	stamp_sent_of(sb, refa, ha, sizeof(ha));
+	ATF_REQUIRE(strlen(hb) == 44 && strlen(ha) == 44);
+	/* The pair is already present. No new sdwan-key event accompanies
+	 * recovery of the read. */
+	snprintf(old, sizeof(old), "%s", hb);
+	old[0] = old[0] == 'A' ? 'B' : 'A';
+	console_stop();
+	stamp_sent_seed(sa, refb, old);
+	put("stamp-read.refuse", "");
+	console_start();
+
+	wait_for("stamp-read.refused");
+	sleep(6);	/* At least one more manager tick with the read failing. */
+	stamp_sent_of(sa, refb, now, sizeof(now));
+	ATF_CHECK_MSG(strcmp(old, now) == 0, "a half was sent during the failure");
+	ATF_REQUIRE(unlink("stamp-read.refuse") == 0);
+	ATF_REQUIRE_MSG(stamp_given(sa, refb, old, now, sizeof(now)),
+	    "the recovered half was never sent without another pair event");
+	ATF_CHECK_MSG(strcmp(hb, now) == 0, "the current half was not sent");
+	sdwan_wait(&r);
+	ATF_CHECK_STREQ("done", jstr(&r, "apply.state"));
+	resp_free(&r);
+	stamp_sent_of(sb, refa, now, sizeof(now));
+	ATF_CHECK_MSG(strcmp(ha, now) == 0, "the healthy edge's half changed");
+	sleep(6);
+	ATF_CHECK(system("awk '/its probes made again by the console/ { n++ } "
+	    "END { exit(n != 1) }' data/sdwan-audit.jsonl") == 0);
+}
+
 /*
  * A Security form (the page's) as arcana-sdwan's sec- instance, made as
  * the page makes it (sdread.c's proxy_one(), ids_one()), unchecked:
@@ -36130,6 +36203,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, mtls_sctp);
 	ATF_TP_ADD_TC(tp, sdwan_apply_change);
 	ATF_TP_ADD_TC(tp, sdwan_apply_stamp_half);
+	ATF_TP_ADD_TC(tp, sdwan_apply_stamp_read_retry);
 	ATF_TP_ADD_TC(tp, sdwan_apply);
 	ATF_TP_ADD_TC(tp, feeds_local);
 	ATF_TP_ADD_TC(tp, sdwan_uswe);

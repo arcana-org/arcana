@@ -644,9 +644,12 @@ Written and tested with stand-ins only:
   the audit trail with why (console_test:sdwan_apply_stamp_half,
   agent_test:sdwan_key_event).  Until that apply, a tick or two, the
   far end's STAMP fails authentication and stamp-unauthenticated is
-  raised.  A pair file changed by hand, no job, is told by nothing: seen
-  once the console reads that end's halves again (its restart).  An
-  apply refused (one running, a role) is tried again a minute on.
+  raised. Agent 0.352.33 checks pair files used by authenticated
+  plain host tunnels every five seconds. A new or changed X25519
+  public half reaches the console through the same event when the
+  pair is replaced by hand. Console 0.495.20 retries a failed public
+  half read and reads newly referenced interfaces on an existing host.
+  It retries a refused apply after a minute.
 - libwebsockets 5.1 ends a whole HTTP/2 connection (GOAWAY
   PROTOCOL_ERROR, "Another stream not allowed", lib/sansio/h2/http2.c
   in lws_h2_parse_frame_header()) for a HEADERS frame that would open

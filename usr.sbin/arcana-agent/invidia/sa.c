@@ -20,6 +20,8 @@
 #include <sys/param.h>
 #include <sys/stat.h>
 
+#include <net/if.h>
+
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -31,6 +33,7 @@
 #include <unistd.h>
 
 #include <openssl/core_names.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/kdf.h>
 #include <openssl/pem.h>
@@ -58,6 +61,7 @@
 #define	STATE_FILE	"sdwan-sa-%s.json"	/* generations, the SPIs, when */
 #define	HKDF_SALT	"arcana uswe v1"
 #define	PUB_B64		44	/* 32 bytes as base64 */
+#define	PAIR_EVENTS_KEPT	256	/* as many as the probe targets */
 
 /*
  * An interface's name as its files, faults and events have it: of a
@@ -82,13 +86,18 @@ pair_path(const char *fmt, const char *name, char *buf, size_t len)
 	sdwan_conf_path(file, buf, len);
 }
 
+static bool	pair_file_same(const struct stat *, const struct stat *);
+
 /* A pair read; NULL and why when there is none. */
 static EVP_PKEY *
-pair_load(const char *fmt, const char *name, char *err, size_t errlen)
+pair_load_file(const char *fmt, const char *name, char *err, size_t errlen,
+    struct stat *observed)
 {
 	EVP_PKEY	*k;
 	FILE		*fp;
+	struct stat	 st;
 	char		 path[MAXPATHLEN];
+	bool		 identified;
 
 	pair_path(fmt, name, path, sizeof(path));
 	if ((fp = fopen(path, "r")) == NULL) {
@@ -96,12 +105,28 @@ pair_load(const char *fmt, const char *name, char *err, size_t errlen)
 		    "entry first", name);
 		return (NULL);
 	}
+	identified = observed != NULL && fstat(fileno(fp), &st) == 0 &&
+	    S_ISREG(st.st_mode);
 	k = PEM_read_PrivateKey(fp, NULL, NULL, NULL);
+	if (observed != NULL) {
+		memset(observed, 0, sizeof(*observed));
+		if (identified && fstat(fileno(fp), observed) != 0)
+			memset(observed, 0, sizeof(*observed));
+		if (identified && !pair_file_same(&st, observed))
+			memset(observed, 0, sizeof(*observed));
+	}
 	fclose(fp);
 	if (k == NULL)
 		snprintf(err, errlen, "%s: the key file is not a private key",
 		    name);
 	return (k);
+}
+
+static EVP_PKEY *
+pair_load(const char *fmt, const char *name, char *err, size_t errlen)
+{
+
+	return (pair_load_file(fmt, name, err, errlen, NULL));
 }
 
 /* The public half of a pair; false if not X25519. */
@@ -110,8 +135,8 @@ pair_raw(EVP_PKEY *k, unsigned char raw[SA_PUB_LEN])
 {
 	size_t	n = SA_PUB_LEN;
 
-	return (EVP_PKEY_get_raw_public_key(k, raw, &n) == 1 && n ==
-	    SA_PUB_LEN);
+	return (EVP_PKEY_is_a(k, "X25519") &&
+	    EVP_PKEY_get_raw_public_key(k, raw, &n) == 1 && n == SA_PUB_LEN);
 }
 
 static bool
@@ -140,25 +165,219 @@ sa_pair_public(const char *name, unsigned char pub[SA_PUB_LEN])
 	return (ok);
 }
 
+struct pair_observation {
+	char		 name[IFNAMSIZ];
+	char		 public[PUB_B64 + 1];
+	uint64_t	 serial;
+	struct stat	 file;
+	bool		 checked;
+};
+
+/* A managed announcement can precede enrollment of its probe target. */
+struct pair_notice {
+	char		name[IFNAMSIZ];
+	char		public[PUB_B64 + 1];
+	struct stat	file;
+};
+
+/* The observer and the managed pair callbacks run under ikeless' lock. */
+static struct pair_observation	*observations;
+static size_t			 nobservations;
+static struct pair_notice	 notices[PAIR_EVENTS_KEPT];
+static size_t			 next_notice;
+
+
+static struct pair_observation *
+pair_observation(const char *name)
+{
+	size_t	 i;
+
+	for (i = 0; i < nobservations; i++)
+		if (strcmp(observations[i].name, name) == 0)
+			return (&observations[i]);
+	return (NULL);
+}
+
+static struct pair_notice *
+pair_notice(const char *name)
+{
+	size_t	 i;
+
+	for (i = 0; i < nitems(notices); i++)
+		if (strcmp(notices[i].name, name) == 0)
+			return (&notices[i]);
+	return (NULL);
+}
+
+static void
+pair_event(const char *name, const char *public, const struct stat *file)
+{
+	struct pair_notice *notice;
+	char		    qi[6 * (32 + MAXHOSTNAMELEN) + 1];
+
+	if (strlen(name) < sizeof(notices[0].name)) {
+		notice = pair_notice(name);
+		if (file != NULL) {
+			if (notice == NULL) {
+				notice = &notices[next_notice];
+				next_notice = (next_notice + 1) % nitems(notices);
+			}
+			strlcpy(notice->name, name, sizeof(notice->name));
+			strlcpy(notice->public, public, sizeof(notice->public));
+			notice->file = *file;
+		} else if (notice != NULL)
+			notice->name[0] = '\0';
+	}
+	event_add("sdwan-key", "{\"interface\":\"%s\",\"public\":\"%s\"}",
+	    json_quote(name, qi, sizeof(qi)), public);
+}
+
 /*
  * A pair not what it was (made, turned, put back): told as sdwan-key
  * with its public half, so that the console gives the far end the half
- * its keys are derived from (a plain tunnel's STAMP key, the far end's
- * own derived anew only from it).
+ * its keys are derived from.
  */
 static void
 pair_told(const char *name)
 {
-	EVP_PKEY	*k;
-	char		 pub[PUB_B64 + 1], qi[6 * (32 + MAXHOSTNAMELEN) + 1],
-			 e[160];
+	struct pair_observation *obs;
+	struct stat		 file;
+	EVP_PKEY		*k;
+	char			 pub[PUB_B64 + 1], e[160];
 
-	if ((k = pair_load(KEY_FILE, name, e, sizeof(e))) == NULL)
+	if ((k = pair_load_file(KEY_FILE, name, e, sizeof(e), &file)) == NULL)
 		return;
-	if (pair_b64(k, pub, sizeof(pub)))
-		event_add("sdwan-key", "{\"interface\":\"%s\",\"public\":"
-		    "\"%s\"}", json_quote(name, qi, sizeof(qi)), pub);
+	if (pair_b64(k, pub, sizeof(pub))) {
+		if ((obs = pair_observation(name)) != NULL) {
+			strlcpy(obs->public, pub, sizeof(obs->public));
+			obs->checked = S_ISREG(file.st_mode);
+			if (obs->checked)
+				obs->file = file;
+		}
+		pair_event(name, pub, S_ISREG(file.st_mode) ? &file : NULL);
+	}
 	EVP_PKEY_free(k);
+}
+
+static bool
+pair_file_same(const struct stat *a, const struct stat *b)
+{
+
+	return (a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+	    a->st_size == b->st_size && timespeccmp(&a->st_mtim, &b->st_mtim, ==) &&
+	    timespeccmp(&a->st_ctim, &b->st_ctim, ==));
+}
+
+static int
+pair_no_passphrase(char *buf __unused, int size __unused, int rw __unused,
+    void *arg __unused)
+{
+
+	return (-1);
+}
+
+/* Read a stable small regular file. An invalid one has no public half. */
+static bool
+pair_observe_file(const char *path, const struct stat *want,
+    char pub[PUB_B64 + 1])
+{
+	struct stat	 st;
+	unsigned char	 pem[4096];
+	EVP_PKEY	*k;
+	BIO		*bio;
+	size_t		 len;
+	ssize_t		 n;
+	bool		 stable;
+	int		 fd;
+
+	pub[0] = '\0';
+	if (want->st_size <= 0 || want->st_size > (off_t)sizeof(pem))
+		return (true);
+	fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+	if (fd == -1)
+		return (false);
+	stable = false;
+	if (fstat(fd, &st) == -1 || !S_ISREG(st.st_mode) ||
+	    !pair_file_same(want, &st))
+		goto out;
+	for (len = 0; len < (size_t)want->st_size; len += (size_t)n) {
+		n = read(fd, pem + len, (size_t)want->st_size - len);
+		if (n == -1 && errno == EINTR) {
+			n = 0;
+			continue;
+		}
+		if (n <= 0)
+			goto out;
+	}
+	if ((bio = BIO_new_mem_buf(pem, (int)len)) == NULL)
+		goto out;
+	k = PEM_read_bio_PrivateKey(bio, NULL, pair_no_passphrase, NULL);
+	BIO_free(bio);
+	if (k != NULL)
+		(void)pair_b64(k, pub, PUB_B64 + 1);
+	EVP_PKEY_free(k);
+	ERR_clear_error();
+	stable = fstat(fd, &st) == 0 && pair_file_same(want, &st) &&
+	    lstat(path, &st) == 0 && pair_file_same(want, &st);
+out:
+	explicit_bzero(pem, sizeof(pem));
+	close(fd);
+	return (stable);
+}
+
+/*
+ * Probe targets own these paths. Keep one entry per currently used host
+ * interface. An unreadable file has no new half to tell; retain the last
+ * valid one while the target remains. The first valid read reconciles a
+ * target that has no known announcement.
+ */
+void
+sa_watch_stamp_pairs(const struct stamp_pair_target *pairs, size_t count)
+{
+	struct pair_observation *next, *old, *obs;
+	const struct pair_notice *notice;
+	struct stat		 st;
+	char			 path[MAXPATHLEN], pub[PUB_B64 + 1];
+	size_t			 i;
+
+	next = NULL;
+	if (count != 0 && (next = calloc(count, sizeof(*next))) == NULL)
+		return;
+	for (i = 0; i < count; i++) {
+		obs = &next[i];
+		old = pair_observation(pairs[i].name);
+		if (old != NULL && old->serial == pairs[i].serial)
+			*obs = *old;
+		else {
+			strlcpy(obs->name, pairs[i].name, sizeof(obs->name));
+			obs->serial = pairs[i].serial;
+		}
+		pair_path(KEY_FILE, obs->name, path, sizeof(path));
+		if (lstat(path, &st) == -1 || !S_ISREG(st.st_mode))
+			continue;
+		if (obs->checked && pair_file_same(&obs->file, &st))
+			continue;
+		if (obs->public[0] == '\0' &&
+		    (notice = pair_notice(obs->name)) != NULL &&
+		    pair_file_same(&notice->file, &st)) {
+			obs->file = st;
+			obs->checked = true;
+			strlcpy(obs->public, notice->public, sizeof(obs->public));
+			continue;
+		}
+		if (!pair_observe_file(path, &st, pub))
+			continue;
+		obs->file = st;
+		obs->checked = true;
+		if (pub[0] == '\0')
+			continue;
+		if (strcmp(obs->public, pub) != 0)
+			pair_event(obs->name, pub, &st);
+		strlcpy(obs->public, pub, sizeof(obs->public));
+	}
+	free(observations);
+	observations = next;
+	nobservations = count;
 }
 
 /* A new pair written to KEY_FILE of name, none there; -1 and why. */

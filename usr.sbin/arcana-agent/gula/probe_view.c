@@ -686,6 +686,36 @@ probe_sample_of(const char *jail, const char *id, double *delay,
 	return (ok);
 }
 
+/* Each host interface configured for authenticated STAMP, once. */
+void
+probe_watch_stamp_pairs(void)
+{
+	const struct target	*t;
+	struct snap		*s;
+	struct stamp_pair_target pairs[TARGETS_MAX];
+	size_t			 j, n;
+	int			 i;
+
+	n = 0;
+	s = snap_get();
+	for (i = 0; s != NULL && i < s->n; i++) {
+		t = &s->v[i].t;
+		if (!t->arcana || is_monitor(t) || t->jail[0] != '\0' ||
+		    t->stamp_if[0] == '\0' || t->stamp_peer[0] == '\0')
+			continue;
+		for (j = 0; j < n && strcmp(pairs[j].name, t->stamp_if) != 0;
+		    j++)
+			;
+		if (j == n) {
+			pairs[n++] = (struct stamp_pair_target){ t->stamp_if,
+			    t->serial };
+		} else if (t->serial < pairs[j].serial)
+			pairs[j].serial = t->serial;
+	}
+	ikeless_watch_stamp_pairs(pairs, n);
+	snap_put(s);
+}
+
 /* The STAMP keys of the host's plain tunnels' targets, each once, in
  * the targets' order, into v (max of them), and with names the name of
  * the first target of each into names[] (PROBE_NAME_MAX each): the

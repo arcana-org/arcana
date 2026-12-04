@@ -93,6 +93,21 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.20
+
+- The SD-WAN manager retries a failed read of a peer's STAMP public
+  half and reads newly referenced interfaces on hosts it already
+  follows. An edge waits until all its peer halves are known before
+  the Console reapplies its probes. Other edges can update meanwhile.
+
+### Agent 0.352.33
+
+- For authenticated STAMP on a plain host tunnel, the Agent checks the
+  configured pair path every five seconds. When a regular X25519 pair
+  file appears or its public half changes, the Agent reports the half
+  so the Console can update the far end's probes. This also covers
+  pairs replaced by hand.
+
 ### Agent 0.352.32
 
 - Service monitoring uses elapsed time for its one-minute status

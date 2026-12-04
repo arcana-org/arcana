@@ -56,6 +56,7 @@
 
 #define	DEVD_RETRY	30	/* seconds before devd is tried again */
 #define	TICK_MS		1000	/* what was seen is said this often */
+#define	STAMP_PAIR_TICKS	(5000 / TICK_MS)
 #define	PIDFILE_TICKS	5	/* the agent's pidfile looked at, in ticks */
 #define	DEVD_MSG	8192
 
@@ -416,9 +417,11 @@ tick(int kq)
 	/* rc(8) stops the agent by its pidfile: kept the agent's. */
 	if (ticks % PIDFILE_TICKS == 0)
 		(void)own_pidfile(why, sizeof(why));
+	if (++ticks % STAMP_PAIR_TICKS == 0)
+		probe_watch_stamp_pairs();
 	/* What the kernel announces nowhere (a description, a FIB, a
 	 * group, media; a jail's), read again a minute on. */
-	if (++ticks % (60000 / TICK_MS) == 0) {
+	if (ticks % (60000 / TICK_MS) == 0) {
 		yang_changed(YANG_INTERFACES);
 		yang_changed(YANG_INSTANCES);
 		yang_changed(YANG_LNES);

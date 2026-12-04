@@ -816,6 +816,24 @@ sw_mark(const char *path)
 	}
 }
 
+/* A STAMP public-half lookup can fail without changing the pair file. */
+FILE *
+fopen(const char *path, const char *mode)
+{
+	FILE *(*fn)(const char *, const char *);
+	const char *pair;
+
+	pair = getenv("FAKE_STAMP_READ");
+	if (pair != NULL && strcmp(path, pair) == 0 &&
+	    access("stamp-read.refuse", F_OK) == 0) {
+		sw_mark("stamp-read.refused");
+		errno = EIO;
+		return (NULL);
+	}
+	fn = (FILE *(*)(const char *, const char *))real("fopen");
+	return (fn != NULL ? fn(path, mode) : NULL);
+}
+
 /* A lower kernel allocation ceiling, introduced while the Agent runs. */
 int
 getdtablesize(void)

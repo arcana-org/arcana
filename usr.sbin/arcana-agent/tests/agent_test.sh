@@ -3349,6 +3349,154 @@ sdwan_key_event_cleanup()
 	stop_daemon
 }
 
+stamp_pair_event()
+{
+	"$JGC" -c "$SOCK" events > pairs.json &&
+	    grep -qF "\"interface\":\"$1\",\"public\":\"$2\"" pairs.json
+}
+
+stamp_pair_event_count()
+{
+	"$JGC" -c "$SOCK" events |
+	    grep -oF '"kind":"sdwan-key","data":{"interface":"gre9"' |
+	    wc -l | tr -d ' '
+}
+
+atf_test_case sdwan_stamp_pair_file cleanup
+sdwan_stamp_pair_file_head()
+{
+	atf_set descr "A running stamped target notices replacement and in-place edits to its pair"
+	atf_set require.progs openssl
+}
+sdwan_stamp_pair_file_body()
+{
+	local f old late replaced written target i
+
+	umask 077
+	# A configured STAMP target with no sender and no live tunnel.
+	DAEMON_ARGS="--stamp-port 0" start_daemon
+	key_pair gre9
+	f=$(find . -name 'sdwan-key-gre9.pem' | head -1)
+	[ -n "$f" ] || atf_fail "no pair file for the fixture"
+	old=$(key_public gre9)
+	target='"address":"127.0.0.1","kind":"stamp","interval":60000'
+	atf_check test ! -e "${f%gre9.pem}gre8.pem"
+	atf_check -o empty "$JGC" -c "$SOCK" sdwan probes \
+	    "[{\"id\":\"watch\",$target,\"stamp_interface\":\"gre9\",\"stamp_peer\":\"$old\"},
+	      {\"id\":\"late\",$target,\"stamp_interface\":\"gre8\",\"stamp_peer\":\"$old\"}]"
+	# The first look records the existing pair without telling it again.
+	sleep 6
+	atf_check_equal 1 "$(stamp_pair_event_count)"
+
+	atf_check -e ignore openssl genpkey -algorithm X25519 -out swap.pem
+	# Compute expected public data before the edit. The only Agent
+	# request between the edit and the event reads the event log.
+	replaced=$(openssl pkey -in swap.pem -pubout -outform DER |
+	    tail -c 32 | openssl base64 -A)
+	atf_check -e ignore openssl genpkey -algorithm X25519 -out late.pem
+	late=$(openssl pkey -in late.pem -pubout -outform DER |
+	    tail -c 32 | openssl base64 -A)
+	atf_check mv late.pem "${f%gre9.pem}gre8.pem"
+	atf_check mv swap.pem "$f"
+	for i in $(seq 1 100); do
+		stamp_pair_event gre9 "$replaced" && break
+		sleep 0.1
+	done
+	stamp_pair_event gre9 "$replaced" ||
+	    atf_fail "the replacement pair was never announced"
+	atf_check grep -qF "\"data\":{\"interface\":\"gre9\",\"public\":\"$replaced\"}" \
+	    pairs.json
+	for i in $(seq 1 100); do
+		stamp_pair_event gre8 "$late" && break
+		sleep 0.1
+	done
+	stamp_pair_event gre8 "$late" ||
+	    atf_fail "the first usable pair for the configured target was never announced"
+	atf_check_equal 2 "$(stamp_pair_event_count)"
+	cp -p "$f" saved.pem
+
+	# Another algorithm has a 32-byte public key too. It cannot be
+	# announced as a STAMP half. Keeping the original public half
+	# across failure also prevents an event when it comes back.
+	atf_check -e ignore openssl genpkey -algorithm ED25519 -out wrong.pem
+	cat wrong.pem > "$f"
+	atf_check_equal "" "$(key_public gre9)"
+	sleep 6
+	atf_check_equal 2 "$(stamp_pair_event_count)"
+	cat saved.pem > "$f"
+	sleep 6
+	atf_check_equal 2 "$(stamp_pair_event_count)"
+
+	atf_check -e ignore openssl genpkey -algorithm X25519 -out next.pem
+	written=$(openssl pkey -in next.pem -pubout -outform DER |
+	    tail -c 32 | openssl base64 -A)
+	# This write retains the inode, and the next unchanged looks
+	# must never publish another event.
+	cat next.pem > "$f"
+	for i in $(seq 1 100); do
+		stamp_pair_event gre9 "$written" && break
+		sleep 0.1
+	done
+	stamp_pair_event gre9 "$written" ||
+	    atf_fail "the in-place pair change was never announced"
+	atf_check_equal 3 "$(stamp_pair_event_count)"
+	key_pair gre9 1
+	sleep 6
+	atf_check_equal 4 "$(stamp_pair_event_count)"
+}
+sdwan_stamp_pair_file_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case sdwan_stamp_pair_reenrol cleanup
+sdwan_stamp_pair_reenrol_head()
+{
+	atf_set descr "Re-enrolment reconciles a pair whose pathname was replaced"
+	atf_set require.progs openssl
+}
+sdwan_stamp_pair_reenrol_body()
+{
+	local f original other target i
+
+	umask 077
+	DAEMON_ARGS="--stamp-port 0" start_daemon
+	key_pair gre9
+	f=$(find . -name 'sdwan-key-gre9.pem' | head -1)
+	[ -n "$f" ] || atf_fail "no pair file for the fixture"
+	original=$(key_public gre9)
+	target=$(printf '[{"id":"watch","address":"127.0.0.1","kind":"stamp",
+	    "interval":60000,"stamp_interface":"gre9","stamp_peer":"%s"}]' \
+	    "$original")
+	atf_check -o empty "$JGC" -c "$SOCK" sdwan probes "$target"
+	sleep 6
+	atf_check_equal 1 "$(stamp_pair_event_count)"
+
+	# An observer can learn a different half while the probe is absent.
+	# Restoring the old bytes in a new file during re-enrolment must
+	# announce them even though those bytes were previously told.
+	atf_check -o empty "$JGC" -c "$SOCK" sdwan probes '[]'
+	cp -p "$f" return.pem
+	atf_check -e ignore openssl genpkey -algorithm X25519 -out other.pem
+	other=$(openssl pkey -in other.pem -pubout -outform DER |
+	    tail -c 32 | openssl base64 -A)
+	atf_check mv other.pem "$f"
+	atf_check_equal "$other" "$(key_public gre9)"
+	atf_check mv return.pem "$f"
+	atf_check -o empty "$JGC" -c "$SOCK" sdwan probes "$target"
+	for i in $(seq 1 100); do
+		[ "$(stamp_pair_event_count)" = 2 ] && break
+		sleep 0.1
+	done
+	[ "$(stamp_pair_event_count)" = 2 ] ||
+	    atf_fail "the re-enrolled pair was not reconciled"
+	stamp_pair_event gre9 "$original"
+}
+sdwan_stamp_pair_reenrol_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case alarm_shelving cleanup
 alarm_shelving_head()
 {
@@ -35501,6 +35649,8 @@ atf_init_test_cases()
 	atf_add_test_case kmsg_tail
 	atf_add_test_case faults_owners_gone
 	atf_add_test_case sdwan_key_event
+	atf_add_test_case sdwan_stamp_pair_file
+	atf_add_test_case sdwan_stamp_pair_reenrol
 	atf_add_test_case viewer_programs
 	atf_add_test_case alarm_shelving
 	atf_add_test_case acl_rfc8519

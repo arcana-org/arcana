@@ -266,6 +266,18 @@ struct iklerr {
 
 static pthread_mutex_t	ikl_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* Pair observation cannot wait behind an edit or see its temporary files. */
+void
+ikeless_watch_stamp_pairs(const struct stamp_pair_target *pairs, size_t count)
+{
+
+	if (pthread_mutex_trylock(&ikl_lock) == 0) {
+		sa_watch_stamp_pairs(pairs, count);
+		pthread_mutex_unlock(&ikl_lock);
+	}
+}
+
+
 /*
  * What the news and the counters need of running's entries (sadb.c):
  * each SA's name, its ends, SPI and the lifetimes that are the agent's;

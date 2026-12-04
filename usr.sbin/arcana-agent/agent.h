@@ -1374,6 +1374,11 @@ struct stamp_key;
 #define	PROBE_NAME_MAX	(128 + 1 + 64 + 1 + 33)
 int		 probe_stamp_keys(struct stamp_key *, char (*)[PROBE_NAME_MAX],
 		    int);
+struct stamp_pair_target {
+	const char	*name;
+	uint64_t	 serial;
+};
+void		 probe_watch_stamp_pairs(void);
 /* gula/altmark.c: alternate marking (RFC 9341) of the services' tunnels,
  * its rules in the SD-WAN set's file, its blocks read by IP_FW3. */
 #define	AM_NAME		64
@@ -1814,6 +1819,7 @@ bool		 ikeless_sa_name(const struct sockaddr_storage *, uint32_t,
 		    char *, size_t);
 bool		 ikeless_sp_name(const struct pfkey_sp *, char *, size_t);
 void		 ikeless_lifetimes(struct work *, int, const struct pfkey_sa *);
+void		 ikeless_watch_stamp_pairs(const struct stamp_pair_target *, size_t);
 /* invidia/sa.c: the SD-WAN tunnels' key pairs (ikeless.c's key-pairs)
  * and what is derived from them. */
 #define	SA_PUB_LEN	32	/* an X25519 public half */
@@ -1826,6 +1832,7 @@ int		 sa_pair_set(const char *, bool, uint32_t, uint32_t, int *,
 void		 sa_pair_unset(const char *, int, uint32_t, uint32_t);
 void		 sa_pair_drop(const char *);
 bool		 sa_pair_public(const char *, unsigned char *);
+void		 sa_watch_stamp_pairs(const struct stamp_pair_target *, size_t);
 int		 sa_pair_derive(const char *, const unsigned char *, uint32_t,
 		    bool, size_t, size_t, uint32_t *, unsigned char *,
 		    unsigned char *, char *, size_t);
