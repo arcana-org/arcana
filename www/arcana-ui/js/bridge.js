@@ -1216,7 +1216,7 @@ addToLibrary({
 		arcPlug.init();
 		document.addEventListener("click", function (e) {
 			var t = e.target.closest("[data-act]"), more, c, rail,
-			    stage;
+			    burger, dest;
 
 			/* A key or a value to paste elsewhere: copied, and
 			 * the page told so it can say it was. */
@@ -1277,18 +1277,28 @@ addToLibrary({
 				e.preventDefault();
 			rail = e.detail === 0 && document.activeElement === t &&
 			    t.matches("aside.rail.open button.titem.fleet");
+			burger = e.detail === 0 && t.matches("button.burger") &&
+			    t.getClientRects().length > 0;
 			arcBusy.begin([t.tagName === "BUTTON" ? t : null]);
 			act(t.dataset.act, t.dataset.arg || "",
 			    t.dataset.value || "");
 			arcBusy.end();
-			/* The action redraws the rail. If it hid the focused
-			 * destination, continue from the page it opened. */
+			/* A key opening the rail starts at a destination or,
+			 * on the firewall's rail, the way back to the pages. */
+			if (burger) {
+				dest = document.querySelector("aside.rail.open " +
+				    ":is(button.titem.fleet, .rail-head button.back)");
+				if (dest !== null)
+					dest.focus({ preventScroll: true });
+			}
+			/* If a destination hid the focused button, continue
+			 * from the page it opened. */
 			if (rail && t.getClientRects().length === 0 &&
 			    (document.activeElement === t ||
 			    document.activeElement === document.body)) {
-				stage = document.querySelector("main.stage");
-				if (stage !== null)
-					stage.focus({ preventScroll: true });
+				dest = document.querySelector("main.stage");
+				if (dest !== null)
+					dest.focus({ preventScroll: true });
 			}
 		});
 		/* Back, forward, or an address typed: go where it says. */
@@ -1360,10 +1370,19 @@ addToLibrary({
 		 * name and what has the focus (its data-arg).
 		 */
 		document.addEventListener("keydown", function (e) {
-			var k, on;
+			var k, on, burger, rail;
 
 			if (e.key === "Escape") {
-				act("escape", "", "");
+				burger = document.querySelector("button.burger");
+				rail = burger !== null &&
+				    burger.getClientRects().length > 0 &&
+				    document.querySelector("aside.rail.open") !== null;
+				act("escape", rail ? "rail" : "", "");
+				if (rail && document.querySelector("aside.rail.open") ===
+				    null) {
+					e.preventDefault();
+					burger.focus({ preventScroll: true });
+				}
 				return;
 			}
 			if (e.ctrlKey || e.metaKey || e.altKey || !e.target.closest)

@@ -177,7 +177,9 @@ wait_js(const char *expr, int seconds)
 	}
 	shot("failed");
 	/* With what the page last said, which is most often why. */
-	v = js("return ([...document.querySelectorAll('.toast, .err, .notice')].map("
+	v = js("return document.readyState + ' ' + document.title + ' at ' + "
+	    "location.pathname + ' / ' + ([...document.querySelectorAll("
+	    "'.toast, .err, .notice')].map("
 	    "t => t.textContent.slice(0, 120)).join(' | ').slice(-700) + ' / "
 	    "the box: ' + ((document.querySelector('.modal h2') || {}).textContent "
 	    "|| 'none open') + ' / loaders: ' + document.querySelectorAll("
@@ -11694,9 +11696,10 @@ keys(const char *text)
 	for (; *text != '\0'; text++) {
 		c[0] = *text;
 		c[1] = '\0';
-		/* WebDriver's Tab and Enter, U+E004 and U+E007. */
+		/* WebDriver's Tab, Enter and Escape. */
 		v = *text == '\t' ? "\xee\x80\x84" :
-		    *text == '\r' ? "\xee\x80\x87" : c;
+		    *text == '\r' ? "\xee\x80\x87" :
+		    *text == '\033' ? "\xee\x80\x8c" : c;
 		for (down = 1; down >= 0; down--) {
 			a = ucl_object_typed_new(UCL_OBJECT);
 			ucl_object_insert_key(a, ucl_object_fromstring(down ?
@@ -11732,6 +11735,8 @@ ATF_TC_HEAD(pwa_rail_keys, tc)
 }
 ATF_TC_BODY(pwa_rail_keys, tc)
 {
+	ucl_object_t	*v;
+	int		 i;
 
 	prologue(tc, 0);
 	run("document.querySelector('.rail-head [data-act=add-server]')"
@@ -11752,19 +11757,49 @@ ATF_TC_BODY(pwa_rail_keys, tc)
 	wait_js("location.hash.startsWith('#/network') && document."
 	    "activeElement.getAttribute('aria-current') === 'page'", 5);
 
-	/* On a phone the tree hides after activation. */
+	/* The closed drawer's controls are outside the tab order. */
 	phone(true);
 	run("document.querySelector('button.burger').focus()");
+	for (i = 0; i < 40; i++) {
+		keys("\t");
+		ATF_CHECK_MSG(!js_true("document.activeElement.closest("
+		    "'aside.rail')"), "Tab reached the closed Fleet drawer");
+		if (js_true("document.activeElement.matches('button.burger')"))
+			break;
+	}
+	ATF_REQUIRE(i < 40);
+
+	/* A key opens the drawer and puts focus inside. Escape returns it. */
 	keys("\r");
 	wait_js("document.querySelector('aside.rail.open')", 5);
-	run("document.querySelector('.rail-head [data-act=add-server]')"
-	    ".focus()");
+	ATF_CHECK_MSG(js_true("document.activeElement.matches('aside.rail "
+	    "button[data-act=select-fleet]')"), "opening left focus outside");
+	ATF_CHECK(js_true("document.querySelector('button.burger')."
+	    "getAttribute('aria-expanded') === 'true'"));
+	keys("\033");
+	ATF_CHECK_MSG(js_true("!document.querySelector('aside.rail.open') && "
+	    "document.activeElement.matches('button.burger')"),
+	    "Escape did not close the Fleet drawer and return focus");
+	ATF_REQUIRE(js_true("document.activeElement.getAttribute("
+	    "'aria-expanded') === 'false'"));
+
+	/* Selection still closes the drawer and continues at the page. */
+	v = wd("POST", "/session/goog/cdp/execute",
+	    "{\"cmd\":\"Emulation.setEmulatedMedia\",\"params\":{\"features\":["
+	    "{\"name\":\"prefers-reduced-motion\",\"value\":\"reduce\"}]}}");
+	if (v != NULL)
+		ucl_object_unref(v);
+	ATF_REQUIRE(js_true("matchMedia('(prefers-reduced-motion: reduce)')"
+	    ".matches"));
+	keys("\r");
+	wait_js("document.activeElement.matches('aside.rail.open "
+	    "button[data-act=select-fleet]')", 5);
 	keys("\t");
 	ATF_REQUIRE(js_true("document.activeElement.dataset.act === "
-	    "'select-fleet'"));
-	keys("\r");
-	wait_js("location.hash === '#/' && document.querySelector('aside.rail "
-	    "button[aria-current=page][data-act=select-fleet]')"
+	    "'select-devices'"));
+	keys(" ");
+	wait_js("location.hash === '#/devices' && document.querySelector("
+	    "'aside.rail button[aria-current=page][data-act=select-devices]')"
 	    "?.getClientRects().length === 0 && document.activeElement"
 	    ".matches('main.stage') && document.activeElement"
 	    ".getClientRects().length > 0", 5);

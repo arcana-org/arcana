@@ -11330,6 +11330,9 @@ mailed(const char *re)
 	return (n);
 }
 
+static void	r3_act(const char *, const char *, const char *, struct resp *);
+static void	mailed_wait(const char *, int, int);
+
 /*
  * The cool-down's console: events read each second, a minute of the
  * cool-down a second, the agent's BIRD watched each second.  Host here
@@ -11339,6 +11342,10 @@ mailed(const char *re)
 static void
 nc_start(const atf_tc_t *tc, struct authn *a, char *id, size_t len)
 {
+	static const char *const probe = "here: job .* failed: certificate "
+	    "trust nosuch[.]0";
+	int		i;
+
 	harness_bird_watch = true;
 	snprintf(harness_webconf, sizeof(harness_webconf), "mail_tick = 1;\n"
 	    "cooldown_unit = 1;\n");
@@ -11347,12 +11354,18 @@ nc_start(const atf_tc_t *tc, struct authn *a, char *id, size_t len)
 	r3_host("here", "jgd.sock", id, len);
 	r3_settings("\"mail-to\":\"ops@example.org\",\"mail-faults\":\"Major\","
 	    "\"mail-limits\":true,\"notify-cooldown\":10", 204);
-	/* The host's events read from here on. */
-	sleep(3);
+	/* A second BIRD read started after the healthy reply. */
+	wait_for("ospf.watched");
+	/* A job mail shows the worker has read past its initial cursor. */
+	r3_settings("\"mail-jobs\":\"failed\"", 204);
+	for (i = 0; i < 8 && mailed(probe) < 1; i++) {
+		r2_submit(id, "{\"cert\":{\"verb\":\"trust\",\"path\":\"nosuch.0\"}}");
+		mailed_wait(probe, 1, 20);
+	}
+	ATF_REQUIRE_MSG(mailed(probe) >= 1, "the mail worker did not report "
+	    "a fixture job");
+	r3_settings("\"mail-jobs\":\"none\"", 204);
 }
-
-static void	r3_act(const char *, const char *, const char *, struct resp *);
-static void	mailed_wait(const char *, int, int);
 
 static void
 nc_clock(time_t now)

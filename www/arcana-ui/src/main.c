@@ -2432,12 +2432,13 @@ dispatch(const char *act, const char *arg, const char *value)
 		toast(value[0] != '\0', value[0] != '\0' ? "The browser would "
 		    "not copy it: select it and copy it by hand" : "Copied");
 	} else if (strcmp(act, "close") == 0 || strcmp(act, "escape") == 0) {
-		/* A line being drawn on the map by the keys goes first. */
-		if (app.modal == MODAL_NONE && strcmp(act, "escape") == 0 &&
-		    topo_escape())
-			;
-		else if (app.modal != MODAL_NONE)
+		if (app.modal != MODAL_NONE)
 			close_modal();
+		else if (strcmp(act, "escape") == 0 && app.rail_open &&
+		    strcmp(arg, "rail") == 0)
+			app.rail_open = false;
+		else if (strcmp(act, "escape") == 0 && topo_escape())
+			;	/* A line being drawn on the map by the keys. */
 		else if (app.peek) {
 			app.peek = false;
 			app.jail[0] = '\0';

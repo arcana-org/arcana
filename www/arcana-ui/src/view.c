@@ -212,10 +212,11 @@ topbar(struct html *h)
 	enum link	 host;
 
 	s = cur_server();
-	h_raw(h, "<header class=\"topbar\"><button class=\"ghost burger\" "
+	h_fmt(h, "<header class=\"topbar\"><button class=\"ghost burger\" "
 	    "data-act=\"rail-toggle\" title=\"Hosts and jails\" aria-label=\""
-	    "Hosts and jails\">☰</button><div class=\"brand\">"
-	    "<span class=\"logo\">");
+	    "Hosts and jails\" aria-controls=\"r-rail\" aria-expanded=\"%s\">"
+	    "☰</button><div class=\"brand\"><span class=\"logo\">",
+	    app.rail_open ? "true" : "false");
 	h_raw(h, icon_grid);
 	h_raw(h, "</span><span class=\"wordmark\">ARCANA</span>");
 	if (app.version[0] != '\0') {

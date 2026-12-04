@@ -93,6 +93,13 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.8
+
+- On narrow screens, Tab skips the closed navigation drawer. Opening it
+  from the keyboard places focus inside. Escape closes the drawer and
+  returns focus to the menu button. Selecting a destination places
+  focus on the page.
+
 ### Agent 0.352.16, Console 0.495.7
 
 - Agent and Console versions have their own headers. A version bump
