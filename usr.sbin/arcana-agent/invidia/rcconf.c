@@ -259,6 +259,187 @@ rc_unset(struct work *w, const char *name)
 	    0 ? 0 : -1);
 }
 
+/* A literal boot setting read or written in exactly one rc.conf file. */
+static int
+rc_boot_run(struct work *w, const char *file, const char *opt,
+    const char *arg, bool read, struct execres *res)
+{
+	char	*argv[7];
+	int	 n, rc;
+
+	n = 0;
+	argv[n++] = (char *)(uintptr_t)opts.sysrc_bin;
+	if (file != NULL) {
+		argv[n++] = (char *)(uintptr_t)"-f";
+		argv[n++] = (char *)(uintptr_t)file;
+	}
+	if (opt != NULL) {
+		argv[n++] = (char *)(uintptr_t)"-i";
+		argv[n++] = (char *)(uintptr_t)opt;
+	}
+	argv[n++] = (char *)(uintptr_t)arg;
+	argv[n] = NULL;
+	exec_set_secret(true);
+	rc = read ? run_read(w, argv, res) : run_exec(w, argv, res);
+	exec_set_secret(false);
+	return (rc);
+}
+
+static char *
+rc_boot_line(struct work *w, const struct execres *res)
+{
+	size_t	 len;
+
+	if (res->truncated || res->errlen != 0 || res->outlen == 0 ||
+	    res->timedout || res->cancelled || res->out == NULL)
+		return (NULL);
+	len = strcspn(res->out, "\n");
+	if (len != res->outlen - 1 || res->out[len] != '\n')
+		return (NULL);
+	return (wstrndup(w, res->out, len));
+}
+
+static int
+rc_boot_origin(struct work *w, const char *file, const char *key,
+    const char **origin)
+{
+	struct execres	 res;
+
+	*origin = NULL;
+	if (rc_boot_run(w, file, "-Fn", key, true, &res) != 0)
+		return (rc_missing(&res) && !res.timedout && !res.cancelled ?
+		    0 : -1);
+	*origin = rc_boot_line(w, &res);
+	if (*origin == NULL || **origin == '\0')
+		return (-1);
+	if (strcmp(*origin, "/etc/defaults/rc.conf") == 0)
+		*origin = NULL;
+	return (0);
+}
+
+/* Query the variable rather than sysrc -l, which exits before -j. */
+static const char *
+rc_boot_file(struct work *w, const char *origin)
+{
+	struct execres	 res;
+	char		*files, *path;
+
+	if (rc_boot_run(w, NULL, "-n", "rc_conf_files", true, &res) != 0 ||
+	    (files = rc_boot_line(w, &res)) == NULL)
+		return (NULL);
+	/* Missing or inherited settings go in the first configured file.
+	 * An explicit setting must belong to a configured, writable layer. */
+	if (origin == NULL)
+		return (strsep(&files, " \t"));
+	while ((path = strsep(&files, " \t")) != NULL)
+		if (strcmp(path, origin) == 0)
+			return (origin);
+	return (NULL);
+}
+
+/* Read the local override even when a later file shadows our write. */
+static int
+rc_boot_read(struct work *w, const char *file, const char *key,
+    const char **raw)
+{
+	struct execres	 res;
+	const char	*origin;
+
+	*raw = NULL;
+	if (rc_boot_origin(w, file, key, &origin) != 0)
+		return (-1);
+	if (origin == NULL)
+		return (0);
+	if (strcmp(origin, file) != 0 ||
+	    rc_boot_run(w, file, "-rn", key, true, &res) != 0 ||
+	    (*raw = rc_boot_line(w, &res)) == NULL ||
+	    rc_boot_origin(w, file, key, &origin) != 0 || !rc_same(origin, file))
+		return (-1);
+	return (0);
+}
+
+int
+rc_boot_prepare(struct work *w, struct rc_boot_setting *s, const char *key,
+    const char **errp)
+{
+	const char	*origin;
+
+	if (rc_boot_origin(w, NULL, key, &origin) != 0)
+		goto unknown;
+	s->file = rc_boot_file(w, origin);
+	if (s->file == NULL || s->file[0] != '/' || s->file[1] == '\0' ||
+	    strcmp(s->file, "/etc/defaults/rc.conf") == 0 ||
+	    !rc_value_ok(s->file) || strpbrk(s->file, " \t*?[") != NULL ||
+	    rc_boot_read(w, s->file, key, &s->before) != 0 ||
+	    ((origin != NULL) != (s->before != NULL)))
+		goto unknown;
+	if (!rc_value_ok(s->before)) {
+		*errp = wfmt(w, "%s cannot be put back through sysrc", key);
+		return (-1);
+	}
+	s->key = key;
+	return (0);
+unknown:
+	*errp = wfmt(w, "could not establish the boot file for %s", key);
+	return (-1);
+}
+
+int
+rc_boot_write(struct work *w, struct rc_boot_setting *s, const char *key,
+    const char *value, const char **errp)
+{
+	struct rc_boot_setting	 now;
+	struct execres		 res;
+
+	if (s == NULL)
+		return (rc_set(w, key, "=", value, errp));
+	if (!rc_value_ok(value)) {
+		*errp = wfmt(w, "%s cannot be kept in rc.conf", key);
+		return (-1);
+	}
+	if (rc_boot_prepare(w, &now, key, errp) != 0)
+		return (-1);
+	if (!rc_same(s->file, now.file) || !rc_same(s->before, now.before)) {
+		*errp = wfmt(w, "%s or its boot file changed before the firewall "
+		    "switch could save it", key);
+		return (-1);
+	}
+	s->assigned = value;
+	if (rc_boot_run(w, s->file, NULL, wfmt(w, "%s=%s", key, value),
+	    false, &res) == 0)
+		return (0);
+	*errp = wtext(w, wmask(w, exec_error(w, &res, "sysrc")));
+	return (-1);
+}
+
+int
+rc_boot_restore(struct work *w, const struct rc_boot_setting *s,
+    const char **errp)
+{
+	struct execres	 res;
+	const char	*raw, *arg, *opt;
+
+	if (s->assigned == NULL)
+		return (0);
+	if (rc_boot_read(w, s->file, s->key, &raw) != 0) {
+		*errp = wfmt(w, "could not read the boot file for %s", s->key);
+		return (-1);
+	}
+	if (rc_same(raw, s->before))
+		return (0);
+	if (!rc_same(raw, s->assigned)) {
+		*errp = wfmt(w, "%s changed since the firewall switch", s->key);
+		return (-1);
+	}
+	opt = s->before == NULL ? "-x" : NULL;
+	arg = s->before == NULL ? s->key :
+	    wfmt(w, "%s=%s", s->key, s->before);
+	if (rc_boot_run(w, s->file, opt, arg, false, &res) == 0)
+		return (0);
+	*errp = wtext(w, wmask(w, exec_error(w, &res, "sysrc")));
+	return (-1);
+}
+
 /* An empty override and an inherited value are different. */
 bool
 rc_same(const char *a, const char *b)

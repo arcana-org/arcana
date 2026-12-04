@@ -1415,10 +1415,18 @@ undo_prepare(struct qjob *j)
 			j->firewall_change.was_on = on == 1;
 			if (!sp->persist)
 				break;
-			if ((e = undo_snap_rc(j, "firewall_enable")) != NULL)
-				return (e);
-			if (strcmp(sp->verb, "enable") == 0)
-				return (undo_snap_rc(j, "firewall_type"));
+			if (rc_boot_prepare(&j->w, &j->firewall_change.boot_enable,
+			    "firewall_enable", &e) != 0)
+				return (wfmt(&j->w, "not changed: %s", e));
+			if (strcmp(sp->verb, "enable") == 0) {
+				if (!rc_value_ok(opts.ipfw_rules))
+					return ("not changed: firewall_type cannot "
+					    "be kept in rc.conf");
+				if (rc_boot_prepare(&j->w,
+				    &j->firewall_change.boot_type, "firewall_type",
+				    &e) != 0)
+					return (wfmt(&j->w, "not changed: %s", e));
+			}
 			break;
 		}
 		/*
@@ -1932,6 +1940,19 @@ undo_ipfw_kept(struct qjob *j, struct work *w, const char **errp)
 }
 
 static int
+undo_ipfw_boot(struct qjob *j, struct work *w, const char **errp)
+{
+	const struct ipfw_job_change	*change = &j->firewall_change;
+	const char			*e;
+
+	*errp = NULL;
+	(void)rc_boot_restore(w, &change->boot_enable, errp);
+	if (rc_boot_restore(w, &change->boot_type, &e) != 0 && *errp == NULL)
+		*errp = e;
+	return (*errp == NULL ? 0 : -1);
+}
+
+static int
 undo_if_destroy_live(struct qjob *j, struct work *w, const char **errp)
 {
 	ucl_object_t	*current;
@@ -2163,8 +2184,7 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 				    "enable" : "disable";
 				(void)do_ipfw_job(w, &back, NULL, NULL, &held, &e);
 			}
-			if (rc_restore_vars(w, j->undo_rc, j->firewall_change.nrc,
-			    &ce) != 0)
+			if (undo_ipfw_boot(j, w, &ce) != 0)
 				e = e != NULL ? wfmt(w, "%s; and %s", e, ce) :
 				    ce;
 		}
@@ -2694,7 +2714,9 @@ run(struct qjob *j, bool lane)
 	    j->service_config_progress.attempted != 0 ||
 	    j->service_action_attempted ||
 	    j->firewall_change.live ||
-	    j->firewall_change.kept != NULL || j->firewall_change.nrc != 0 ||
+	    j->firewall_change.kept != NULL ||
+	    j->firewall_change.boot_enable.assigned != NULL ||
+	    j->firewall_change.boot_type.assigned != NULL ||
 	    j->vnet_change.live || j->vnet_change.write_attempted ||
 	    (sp->kind == ARC_JOB_KIND_IF_VNET && j->made != NULL) ||
 	    j->kmod_change.written != NULL || j->kmod_change.undo_verb != NULL ||

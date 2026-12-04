@@ -1020,6 +1020,18 @@ int		 route_undo_boot(struct work *, const struct route_change *,
 int		 do_kept_routes(struct work *, struct net_rsp *);
 
 /* invidia/rcconf.c: what of the network rc.conf keeps. */
+struct rc_boot_setting {
+	const char *key;
+	const char *file;
+	const char *before;
+	const char *assigned;
+};
+int		 rc_boot_prepare(struct work *, struct rc_boot_setting *,
+		    const char *, const char **);
+int		 rc_boot_write(struct work *, struct rc_boot_setting *,
+		    const char *, const char *, const char **);
+int		 rc_boot_restore(struct work *, const struct rc_boot_setting *,
+		    const char **);
 bool		 rc_name_ok(const char *);
 bool		 rc_value_ok(const char *);
 const char	*rc_ifname(struct work *, const char *);
@@ -1944,10 +1956,10 @@ const char	*ipfw_check(const struct arc_job_spec *);
 char		*ipfw_title(const struct arc_job_spec *);
 struct ipfw_job_change {
 	struct arc_variable	*modules;
+	struct rc_boot_setting	 boot_enable, boot_type;
 	const char		*rule;
 	const char		*kept;
 	size_t			 nmodules;
-	size_t			 nrc;
 	bool			 was_on;
 	bool			 live;
 };

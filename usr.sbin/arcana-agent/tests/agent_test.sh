@@ -31217,9 +31217,9 @@ safe_ipfw_switch_head()
 {
 	atf_set descr "Safe firewall switches restore the live and boot settings in their own scope"
 }
-safe_ipfw_switch_body()
+safe_ipfw_switch_setup()
 {
-	local d id
+	local d
 
 	d=$(pwd)
 	mkdir -p edge/etc
@@ -31261,7 +31261,14 @@ EOF
 	chmod +x fake-sysctl fake-helper fake-jexec fake-ipfw
 	DAEMON_ARGS="-h $d/fake-ipfw -Q $d/fake-sysctl -J /etc/ipfw.rules"
 	start_daemon
+	safe_ipfw_switch_install_sysrc
+}
 
+safe_ipfw_switch_body()
+{
+	local id
+
+	safe_ipfw_switch_setup
 	# An already enabled firewall must stay on when the job expires.
 	atf_check -o match:'queued' "$JGC" -q -s -c "$SOCK" ipfw enable
 	id=$(safe_settled)
@@ -31306,18 +31313,7 @@ EOF
 	# the first boot write succeed. Only the jail is ever changed.
 	printf 'firewall_enable="NO"\n' > edge/etc/rc.conf
 	cp edge/etc/rc.conf jail.rc.before
-	mv fake-sysrc fake-sysrc.original
-	cat > fake-sysrc <<'EOF'
-#!/bin/sh
-case "$*" in
-'-j 4 firewall_type=/etc/ipfw.rules')
-	echo "firewall type write refused" >&2
-	exit 1
-	;;
-esac
-exec ./fake-sysrc.original "$@"
-EOF
-	chmod +x fake-sysrc
+	echo '-j 4 firewall_type=/etc/ipfw.rules' > reject-firewall-boot
 	atf_check -s exit:1 -o match:'firewall type write refused: undone' \
 	    "$JGC" -s -p -j edge -c "$SOCK" ipfw enable
 	atf_check cmp jail.rc.before edge/etc/rc.conf
@@ -31334,6 +31330,334 @@ EOF
 	    -o match:'^firewall_type="/etc/previous\.rules"$' cat rc.conf
 }
 safe_ipfw_switch_cleanup()
+{
+	stop_daemon
+}
+
+safe_ipfw_switch_install_sysrc()
+{
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOS'
+#!/bin/sh
+case "$*" in
+-l|'-j 4 -l') echo '/etc/rc.conf /etc/rc.conf.local'; exit ;;
+*firewall_enable*|*firewall_type*|*rc_conf_files*) ;;
+*) exec ./fake-sysrc.original "$@" ;;
+esac
+
+dir= prefix= primary=/etc/rc.conf
+if [ "$1" = -j ]; then
+	[ "$2" = 4 ] || exit 2
+	dir=edge/etc/
+	prefix="-j 4 "
+	[ ! -f separate-jail-primary ] || primary=/etc/rc.firewall
+	shift 2
+fi
+layers="$primary /etc/rc.conf.local"
+file=
+if [ "$1" = -f ]; then
+	file=$2
+	shift 2
+fi
+if [ -n "$file" ]; then
+	case "$file" in
+	/etc/rc.conf|/etc/rc.conf.local|/etc/rc.firewall) ;;
+	*) echo "unrecognized firewall fixture rc file" >&2; exit 2 ;;
+	esac
+	printf '%s-f %s %s\n' "$prefix" "$file" "$*" >> firewall-file-ops
+fi
+args="$prefix$*"
+printf '%s\n' "$args" >> sysrc.log
+[ "$1" != -i ] || shift
+mode=$1
+case "$mode" in
+-F) shift; [ "$1" = -n ] || exit 2; mode=origin ;;
+-Fn) mode=origin ;;
+-n|-rn|-x) ;;
+*) mode=set ;;
+esac
+[ "$mode" = set ] || shift
+if [ "$mode" = -n ] && [ "$1" = rc_conf_files ]; then
+	[ ! -f refuse-firewall-primary ] || exit 1
+	printf '%s\n' "$layers"
+	exit
+fi
+key=${1%%=*}
+case "$key" in
+firewall_type|firewall_enable) ;;
+*) exit 2 ;;
+esac
+
+# Native sysrc without -f finds the last layer that defines the key.
+# With -f, even an override of the same value in another file is unseen.
+origin=
+for layer in ${file:-$layers}; do
+	grep -qs "^$key=" "$dir${layer##*/}" && origin=$layer
+done
+if [ -z "$origin" ] && grep -qs "^$key=" "${dir}rc.defaults"; then
+	origin=/etc/defaults/rc.conf
+fi
+put()
+{
+	test -f "$1" || : > "$1"
+	awk -F= -v key="$2" '$1 != key' "$1" > "$1.new" || exit
+	printf '%s="%s"\n' "$2" "$3" >> "$1.new" || exit
+	mv "$1.new" "$1"
+}
+
+case "$mode" in
+origin)
+	if [ -f foreign-firewall-origin ] && [ "$key" = firewall_enable ]; then
+		printf '/etc/foreign-defaults\n'
+		exit
+	fi
+	[ -n "$origin" ] || exit 1
+	printf '%s\n' "$origin"
+	;;
+-n|-rn)
+	[ -n "$origin" ] || exit 1
+	path="$dir${origin##*/}"
+	[ "$origin" != /etc/defaults/rc.conf ] || path="${dir}rc.defaults"
+	raw=$(sed -n "s/^${key}=\"\(.*\)\"$/\1/p" "$path")
+	if [ "$mode" = -n ] && [ "$raw" = '${operator_firewall_enable}' ]; then
+		raw=YES
+	fi
+	printf '%s\n' "$raw"
+	;;
+-x)
+	# Native -x removes each matching declaration in its file list.
+	for layer in ${file:-$layers}; do
+		path="$dir${layer##*/}"
+		grep -qs "^$key=" "$path" || continue
+		awk -F= -v key="$key" '$1 != key' "$path" > "$path.new" || exit
+		mv "$path.new" "$path" || exit
+	done
+	;;
+set)
+	if [ -f reject-firewall-boot ] &&
+	    [ "$args" = "$(cat reject-firewall-boot)" ]; then
+		echo 'firewall type write refused' >&2
+		exit 1
+	fi
+	if [ -f fail-firewall-before-write ] && [ "$key" = firewall_enable ]; then
+		put "${dir}rc.conf.local" "$key" "${1#*=}" || exit
+		echo 'firewall boot write failed before writing its file' >&2
+		exit 1
+	fi
+	case "$origin" in
+	''|/etc/defaults/rc.conf) origin=$primary ;;
+	esac
+	layer=${file:-$origin}
+	put "$dir${layer##*/}" "$key" "${1#*=}" || exit
+	if [ "$args" = 'firewall_enable=YES' ] && [ -f edit-type-before-write ]; then
+		echo 'firewall_type=/etc/operator.rules' >> sysrc.log
+		put rc.conf firewall_type /etc/operator.rules || exit
+	fi
+	if [ -f fail-firewall-boot ] && [ "$args" = "$(cat fail-firewall-boot)" ]; then
+		printf '%s\n' "$args" > firewall-boot-written
+		if [ -f edit-unattempted-type ]; then
+			echo 'firewall_type=/etc/operator.rules' >> sysrc.log
+			put rc.conf firewall_type /etc/operator.rules || exit
+		fi
+		if [ -f edit-attempted-enable ]; then
+			echo 'operator_firewall_enable="YES"' >> edge/etc/rc.conf
+			put edge/etc/rc.conf firewall_enable '${operator_firewall_enable}' ||
+			    exit
+		fi
+		echo 'firewall boot write failed after writing' >&2
+		exit 1
+	fi
+	;;
+esac
+EOS
+	chmod +x fake-sysrc
+}
+
+atf_test_case safe_ipfw_switch_first_write cleanup
+safe_ipfw_switch_first_write_head()
+{
+	atf_set descr 'Safe firewall rollback removes a failed first assignment that took effect'
+}
+safe_ipfw_switch_first_write_body()
+{
+	safe_ipfw_switch_setup
+	# The live firewall is already on, so only the boot write needs undo.
+	printf 'firewall_enable="NO"\n' > rc.defaults
+	printf 'firewall_type="/etc/previous.rules"\n' >> rc.conf
+	sed 's|/etc/previous.rules|/etc/operator.rules|' rc.conf > rc.expected
+	echo 'firewall_enable=YES' > fail-firewall-boot
+	touch edit-unattempted-type
+	atf_check -s exit:1 -o match:'firewall boot write failed after writing' \
+	    "$JGC" -s -p -c "$SOCK" ipfw enable
+	atf_check -o inline:'firewall_enable=YES\n' cat firewall-boot-written
+	atf_check -o inline:'1\n' cat firewall.live
+	atf_check cmp rc.expected rc.conf
+	atf_check -o inline:'firewall_type=/etc/operator.rules\n' \
+	    grep -E '^(firewall_type=|-i -x firewall_type$)' sysrc.log
+}
+safe_ipfw_switch_first_write_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_ipfw_switch_second_write cleanup
+safe_ipfw_switch_second_write_head()
+{
+	atf_set descr 'Safe jailed firewall rollback restores both attempted assignments'
+}
+safe_ipfw_switch_second_write_body()
+{
+	safe_ipfw_switch_setup
+	printf 'firewall_type=""\nfirewall_enable="NO"\n' > edge/etc/rc.conf
+	sort edge/etc/rc.conf > rc.expected
+	echo '-j 4 firewall_type=/etc/ipfw.rules' > fail-firewall-boot
+	atf_check -s exit:1 -o match:'firewall boot write failed after writing: undone' \
+	    "$JGC" -s -p -j edge -c "$SOCK" ipfw enable
+	atf_check -o inline:'-j 4 firewall_type=/etc/ipfw.rules\n' cat firewall-boot-written
+	atf_check -o inline:'0\n' cat firewall.jail
+	atf_check -o inline:'1\n' cat firewall.live
+	atf_check -o file:rc.expected sort edge/etc/rc.conf
+}
+safe_ipfw_switch_second_write_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_ipfw_switch_later_override cleanup
+safe_ipfw_switch_later_override_head()
+{
+	atf_set descr 'Safe firewall rollback preserves an independently replaced literal override'
+}
+safe_ipfw_switch_later_override_body()
+{
+	safe_ipfw_switch_setup
+	printf 'firewall_enable="NO"\n' > edge/etc/rc.conf
+	echo '-j 4 firewall_type=/etc/ipfw.rules' > fail-firewall-boot
+	touch edit-attempted-enable
+	atf_check -s exit:1 -o match:'could not be undone: .*firewall_enable changed since' \
+	    "$JGC" -s -p -j edge -c "$SOCK" ipfw enable
+	atf_check -o inline:'-j 4 firewall_type=/etc/ipfw.rules\n' cat firewall-boot-written
+	atf_check -o inline:'0\n' cat firewall.jail
+	atf_check -o inline:'operator_firewall_enable="YES"\nfirewall_enable="${operator_firewall_enable}"\n' \
+	    cat edge/etc/rc.conf
+
+	# The current expression cannot be put back through sysrc after a write.
+	: > sysrc.log
+	atf_check -s exit:1 -o match:'not changed: firewall_enable cannot be put back' \
+	    "$JGC" -s -p -j edge -c "$SOCK" ipfw enable
+	atf_check -s exit:1 -o empty grep -E '^-j 4 firewall_(enable|type)=' sysrc.log
+	atf_check -o inline:'0\n' cat firewall.jail
+}
+safe_ipfw_switch_later_override_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_ipfw_switch_before_write cleanup
+safe_ipfw_switch_before_write_head()
+{
+	atf_set descr 'Safe firewall switch preserves a boot setting edited before its write'
+}
+safe_ipfw_switch_before_write_body()
+{
+	safe_ipfw_switch_setup
+	printf '0\n' > firewall.live
+	printf 'firewall_enable="NO"\nfirewall_type="/etc/previous.rules"\n' >> rc.conf
+	sed 's|/etc/previous.rules|/etc/operator.rules|' rc.conf | sort > rc.expected
+	touch edit-type-before-write
+	atf_check -s exit:1 -o match:'firewall_type or its boot file changed before the firewall switch could save it: undone' \
+	    "$JGC" -s -p -c "$SOCK" ipfw enable
+	atf_check -o inline:'0\n' cat firewall.live
+	atf_check -o file:rc.expected sort rc.conf
+	atf_check -o inline:'firewall_type=/etc/operator.rules\n' \
+	    grep -E '^(firewall_type=|-i -x firewall_type$)' sysrc.log
+}
+safe_ipfw_switch_before_write_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_ipfw_switch_foreign_file cleanup
+safe_ipfw_switch_foreign_file_head()
+{
+	atf_set descr 'A failed firewall write leaves a matching literal in another boot file'
+}
+safe_ipfw_switch_foreign_file_body()
+{
+	safe_ipfw_switch_setup
+	printf 'firewall_enable="NO"\n' > rc.defaults
+	cp rc.conf rc.before
+	touch fail-firewall-before-write
+	atf_check -s exit:1 -o match:'firewall boot write failed before writing its file' \
+	    "$JGC" -s -p -c "$SOCK" ipfw enable
+	atf_check cmp rc.before rc.conf
+	atf_check -o inline:'firewall_enable="YES"\n' cat rc.conf.local
+	atf_check -o inline:'1\n' cat firewall.live
+}
+safe_ipfw_switch_foreign_file_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_ipfw_switch_jail_primary cleanup
+safe_ipfw_switch_jail_primary_head()
+{
+	atf_set descr "A jailed firewall write starts in the jail's first rc file"
+}
+safe_ipfw_switch_jail_primary_body()
+{
+	local id
+
+	safe_ipfw_switch_setup
+	touch separate-jail-primary
+	printf 'firewall_type=""\n' > edge/etc/rc.conf.local
+	cp edge/etc/rc.conf.local jail.local.before
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -p -j edge -c "$SOCK" \
+	    ipfw enable
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the jailed switch did not reach confirmation"
+	atf_check -o inline:'firewall_enable="YES"\n' cat edge/etc/rc.firewall
+	atf_check -o inline:'firewall_type="/etc/ipfw.rules"\n' cat edge/etc/rc.conf.local
+	atf_check -o match:'^-j 4 -f /etc/rc.firewall firewall_enable=YES$' \
+	    -o match:'^-j 4 -f /etc/rc.conf.local firewall_type=/etc/ipfw.rules$' \
+	    cat firewall-file-ops
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone$' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o empty cat edge/etc/rc.firewall
+	atf_check cmp jail.local.before edge/etc/rc.conf.local
+	atf_check -o inline:'0\n' cat firewall.jail
+	atf_check -o inline:'1\n' cat firewall.live
+}
+safe_ipfw_switch_jail_primary_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_ipfw_switch_refuse_origin cleanup
+safe_ipfw_switch_refuse_origin_head()
+{
+	atf_set descr 'Safe firewall persistence refuses an unknown destination before changing the live switch'
+}
+safe_ipfw_switch_refuse_origin_body()
+{
+	safe_ipfw_switch_setup
+	printf '0\n' > firewall.live
+	touch refuse-firewall-primary
+	atf_check -s exit:1 -o match:'not changed:.*boot file for firewall_enable' \
+	    "$JGC" -s -p -c "$SOCK" ipfw enable
+	atf_check -o inline:'0\n' cat firewall.live
+	atf_check -o not-match:'^(firewall_type|firewall_enable)=' cat rc.conf
+	# An origin outside the configured file list is not a writable layer.
+	rm refuse-firewall-primary
+	touch foreign-firewall-origin
+	atf_check -s exit:1 -o match:'not changed:.*boot file for firewall_enable' \
+	    "$JGC" -s -p -c "$SOCK" ipfw enable
+	atf_check -o inline:'0\n' cat firewall.live
+	atf_check -o not-match:'^(firewall_type|firewall_enable)=' cat rc.conf
+}
+safe_ipfw_switch_refuse_origin_cleanup()
 {
 	stop_daemon
 }
@@ -34615,6 +34939,13 @@ atf_init_test_cases()
 	atf_add_test_case safe_carp_jail_replaced
 	atf_add_test_case safe_ipfw_table
 	atf_add_test_case safe_ipfw_switch
+	atf_add_test_case safe_ipfw_switch_first_write
+	atf_add_test_case safe_ipfw_switch_second_write
+	atf_add_test_case safe_ipfw_switch_later_override
+	atf_add_test_case safe_ipfw_switch_before_write
+	atf_add_test_case safe_ipfw_switch_foreign_file
+	atf_add_test_case safe_ipfw_switch_jail_primary
+	atf_add_test_case safe_ipfw_switch_refuse_origin
 	atf_add_test_case neighbours
 	atf_add_test_case multicast
 	atf_add_test_case clamav

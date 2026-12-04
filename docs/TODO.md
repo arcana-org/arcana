@@ -889,6 +889,9 @@ Written and tested with stand-ins only:
 - Safe firewall switches record the live state and the boot settings
   separately. `agent_test:safe_ipfw_switch` checks timeout, a refused
   state read, a refused live undo, and a partial boot write in a vnet jail.
+  Rollback checks the original host or jail boot file for each attempted
+  setting. The fake sysrc cases cover layered files, inherited and empty
+  values, independent edits, and errors before and after a write.
 - A newly added firewall rule reports a failed live rollback if its
   rule listing is unavailable. `agent_test:firewall` checks that the boot
   file is restored and the job reports that the live rule could remain.
