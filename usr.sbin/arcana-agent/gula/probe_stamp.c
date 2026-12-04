@@ -382,7 +382,8 @@ stamp_lost(struct target *t, double now)
 		stamp_rekey(t);
 	}
 	stamp_fallback(t, now, why);
-	if (t->kind != KIND_STAMP)
+	/* A final loss leaves the finite send schedule stopped. */
+	if (t->kind != KIND_STAMP && t->next_send >= 0)
 		t->next_send = now;
 }
 

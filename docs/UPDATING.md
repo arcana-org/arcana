@@ -93,6 +93,16 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.24
+
+- During steady-state probing, the Agent schedules each probe a full
+  configured interval after the previous attempt. A monotonic timer
+  improves pacing at short intervals under load. If the timer is
+  unavailable the Agent uses a timed poll.
+- AUTO probing respects the configured attempt count when a STAMP
+  request times out or its UDP send is refused. Once the last attempt
+  is spent, fallback does not send an extra echo.
+
 ### Agent 0.352.23
 
 - Safe removal of an interface address now finds numbered boot aliases

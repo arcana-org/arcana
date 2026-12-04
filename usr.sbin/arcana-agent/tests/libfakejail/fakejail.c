@@ -1246,6 +1246,7 @@ send(int fd, const void *buf, size_t len, int flags)
 	struct sockaddr_storage addr;
 	struct nlmsghdr hdr;
 	send_fn *realf;
+	const char *refuse;
 	socklen_t addrlen = sizeof(addr);
 
 	if (getenv("FAKEROUTEDUMP") != NULL && len >= sizeof(hdr)) {
@@ -1255,6 +1256,18 @@ send(int fd, const void *buf, size_t len, int flags)
 		    getsockname(fd, (struct sockaddr *)&addr, &addrlen) == 0 &&
 		    addr.ss_family == AF_NETLINK) {
 			errno = ENOMEM;
+			return (-1);
+		}
+	}
+	refuse = getenv("FAKEPROBEREFUSE");
+	addrlen = sizeof(addr);
+	if (refuse != NULL && getpeername(fd, (struct sockaddr *)&addr,
+	    &addrlen) == 0 && addr.ss_family == AF_INET) {
+		const struct sockaddr_in *peer = (const void *)&addr;
+
+		if (peer->sin_addr.s_addr == htonl(INADDR_LOOPBACK) &&
+		    ntohs(peer->sin_port) == atoi(refuse)) {
+			errno = ECONNREFUSED;
 			return (-1);
 		}
 	}
@@ -1272,6 +1285,7 @@ typedef int	getsockopt_fn(int, int, int, void *, socklen_t *);
 typedef int	setsockopt_fn(int, int, int, const void *, socklen_t);
 
 static int	fw_fd = -1;	/* the raw socket stood in for */
+static int	probe_fd = -1;	/* the test's echo socket */
 
 int
 socket(int domain, int type, int protocol)
@@ -1289,7 +1303,35 @@ socket(int domain, int type, int protocol)
 	}
 	if ((realf = (socket_fn *)real("socket")) == NULL)
 		return (-1);
+	if (getenv("FAKEPROBE") != NULL && domain == AF_INET &&
+	    (type & ~(SOCK_CLOEXEC | SOCK_NONBLOCK)) == SOCK_RAW &&
+	    protocol == IPPROTO_ICMP) {
+		probe_fd = realf(domain, SOCK_DGRAM |
+		    (type & (SOCK_CLOEXEC | SOCK_NONBLOCK)), 0);
+		return (probe_fd);
+	}
 	return (realf(domain, type, protocol));
+}
+
+ssize_t
+sendto(int fd, const void *buf, size_t len, int flags,
+    const struct sockaddr *to, socklen_t tolen)
+{
+	typedef ssize_t sendto_fn(int, const void *, size_t, int,
+	    const struct sockaddr *, socklen_t);
+	sendto_fn *realf;
+	FILE *log;
+
+	if (fd == probe_fd && getenv("FAKEPROBE") != NULL) {
+		if ((log = fopen("probe.echo", "a")) == NULL)
+			return (-1);
+		fputs("echo\n", log);
+		fclose(log);
+		return ((ssize_t)len);
+	}
+	if ((realf = (sendto_fn *)real("sendto")) == NULL)
+		return (-1);
+	return (realf(fd, buf, len, flags, to, tolen));
 }
 
 /*

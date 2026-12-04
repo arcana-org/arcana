@@ -57,6 +57,7 @@
 
 #include <sys/param.h>
 #include <sys/socket.h>
+#include <sys/timerfd.h>
 
 #include <net/if.h>
 #include <netinet/in.h>
@@ -81,8 +82,8 @@
 #define	PUB_S		0.1	/* s: the snapshot published, at most */
 #define	LATE_S		0.01	/* s: a probe later than this is late */
 /* Each target's STAMP socket, the FIBs' echo sockets and the jails'
- * (probe_icmp.c's FSOCKS_MAX and JSOCKS_MAX), the pipe. */
-#define	POLL_MAX	(TARGETS_MAX + 4 * (16 + TARGETS_MAX) + 1)
+ * (probe_icmp.c's FSOCKS_MAX and JSOCKS_MAX), the pipe and timer. */
+#define	POLL_MAX	(TARGETS_MAX + 4 * (16 + TARGETS_MAX) + 2)
 
 /* The engine's: the table, its state. */
 static struct target	*targets;
@@ -538,16 +539,28 @@ target_timers(struct target *t, double now)
 	}
 }
 
+static bool
+target_can_send(const struct target *t)
+{
+
+	return (t->count == 0 || t->sent < (uint64_t)t->count);
+}
+
 /* The target's next probe: STAMP to Arcana's far end, else an echo. */
 static void
 target_send(struct target *t, double now)
 {
 
-	if (t->by_stamp && stamp_send_one(t, true) == -1)
+	if (t->by_stamp && target_can_send(t) && stamp_send_one(t, true) == -1)
 		return;
-	/* Not by STAMP, or no longer: an echo. */
-	if (!t->by_stamp)
+	/* A failed STAMP send can have spent the last counted attempt. */
+	if (!t->by_stamp && target_can_send(t))
 		icmp_send(t);
+	if (!target_can_send(t)) {
+		t->next_send = -1;
+		t->try_wait = false;
+		return;
+	}
 	/* Fallen back: STAMP tried now and then, a plain tunnel's under its
 	 * key derived anew each time (a pair made again at this end). */
 	if (t->arcana && !t->by_stamp && now >= t->stamp_retry) {
@@ -556,24 +569,23 @@ target_send(struct target *t, double now)
 		if (stamp_send_one(t, false) == -1)
 			t->try_wait = true;
 	}
-	if (t->count > 0 && t->sent >= (uint64_t)t->count)
-		t->next_send = -1;
-	else
-		t->next_send = now + t->interval / 1000.0;
+	t->next_send = now_s() + t->interval / 1000.0;
 }
 
 static void *
 prober(void *arg __unused)
 {
-	struct pollfd	*pfd;
-	struct target	*t;
-	double		 now, wait, d;
-	uint32_t	 gen;
-	unsigned	 moved;
-	char		 jail[64];
-	int		 i, j, n, ms, fib, af, *pt, *pk;
-	bool		 held;
-	char		 c[64];
+	struct pollfd		*pfd;
+	struct target		*t;
+	struct timespec		 timeout = { 0 };
+	struct itimerspec	 at = { 0 };
+	double			 now, wait, d, deadline;
+	uint32_t		 gen;
+	unsigned		 moved;
+	char			 jail[64];
+	int			 i, j, n, fib, af, *pt, *pk, timer, ready;
+	bool			 held;
+	char			 c[64];
 
 	/* Each target's STAMP socket, the FIBs' and the jails' echo
 	 * sockets, the pipe; whose each is, by its index (-1 an echo
@@ -585,6 +597,9 @@ prober(void *arg __unused)
 		logmsg(LOG_ERR, "sdwan probes: no memory");
 		return (NULL);
 	}
+	timer = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+	if (timer == -1)
+		logmsg(LOG_DEBUG, "probe: timerfd: %s", strerror(errno));
 	for (;;) {
 		engine_requests();
 		now = now_s();
@@ -678,7 +693,7 @@ prober(void *arg __unused)
 				pt[n++] = i;
 			}
 		}
-		j = icmp_pollfds(&pfd[n], &pk[n], POLL_MAX - 1 - n);
+		j = icmp_pollfds(&pfd[n], &pk[n], POLL_MAX - 2 - n);
 		for (; j > 0; j--)
 			pt[n++] = -1;
 		pfd[n].fd = wake[0];
@@ -709,8 +724,34 @@ prober(void *arg __unused)
 			late_said = late;
 			late_at = now;
 		}
-		ms = wait > 0 ? (int)(wait * 1000) : 0;
-		if (poll(pfd, (nfds_t)n, ms < 1 ? 1 : ms) <= 0)
+		deadline = now + wait;
+		if (timer >= 0 && deadline > now_s()) {
+			at.it_value.tv_sec = (time_t)deadline;
+			at.it_value.tv_nsec = (long)((deadline -
+			    at.it_value.tv_sec) * 1e9);
+			if (timerfd_settime(timer, TFD_TIMER_ABSTIME, &at,
+			    NULL) != 0) {
+				logmsg(LOG_DEBUG, "probe: timerfd_settime: %s",
+				    strerror(errno));
+				close(timer);
+				timer = -1;
+			}
+		}
+		wait = deadline - now_s();
+		if (timer >= 0 && wait > 0) {
+			/* Rearming clears the notification from any prior wait. */
+			pfd[n] = (struct pollfd){ .fd = timer, .events = POLLIN };
+			ready = poll(pfd, (nfds_t)n + 1, -1);
+			if (ready > 0 && (pfd[n].revents &
+			    (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+				close(timer);
+				timer = -1;
+			}
+		} else {
+			timeout.tv_nsec = wait > 0 ? (long)(wait * 1e9) : 0;
+			ready = ppoll(pfd, (nfds_t)n, &timeout, NULL);
+		}
+		if (ready <= 0)
 			continue;
 		now = now_s();
 		for (j = 0; j < n; j++) {

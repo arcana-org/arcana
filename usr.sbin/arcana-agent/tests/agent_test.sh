@@ -17986,6 +17986,94 @@ stamp_kind_cleanup()
 	true
 }
 
+# A real loopback socket that records STAMP probes without answering.
+probe_finite_auto()
+{
+	local mode=$1 port
+
+	python3 -I - <<'EOF' > probe.observer.out 2>&1 &
+import socket
+from pathlib import Path
+
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as observer:
+    observer.bind(("127.0.0.1", 0))
+    with open("probe.packets", "w", buffering=1) as packets:
+        Path("probe.port").write_text(f"{observer.getsockname()[1]}\n")
+        while True:
+            observer.recv(65535)
+            packets.write("stamp\n")
+EOF
+	echo $! > probe.observer.pid
+	wait_match '^[0-9]+$' cat probe.port ||
+	    atf_fail "no loopback observer: $(cat probe.observer.out)"
+	port=$(cat probe.port)
+	if [ "$mode" = refused ]; then
+		export FAKEPROBEREFUSE=$port
+	fi
+	: > probe.echo
+	export FAKEPROBE=yes
+	DAEMON_ARGS="--stamp-port $port" start_daemon
+	atf_check -o empty "$JGC" -c "$SOCK" sdwan probes \
+	    '[{"id":"finite","address":"127.0.0.1","kind":"auto","interval":100,"timeout":100,"down":1,"count":1}]'
+	wait_match '"id":"finite".*"state":"(ended|error)"' "$JGC" -c "$SOCK" sdwan ||
+	    atf_fail "the finite probe did not end: $("$JGC" -c "$SOCK" sdwan)"
+	atf_check -o save:probe.finished "$JGC" -c "$SOCK" sdwan
+	python3 -I - <<'EOF' || atf_fail 'expected one counted AUTO attempt'
+import json
+
+with open("probe.finished") as data:
+    target = next(t for t in json.load(data)["targets"] if t["id"] == "finite")
+state, sent, received = (target[key] for key in ("state", "sent", "received"))
+print(f"{state}: {sent} attempted, {received} answered")
+raise SystemExit((state, sent, received) != ("ended", 1, 0))
+EOF
+	atf_check -o empty cat probe.echo
+	if [ "$mode" = refused ]; then
+		atf_check -o empty cat probe.packets
+	else
+		wait_match '^stamp$' cat probe.packets ||
+		    atf_fail 'the loopback observer saw no STAMP attempt'
+		atf_check -o inline:'stamp\n' cat probe.packets
+	fi
+}
+
+probe_finite_auto_cleanup()
+{
+	stop_daemon
+	[ ! -f probe.observer.pid ] || kill "$(cat probe.observer.pid)" 2>/dev/null
+	true
+}
+
+atf_test_case probe_finite_auto_timeout cleanup
+probe_finite_auto_timeout_head()
+{
+	atf_set descr 'A final AUTO STAMP timeout does not schedule another probe'
+	atf_set require.progs python3
+}
+probe_finite_auto_timeout_body()
+{
+	probe_finite_auto timeout
+}
+probe_finite_auto_timeout_cleanup()
+{
+	probe_finite_auto_cleanup
+}
+
+atf_test_case probe_finite_auto_refused cleanup
+probe_finite_auto_refused_head()
+{
+	atf_set descr 'A final refused AUTO STAMP send does not also count an echo'
+	atf_set require.progs python3
+}
+probe_finite_auto_refused_body()
+{
+	probe_finite_auto refused
+}
+probe_finite_auto_refused_cleanup()
+{
+	probe_finite_auto_cleanup
+}
+
 # The STAMP key of a tunnel end whose pair is $1 (a PEM file) and whose
 # far end's public half is $2: "ssid key", as the agent derives it (an
 # X25519 agreement, HKDF-SHA256 salted "arcana stamp v1", both halves
@@ -33886,6 +33974,8 @@ atf_init_test_cases()
 	atf_add_test_case stampd_keys_bounded
 	atf_add_test_case stampd_refused
 	atf_add_test_case stamp_kind
+	atf_add_test_case probe_finite_auto_timeout
+	atf_add_test_case probe_finite_auto_refused
 	atf_add_test_case stamp_rekey
 	atf_add_test_case sdwan_pm
 	atf_add_test_case sdwan_classes
