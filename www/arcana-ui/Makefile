@@ -120,15 +120,25 @@ ${.OBJDIR}/qrcodegen.wo: ${.CURDIR}/vendor/qrcodegen/qrcodegen.c
 all: ${DIST}/sw.js
 
 # emcc writes the JS loader and its WASM module together.
+.PRECIOUS: ${DIST}/arcana.js
 .if !exists(${DIST}/arcana.wasm)
 ${DIST}/arcana.js: .PHONY
 .endif
 ${DIST}/arcana.wasm: ${DIST}/arcana.js
 	@test -s ${.TARGET}
 
-${DIST}/arcana.js: ${OBJS} ${.CURDIR}/js/bridge.js
+# Keep the old pair while linking. Publish the loader last so an
+# interrupted replacement leaves a missing target for the next build.
+${DIST}/arcana.js: ${OBJS} ${.CURDIR}/js/bridge.js ${.CURDIR}/Makefile
 	mkdir -p ${DIST}
-	${EMCC} ${EMLDOPT} ${EMLDFLAGS} ${OBJS} -o ${.TARGET}
+	set -e; stage=$$(mktemp -d "${DIST}/.arcana-link.XXXXXX"); \
+	trap 'rm -rf "$$stage"' EXIT; trap 'exit 1' HUP INT TERM; \
+	${EMCC} ${EMLDOPT} ${EMLDFLAGS} ${OBJS} -o "$$stage/arcana.js"; \
+	test -s "$$stage/arcana.js"; test -s "$$stage/arcana.wasm"; \
+	touch -r "$$stage/arcana.js" "$$stage/arcana.wasm"; \
+	rm -f "${.TARGET}"; \
+	mv "$$stage/arcana.wasm" "${DIST}/arcana.wasm"; \
+	mv "$$stage/arcana.js" "${.TARGET}"
 
 # The icon, drawn by a small native program.
 MKICON=		${.OBJDIR}/mkicon

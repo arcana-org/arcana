@@ -93,6 +93,12 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.11
+
+- The UI build stages the JavaScript loader and WebAssembly module
+  together. A failed link preserves the previous pair. If publication
+  is interrupted, rerunning make restores both files.
+
 ### Agent 0.352.24
 
 - During steady-state probing, the Agent schedules each probe a full
