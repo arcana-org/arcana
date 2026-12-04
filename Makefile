@@ -23,6 +23,16 @@
 
 .include "share/mk/arcana.mk"
 
+# Parallelize the build graph when jobs were requested. Pass the setting
+# to the submodule builds alone, so install and clean keep their order.
+.if !defined(SUBDIR_PARALLEL) && !defined(WITHOUT_PARALLEL_BUILD) && \
+    !defined(MAKEOBJDIR) && ${.MAKE.JOBS:U1} > 1 && \
+    empty(.TARGETS:Nall:Nkyuafile) && \
+    (make(all) || empty(.TARGETS))
+SUBDIR_PARALLEL=	yes
+_BUILD_SUBDIR_PARALLEL=	SUBDIR_PARALLEL=yes
+.endif
+
 # cblink from the submodule, built before anything made from its spec,
 # without its tests; installed with the rest, since the programs need
 # libcblink.so.2 at run time and a host that builds the agent cblink-gen
@@ -30,7 +40,7 @@
 .if ${CBLINK_SUBMODULE} == "yes"
 _CBLINK_MAKE=	${MAKE} -C ${.CURDIR}/cblink WITH_AUTO_OBJ=yes WITHOUT_TESTS=yes
 cblink-build: .PHONY
-	@${_CBLINK_MAKE} all
+	@${_CBLINK_MAKE} ${_BUILD_SUBDIR_PARALLEL} all
 beforeinstall: .PHONY
 	@${_CBLINK_MAKE} install DESTDIR=${DESTDIR} PREFIX=${PREFIX}
 .endif
@@ -40,7 +50,7 @@ beforeinstall: .PHONY
 # It needs nothing beyond base, so not _deps-build either.
 _JAILCONF_MAKE=	${MAKE} -C ${.CURDIR}/jailconf WITH_AUTO_OBJ=yes WITHOUT_TESTS=yes
 jailconf-build: .PHONY
-	@${_JAILCONF_MAKE} all
+	@${_JAILCONF_MAKE} ${_BUILD_SUBDIR_PARALLEL} all
 jailconf-install: .PHONY
 	@${_JAILCONF_MAKE} install DESTDIR=${DESTDIR} PREFIX=${PREFIX}
 beforeinstall: jailconf-install
@@ -49,7 +59,8 @@ beforeinstall: jailconf-install
 # link it in; nothing of it installed.
 .if ${IPFEEDS_SUBMODULE} == "yes"
 ipfeeds-build: .PHONY
-	@${MAKE} -C ${.CURDIR}/ipfeeds WITH_AUTO_OBJ=yes WITHOUT_TESTS=yes all
+	@${MAKE} -C ${.CURDIR}/ipfeeds WITH_AUTO_OBJ=yes WITHOUT_TESTS=yes \
+	    ${_BUILD_SUBDIR_PARALLEL} all
 .endif
 
 # stamp from the submodule stamp/: stampd(8), the STAMP reflector the
@@ -59,7 +70,7 @@ ipfeeds-build: .PHONY
 # rest.  The agent's root cases answer and measure with them.
 _STAMP_MAKE=	${MAKE} -C ${.CURDIR}/stamp WITH_AUTO_OBJ=yes WITHOUT_TESTS=yes
 stamp-build: .PHONY
-	@${_STAMP_MAKE} all
+	@${_STAMP_MAKE} ${_BUILD_SUBDIR_PARALLEL} all
 stamp-install: .PHONY
 	@${_STAMP_MAKE} install DESTDIR=${DESTDIR} PREFIX=${PREFIX}
 beforeinstall: stamp-install
@@ -78,7 +89,8 @@ SUBDIR_DEPEND_usr.sbin/arcana-agent=	lib/libvarconf
 # linked into the console in whole, it is not installed.
 .if ${MK_CONSOLE} != "no" && ${WEBPUSH_SUBMODULE} == "yes"
 webpush-build: .PHONY
-	@${MAKE} -C ${.CURDIR}/libwebpush WITH_AUTO_OBJ=yes WITHOUT_TESTS=yes all
+	@${MAKE} -C ${.CURDIR}/libwebpush WITH_AUTO_OBJ=yes WITHOUT_TESTS=yes \
+	    ${_BUILD_SUBDIR_PARALLEL} all
 all_subdir_www/arcana-console: webpush-build
 .endif
 

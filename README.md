@@ -58,6 +58,10 @@ as packages; `make install-missing-packages` installs those with
 `pkg install` (`WITH_TEST_TOOLS=yes` adds the tests' tools). `make`
 itself checks first and stops with that list, not a compiler's error.
 
+`make -j12 all` shares twelve jobs across independent build
+directories. Use `WITHOUT_PARALLEL_BUILD=yes` to keep their original
+order while still parallelizing work within each directory.
+
 What it needs:
 
 - for the host's programs (arcana-agent, arcanactl, arcana-enrol,

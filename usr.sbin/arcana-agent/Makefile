@@ -88,4 +88,9 @@ arcana_agent.sh: arcana_agent.in
 HAS_TESTS=
 SUBDIR.${MK_TESTS}+= tests
 
+.if ${MK_TESTS} != "no"
+# The test tools build from the parent's generated schema and headers.
+all_subdir_${DIRPRFX}tests: arcana.h ymodel.h ymodel_schema.c
+.endif
+
 .include <bsd.prog.mk>

@@ -12708,13 +12708,14 @@ ATF_TC_CLEANUP(pwa_nettab_phone, tc)
  * checks: the lab has several underlays, overlays and tables at once.
  */
 static void
-part_mesh(void)
+part_mesh(const atf_tc_t *tc)
 {
 	char	script[512];
 	int	k;
 
 	if (access("/usr/jails/arcmesh1/tmp/s.sock", R_OK | W_OK) == -1)
 		atf_tc_skip("no five-node lab: run build/lab/mesh5-lab.sh up");
+	prologue(tc, 0);
 	for (k = 1; k <= 5; k++) {
 		run("document.querySelector('button[data-act=add-server]')"
 		    ".click()");
@@ -13043,7 +13044,7 @@ static const char outside_js[] =
     "|| r.y + r.height > s.y + s.height + 1; }).length; })()";
 
 static void
-part_scale(void)
+part_scale(const atf_tc_t *tc)
 {
 	char	script[512], shape[32], name[64];
 	FILE	*fp;
@@ -13054,6 +13055,7 @@ part_scale(void)
 		atf_tc_skip("no scale lab: run build/lab/scale-lab.sh up N SHAPE");
 	ATF_REQUIRE(fscanf(fp, "%31s %d %d", shape, &n, &tunnels) == 3);
 	fclose(fp);
+	prologue(tc, 0);
 	for (k = 1; k <= n; k++) {
 		run("document.querySelector('button[data-act=add-server]')"
 		    ".click()");
@@ -14002,8 +14004,7 @@ ATF_TC_HEAD(pwa_scale, tc)
 ATF_TC_BODY(pwa_scale, tc)
 {
 
-	prologue(tc, 0);
-	part_scale();
+	part_scale(tc);
 }
 ATF_TC_CLEANUP(pwa_scale, tc)
 {
@@ -14021,8 +14022,7 @@ ATF_TC_HEAD(pwa_mesh, tc)
 ATF_TC_BODY(pwa_mesh, tc)
 {
 
-	prologue(tc, 0);
-	part_mesh();
+	part_mesh(tc);
 }
 ATF_TC_CLEANUP(pwa_mesh, tc)
 {

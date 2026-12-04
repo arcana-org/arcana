@@ -150,4 +150,8 @@ CFLAGS.ydesc.c+=	-I${.CURDIR}
 HAS_TESTS=
 SUBDIR.${MK_TESTS}+= tests
 
+.if ${MK_TESTS} != "no"
+all_subdir_${DIRPRFX}tests: nacmallow.h
+.endif
+
 .include <bsd.prog.mk>
