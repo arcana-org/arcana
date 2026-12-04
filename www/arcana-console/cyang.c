@@ -623,6 +623,8 @@ cyang_into(struct http_request *req, ucl_object_t *top)
 		return (false);
 	if (may(req, CYANG_DATA "runs", false) && !runs_read(req, 0))
 		return (false);
+	if (may(req, CYANG_DATA "transfers", false) && !transfers_read(req))
+		return (false);
 	for (size_t i = 0; i < nitems(parts); i++) {
 		snprintf(path, sizeof(path), CYANG_DATA "%s", parts[i].name);
 		if (!may(req, path, false))
@@ -1023,6 +1025,10 @@ serve_data(struct http_request *req, const struct part *p,
 		restconf_free(r);
 		return (WEB_OK);
 	}
+	if (p->writes == &transfer_writes && !transfers_read(req)) {
+		restconf_free(r);
+		return (WEB_RETRY);
+	}
 	if (p->writes == &run_writes) {
 		/* A run named: its traces. */
 		if (strncmp(req->path, CYANG_DATA "runs/run=",
@@ -1159,6 +1165,7 @@ api_cyang_free(struct http_request *req)
 	struct cyang_write	*w = req->hdlr_extra;
 
 	runs_read_free(req);
+	transfers_read_free(req);
 	if (w == NULL) {
 		servers_dns_free(req);
 		return;

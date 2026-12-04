@@ -136,7 +136,7 @@ static void	 trim(void);
 static void	 run(struct qjob *, bool) __no_lock_analysis;
 static bool	 pkg_lane(const struct arc_job_spec *);
 static bool	 lane_jail_busy(const char *);
-static bool	 await_confirm(struct qjob *);
+static const char *await_confirm(struct qjob *);
 static const char *undo_prepare(struct qjob *);
 static const char *confirm_apply(struct qjob *);
 static const char *undo(struct qjob *, const char *);
@@ -698,16 +698,13 @@ safe_wait(const struct arc_job_spec *sp)
 	    opts.safe_wait);
 }
 
-/*
- * The change is made: wait for the client to confirm it.  True when it
- * did; false when the time allowed passed without it, or the daemon is
- * stopping.
- */
-static bool
+/* Wait for confirmation. Otherwise return the reason for rollback. */
+static const char *
 await_confirm(struct qjob *j)
 {
 	struct timespec	ts;
-	bool		confirmed, rejected;
+	bool		confirmed, rejected, stopping;
+	const char	*why;
 	int		step;
 
 	step = step_begin(&j->w, STEP_DAEMON, "safe mode",
@@ -724,23 +721,27 @@ await_confirm(struct qjob *j)
 			break;
 	confirmed = j->confirmed;
 	rejected = j->rejected;
+	stopping = changes_stopping();
 	j->state = ARC_JOB_STATE_RUNNING;
 	yang_changed(YANG_JOBS);
 	pthread_mutex_unlock(&jobs_lock);
+	if (confirmed && !rejected) {
+		step_end(&j->w, step, true, "confirmed: it stays (the timer "
+		    "was %d s)", safe_wait(&j->spec));
+		logmsg(LOG_INFO, "job %ju: %s: confirmed", (uintmax_t)j->id,
+		    j->title);
+		return (NULL);
+	}
 	if (rejected)
-		step_end(&j->w, step, false, "cancelled by the client while it "
-		    "waited: undone now");
+		why = "cancelled by the client while it waited";
+	else if (stopping)
+		why = "the agent was stopping while it waited for confirmation";
 	else
-		step_end(&j->w, step, confirmed, confirmed ? "confirmed: it "
-		    "stays (the timer was %d s)" : "not confirmed within %d s",
-		    safe_wait(&j->spec));
-	logmsg(confirmed ? LOG_INFO : LOG_WARNING, "job %ju: %s: %s",
-	    (uintmax_t)j->id, j->title, confirmed ? "confirmed" : rejected ?
-	    "cancelled while unconfirmed: undoing it" :
-	    "not confirmed in time: undoing it");
-	/* Cancelled, then confirmed before the runner woke: the cancel
-	 * came first, and the client was told "undone". */
-	return (confirmed && !rejected);
+		why = wfmt(&j->w, "not confirmed within %d s", safe_wait(&j->spec));
+	step_end(&j->w, step, false, "%s", why);
+	logmsg(LOG_WARNING, "job %ju: %s: %s: undoing it", (uintmax_t)j->id,
+	    j->title, why);
+	return (why);
 }
 
 /* What undoes an action on a service: the one that reverses it. */
@@ -2096,10 +2097,7 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 		break;
 	case ARC_JOB_KIND_NTP:
 	case ARC_JOB_KIND_RTADVD:
-		rc = 0;
-		if (j->service_file_change.after != NULL &&
-		    (rc = undo_jail_scope(w, "service file edit", &e)) == 0)
-			rc = service_file_undo(w, &j->service_file_change, &e);
+		rc = service_file_undo(w, &j->service_file_change, &e);
 		break;
 	case ARC_JOB_KIND_SSH:
 		rc = ssh_undo(w, &j->ssh_change, &e);
@@ -2683,13 +2681,14 @@ run(struct qjob *j, bool lane)
 		error = undo(j, error != NULL ? error : "failed");
 	/* A safe change stays only when the client is heard from again;
 	 * and what runs on a timer of its own (BIRD) is then told so. */
-	if (ok && go && sp->safe && !await_confirm(j)) {
-		ok = false;
-		error = undo(j, wfmt(&j->w, "not confirmed within %d s",
-		    safe_wait(sp)));
-		held = false;
-	} else if (ok && go && sp->safe && (error = confirm_apply(j)) != NULL)
-		ok = false;
+	if (ok && go && sp->safe) {
+		if ((error = await_confirm(j)) != NULL) {
+			ok = false;
+			error = undo(j, error);
+			held = false;
+		} else if ((error = confirm_apply(j)) != NULL)
+			ok = false;
+	}
 	undo_forget(j);
 	/* The firewall's old rules waited for that: now they go. */
 	if (ok && held && (error = ipfw_settle(&j->w, true)) != NULL)

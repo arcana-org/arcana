@@ -366,7 +366,7 @@ flowexp_of(cbl_yarena *a, const ucl_object_t *arr,
 		memset(&m[n], 0, sizeof(m[n]));
 		if ((m[n].service = yj_str(a, s, "service")) == NULL)
 			continue;
-		m[n].collector = yj_str(a, s, "collector");
+		m[n].has_collector = addr_union(a, s, "collector", &m[n].collector);
 		YJ_NUM(s, "port", &m[n], port);
 		YJ_NUM(s, "sampling", &m[n], sampling);
 		YJ_NUM(s, "active_timeout", &m[n], active_timeout);
@@ -834,7 +834,8 @@ ysd_rules_json(const char *jail, const struct arcana_sdwan_rules_config *r,
 
 			s = ucl_object_typed_new(UCL_OBJECT);
 			put_str(s, "service", f->service);
-			put_str(s, "collector", f->collector);
+			if (f->has_collector)
+				put_str(s, "collector", f->collector.v.m0);
 			if (f->has_port)
 				put(s, "port", ucl_object_fromint(f->port));
 			if (f->has_sampling)

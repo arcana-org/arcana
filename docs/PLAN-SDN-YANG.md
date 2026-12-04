@@ -3634,7 +3634,7 @@ whose first part is served.
   Done (agent 0.292.0, console 0.443.0), per service on its tunnels
   rather than by FIB: ipfw has no match of a packet's FIB that sees
   both ways, and a service's traffic is what its tunnels carry.  A
-  service's `flow_export` (arcana-l3nm's flow-export: an IPv4
+  service's `flow_export` (arcana-l3nm's flow-export: an IPv4 or IPv6
   collector, its port, 2055; a sampling, one in 1 to 65535; the active
   and inactive timeouts, 1800 and 15 s) gives each edge, in the rules'
   flowexp (arcana-sdwan's flow-export), the service with its tunnels

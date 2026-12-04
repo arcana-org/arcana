@@ -1419,11 +1419,11 @@ module arcana-l3nm {
            edge's FIB 0.  ng_netflow sends a datagram once it is full:
            an expired flow of a quiet service waits until more come.";
         leaf collector {
-          type inet:ipv4-address-no-zone;
+          type inet:ip-address-no-zone;
           mandatory true;
           description
-            "Where the records go: an IPv4 address (an IPv6 one is not
-             taken yet).";
+            "Where the records go: an IPv4 or IPv6 address without a
+             zone identifier.";
         }
         leaf port {
           type inet:port-number {

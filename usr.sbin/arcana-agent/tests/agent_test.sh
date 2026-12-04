@@ -4847,7 +4847,7 @@ history_slots_body()
 	rx=$(sed -n 's/^rx \([0-9]*\).*/\1/p' wide)
 	placed=$(sed -n 's/^placed rx \([0-9]*\)$/\1/p' wide)
 	[ "$placed" -gt 0 ] && [ $((rx * 5)) -gt $((placed * 6)) ] ||
-	    atf_fail "the totals $rx, the placed ones' $placed: $(cat wide)"
+	    atf_fail "total RX $rx, placed interfaces' RX $placed"
 }
 
 atf_test_case archive_week
@@ -7046,7 +7046,7 @@ EOF
 	atf_check -o match:'198\.51\.100\.8' -o not-match:'198\.51\.100\.7' \
 	    cat inc/mail.inc
 	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
-	atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone now' \
+	atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone$' \
 	    "$JGC" -c "$SOCK" job -w "$id"
 	atf_check cmp before inc/mail.inc
 	atf_check cmp main.before etc/jail.conf
@@ -7080,7 +7080,7 @@ EOF
 	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
 	atf_check -o match:'ip4.addr=198\.51\.100\.8$' cat jails
 	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
-	atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone now' \
+	atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone$' \
 	    "$JGC" -c "$SOCK" job -w "$id"
 	atf_check cmp live.before jails
 	atf_check cmp before inc/mail.inc
@@ -7368,7 +7368,7 @@ service_host_rollback_body()
 	    atf_fail "the linked service file edit did not reach confirmation"
 	atf_check -o inline:'sshd_flags="-6"\n' cat "$fragment.saved"
 	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
-	atf_check -s exit:1 -o match:'30 s: undone' "$JGC" -c "$SOCK" \
+	atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone$' "$JGC" -c "$SOCK" \
 	    job "$(safe_settled)"
 	atf_check -o inline:'arcana.saved\n' readlink "$fragment"
 	atf_check -o inline:'sshd_flags="-4"\n' cat "$fragment.saved"
@@ -7418,7 +7418,7 @@ service_host_ledger_rollback_body()
 			    "$JGC" -c "$SOCK" job "$(safe_settled)"
 			atf_check cmp ledger.edited "$ledger"
 		else
-			atf_check -s exit:1 -o match:'30 s: undone' "$JGC" -c "$SOCK" \
+			atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone$' "$JGC" -c "$SOCK" \
 			    job "$(safe_settled)"
 			atf_check test ! -e "$ledger"
 		fi
@@ -12280,7 +12280,7 @@ EOF
 	: > wg.log
 	: > sysrc.log
 	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
-	atf_check -s exit:1 -o match:'could not be undone: jail gateway changed during the WireGuard change' \
+	atf_check -s exit:1 -o match:'cancelled by the client while it waited, and it could not be undone: jail gateway changed' \
 	    "$JGC" -c "$SOCK" job -w "$id"
 	atf_check -o not-match:'syncconf' cat wg.log
 	atf_check -o empty cat sysrc.log
@@ -12408,7 +12408,7 @@ EOS
 	    atf_fail "the empty removal did not reach confirmation"
 	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
 	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
-	atf_check -s exit:1 -o match:'30 s: undone' "$JGC" -c "$SOCK" \
+	atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone$' "$JGC" -c "$SOCK" \
 	    job "$(safe_settled)"
 	atf_check -o not-match:'--terminate' cat swanctl.log
 }
@@ -13010,7 +13010,7 @@ safe_sysfile_conflict_body()
 	    atf_fail "the repeated securelevel edit did not reach confirmation"
 	atf_check -o match:'^kern_securelevel="2"$' cat rc.conf
 	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
-	atf_check -s exit:1 -o match:'30 s: undone' "$JGC" -c "$SOCK" \
+	atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone$' "$JGC" -c "$SOCK" \
 	    job "$(safe_settled)"
 	atf_check -o match:'^kern_securelevel="3"$' cat rc.conf
 
@@ -14388,7 +14388,7 @@ EOF
 	atf_check -o match:'epair3491b' cat "$conf"
 	atf_check -o match:'^ifconfig_bridge0="addm epair3491a up"$' cat rc.conf
 	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
-	atf_check -s exit:1 -o match:'30 s: undone' "$JGC" -c "$SOCK" \
+	atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone$' "$JGC" -c "$SOCK" \
 	    job "$(safe_settled)"
 	atf_check test ! -e live-pair -a ! -e live-bridge -a ! -e live-jail
 	atf_check cmp saved.before "$conf"
@@ -14796,7 +14796,7 @@ EOF
 	    -o match:'^0 route-del 10.77.0.0/16 10.0.0.1 - 0 0$' \
 	    -o match:'^0 route-del 10.78.0.0/16 10.0.0.1 - 0 0$' \
 	    -o match:'^0 route-add 10.78.0.0/16 10.0.0.1 - 0 0 0 -$' cat route.log
-	atf_check -o match:'not confirmed in time: undoing it' cat daemon.out
+	atf_check -o match:'not confirmed within 2 s: undoing it' cat daemon.out
 
 	# A route deleted without its gateway is put back as the kernel
 	# listed it; one the kernel does not list is not deleted at all.
@@ -14820,7 +14820,7 @@ EOF
 		sleep 0.1
 	done
 	[ $i -lt 100 ] || atf_fail "the cancelled change was not undone at once"
-	atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone now' \
+	atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone$' \
 	    "$JGC" -c "$SOCK" job "$id"
 	atf_check -o match:'^lo0 inet 10.9.0.9 -alias$' cat ifconfig.log
 	# One at work, or done, is not taken back, and says which.
@@ -17435,11 +17435,11 @@ sdwan_rules_cleanup()
 atf_test_case sdwan_flowexp cleanup
 sdwan_flowexp_head()
 {
-	atf_set "descr" "Flow records (PLAN-SDN-YANG 5.6.1): each service's ngtee rules at rule 9 of the set, both ways of each tunnel, sampled by prob; its ng_netflow node made by ngctl (two hooks of ng_ipfw, DLT_RAW, the timeouts, an ng_ksocket to the IPv4 collector), the node there before shut down, none left with the set; refused without ng_ipfw, an IPv6 collector, a sampling of 0"
+	atf_set "descr" "Flow records (PLAN-SDN-YANG 5.6.1): each service's ngtee rules at rule 9 of the set, both ways of each tunnel, sampled by prob; its ng_netflow node made by ngctl (two hooks of ng_ipfw, DLT_RAW, the timeouts, an ng_ksocket to an IPv4 or IPv6 collector), the node there before shut down, none left with the set; refused without ng_ipfw, an invalid collector or a sampling of 0"
 }
 sdwan_flowexp_body()
 {
-	local R FE
+	local R FE FE6 collector
 	# ngctl as a stand-in: its words, and the script it reads on its
 	# standard input; an arcnf node there already, with its ksocket.
 	cat > fake-ngctl <<EOS
@@ -17456,8 +17456,10 @@ EOS
 	sdwan_start
 	R='"tables":[{"name":"sw1_zone","valtype":"skipto"}],"rules":["10 skipto tablearg ip from table(sw1_zone) to any in recv lo1","99 count ip from any to any"]'
 	FE='{"service":"sw1","collector":"192.0.2.10","sampling":100,"inactive_timeout":10,"tunnels":[{"id":"sw1/a-b","interface":"gre100"},{"id":"sw1/a-c","interface":"gre101"}]}'
-	atf_check -s exit:1 -e match:'collector' -o ignore "$JGC" -c "$SOCK" sdwan rules \
-	    "{\"set\":30,$R,\"flowexp\":[{\"service\":\"sw1\",\"collector\":\"2001:db8::10\",\"tunnels\":[{\"id\":\"t\",\"interface\":\"gre100\"}]}]}"
+	for collector in malformed '[2001:db8::10]' fe80::1%lo0; do
+		atf_check -s exit:1 -e match:'collector' -o ignore "$JGC" -c "$SOCK" sdwan rules \
+		    "{\"set\":30,$R,\"flowexp\":[{\"service\":\"sw1\",\"collector\":\"$collector\",\"tunnels\":[{\"id\":\"t\",\"interface\":\"gre100\"}]}]}"
+	done
 	atf_check -s exit:1 -e match:'sampling' -o ignore "$JGC" -c "$SOCK" sdwan rules \
 	    "{\"set\":30,$R,\"flowexp\":[{\"service\":\"sw1\",\"collector\":\"192.0.2.10\",\"sampling\":0,\"tunnels\":[{\"id\":\"t\",\"interface\":\"gre100\"}]}]}"
 	# A vnet jail's edge has no ng_ipfw node: refused.
@@ -17514,6 +17516,18 @@ EOS
 	    cat ngctl.log
 	# Kept: through YANG and back, the agent's own kept file.
 	atf_check -o match:'"flowexp"' -o match:'"collector":"192.0.2.10"' \
+	    cat sdwan-rules.json
+	# Mixed families: the old IPv4 syntax and a complete sockaddr_in6.
+	FE6='{"service":"sw2","collector":"2001:db8:102:304:506:708:90a:b0c","port":4660,"tunnels":[{"id":"sw2/a-b","interface":"gre102"}]}'
+	: > ngctl.log
+	atf_check -o empty "$JGC" -c "$SOCK" sdwan rules \
+	    "{\"set\":30,$R,\"flowexp\":[$FE,$FE6]}"
+	atf_check -o match:'^mkpeer arcnf0: ksocket export9 inet/dgram/udp$' \
+	    -o match:'^msg arcnf0x: connect inet/192.0.2.10:2055$' \
+	    -o match:'^mkpeer arcnf1: ksocket export9 inet6/dgram/17$' \
+	    -o match:'^msg arcnf1x: connect \{ len=28 family=28 data=\[ 0x12 0x34 0x00 0x00 0x00 0x00 0x20 0x01 0x0d 0xb8 0x01 0x02 0x03 0x04 0x05 0x06 0x07 0x08 0x09 0x0a 0x0b 0x0c 0x00 0x00 0x00 0x00 \] \}$' \
+	    cat ngctl.log
+	atf_check -o match:'"collector":"2001:db8:102:304:506:708:90a:b0c"' \
 	    cat sdwan-rules.json
 	# Without flowexp: the node shut down, none made.
 	: > ngctl.log
@@ -20878,7 +20892,7 @@ speeder_safe_enable_body()
 	atf_check test -f running.arcana_relay_a -a -f running.arcana_relay_b \
 	    -a -f running.arcana_relay_c
 	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
-	atf_check -s exit:1 -o match:'30 s: undone' "$JGC" -c "$SOCK" \
+	atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone$' "$JGC" -c "$SOCK" \
 	    job "$(safe_settled)"
 	atf_check test -f running.arcana_relay_a -a ! -e running.arcana_relay_b \
 	    -a ! -e running.arcana_relay_c
@@ -20962,7 +20976,7 @@ speeder_safe_disable_jail_body()
 	atf_check test ! -e running.arcana_relay_a -a ! -e running.arcana_relay_b \
 	    -a ! -e running.arcana_relay_c
 	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
-	atf_check -s exit:1 -o match:'30 s: undone' "$JGC" -c "$SOCK" \
+	atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone$' "$JGC" -c "$SOCK" \
 	    job "$(safe_settled)"
 	atf_check test -f running.arcana_relay_a -a ! -e running.arcana_relay_b \
 	    -a -f running.arcana_relay_c
@@ -21045,7 +21059,7 @@ EOF
 	atf_check -o not-match:'^arcana_relay_(a_|profiles=)' cat rc.conf
 	atf_check test ! -e running.arcana_relay_a
 	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
-	atf_check -s exit:1 -o match:'30 s: undone' -o not-match:'fixture_relay_key' \
+	atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone$' -o not-match:'fixture_relay_key' \
 	    "$JGC" -c "$SOCK" job "$(safe_settled)"
 	atf_check cmp relay.was "$relay"
 	atf_check -o match:'^arcana_relay_profiles="a"$' \
@@ -21064,7 +21078,7 @@ EOF
 	atf_check -o match:'^speederv2_profiles="b"$' \
 	    -o match:'^speederv2_b_flags=' cat rc.conf
 	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
-	atf_check -s exit:1 -o match:'30 s: undone' "$JGC" -c "$SOCK" \
+	atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone$' "$JGC" -c "$SOCK" \
 	    job "$(safe_settled)"
 	atf_check -o match:'^speederv2_profiles="b"$' \
 	    -o match:'^speederv2_b_flags=' cat rc.conf
@@ -23202,7 +23216,7 @@ cron_rollback_guard_body()
 	    atf_fail "the crontab edit did not reach confirmation"
 	printf '@weekly /bin/true\n' >> "$tab"
 	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
-	atf_check -s exit:1 -o match:'30 s: undone' "$JGC" -c "$SOCK" \
+	atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone$' "$JGC" -c "$SOCK" \
 	    job "$(safe_settled)"
 	atf_check -o inline:'# original crontab\n\n@weekly /bin/true\n' cat "$tab"
 
@@ -23226,7 +23240,7 @@ cron_rollback_guard_body()
 	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
 	    atf_fail "the crontab creation did not reach confirmation"
 	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
-	atf_check -s exit:1 -o match:'30 s: undone' "$JGC" -c "$SOCK" \
+	atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone$' "$JGC" -c "$SOCK" \
 	    job "$(safe_settled)"
 	atf_check test -f "$tab" -a ! -s "$tab"
 
@@ -27641,7 +27655,7 @@ rtadvd_failed_save_head()
 }
 rtadvd_failed_save_body()
 {
-	local root conf
+	local root conf replacement
 
 	start_daemon
 	nfsj_jexec
@@ -27667,6 +27681,9 @@ fi
 if [ "$*" = '-j 4 rtadvd_enable=YES' ]; then
 	if [ -e intervening-interfaces ]; then
 		./fake-sysrc.original -j 4 'rtadvd_interfaces=tap9 tap11' || exit 1
+	fi
+	if [ -f replacement-jails ]; then
+		mv replacement-jails jails
 	fi
 	echo 'refused RA enable' >&2
 	exit 1
@@ -27711,6 +27728,19 @@ EOF
 	atf_check cmp before "$conf"
 	atf_check -o match:'^rtadvd_enable="NO"$' \
 	    -o match:'^rtadvd_interfaces="tap9 tap12"$' cat "$root/etc/rc.conf"
+	# The first boot write succeeded in the original jail. While the
+	# second write failed, another jail took its ID.
+	replacement=$(pwd)/replacement
+	mkdir -p "$replacement/etc"
+	printf 'rtadvd_enable="NO"\nrtadvd_interfaces="tap9 tap12 tap10"\n' \
+	    > replacement.rc
+	cp replacement.rc "$replacement/etc/rc.conf"
+	printf 'edge 5 new %s\nsuccessor 4 new %s\n' \
+	    "$root" "$replacement" > replacement-jails
+	atf_check -s exit:1 -o match:'could not restore rtadvd: jail edge changed' \
+	    "$JGC" -j edge -p -c "$SOCK" rtadvd tap10 2001:db8:8::/64
+	atf_check cmp replacement.rc "$replacement/etc/rc.conf"
+	atf_check -o match:'^tap10:' cat "$conf"
 }
 rtadvd_failed_save_cleanup()
 {
@@ -29660,7 +29690,7 @@ EOF
 	    atf_fail "the banner edit did not reach confirmation"
 	atf_check cmp message "$banner"
 	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
-	atf_check -s exit:1 -o match:'30 s: undone' "$JGC" -c "$SOCK" \
+	atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone$' "$JGC" -c "$SOCK" \
 	    job "$(safe_settled)"
 	atf_check cmp conf.was "$conf"
 	atf_check cmp conf.was live.conf
@@ -29745,7 +29775,7 @@ EOF
 	    atf_fail "the jail configuration did not reach confirmation"
 	atf_check -o inline:'Port 2222\n' cat "$conf"
 	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
-	atf_check -s exit:1 -o match:'30 s: undone' "$JGC" -c "$SOCK" \
+	atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone$' "$JGC" -c "$SOCK" \
 	    job "$(safe_settled)"
 	atf_check cmp conf.was "$conf"
 	atf_check cmp conf.was live.conf

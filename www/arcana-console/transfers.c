@@ -568,26 +568,49 @@ seen(struct http_request *req, const ucl_object_t *t)
 	    host_role_ok(req, to, false, false));
 }
 
-/* The transfers file, those of hosts the request may not read left out. */
-static ucl_object_t *
-seen_load(struct http_request *req)
-{
-	ucl_object_t		*top, *arr;
-	const ucl_object_t	*t;
-	ucl_object_iter_t	 it;
+struct transfer_read {
+	struct task	 task;
+	ucl_object_t	*doc;
+};
 
-	top = xf_load();
-	arr = ucl_object_typed_new(UCL_ARRAY);
-	it = NULL;
-	while (top != NULL && (t = ucl_object_iterate(ucl_object_lookup(top,
-	    "transfers"), &it, true)) != NULL)
-		if (seen(req, t))
-			ucl_array_append(arr, ucl_object_copy(t));
-	if (top != NULL)
-		ucl_object_unref(top);
-	top = ucl_object_typed_new(UCL_OBJECT);
-	put(top, "transfers", arr);
-	return (top);
+static int
+transfer_read_run(struct task *task)
+{
+	struct transfer_read	*r = (struct transfer_read *)task;
+
+	r->doc = xf_load();
+	return (WEB_OK);
+}
+
+bool
+transfers_read(struct http_request *req)
+{
+	struct transfer_read	*r = req->transfer_read;
+
+	if (r != NULL && task_finished(&r->task))
+		return (true);
+	http_request_sleep(req);
+	if (r == NULL) {
+		r = xcalloc(1, sizeof(*r));
+		req->transfer_read = r;
+		task_create(&r->task, transfer_read_run);
+		task_bind_request(&r->task, req);
+		task_run(&r->task);
+	}
+	return (false);
+}
+
+void
+transfers_read_free(struct http_request *req)
+{
+	struct transfer_read	*r = req->transfer_read;
+
+	if (r == NULL || !task_finished(&r->task))
+		return;
+	task_destroy(&r->task);
+	ucl_object_unref(r->doc);
+	free(r);
+	req->transfer_read = NULL;
 }
 
 static int
@@ -843,16 +866,18 @@ transfers_yang(struct http_request *req)
 {
 	static const char *const keep[] = { "from", "snapshot", "since",
 	    "to", "dataset", "state", "error", NULL };
-	ucl_object_t		*top, *arr, *e, *o;
-	const ucl_object_t	*t, *v;
+	ucl_object_t		*arr, *e, *o;
+	const ucl_object_t	*top, *t, *v;
 	ucl_object_iter_t	 it;
 	size_t			 k;
 
-	top = seen_load(req);
+	top = req->transfer_read->doc;
 	arr = ucl_object_typed_new(UCL_ARRAY);
 	it = NULL;
 	while (top != NULL && (t = ucl_object_iterate(ucl_object_lookup(top,
 	    "transfers"), &it, true)) != NULL) {
+		if (!seen(req, t))
+			continue;
 		e = ucl_object_typed_new(UCL_OBJECT);
 		put(e, "id", ucl_object_fromint(ucl_object_toint(
 		    ucl_object_lookup(t, "id"))));
@@ -873,8 +898,6 @@ transfers_yang(struct http_request *req)
 			put(e, "cancel", ucl_object_frombool(true));
 		ucl_array_append(arr, e);
 	}
-	if (top != NULL)
-		ucl_object_unref(top);
 	o = ucl_object_typed_new(UCL_OBJECT);
 	put(o, "transfer", arr);
 	return (o);

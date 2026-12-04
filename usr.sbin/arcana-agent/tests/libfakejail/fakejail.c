@@ -1718,7 +1718,7 @@ pause_once(const char *hold, const char *started, const char *release)
 int
 stat(const char *path, struct stat *sb)
 {
-	const char	*base;
+	const char	*base, *hold;
 	int		(*getstat)(const char *, struct stat *);
 
 	if ((getstat = (int (*)(const char *, struct stat *))real("stat")) ==
@@ -1734,16 +1734,21 @@ stat(const char *path, struct stat *sb)
 	    strcmp(base + 1, "sdwan-state.json") == 0)
 		pause_once("state-read.hold", "state-read.started",
 		    "state-read.release");
-	if (getenv("FAKE_RUN_READ") != NULL &&
-	    (base = strrchr(path, '/')) != NULL &&
-	    (strcmp(base + 1, "runs.json") == 0 ||
-	    strcmp(base + 1, "77.json") == 0) &&
-	    pause_once(strcmp(base + 1, "runs.json") == 0 ?
-		    "run-index.hold" : "run-trace.hold", "run-read.started",
-		    "run-read.release")) {
+	hold = NULL;
+	base = strrchr(path, '/');
+	if (base != NULL && getenv("FAKE_RUN_READ") != NULL) {
+		if (strcmp(base + 1, "runs.json") == 0)
+			hold = "run-index.hold";
+		else if (strcmp(base + 1, "77.json") == 0)
+			hold = "run-trace.hold";
+	}
+	if (base != NULL && getenv("FAKE_TRANSFER_READ") != NULL &&
+	    strcmp(base + 1, "transfers.json") == 0)
+		hold = "transfer-read.hold";
+	if (hold != NULL && pause_once(hold, "read.started", "read.release")) {
 		int fd;
 
-		fd = open("run-read.finished", O_WRONLY | O_CREAT, 0600);
+		fd = open("read.finished", O_WRONLY | O_CREAT, 0600);
 		if (fd != -1)
 			close(fd);
 	}

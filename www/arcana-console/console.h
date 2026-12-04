@@ -49,7 +49,7 @@
 /* The longest an agent update (the program sent, put in place) is
  * waited for. */
 #define	AGENT_UPDATE_WAIT_MS	(5 * 60 * 1000)
-#define	ARCW_VERSION		"0.495.5"
+#define	ARCW_VERSION		"0.495.6"
 #define	ARCW_LOCAL_AGENT	"unix:/var/run/arcana-agent.sock"
 #define	ARCW_RELEASES		"https://api.github.com/repos/arcana-org/arcana/releases/latest"
 #define	ARCW_AGENT_BINARY	"/usr/local/sbin/arcana-agent"
@@ -878,6 +878,8 @@ int		 feeds_yang_changes(struct http_request *, const ucl_object_t *,
 ucl_object_t	*feeds_yang_action(struct http_request *, const char *,
 		    const char *);
 int		 feeds_save(const ucl_object_t *, char *, size_t);
+bool		 transfers_read(struct http_request *);
+void		 transfers_read_free(struct http_request *);
 ucl_object_t	*transfers_yang(struct http_request *);
 int		 transfers_save(const ucl_object_t *, ucl_object_t **,
 		    char *, size_t);

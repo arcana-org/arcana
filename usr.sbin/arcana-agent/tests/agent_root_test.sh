@@ -1489,16 +1489,17 @@ sdwan_flowexp_lab_head()
 	    "agent's own edge (ng_ipfw's node is the host network's alone)," \
 	    "a gre tunnel over an epair to a vnet jail: the ngtee rules in" \
 	    "set 30 at 9, the ng_netflow and ng_ksocket nodes; UDP to 200" \
-	    "ports across the tunnel; the jail's collector receives NetFlow" \
-	    "version 9 datagrams with records, the last when the node is" \
+	    "ports across the tunnel; IPv4 and IPv6 collectors in the jail" \
+	    "receive NetFlow version 9 records, the last when the node is" \
 	    "shut down with the flows taken away; a jail's edge refused"
 	atf_set "require.user" "root"
+	atf_set "require.progs" "python3"
 	atf_set "timeout" "120"
 	atf_set "is.exclusive" "true"
 }
 sdwan_flowexp_lab_body()
 {
-	local e R
+	local e gre R family collector sender
 
 	kldstat -q -m ng_ipfw || atf_skip "ng_ipfw is not loaded"
 	kldstat -q -m ng_netflow || atf_skip "ng_netflow is not loaded"
@@ -1508,16 +1509,23 @@ sdwan_flowexp_lab_body()
 	ngctl info ipfw: >/dev/null 2>&1 ||
 	    atf_skip "no ng_ipfw node in this network (a vnet jail's)"
 	jls -j arcw_feb >/dev/null 2>&1 && atf_skip "a jail arcw_feb is there"
+	ngctl list > nodes.before || atf_skip "cannot read netgraph nodes"
+	grep -Eq 'Name: arcnf[0-9]+x? ' nodes.before &&
+	    atf_skip "this host already has flow-export nodes"
 	ipfw set 30 list >/dev/null 2>&1 || atf_skip "no ipfw here"
 	[ -z "$(ipfw set 30 list 2>/dev/null | grep -v '^65535')" ] ||
 	    atf_skip "this host's ipfw has rules in set 30"
 	atf_check -o ignore jail -c name=arcw_feb vnet persist path=/
+	: > flowexp-owned
 	atf_check jexec arcw_feb ifconfig lo0 inet 127.0.0.1/8 up
 	e=$(epair_create) || atf_fail "no epair"
 	echo "${e%a}" > epair
 	atf_check ifconfig ${e%a}b vnet arcw_feb
 	atf_check ifconfig ${e%a}a inet 198.51.100.1/30 up
 	atf_check jexec arcw_feb ifconfig ${e%a}b inet 198.51.100.2/30 up
+	atf_check ifconfig ${e%a}a inet6 2001:db8:3954::1/64 no_dad up
+	atf_check jexec arcw_feb ifconfig ${e%a}b inet6 2001:db8:3954::2/64 \
+	    no_dad up
 	gre=$(ifconfig gre create) || atf_skip "no gre(4)"
 	echo "$gre" > gre
 	atf_check ifconfig $gre inet 10.255.0.0 10.255.0.1 netmask \
@@ -1525,64 +1533,87 @@ sdwan_flowexp_lab_body()
 	atf_check -o ignore jexec arcw_feb ifconfig gre0 create
 	atf_check jexec arcw_feb ifconfig gre0 inet 10.255.0.1 10.255.0.0 \
 	    netmask 255.255.255.255 tunnel 198.51.100.2 198.51.100.1 up
-	# The jail's collector: each datagram's NetFlow version and record
-	# count.
+	# Listen on both families. Keep packet evidence separate by socket.
 	cat > collector.py <<'EOS'
-import socket, struct, sys
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.bind(("198.51.100.2", 2055))
-out = open(sys.argv[1], "a", buffering=1)
+import selectors, socket, struct, sys
+
+selector = selectors.DefaultSelector()
+for family, host, path in (
+    (socket.AF_INET, "198.51.100.2", sys.argv[1]),
+    (socket.AF_INET6, "2001:db8:3954::2", sys.argv[2]),
+):
+    s = socket.socket(family, socket.SOCK_DGRAM)
+    if family == socket.AF_INET6:
+        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+    s.bind((host, 2055))
+    selector.register(s, selectors.EVENT_READ, open(path, "w", buffering=1))
+open(sys.argv[3], "w").close()
 while True:
-    d, a = s.recvfrom(65535)
-    v, n = struct.unpack("!HH", d[:4])
-    out.write("%d %d %d\n" % (v, n, len(d)))
+    for key, _ in selector.select():
+        d, a = key.fileobj.recvfrom(65535)
+        v, n = struct.unpack("!HH", d[:4])
+        key.data.write("%d %d %d %s\n" % (v, n, len(d), a[0]))
 EOS
-	: > got
-	jexec arcw_feb python3 -I "$(pwd)/collector.py" "$(pwd)/got" &
+	jexec arcw_feb python3 -I "$(pwd)/collector.py" "$(pwd)/got4" \
+	    "$(pwd)/got6" "$(pwd)/collector.ready" > collector.log 2>&1 &
 	echo $! > collector.pid
+	wait_for 'test -e collector.ready'
+	[ -e collector.ready ] || atf_fail "collector did not bind: $(cat collector.log)"
 	start_daemon
 	R='"tables":[],"rules":["99 count ip from any to any"]'
 	# A jail's edge: refused, no ng_ipfw node there.
 	atf_check -s exit:1 -e match:"host's edge" -o ignore "$JGC" -c "$SOCK" \
 	    sdwan rules "{\"jail\":\"arcw_feb\",\"set\":30,$R,\"flowexp\":[{\"service\":\"lab\",\"collector\":\"198.51.100.1\",\"tunnels\":[{\"id\":\"lab/a-b\",\"interface\":\"gre0\"}]}]}"
-	atf_check -o empty "$JGC" -c "$SOCK" sdwan rules \
-	    "{\"set\":30,$R,\"flowexp\":[{\"service\":\"lab\",\"collector\":\"198.51.100.2\",\"inactive_timeout\":1,\"active_timeout\":5,\"tunnels\":[{\"id\":\"lab/a-b\",\"interface\":\"$gre\"}]}]}"
-	atf_check -o match:"^00009 +[0-9]+ +[0-9]+ set 30 ngtee 61000 ip from any to any in recv $gre" \
-	    -o match:"^00009 +[0-9]+ +[0-9]+ set 30 ngtee 61001 ip from any to any out xmit $gre" \
-	    ipfw -S show
-	atf_check -o match:'Name: arcnf0 +Type: netflow' \
-	    -o match:'Name: arcnf0x +Type: ksocket' ngctl list
-	# 200 flows across the tunnel, a UDP datagram to each of 200 ports.
+	# Collector addresses are unscoped literals.
+	atf_check -s exit:1 -e match:'collector' -o ignore "$JGC" -c "$SOCK" \
+	    sdwan rules "{\"set\":30,$R,\"flowexp\":[{\"service\":\"lab\",\"collector\":\"fe80::1%${e%a}a\",\"tunnels\":[{\"id\":\"lab/a-b\",\"interface\":\"$gre\"}]}]}"
+	# The same 200 IPv4 flows exercise each collector's transport.
 	cat > send.py <<'EOS'
 import socket
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 for p in range(20000, 20200):
     s.sendto(b"x" * 32, ("10.255.0.1", p))
 EOS
-	atf_check python3 -I send.py
-	sleep 3
-	# Taken away: the node shut down, what it held sent.
-	atf_check -o empty "$JGC" -c "$SOCK" sdwan rules "{\"set\":30,$R}"
-	sleep 1
-	atf_check -o not-match:'arcnf' ngctl list
-	atf_check -o not-match:'ngtee' ipfw -S show
-	cat got
-	atf_check -o match:'^9 ' cat got
-	atf_check -o not-match:'^[^9]' cat got
-	# Records for the 200 flows at least (and the templates).
-	atf_check -o inline:'yes\n' awk '{ n += $2 } END { print ((n >= 200) ? "yes" : "no " n) }' got
+	for family in 4 6; do
+		if [ "$family" = 4 ]; then
+			collector=198.51.100.2
+			sender=198.51.100.1
+		else
+			collector=2001:db8:3954::2
+			sender=2001:db8:3954::1
+		fi
+		atf_check -o empty "$JGC" -c "$SOCK" sdwan rules \
+		    "{\"set\":30,$R,\"flowexp\":[{\"service\":\"lab\",\"collector\":\"$collector\",\"inactive_timeout\":1,\"active_timeout\":5,\"tunnels\":[{\"id\":\"lab/a-b\",\"interface\":\"$gre\"}]}]}"
+		atf_check -o match:"^00009 +[0-9]+ +[0-9]+ set 30 ngtee 61000 ip from any to any in recv $gre" \
+		    -o match:"^00009 +[0-9]+ +[0-9]+ set 30 ngtee 61001 ip from any to any out xmit $gre" \
+		    ipfw -S show
+		atf_check -o match:'Name: arcnf0 +Type: netflow' \
+		    -o match:'Name: arcnf0x +Type: ksocket' ngctl list
+		atf_check python3 -I send.py
+		sleep 3
+		# Taken away: the node shut down, what it held sent.
+		atf_check -o empty "$JGC" -c "$SOCK" sdwan rules "{\"set\":30,$R}"
+		atf_check -o not-match:'arcnf' ngctl list
+		atf_check -o not-match:'ngtee' ipfw -S show
+		wait_for "awk '{ n += \$2 } END { exit(n < 200) }' got$family"
+		cat "got$family"
+		atf_check -o inline:'yes\n' awk -v sender="$sender" \
+		    '$1 != 9 || $3 < 20 || $4 != sender { bad = 1 }
+		    { n += $2 }
+		    END { print ((n >= 200 && !bad) ? "yes" : "no " n) }' \
+		    "got$family"
+	done
 }
 sdwan_flowexp_lab_cleanup()
 {
 	local e
 
+	[ -f flowexp-owned ] || return 0
 	[ -f daemon.pid ] && kill "$(cat daemon.pid)" 2>/dev/null
 	[ -f collector.pid ] && kill "$(cat collector.pid)" 2>/dev/null
 	sleep 0.5
 	ipfw -q delete set 30 2>/dev/null
-	for n in $(ngctl list 2>/dev/null | awk '/Name: arcnf[0-9]+ /{print $2}'); do
-		ngctl shutdown $n: 2>/dev/null
-	done
+	ngctl shutdown arcnf0: 2>/dev/null
 	[ -f gre ] && ifconfig "$(cat gre)" destroy 2>/dev/null
 	jexec arcw_feb ifconfig gre0 destroy 2>/dev/null
 	if [ -f epair ]; then

@@ -193,11 +193,11 @@
   (PLAN-SDN-YANG 5.6.1, agent 0.292.0) take v9.  An expired flow
   waits in a partly filled export datagram until it fills or the node
   shuts down, with no timer to send it; a flush belongs to the same
-  work.  The flow records' collector is IPv4 alone: ng_ksocket's inet
-  form; an IPv6 one needs its generic sockaddr form.  And they are a
-  host's edge's alone: ng_ipfw makes its node in the host's network,
-  none in a vnet jail's; agent_root_test:sdwan_flowexp_lab runs in the
-  VM round (it skips in a vnet jail).
+  work. NetFlow v9 collectors accept IPv4 and unscoped IPv6 addresses
+  (agent_test:sdwan_flowexp, console_test:sdwan_flowexp). The opt-in
+  lab case checks UDP delivery over both families. Flow records use ng_ipfw's node in the host network.
+  agent_root_test:sdwan_flowexp_lab runs in the VM round (it skips in
+  a vnet jail).
 - Done (agent_test:archive_large): read and reopen daily archive files
   over 64 MiB. The reader holds one record at a time and the writer
   resumes after the last complete record.
@@ -1164,6 +1164,10 @@ Written and tested with stand-ins only:
   before returning the plan, ledger, VN entries, or live SD-WAN views
   (console_test:sdwan_reads_responsive, cyang_sdwan, l3nm_vn_compute,
   sdwan_sen_jail, sdwan_apply_identities).
+- Transfer history reads run in a task on the collection, individual
+  transfer and RESTCONF root routes. The reply filters against current
+  access to both hosts (console_test:transfer_reads_responsive,
+  transfer_reads_revoked).
 - Blocking calls left on the loop include store.c's fsync(2) of other
   documents written from request handlers.
 - The settings mail test waits for sendmail in a task and replies with

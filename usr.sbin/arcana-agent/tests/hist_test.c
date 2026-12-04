@@ -94,11 +94,14 @@ freeifaddrs(struct ifaddrs *v)
 }
 
 size_t
-speeder_rates(struct speeder_rate *v __unused, size_t max __unused,
-    unsigned int s __unused)
+speeder_rates(struct speeder_rate *v, size_t max, unsigned int s __unused)
 {
 
-	return (0);
+	if (!wide || max == 0)
+		return (0);
+	/* Relay columns follow interfaces and must not count toward their RX. */
+	v[0] = (struct speeder_rate){ .tag = "relay", .plain = 1000000 };
+	return (1);
 }
 
 void
@@ -213,7 +216,7 @@ main(int argc, char **argv)
 	size_t	cap = 0;
 	FILE	*fp;
 	double	sum;
-	int	n, i, k;
+	int	n, i, k, nnets = 0;
 
 	if ((argc != 3 && (argc != 4 || strcmp(argv[3], "wide") != 0)) ||
 	    (n = atoi(argv[1])) < 2)
@@ -238,8 +241,10 @@ main(int argc, char **argv)
 			printf("nets");
 			strtok(line, " ");
 			strtok(NULL, " ");
-			while ((f = strtok(NULL, " ")) != NULL)
+			while ((f = strtok(NULL, " ")) != NULL) {
 				printf(" %s", f);
+				nnets++;
+			}
 			printf("\n");
 		} else if (i > 1) {
 			free(last);
@@ -258,7 +263,7 @@ main(int argc, char **argv)
 			printf("rx %s", f);
 		else if (k == 6)
 			printf(" tx %s", f);
-		else if (k >= 9 && (k - 9) % 2 == 0)
+		else if (k >= 9 && k < 9 + 2 * nnets && (k - 9) % 2 == 0)
 			sum += strtod(f, NULL);
 	}
 	printf("\nplaced rx %.0f\n", sum);

@@ -24,7 +24,7 @@
 
 #include "textfit.h"
 
-#define	ARCANA_AGENT_VERSION	"0.352.13"
+#define	ARCANA_AGENT_VERSION	"0.352.14"
 
 /* The nice(1) value of a program a read runs. */
 #define	READ_NICE		10
@@ -1353,8 +1353,7 @@ struct fe_tunnel {
 };
 struct fe_service {
 	char		  name[64];
-	char		  collector[16];	/* IPv4, dotted */
-	int		  port;
+	struct sockaddr_storage collector;
 	int		  sampling;	/* one packet in so many */
 	int		  active;	/* timeouts, s */
 	int		  inactive;

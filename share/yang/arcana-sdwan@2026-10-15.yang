@@ -2135,11 +2135,11 @@ module arcana-sdwan {
             "The service.";
         }
         leaf collector {
-          type inet:ipv4-address-no-zone;
+          type inet:ip-address-no-zone;
           mandatory true;
           description
-            "Where the records go: an IPv4 address, as ng_ksocket's
-             inet form takes it.";
+            "Where the records go: an IPv4 or IPv6 address without a
+             zone identifier.";
         }
         leaf port {
           type inet:port-number {

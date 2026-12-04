@@ -93,6 +93,17 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.14, Console 0.495.6
+
+- A service's NetFlow v9 collector can use an IPv6 address. The
+  Agent retains the existing IPv4 command on older and newer kernels.
+- Transfer history loads in a Console worker. Other requests can finish
+  while it reads, and the reply checks current access to both endpoints.
+- A failed router advertisement edit checks the original jail before
+  restoring its file and boot settings, including immediate rollback.
+- A safe job's result names the reason for rollback. Cancelling a job
+  reports cancellation, including when restoring the change fails.
+
 ### Agent 0.352.13
 
 - A safe WireGuard change checks the original jail before rollback.

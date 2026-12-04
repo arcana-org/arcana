@@ -20384,7 +20384,7 @@ ATF_TC_BODY(sdwan_breakout, tc)
 }
 
 CONSOLE_TC(sdwan_flowexp, "Flow records (PLAN-SDN-YANG 5.6.1): a service's "
-    "flow_export checked (an IPv4 collector, a sampling of 1 to 65535) "
+    "flow_export accepts IPv4 and IPv6 collectors and validates sampling "
     "and kept through L3NM; the plan gives each edge its services' "
     "flowexp, their tunnels there, and ng_ipfw, ng_netflow and ng_ksocket "
     "loaded and kept; route monitoring (5.6.2) checked and given each "
@@ -20431,12 +20431,12 @@ ATF_TC_BODY(sdwan_flowexp, tc)
 	ATF_REQUIRE(swap_in(doc, "\"reserved_prefixes\":[\"100.64.0.0/24\"],", fe,
 	    t1, sizeof(t1)));
 	snprintf(doc, sizeof(doc), "%s", t1);
-	/* An IPv6 collector, a sampling of 0: refused. */
+	/* Reject a zone on IPv6 and a sampling of 0. */
 	ATF_REQUIRE(swap_in(doc, "\"collector\":\"192.0.2.10\"",
-	    "\"collector\":\"2001:db8::10\"", t1, sizeof(t1)));
+	    "\"collector\":\"fe80::1%lo0\"", t1, sizeof(t1)));
 	r4_check(t1, &r);
-	ATF_CHECK_MSG(r.status == 400 && strstr(r.body, "collector is an IPv4 "
-	    "address") != NULL, "%s", r.body);
+	ATF_CHECK_MSG(r.status == 400 && strstr(r.body, "collector") != NULL,
+	    "%s", r.body);
 	resp_free(&r);
 	ATF_REQUIRE(swap_in(doc, "\"sampling\":100", "\"sampling\":0", t1,
 	    sizeof(t1)));
@@ -20462,7 +20462,9 @@ ATF_TC_BODY(sdwan_flowexp, tc)
 	ATF_REQUIRE(swap_in(doc, "\"flow_export\":{", "\"route_monitoring\":{"
 	    "\"kept\":8},\"flow_export\":{", t1, sizeof(t1)));
 	snprintf(doc, sizeof(doc), "%s", t1);
-	r4_keep(doc, &r);
+	ATF_REQUIRE(swap_in(doc, "\"collector\":\"192.0.2.10\"",
+	    "\"collector\":\"2001:db8::10\"", t1, sizeof(t1)));
+	r4_keep(t1, &r);
 	EXPECT(&r, 204);
 	resp_free(&r);
 	/* Each edge its services' flowexp, the collector and its settings
@@ -20471,7 +20473,7 @@ ATF_TC_BODY(sdwan_flowexp, tc)
 	r4_read("plan", &r);
 	EXPECT(&r, 200);
 	ATF_CHECK_MSG(strstr(r.body, "\"flowexp\":[{\"service\":\"acme\","
-	    "\"collector\":\"192.0.2.10\"") != NULL && strstr(r.body,
+	    "\"collector\":\"2001:db8::10\"") != NULL && strstr(r.body,
 	    "\"sampling\":100") != NULL && strstr(r.body,
 	    "\"inactive_timeout\":10") != NULL, "%s", r.body);
 	ATF_CHECK_MSG(strstr(r.body, "flows recorded (NetFlow v9 by ng_netflow, "
@@ -30645,25 +30647,80 @@ ATF_TC_BODY(workflow_store_order, tc)
 	resp_free(&r);
 }
 
-CONSOLE_TC(run_reads_responsive, "The Console answers health while a "
-    "workflow run read waits for disk")
-ATF_TC_BODY(run_reads_responsive, tc)
+/* Hold the saved read, check health, then repeat with a lost client. */
+static void
+check_read_responsive(const char *hold, const char *path, const char *field,
+    const char *expected)
 {
-	static const struct {
-		const char	*hold, *path, *field, *value;
-	} reads[] = {
-		{ "run-index.hold", CC "runs",
-		    "arcana-console:runs.run.0.name", "summary" },
-		{ "run-trace.hold", CC "runs/run=77",
-		    "arcana-console:run.0.name", "trace" },
-		{ "run-index.hold", "/restconf/data",
-		    "arcana-console:runs.run.0.name", "summary" },
-	};
-	struct authn	 a;
 	struct resp	 r;
 	pid_t		 reader, health;
 	int		 status;
 	bool		 responsive;
+
+	put(hold, "");
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		const char *value;
+
+		http("GET", path, NULL, &r);
+		value = jstr(&r, field);
+		put("read.replied", "");
+		_exit(r.status == 200 && value != NULL &&
+		    strcmp(value, expected) == 0 ? 0 : 1);
+	}
+	wait_for("read.started");
+	ATF_REQUIRE((health = fork()) != -1);
+	if (health == 0) {
+		http("GET", "/api/health", NULL, &r);
+		if (r.status != 200)
+			_exit(1);
+		put("read.checked", "");
+		_exit(0);
+	}
+	for (int j = 0; j < 150 &&
+	    access("read.checked", F_OK) == -1; j++)
+		usleep(20000);
+	responsive = access("read.checked", F_OK) == 0;
+	ATF_CHECK(access("read.replied", F_OK) == -1);
+	put("read.release", "");
+	ATF_REQUIRE(waitpid(health, &status, 0) == health);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "%s did not return the saved value", path);
+	ATF_CHECK_MSG(responsive, "health waited for %s", path);
+	ATF_REQUIRE(unlink("read.started") == 0);
+	ATF_REQUIRE(unlink("read.checked") == 0);
+	ATF_REQUIRE(unlink("read.replied") == 0);
+	ATF_REQUIRE(unlink("read.finished") == 0);
+	ATF_REQUIRE(unlink("read.release") == 0);
+
+	put(hold, "");
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		http("GET", path, NULL, &r);
+		_exit(1);
+	}
+	wait_for("read.started");
+	ATF_REQUIRE(kill(reader, SIGTERM) == 0);
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_REQUIRE(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
+	put("read.release", "");
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ(expected, jstr(&r, field));
+	resp_free(&r);
+	wait_for("read.finished");
+	ATF_REQUIRE(unlink("read.started") == 0);
+	ATF_REQUIRE(unlink("read.finished") == 0);
+	ATF_REQUIRE(unlink("read.release") == 0);
+}
+
+CONSOLE_TC(run_reads_responsive, "The Console answers health while a "
+    "workflow run read waits for disk")
+ATF_TC_BODY(run_reads_responsive, tc)
+{
+	struct authn	 a;
 
 	ATF_REQUIRE(setenv("FAKE_RUN_READ", "1", 1) == 0);
 	start(tc, 0, NULL);
@@ -30672,65 +30729,12 @@ ATF_TC_BODY(run_reads_responsive, tc)
 	    "\"state\":\"done\"}]}");
 	put("data/runs/77.json", "{\"id\":77,\"name\":\"trace\","
 	    "\"state\":\"running\"}");
-	for (size_t i = 0; i < nitems(reads); i++) {
-		put(reads[i].hold, "");
-		ATF_REQUIRE((reader = fork()) != -1);
-		if (reader == 0) {
-			const char *value;
-
-			http("GET", reads[i].path, NULL, &r);
-			value = jstr(&r, reads[i].field);
-			put("run-read.replied", "");
-			_exit(r.status == 200 && value != NULL &&
-			    strcmp(value, reads[i].value) == 0 ? 0 : 1);
-		}
-		wait_for("run-read.started");
-		ATF_REQUIRE((health = fork()) != -1);
-		if (health == 0) {
-			http("GET", "/api/health", NULL, &r);
-			if (r.status != 200)
-				_exit(1);
-			put("run-read.checked", "");
-			_exit(0);
-		}
-		for (int j = 0; j < 150 &&
-		    access("run-read.checked", F_OK) == -1; j++)
-			usleep(20000);
-		responsive = access("run-read.checked", F_OK) == 0;
-		ATF_CHECK(access("run-read.replied", F_OK) == -1);
-		put("run-read.release", "");
-		ATF_REQUIRE(waitpid(health, &status, 0) == health);
-		ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-		ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
-		ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
-		    "%s did not return the saved value", reads[i].path);
-		ATF_CHECK_MSG(responsive, "health waited for %s", reads[i].path);
-		ATF_REQUIRE(unlink("run-read.started") == 0);
-		ATF_REQUIRE(unlink("run-read.checked") == 0);
-		ATF_REQUIRE(unlink("run-read.replied") == 0);
-		ATF_REQUIRE(unlink("run-read.finished") == 0);
-		ATF_REQUIRE(unlink("run-read.release") == 0);
-
-		put(reads[i].hold, "");
-		ATF_REQUIRE((reader = fork()) != -1);
-		if (reader == 0) {
-			http("GET", reads[i].path, NULL, &r);
-			_exit(1);
-		}
-		wait_for("run-read.started");
-		ATF_REQUIRE(kill(reader, SIGTERM) == 0);
-		ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
-		ATF_REQUIRE(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
-		put("run-read.release", "");
-		http("GET", reads[i].path, NULL, &r);
-		EXPECT(&r, 200);
-		ATF_CHECK_STREQ(reads[i].value, jstr(&r, reads[i].field));
-		resp_free(&r);
-		wait_for("run-read.finished");
-		ATF_REQUIRE(unlink("run-read.started") == 0);
-		ATF_REQUIRE(unlink("run-read.finished") == 0);
-		ATF_REQUIRE(unlink("run-read.release") == 0);
-	}
+	check_read_responsive("run-index.hold", CC "runs",
+	    "arcana-console:runs.run.0.name", "summary");
+	check_read_responsive("run-trace.hold", CC "runs/run=77",
+	    "arcana-console:run.0.name", "trace");
+	check_read_responsive("run-index.hold", "/restconf/data",
+	    "arcana-console:runs.run.0.name", "summary");
 }
 
 CONSOLE_TC(run_reads_revoked, "A waiting workflow trace read observes a "
@@ -30767,13 +30771,13 @@ ATF_TC_BODY(run_reads_revoked, tc)
 		http("GET", path, NULL, &r);
 		_exit(r.status == 404 ? 0 : 1);
 	}
-	wait_for("run-read.started");
+	wait_for("read.started");
 	cookie[0] = '\0';
 	do_login(&admin, 1, ORIGIN, RP_ID, NULL, false, &r);
 	EXPECT(&r, 200);
 	resp_free(&r);
 	r1_roles("run-reader", "no-hosts");
-	put("run-read.release", "");
+	put("read.release", "");
 	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
 	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
 	    "the waiting read still returned a run after role reassignment");
@@ -31485,6 +31489,96 @@ ATF_TC_BODY(cyang_pfxlists, tc)
 	ATF_CHECK_STREQ("branches", jstr(&r,
 	    "arcana-console:prefix-lists.prefix-list.0.name"));
 	resp_free(&r);
+}
+
+CONSOLE_TC(transfer_reads_responsive, "The Console answers health while a "
+    "transfer list, entry or root read waits for disk")
+ATF_TC_BODY(transfer_reads_responsive, tc)
+{
+	struct authn	 a;
+
+	ATF_REQUIRE(setenv("FAKE_TRANSFER_READ", "1", 1) == 0);
+	start(tc, 0, NULL);
+	enrol(&a);
+	put("data/transfers.json", "{\"transfers\":[{\"id\":77,\"from\":"
+	    "\"0000aaaa\",\"to\":\"0000bbbb\",\"dataset\":\"tank/copy\","
+	    "\"state\":\"done\"}]}");
+	check_read_responsive("transfer-read.hold", CC "transfers",
+	    "arcana-console:transfers.transfer.0.dataset", "tank/copy");
+	check_read_responsive("transfer-read.hold", CC "transfers/transfer=77",
+	    "arcana-console:transfer.0.dataset", "tank/copy");
+	check_read_responsive("transfer-read.hold", "/restconf/data",
+	    "arcana-console:transfers.transfer.0.dataset", "tank/copy");
+}
+
+CONSOLE_TC(transfer_reads_revoked, "Waiting transfer reads observe the "
+    "caller's access to both ends of the transfer")
+ATF_TC_BODY(transfer_reads_revoked, tc)
+{
+	static const struct {
+		const char	*path, *field, *role;
+		int		 status;
+	} reads[] = {
+		{ CC "transfers", "arcana-console:transfers.transfer.0.id",
+		    "from-only", 200 },
+		{ CC "transfers/transfer=77", "arcana-console:transfer.0.id",
+		    "from-only", 404 },
+		{ "/restconf/data", "arcana-console:transfers.transfer.0.id",
+		    "to-only", 200 },
+	};
+	struct authn	 admin, viewer;
+	struct resp	 r;
+	char		 from[16], to[16], body[256], from_role[64], to_role[64];
+	char		 admin_cookie[sizeof(cookie)], viewer_cookie[sizeof(cookie)];
+	pid_t		 reader;
+	int		 status;
+
+	ATF_REQUIRE(setenv("FAKE_TRANSFER_READ", "1", 1) == 0);
+	start(tc, 0, NULL);
+	enrol(&admin);
+	cc_host("a", "jgd.sock", from, sizeof(from));
+	cc_host("b", "./jgd.sock", to, sizeof(to));
+	snprintf(from_role, sizeof(from_role),
+	    "{\"id\":\"%s\",\"role\":\"viewer\"}", from);
+	snprintf(to_role, sizeof(to_role),
+	    "{\"id\":\"%s\",\"role\":\"viewer\"}", to);
+	snprintf(body, sizeof(body), "%s,%s", from_role, to_role);
+	cc_role("transfer-viewer", "operator", body);
+	cc_role("from-only", "operator", from_role);
+	cc_role("to-only", "operator", to_role);
+	snprintf(body, sizeof(body), "{\"transfers\":[{\"id\":77,\"from\":\"%s\","
+	    "\"to\":\"%s\",\"dataset\":\"tank/copy\",\"state\":\"done\"}]}", from, to);
+	put("data/transfers.json", body);
+	strlcpy(admin_cookie, cookie, sizeof(admin_cookie));
+	cc_user(&viewer, "transfer-reader", "\"role\":[\"transfer-viewer\"]", -7);
+	strlcpy(viewer_cookie, cookie, sizeof(viewer_cookie));
+	for (size_t i = 0; i < nitems(reads); i++) {
+		strlcpy(cookie, admin_cookie, sizeof(cookie));
+		r1_roles("transfer-reader", "transfer-viewer");
+		strlcpy(cookie, viewer_cookie, sizeof(cookie));
+		http("GET", reads[i].path, NULL, &r);
+		EXPECT(&r, 200);
+		ATF_REQUIRE_STREQ("77", jstr(&r, reads[i].field));
+		resp_free(&r);
+		put("transfer-read.hold", "");
+		ATF_REQUIRE((reader = fork()) != -1);
+		if (reader == 0) {
+			http("GET", reads[i].path, NULL, &r);
+			_exit(r.status == reads[i].status &&
+			    jstr(&r, reads[i].field) == NULL ? 0 : 1);
+		}
+		wait_for("read.started");
+		strlcpy(cookie, admin_cookie, sizeof(cookie));
+		r1_roles("transfer-reader", reads[i].role);
+		put("read.release", "");
+		ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+		ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		    "%s still returned the transfer with role %s", reads[i].path,
+		    reads[i].role);
+		ATF_REQUIRE(unlink("read.started") == 0);
+		ATF_REQUIRE(unlink("read.finished") == 0);
+		ATF_REQUIRE(unlink("read.release") == 0);
+	}
 }
 
 CONSOLE_TC(transfer_store_order, "Transfer starts and stops wait off the "
@@ -36046,6 +36140,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, cyang_pfxlists);
 	ATF_TP_ADD_TC(tp, cyang_transfers);
 	ATF_TP_ADD_TC(tp, transfer_store_order);
+	ATF_TP_ADD_TC(tp, transfer_reads_responsive);
+	ATF_TP_ADD_TC(tp, transfer_reads_revoked);
 	ATF_TP_ADD_TC(tp, authz_scope);
 	ATF_TP_ADD_TC(tp, cyang_push);
 	ATF_TP_ADD_TC(tp, cyang_settings_actions);

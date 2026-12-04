@@ -314,6 +314,8 @@ service_file_undo(struct work *w, const struct service_file_change *change,
 	*errp = NULL;
 	if (change->after == NULL)
 		return (0);
+	if (undo_jail_scope(w, "service file edit", errp) != 0)
+		return (-1);
 	base = strrchr(change->path, '/');
 	base = base != NULL ? base + 1 : change->path;
 	backup = wfmt(w, "%.*s%s", (int)(base - change->path), change->path,

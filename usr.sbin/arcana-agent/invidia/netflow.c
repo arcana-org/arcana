@@ -35,8 +35,8 @@
  * agent's start the kept payload is loaded again, and the nodes with
  * it.
  *
- * The collector is an IPv4 address: ng_ksocket takes "inet/A:P"; an
- * IPv6 one would need its generic sockaddr form, not done yet.
+ * The collector is an IPv4 or IPv6 address. Use the generic sockaddr
+ * form for IPv6 on kernels that predate the inet6 shorthand as well.
  * ng_netflow sends a datagram once it is full, so a quiet service's
  * expired flows wait for more (TODO.md).
  */
@@ -44,9 +44,11 @@
 #include <sys/param.h>
 #include <sys/module.h>
 
+#include <netinet/in.h>
 #include <arpa/inet.h>
 
 #include <errno.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -95,6 +97,30 @@ netflow_free(struct fe_service *v, int n)
 	free(v);
 }
 
+static bool
+collector_addr(struct sockaddr_storage *ss, const char *text, int port)
+{
+	struct sockaddr_in	*a4;
+	struct sockaddr_in6	*a6;
+
+	if (text == NULL)
+		return (false);
+	a4 = (struct sockaddr_in *)ss;
+	a6 = (struct sockaddr_in6 *)ss;
+	if (inet_pton(AF_INET, text, &a4->sin_addr) == 1) {
+		a4->sin_len = sizeof(*a4);
+		a4->sin_family = AF_INET;
+		a4->sin_port = htons(port);
+		return (true);
+	}
+	if (inet_pton(AF_INET6, text, &a6->sin6_addr) != 1)
+		return (false);
+	a6->sin6_len = sizeof(*a6);
+	a6->sin6_family = AF_INET6;
+	a6->sin6_port = htons(port);
+	return (true);
+}
+
 /*
  * The sdwan-rules payload's flowexp: each service's name, collector,
  * port, sampling, timeouts and tunnels (id, interface at this edge).
@@ -107,8 +133,7 @@ netflow_parse(const ucl_object_t *arr, struct fe_service **outp, int *np,
 	const ucl_object_t	*s, *t, *v;
 	ucl_object_iter_t	 it, tit;
 	struct fe_service	*out, *f;
-	struct in_addr		 a4;
-	int			 n, k;
+	int			 n, k, port;
 
 	*outp = NULL;
 	*np = 0;
@@ -137,22 +162,20 @@ netflow_parse(const ucl_object_t *arr, struct fe_service **outp, int *np,
 			goto bad;
 		}
 		snprintf(f->name, sizeof(f->name), "%s", ucl_object_tostring(v));
-		v = ucl_object_lookup(s, "collector");
-		if (v == NULL || ucl_object_tostring(v) == NULL ||
-		    inet_pton(AF_INET, ucl_object_tostring(v), &a4) != 1) {
-			*errp = "flowexp: a service's collector is an IPv4 "
-			    "address";
-			goto bad;
-		}
-		(void)inet_ntop(AF_INET, &a4, f->collector,
-		    sizeof(f->collector));
-		if ((f->port = num_of(s, "port", 1, 65535, 2055)) < 0 ||
+		if ((port = num_of(s, "port", 1, 65535, 2055)) < 0 ||
 		    (f->sampling = num_of(s, "sampling", 1, 65535, 1)) < 0 ||
 		    (f->active = num_of(s, "active_timeout", 1, 65535,
 		    1800)) < 0 || (f->inactive = num_of(s, "inactive_timeout",
 		    1, 65535, 15)) < 0) {
 			*errp = "flowexp: a service's port, sampling and "
 			    "timeouts are 1 to 65535";
+			goto bad;
+		}
+		v = ucl_object_lookup(s, "collector");
+		if (v == NULL || !collector_addr(&f->collector,
+		    ucl_object_tostring(v), port)) {
+			*errp = "flowexp: a service's collector is an IP address "
+			    "without a zone";
 			goto bad;
 		}
 		v = ucl_object_lookup(s, "tunnels");
@@ -295,6 +318,36 @@ shutdowns(struct work *w, FILE *fp, const char **errp)
 	return (0);
 }
 
+static void
+collector_socket(FILE *fp, const char *name, const struct sockaddr_storage *ss)
+{
+	const struct sockaddr_in	*a4;
+	const unsigned char		*bytes;
+	char				 addr[INET_ADDRSTRLEN];
+	size_t				 i;
+
+	if (ss->ss_family == AF_INET) {
+		fprintf(fp, "mkpeer %s: ksocket export9 inet/dgram/udp\n", name);
+		fprintf(fp, "name %s:export9 %sx\n", name, name);
+		a4 = (const struct sockaddr_in *)ss;
+		(void)inet_ntop(AF_INET, &a4->sin_addr, addr, sizeof(addr));
+		fprintf(fp, "msg %sx: connect inet/%s:%u\n", name, addr,
+		    ntohs(a4->sin_port));
+		return;
+	}
+	/* A numeric protocol and the bytes following sa_len and sa_family
+	 * work without the newer udp6 and inet6 address shorthands. */
+	fprintf(fp, "mkpeer %s: ksocket export9 inet6/dgram/%d\n", name,
+	    IPPROTO_UDP);
+	fprintf(fp, "name %s:export9 %sx\n", name, name);
+	fprintf(fp, "msg %sx: connect { len=%u family=%u data=[", name,
+	    ss->ss_len, ss->ss_family);
+	bytes = (const unsigned char *)ss;
+	for (i = offsetof(struct sockaddr, sa_data); i < ss->ss_len; i++)
+		fprintf(fp, " 0x%02x", bytes[i]);
+	fprintf(fp, " ] }\n");
+}
+
 /*
  * The edge's graph made as v says, in the work's scope (a jail's own):
  * each arcnf node there shut down, then each service's made.  0, or -1
@@ -329,10 +382,7 @@ netflow_set(struct work *w, const struct fe_service *v, int n,
 		fprintf(fp, "msg %s: setdlt { iface=1 dlt=12 }\n", nm);
 		fprintf(fp, "msg %s: settimeouts { inactive=%d active=%d }\n",
 		    nm, v[i].inactive, v[i].active);
-		fprintf(fp, "mkpeer %s: ksocket export9 inet/dgram/udp\n", nm);
-		fprintf(fp, "name %s:export9 %sx\n", nm, nm);
-		fprintf(fp, "msg %sx: connect inet/%s:%d\n", nm, v[i].collector,
-		    v[i].port);
+		collector_socket(fp, nm, &v[i].collector);
 	}
 	if (fclose(fp) != 0) {
 		free(script);

@@ -7564,10 +7564,10 @@ sdwan_modal_service(struct html *h)
 				    "class=\"dim\">NetFlow v9 by ng_netflow at "
 				    "each edge; empty: none</small></legend><div "
 				    "class=\"two\">");
-				text_field(h, "Collector, IPv4", "fe_collector",
-				    jstr(fe, "collector"), "192.0.2.10", "Where "
-				    "each edge sends the records of its tunnels' "
-				    "traffic, over UDP from its FIB 0: a copy of "
+				text_field(h, "Collector address", "fe_collector",
+				    jstr(fe, "collector"), "192.0.2.10", "IPv4 or "
+				    "IPv6 without a zone. Each edge sends its tunnel "
+				    "flow records over UDP from FIB 0: a copy of "
 				    "each packet by ipfw ngtee to an ng_netflow "
 				    "node of the service's. A record is sent once "
 				    "its datagram is full, so a quiet service's "

@@ -8031,12 +8031,20 @@ part_netsect_map(void)
 		    "getItem('arc_topo_bends') || '').length > 0", 5);
 		shot("8b-bent");
 		/* A neighbour outside, dragged elsewhere, stays there. */
-		x0 = js_num("(r => r.x + r.width / 2)(document.querySelector("
-		    "'svg.topo g.tpeer[data-drag] :is(.cloud, .glyph)').getBoundingClientRect())");
-		y0 = js_num("(r => r.y + r.height / 2)(document.querySelector("
-		    "'svg.topo g.tpeer[data-drag] :is(.cloud, .glyph)').getBoundingClientRect())");
-		run("window.p0 = document.querySelector('svg.topo g.tpeer[data-drag] :is(.cloud, .glyph)')"
-		    ".getBoundingClientRect().x");
+		/* The live map can redraw or reorder peers between driver calls.
+		 * Take both coordinates from one hit-tested peer and follow its key. */
+		run("window.peerRect = () => [...document.querySelectorAll("
+		    "'svg.topo g.tpeer[data-drag]')].find(g => g.dataset.arg === "
+		    "window.peerKey)?.querySelector('.cloud, .glyph').getBoundingClientRect()");
+		wait_js("(() => { for (const g of document.querySelectorAll("
+		    "'svg.topo g.tpeer[data-drag]')) { const r = g.querySelector("
+		    "'.cloud, .glyph').getBoundingClientRect(), x = r.x + r.width / 2, "
+		    "y = r.y + r.height / 2; if (x < 61 || y + 24 >= innerHeight || "
+		    "!g.contains(document.elementFromPoint(x, y))) continue; "
+		    "window.peerKey = g.dataset.arg; window.peerStart = {x, y, left: r.x}; "
+		    "return true; } return false; })()", 5);
+		x0 = js_num("window.peerStart.x");
+		y0 = js_num("window.peerStart.y");
 		mouse("pointerMove", x0, y0);
 		mouse("pointerDown", 0, 0);
 		for (step = 1; step <= 6; step++) {
@@ -8044,20 +8052,16 @@ part_netsect_map(void)
 			usleep(150000);
 		}
 		mouse("pointerUp", 0, 0);
-		wait_js("document.querySelector('svg.topo g.tpeer[data-drag] :is(.cloud, .glyph)')."
-		    "getBoundingClientRect().x !== window.p0 && (localStorage.getItem("
-		    "'arc_topo_peers') || '').length > 0", 5);
+		wait_js("window.peerRect().x !== window.peerStart.left && "
+		    "(localStorage.getItem('arc_topo_peers') || '').split('\\n').some("
+		    "line => line.endsWith(' ' + window.peerKey))", 5);
 		/* Taken by where it was held: it does not jump to the
 		 * pointer, it moves with it. */
 		{
 			double	cx, cy;
 
-			cx = js_num("(r => r.x + r.width / 2)(document."
-			    "querySelector('svg.topo g.tpeer[data-drag] :is(.cloud, .glyph)')."
-			    "getBoundingClientRect())");
-			cy = js_num("(r => r.y + r.height / 2)(document."
-			    "querySelector('svg.topo g.tpeer[data-drag] :is(.cloud, .glyph)')."
-			    "getBoundingClientRect())");
+			cx = js_num("(r => r.x + r.width / 2)(window.peerRect())");
+			cy = js_num("(r => r.y + r.height / 2)(window.peerRect())");
 			ATF_CHECK_MSG(fabs(cx - (x0 - 60)) < 6 && fabs(cy -
 			    (y0 + 24)) < 6, "the neighbour is at %.0f,%.0f and "
 			    "the pointer at %.0f,%.0f", cx, cy, x0 - 60, y0 + 24);

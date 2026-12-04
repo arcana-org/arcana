@@ -25,7 +25,7 @@ module: arcana-sdwan
      |  |     +--rw ipsec?       boolean
      |  +--rw flow-export* [service]
      |     +--rw service             string
-     |     +--rw collector           inet:ipv4-address-no-zone
+     |     +--rw collector           inet:ip-address-no-zone
      |     +--rw port?               inet:port-number
      |     +--rw sampling?           uint16
      |     +--rw active-timeout?     uint16
@@ -379,7 +379,7 @@ module: arcana-sdwan
      |  |  |     +--rw ipsec?       boolean
      |  |  +--rw flow-export* [service]
      |  |     +--rw service             string
-     |  |     +--rw collector           inet:ipv4-address-no-zone
+     |  |     +--rw collector           inet:ip-address-no-zone
      |  |     +--rw port?               inet:port-number
      |  |     +--rw sampling?           uint16
      |  |     +--rw active-timeout?     uint16

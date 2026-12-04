@@ -133,6 +133,7 @@ struct route;
 struct task;
 struct host_dns;
 struct run_read;
+struct transfer_read;
 
 struct http_request {
 	int			 method;
@@ -141,6 +142,7 @@ struct http_request {
 	void			*hdlr_extra;	/* the handler's */
 	struct host_dns		*host_dns;	/* host registry validation */
 	struct run_read		*run_read;	/* workflow run snapshot */
+	struct transfer_read	*transfer_read;	/* transfer history */
 	struct conn		*owner;		/* of a WebSocket being made */
 	struct http_body	*http_body;	/* NULL when it had none */
 
