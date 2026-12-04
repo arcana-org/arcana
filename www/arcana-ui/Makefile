@@ -229,13 +229,18 @@ ${DIST}/icons/icon.svg: ${.CURDIR}/web/icon.svg
 	cp ${.ALLSRC} ${.TARGET}
 
 # The service worker caches the shell under a name that changes with it.
+.PRECIOUS: ${DIST}/sw.js
 ${DIST}/sw.js: ${.CURDIR}/web/sw.js ${SHELL_FILES}
-	cd ${DIST} && id=`cat ${SHELL_FILES:S,^${DIST}/,,} | \
+	set -e -o pipefail; cd ${DIST}; \
+	stage=$$(mktemp -d .arcana-sw.XXXXXX); \
+	trap 'rm -rf "$$stage"' EXIT; trap 'exit 1' HUP INT TERM; \
+	id=`cat ${SHELL_FILES:S,^${DIST}/,,} | \
 	    cksum | cut -d' ' -f1` && \
 	files="[\"./\"`for f in ${SHELL_FILES:S,^${DIST}/,,}; \
 	    do printf ',"%s"' $$f; done`]" && \
 	sed -e "s/__BUILD__/$$id/" -e "s|__FILES__|$$files|" \
-	    ${.CURDIR}/web/sw.js > ${.TARGET}
+	    ${.CURDIR}/web/sw.js > "$$stage/sw.js" && \
+	mv "$$stage/sw.js" "${.TARGET}"
 
 install: .PHONY
 	${INSTALL} -d ${DESTDIR}${WWWDIR}/icons ${DESTDIR}${WWWDIR}/fonts

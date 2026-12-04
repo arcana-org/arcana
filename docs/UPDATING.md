@@ -93,6 +93,12 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.12
+
+- A UI build now fails if it cannot checksum the application shell or
+  finish generating the service worker. The previous service worker
+  stays available, and the next build retries generation.
+
 ### Console 0.495.11
 
 - The UI build stages the JavaScript loader and WebAssembly module
