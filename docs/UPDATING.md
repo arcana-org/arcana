@@ -93,6 +93,17 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.17
+
+- Changing address family or searching the host's routing table now
+  shows rows for that selection as they arrive. If the read fails,
+  the search can still be cleared. More continues from the last row
+  received for the same search, family and FIB. The final page shows
+  the latest route count and removes the More prompt.
+- An incremental Console build picks up changes to `WITH_WEBGPU` or
+  its Dawn port. It rebuilds the map renderer and refreshes the web
+  assets, including the service worker used by installed Consoles.
+
 ### Agent 0.352.29
 
 - A viewer reading services in a replacement jail sees unknown state

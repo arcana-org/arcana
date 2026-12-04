@@ -823,13 +823,13 @@ view_network(struct html *h, struct server *s)
 	ucl_object_iter_t	 it;
 	char			 age[32];
 	int			 i, n, shown;
-	bool			 mine, plug, alone, nh, rt;
+	bool			 mine, more, plug, alone, nh, rt;
 
 	/* What was read for this view: another's is not drawn as it. */
-	mine = app.net.data != NULL && strcmp(app.net.sid, s->id) == 0 &&
-	    strcmp(app.net.jail, net_scope()) == 0 && app.net.data_kind ==
-	    (int)app.net.kind && (!NET_HAS_FIB(app.net.kind) ||
-	    app.net.data_fib == app.net.fib);
+	mine = network_data_current() && strcmp(app.net.sid, s->id) == 0 &&
+	    strcmp(app.net.jail, net_scope()) == 0;
+	more = mine && app.net.kind == NET_ROUTES && jbool(app.net.data,
+	    "truncated");
 	/*
 	 * A plugin's view stands by itself: it is a section of its own,
 	 * and what the base system has is not offered beside it; so are
@@ -941,7 +941,9 @@ view_network(struct html *h, struct server *s)
 	if (app.net.error[0] != '\0' && strcmp(app.net.sid, s->id) == 0 &&
 	    strcmp(app.net.jail, net_scope()) == 0 && app.net.error_kind ==
 	    (int)app.net.kind && app.net.error_family == app.net.family &&
-	    (!NET_HAS_FIB(app.net.kind) || app.net.error_fib == app.net.fib)) {
+	    (!NET_HAS_FIB(app.net.kind) || app.net.error_fib == app.net.fib) &&
+	    (app.net.kind != NET_ROUTES || strcmp(app.net.error_filter,
+	    app.net.host_filter) == 0)) {
 		h_raw(h, "<div class=\"notice bad\">");
 		h_txt(h, app.net.error);
 		h_raw(h, "</div>");
@@ -950,6 +952,30 @@ view_network(struct html *h, struct server *s)
 	    app.net.kind))) {
 		plugin_missing(h, s);
 		return;
+	}
+	/* Keep the search and its Clear button visible if there are no rows. */
+	if (app.net.kind == NET_ROUTES && (app.net.host_filter[0] != '\0' ||
+	    (mine && jget(app.net.data, "total") != NULL))) {
+		h_raw(h, "<div class=\"notice info routes-cut\">");
+		if (mine && jget(app.net.data, "total") != NULL)
+			h_fmt(h, "The table has <b>%lld</b> routes%s. ",
+			    (long long)jint(app.net.data, "total", 0),
+			    more ? ", too many to send at once" : "");
+		if (app.net.host_filter[0] != '\0') {
+			h_raw(h, mine ? "These are the rows containing <code>" :
+			    "Host search for <code>");
+			h_txt(h, app.net.host_filter);
+			h_raw(h, "</code>");
+			if (more)
+				h_fmt(h, ", the first %d of them", routes_held());
+			h_raw(h, ". <button class=\"ghost small\" data-act=\""
+			    "net-search-clear\">Clear</button>");
+		} else if (more)
+			h_fmt(h, "These are its first %d. <b>More</b>, below "
+			    "them, reads on; or type what to look for in the "
+			    "filter, a prefix or an interface, and press <b>"
+			    "Search host</b>.", routes_held());
+		h_raw(h, "</div>");
 	}
 	if (!mine) {
 		h_raw(h, app.net.loading ? "<div class=\"empty\"><div class="
@@ -968,31 +994,6 @@ view_network(struct html *h, struct server *s)
 	if (app.net.kind == NET_MONITORS) {
 		view_monitors(h, s, jget(app.net.data, "data.interfaces"));
 		return;
-	}
-	/*
-	 * A routing table too large to send: say how large, and that the
-	 * host can be searched; and say what it was searched for.
-	 */
-	if (app.net.kind == NET_ROUTES && (jget(app.net.data, "total") !=
-	    NULL || app.net.host_filter[0] != '\0')) {
-		h_raw(h, "<div class=\"notice info routes-cut\">");
-		if (jget(app.net.data, "total") != NULL)
-			h_fmt(h, "The table has <b>%lld</b> routes, too many to "
-			    "send. ", (long long)jint(app.net.data, "total", 0));
-		if (app.net.host_filter[0] != '\0') {
-			h_raw(h, "These are the rows containing <code>");
-			h_txt(h, app.net.host_filter);
-			h_raw(h, "</code>");
-			if (jbool(app.net.data, "truncated"))
-				h_fmt(h, ", the first %d of them", routes_held());
-			h_raw(h, ". <button class=\"ghost small\" data-act=\""
-			    "net-search-clear\">Clear</button>");
-		} else
-			h_fmt(h, "These are its first %d. <b>More</b>, below "
-			    "them, reads on; or type what to look for in the "
-			    "filter, a prefix or an interface, and press <b>"
-			    "Search host</b>.", routes_held());
-		h_raw(h, "</div>");
 	}
 	shown = 0;
 	switch (app.net.kind) {
@@ -1015,8 +1016,7 @@ view_network(struct html *h, struct server *s)
 			shown += n;
 		}
 		/* The table goes on: the next of it, after these. */
-		if (app.net.kind == NET_ROUTES && jbool(app.net.data,
-		    "truncated"))
+		if (more)
 			h_fmt(h, "<div class=\"more\"><button class=\"ghost\" "
 			    "data-act=\"net-more\"%s>%s</button><span class=\""
 			    "dim\">%d of %lld here</span></div>",

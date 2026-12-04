@@ -3403,6 +3403,55 @@ pkg_upgrade(struct server *s, const char *names, bool dry_run, bool anyos)
 static api_cb	 network_cb;
 static unsigned int net_gen;
 
+static bool
+network_selection_matches(int family, int fib, const char *filter)
+{
+
+	/* Multicast reads both families and filters in the view. */
+	switch (app.net.kind) {
+	case NET_ROUTES:
+	case NET_NEXTHOPS:
+	case NET_NHGROUPS:
+	case NET_CONNECTIONS:
+	case NET_SOCKETS:
+	case NET_INTERFACES:
+	case NET_NEIGHBOURS:
+	case NET_CARP:
+		if (family != app.net.family)
+			return (false);
+		break;
+	default:
+		break;
+	}
+	return ((!NET_HAS_FIB(app.net.kind) || fib == app.net.fib) &&
+	    (app.net.kind != NET_ROUTES || strcmp(filter, app.net.host_filter) == 0));
+}
+
+bool
+network_data_current(void)
+{
+
+	return (app.net.data != NULL && app.net.data_kind == (int)app.net.kind &&
+	    network_selection_matches(app.net.data_family, app.net.data_fib,
+	    app.net.data_filter));
+}
+
+/* Bind the reply to the selection that accepted it. */
+static void
+network_set_data(ucl_object_t *o)
+{
+
+	ucl_object_ref(o);
+	if (app.net.data != NULL)
+		ucl_object_unref(app.net.data);
+	app.net.data = o;
+	app.net.data_kind = (int)app.net.kind;
+	app.net.data_family = app.net.family;
+	app.net.data_fib = app.net.fib;
+	strlcpy(app.net.data_filter, app.net.host_filter,
+	    sizeof(app.net.data_filter));
+}
+
 static void
 network_error(const char *err)
 {
@@ -3411,11 +3460,13 @@ network_error(const char *err)
 	app.net.error_kind = (int)app.net.kind;
 	app.net.error_family = app.net.family;
 	app.net.error_fib = app.net.fib;
+	strlcpy(app.net.error_filter, app.net.host_filter,
+	    sizeof(app.net.error_filter));
 }
 
 /* Keep a completed table for when its selection is opened again. */
 static void
-network_cache(int family, bool streamed)
+network_cache(bool streamed)
 {
 	size_t	kind;
 
@@ -3425,8 +3476,10 @@ network_cache(int family, bool streamed)
 	if (app.net.cache[kind].data != NULL)
 		ucl_object_unref(app.net.cache[kind].data);
 	app.net.cache[kind].data = ucl_object_ref(app.net.data);
-	app.net.cache[kind].family = family;
+	app.net.cache[kind].family = app.net.data_family;
 	app.net.cache[kind].fib = app.net.data_fib;
+	strlcpy(app.net.cache[kind].filter, app.net.data_filter,
+	    sizeof(app.net.cache[kind].filter));
 	app.net.cache[kind].fetched = app.net.fetched;
 	app.net.cache[kind].streamed = streamed;
 }
@@ -3472,7 +3525,7 @@ routes_held(void)
 static void
 routes_more(const ucl_object_t *o)
 {
-	const ucl_object_t	*nf, *of, *e;
+	const ucl_object_t	*nf, *of, *e, *total;
 	ucl_object_iter_t	 it, oit, eit;
 	const char		*name;
 
@@ -3496,6 +3549,9 @@ routes_more(const ucl_object_t *o)
 			ucl_array_append((ucl_object_t *)(uintptr_t)jget(of,
 			    "rt-entry"), ucl_object_ref(e));
 	}
+	if ((total = jget(o, "total")) != NULL)
+		ucl_object_replace_key(app.net.data, ucl_object_ref(total),
+		    "total", 0, false);
 	ucl_object_replace_key(app.net.data, ucl_object_frombool(jbool(o,
 	    "truncated")), "truncated", 0, false);
 }
@@ -3507,9 +3563,8 @@ network_more(struct server *s)
 	struct ctx	*c;
 	struct netq	 q;
 
-	if (!app.online || app.net.loading || app.net.data == NULL ||
-	    app.net.kind != NET_ROUTES || app.net.data_kind != NET_ROUTES ||
-	    app.net.data_fib != app.net.fib)
+	if (!app.online || app.net.loading || app.net.kind != NET_ROUTES ||
+	    !network_data_current() || !jbool(app.net.data, "truncated"))
 		return;
 	app.net.loading = true;
 	c = ctx_new();
@@ -3554,14 +3609,10 @@ network_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 			app.net.fetched = arc_now();
 			app.net.error[0] = '\0';
 		} else if (ok) {
-			if (app.net.data != NULL)
-				ucl_object_unref(app.net.data);
-			app.net.data = ucl_object_ref((ucl_object_t *)(uintptr_t)o);
-			app.net.data_kind = c->net_kind;
-			app.net.data_fib = c->net_fib;
+			network_set_data((ucl_object_t *)(uintptr_t)o);
 			app.net.fetched = arc_now();
 			app.net.error[0] = '\0';
-			network_cache(c->op_family, false);
+			network_cache(false);
 		} else
 			network_error(err != NULL ? err : "no answer from the console");
 	}
@@ -3677,15 +3728,9 @@ ns_start(struct server *s)
 	snprintf(ns.jail, sizeof(ns.jail), "%s", app.net.jail);
 	ns.target = ns_shape(ns.kind, &ns.arr);
 	/* Shown as it fills when there is nothing of its own to show yet. */
-	ns.swap = app.net.data != NULL && app.net.data_kind == ns.kind &&
-	    (ns.kind != NET_ROUTES || app.net.data_fib == ns.fib);
-	if (!ns.swap) {
-		if (app.net.data != NULL)
-			ucl_object_unref(app.net.data);
-		app.net.data = ucl_object_ref(ns.target);
-		app.net.data_kind = ns.kind;
-		app.net.data_fib = ns.fib;
-	}
+	ns.swap = network_data_current();
+	if (!ns.swap)
+		network_set_data(ns.target);
 	snprintf(msg, sizeof(msg), "{\"id\":%d,\"server\":\"%s\",\"what\":"
 	    "\"%s\",\"family\":\"%s\",\"fib\":%d,\"jail\":\"%s\","
 	    "\"filter\":\"%s\"}", ns.id, s->id, ns.kind == NET_ROUTES ?
@@ -3736,15 +3781,10 @@ network_stream(const ucl_object_t *o)
 		else {
 			app.net.error[0] = '\0';
 			app.net.fetched = arc_now();
-			if (ns.swap) {
-				if (app.net.data != NULL)
-					ucl_object_unref(app.net.data);
-				app.net.data = ucl_object_ref(ns.target);
-				app.net.data_kind = ns.kind;
-				app.net.data_fib = ns.fib;
-			}
+			if (ns.swap)
+				network_set_data(ns.target);
 			if (ns.kind == NET_ROUTES)
-				network_cache(ns.family, true);
+				network_cache(true);
 		}
 	}
 	ns.on = false;
@@ -3795,19 +3835,12 @@ refresh_network(struct server *s, bool user)
 			app.net.cache[k].data = NULL;
 			app.net.cache[k].streamed = false;
 		}
-	} else if ((app.net.data_kind != (int)app.net.kind ||
-	    (NET_HAS_FIB(app.net.kind) && app.net.data_fib != app.net.fib)) &&
-	    app.net.kind < nitems(app.net.cache) &&
+	} else if (!network_data_current() && app.net.kind < nitems(app.net.cache) &&
 	    app.net.cache[app.net.kind].data != NULL &&
-	    app.net.cache[app.net.kind].family == app.net.family &&
-	    (!NET_HAS_FIB(app.net.kind) || app.net.cache[app.net.kind].fib ==
-	    app.net.fib)) {
-		/* Another kind again: the last of it, while it is read. */
-		if (app.net.data != NULL)
-			ucl_object_unref(app.net.data);
-		app.net.data = ucl_object_ref(app.net.cache[app.net.kind].data);
-		app.net.data_kind = (int)app.net.kind;
-		app.net.data_fib = app.net.cache[app.net.kind].fib;
+	    network_selection_matches(app.net.cache[app.net.kind].family,
+	    app.net.cache[app.net.kind].fib, app.net.cache[app.net.kind].filter)) {
+		/* The last reply for this selection, while it is read again. */
+		network_set_data(app.net.cache[app.net.kind].data);
 		app.net.fetched = app.net.cache[app.net.kind].fetched;
 		app.net.error[0] = '\0';
 	}

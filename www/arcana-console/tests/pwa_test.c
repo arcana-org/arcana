@@ -12796,6 +12796,112 @@ ATF_TC_CLEANUP(pwa_nettab_kinds, tc)
 	browser_stop();
 }
 
+ATF_TC_WITH_CLEANUP(pwa_routes_selection);
+ATF_TC_HEAD(pwa_routes_selection, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "Route family, host search and "
+	    "pagination use their own results");
+}
+ATF_TC_BODY(pwa_routes_selection, tc)
+{
+
+	prologue(tc, 1);
+	host_tabs();
+	host_tab("network");
+	/* The family changes on the parts stream. Close that stream when
+	 * inet is chosen, and exercise the paged HTTP fallback below. */
+	run("window.rtRead = {}; window.rtHttp = []; "
+	    "window.rtCell = s => [...document.querySelectorAll("
+	    "'.stage table.net td')].some(c => c.textContent === s); "
+	    "const send = WebSocket.prototype.send, fetch0 = window.fetch; "
+	    "WebSocket.prototype.send = function(t) { "
+	    "const q = typeof t === 'string' && JSON.parse(t); "
+	    "const reply = data => this.dispatchEvent(new MessageEvent("
+	    "'message', { data: JSON.stringify({ id: q.id, ...data }) })); "
+	    "if (q.what === 'routes') { if (q.family === 'inet') "
+	    "queueMicrotask(() => this.close()); "
+	    "else window.rtRead[q.family] = reply; return; } "
+	    "if (q.what === 'restconf' && q.path.endsWith(':network/routes')) { "
+	    "queueMicrotask(() => reply({ error: 'use HTTP' })); return; } "
+	    "return send.call(this, t); }; "
+	    "window.fetch = (u, o) => { if (!String(u).endsWith("
+	    "':network/routes')) return fetch0(u, o); "
+	    "const q = JSON.parse(o.body)['arcana-network:input']; rtHttp.push(q); "
+	    "const fail = q.filter === 'nomatch' || (q.offset && window.failMore); "
+	    "const dest = q.filter === 'em9' ? (q.offset ? '203.0.113.1/32' : "
+	    "'203.0.113.0/24') : (q.offset ? '198.51.100.9/32' : '198.51.100.0/24'); "
+	    "const body = fail ? { 'ietf-restconf:errors': { error: [{ "
+	    "'error-message': q.offset ? 'page read failed' : 'host search failed' "
+	    "}] } } : { "
+	    "'arcana-network:output': { total: q.offset ? '2' : '3', "
+	    "truncated: !q.offset, "
+	    "'rt-family': [{ 'address-family': 'Internet', 'rt-entry': [{ "
+	    "destination: dest, 'interface-name': q.filter || 'em0' }] }] } }; "
+	    "return Promise.resolve(new Response(JSON.stringify(body), { "
+	    "status: fail ? 500 : 200, headers: { "
+	    "'Content-Type': 'application/yang-data+json' } })); }; "
+	    "window.rtSearch = s => { const f = document.querySelector("
+	    "'input[data-input=filter]'); f.value = s; "
+	    "f.dispatchEvent(new Event('input', { bubbles: true })); "
+	    "document.querySelector('button[data-act=net-search]').click(); }; ");
+	click_when("button[data-act=net-kind][data-arg=routes]", 10);
+	wait_js("window.rtRead.all", 10);
+	run("rtRead.all({ rows: [{ family: 'Internet', destination: 'default' }], "
+	    "done: true });");
+	wait_js("rtCell('default')", 10);
+	click_when("button[data-act=net-family][data-arg='6']", 10);
+	wait_js("window.rtRead.inet6", 10);
+	run("rtRead.inet6({ rows: [{ family: 'Internet6', "
+	    "destination: '2001:db8::/64' }] }); "
+	    "rtRead.inet6({ error: 'IPv6 routes failed' });");
+	wait_js("document.querySelector('.stage .notice.bad')?.textContent."
+	    "includes('IPv6 routes failed')", 10);
+	ATF_CHECK_MSG(js_true("!rtCell('default') && rtCell('2001:db8::/64')"),
+	    "A failed family change showed another family's rows");
+	click_when("button[data-act=net-family][data-arg='4']", 10);
+	wait_js("rtCell('198.51.100.0/24') && document.querySelector("
+	    "'button[data-act=net-more]')", 10);
+
+	run("window.rtSearch('nomatch');");
+	wait_js("document.querySelector('.stage .notice.bad')?.textContent."
+	    "includes('host search failed')", 10);
+	ATF_CHECK_MSG(js_true("!rtCell('198.51.100.0/24') && !document."
+	    "querySelector('button[data-act=net-more]')"),
+	    "A failed host search exposed unrelated rows or their next page");
+	click_when("button[data-act=net-search-clear]", 10);
+	wait_js("rtCell('198.51.100.0/24') && !document.querySelector("
+	    "'.stage .notice.bad')", 10);
+	click_when("button[data-act=net-more]", 10);
+	wait_js("rtCell('198.51.100.9/32')", 10);
+	ATF_CHECK_MSG(js_true("!document.querySelector('button[data-act=net-more]')"
+	    " && document.querySelector('.routes-cut b')?.textContent === '2' && "
+	    "!/More|too many/.test(document.querySelector('.routes-cut').textContent)"),
+	    "The last route page showed an old count or advertised another page");
+
+	run("window.rtSearch('em9');");
+	wait_js("rtCell('203.0.113.0/24') && !rtCell('198.51.100.0/24')", 10);
+	run("window.failMore = true;");
+	click_when("button[data-act=net-more]", 10);
+	wait_js("document.querySelector('.stage .notice.bad')?.textContent."
+	    "includes('page read failed')", 10);
+	ATF_CHECK_MSG(js_true("rtCell('203.0.113.0/24') && document.querySelector("
+	    "'button[data-act=net-more]:enabled')"),
+	    "A failed next page lost its rows or retry");
+	run("window.failMore = false;");
+	click_when("button[data-act=net-more]", 10);
+	wait_js("rtCell('203.0.113.1/32')", 10);
+	ATF_CHECK(js_true("rtCell('203.0.113.0/24') && document.querySelector("
+	    "'button[data-act=net-search-clear]') && rtHttp.filter(q => "
+	    "q.family === 'inet' && q.filter === 'em9' && q.offset === 1)"
+	    ".length === 2"));
+}
+ATF_TC_CLEANUP(pwa_routes_selection, tc)
+{
+
+	browser_stop();
+}
+
 ATF_TC_WITH_CLEANUP(pwa_nettab_ifaces);
 ATF_TC_HEAD(pwa_nettab_ifaces, tc)
 {
@@ -18999,6 +19105,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pwa_storage_dma);
 	ATF_TP_ADD_TC(tp, pwa_flows_builder);
 	ATF_TP_ADD_TC(tp, pwa_nettab_kinds);
+	ATF_TP_ADD_TC(tp, pwa_routes_selection);
 	ATF_TP_ADD_TC(tp, pwa_storage_system);
 	ATF_TP_ADD_TC(tp, pwa_system_jail);
 	ATF_TP_ADD_TC(tp, pwa_cron_jail);
