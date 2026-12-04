@@ -37,8 +37,8 @@
  * read of arcana-console's plugins and plugin file asked for: rescanned
  * when it, a plugin's directory, a plugin.json or a directory of a
  * listed file changed; a listed file whose time or size changed hashed
- * again.  Which are
- * enabled is console-plugins.json in the data directory, {"enabled":
+ * again.  A task checks the inventory before waiting requests can use
+ * it.  Which are enabled is console-plugins.json in the data directory, {"enabled":
  * {"<id>": {"by": who, "at": time}}}, read again when it changed (a
  * cluster's other node wrote it).
  *
@@ -108,17 +108,37 @@ struct cplug {
 	int		 nwatch;
 };
 
-static struct {
+struct cplug_inventory {
 	char		*dir;		/* plugins_dir scanned */
 	struct timespec	 mtim;
 	bool		 scanned;
 	uint64_t	 checked;	/* ms, monotonic */
 	struct cplug	*v;
 	int		 n;
-	struct timespec	 state_mtim;	/* of console-plugins.json */
-	bool		 state_read;
-	ucl_object_t	*state;
-} cp;
+};
+
+struct cplug_scan {
+	struct task		 task;
+	struct cplug_inventory	 inventory;
+	char			*root;
+};
+
+struct cplug_waiter {
+	TAILQ_ENTRY(cplug_waiter) link;
+	struct http_request	 *req;
+};
+
+/* The scan owns the inventory until its callback returns it to the loop. */
+static struct cplug_inventory cp;
+static struct cplug_scan *inventory_scan;
+static TAILQ_HEAD(, cplug_waiter) inventory_waiters =
+    TAILQ_HEAD_INITIALIZER(inventory_waiters);
+
+static struct {
+	struct timespec	 mtim;	/* of console-plugins.json */
+	bool		 read;
+	ucl_object_t	*doc;
+} enablement;
 
 static const struct {
 	const char	*ext;
@@ -291,15 +311,15 @@ plug_free(struct cplug *p)
 }
 
 static void
-plugs_clear(void)
+plugs_clear(struct cplug_inventory *inv)
 {
 	int	i;
 
-	for (i = 0; i < cp.n; i++)
-		plug_free(&cp.v[i]);
-	free(cp.v);
-	cp.v = NULL;
-	cp.n = 0;
+	for (i = 0; i < inv->n; i++)
+		plug_free(&inv->v[i]);
+	free(inv->v);
+	inv->v = NULL;
+	inv->n = 0;
 }
 
 static bool
@@ -1255,15 +1275,15 @@ plug_cmp(const void *a, const void *b)
 
 /* plugins_dir read again whole. */
 static void
-rescan(const char *top, const struct stat *tsb)
+rescan(struct cplug_inventory *inv, const char *top, const struct stat *tsb)
 {
 	DIR		*d;
 	struct dirent	*e;
 	struct stat	 sb;
 	char		 path[MAXPATHLEN];
 
-	plugs_clear();
-	cp.mtim = tsb->st_mtim;
+	plugs_clear(inv);
+	inv->mtim = tsb->st_mtim;
 	if ((d = opendir(top)) == NULL)
 		return;
 	while ((e = readdir(d)) != NULL) {
@@ -1273,21 +1293,21 @@ rescan(const char *top, const struct stat *tsb)
 		snprintf(path, sizeof(path), "%s/%s", top, e->d_name);
 		if (lstat(path, &sb) == -1 || !S_ISDIR(sb.st_mode))
 			continue;
-		if (cp.n == CPLUGS_MAX) {
+		if (inv->n == CPLUGS_MAX) {
 			log_msg(LOG_WARNING, "%s: more than %d console plugins, "
 			    "the rest not read", top, CPLUGS_MAX);
 			break;
 		}
-		cp.v = xrealloc(cp.v, sizeof(*cp.v) * (size_t)(cp.n + 1));
-		memset(&cp.v[cp.n], 0, sizeof(cp.v[cp.n]));
-		plug_load(&cp.v[cp.n], top, e->d_name);
-		if (cp.v[cp.n].error != NULL)
+		inv->v = xrealloc(inv->v, sizeof(*inv->v) * (size_t)(inv->n + 1));
+		memset(&inv->v[inv->n], 0, sizeof(inv->v[inv->n]));
+		plug_load(&inv->v[inv->n], top, e->d_name);
+		if (inv->v[inv->n].error != NULL)
 			log_msg(LOG_WARNING, "console plugin %s: %s",
-			    cp.v[cp.n].id, cp.v[cp.n].error);
-		cp.n++;
+			    inv->v[inv->n].id, inv->v[inv->n].error);
+		inv->n++;
 	}
 	closedir(d);
-	qsort(cp.v, (size_t)cp.n, sizeof(*cp.v), plug_cmp);
+	qsort(inv->v, (size_t)inv->n, sizeof(*inv->v), plug_cmp);
 }
 
 /* A listed file changed since: hashed again; false when it is gone, no
@@ -1312,33 +1332,28 @@ file_fresh(struct cplug *p, struct cfile *f)
 	return (true);
 }
 
-/* The directory looked at, at most once a CHECK_MS. */
-static void
-cplug_check(void)
+/* The worker checks the saved inventory against the installed files. */
+static int
+inventory_run(struct task *task)
 {
-	struct stat	 sb;
-	const char	*top;
-	uint64_t	 now;
-	bool		 again;
-	int		 i, j;
+	struct cplug_scan	*scan = (struct cplug_scan *)task;
+	struct cplug_inventory	*inv = &scan->inventory;
+	struct stat		 sb;
+	const char		*top = scan->root;
+	bool			 again;
+	int			 i, j;
 
-	now = now_ms();
-	if (cp.scanned && now - cp.checked < CHECK_MS)
-		return;
-	cp.checked = now;
-	top = cfg.plugins_dir;
-	if (top == NULL || top[0] == '\0' || stat(top, &sb) == -1 ||
-	    !S_ISDIR(sb.st_mode)) {
-		plugs_clear();
-		cp.scanned = true;
-		free(cp.dir);
-		cp.dir = NULL;
-		return;
+	if (top[0] == '\0' || stat(top, &sb) == -1 || !S_ISDIR(sb.st_mode)) {
+		plugs_clear(inv);
+		inv->scanned = true;
+		free(inv->dir);
+		inv->dir = NULL;
+		return (WEB_OK);
 	}
-	again = !cp.scanned || cp.dir == NULL || strcmp(cp.dir, top) != 0 ||
-	    !same_time(&sb.st_mtim, &cp.mtim);
-	for (i = 0; !again && i < cp.n; i++) {
-		struct cplug	*p = &cp.v[i];
+	again = !inv->scanned || inv->dir == NULL ||
+	    strcmp(inv->dir, top) != 0 || !same_time(&sb.st_mtim, &inv->mtim);
+	for (i = 0; !again && i < inv->n; i++) {
+		struct cplug	*p = &inv->v[i];
 		struct stat	 wsb;
 
 		for (j = 0; !again && j < p->nwatch; j++)
@@ -1348,11 +1363,73 @@ cplug_check(void)
 			again = !file_fresh(p, &p->files[j]);
 	}
 	if (again) {
-		free(cp.dir);
-		cp.dir = xstrdup(top);
-		rescan(top, &sb);
+		free(inv->dir);
+		inv->dir = xstrdup(top);
+		rescan(inv, top, &sb);
 	}
-	cp.scanned = true;
+	inv->scanned = true;
+	return (WEB_OK);
+}
+
+void
+cplugs_read_free(struct http_request *req)
+{
+	struct cplug_waiter	*w = req->cplug_waiter;
+
+	if (w != NULL) {
+		TAILQ_REMOVE(&inventory_waiters, w, link);
+		req->cplug_waiter = NULL;
+		free(w);
+	}
+}
+
+static void
+inventory_done(struct task *task)
+{
+	struct cplug_scan	*scan = (struct cplug_scan *)task;
+	struct http_request	*req;
+
+	cp = scan->inventory;
+	/* The interval starts when waiting readers can use the result. */
+	cp.checked = now_ms();
+	inventory_scan = NULL;
+	task_destroy(task);
+	free(scan->root);
+	free(scan);
+	while (!TAILQ_EMPTY(&inventory_waiters)) {
+		req = TAILQ_FIRST(&inventory_waiters)->req;
+		cplugs_read_free(req);
+		http_request_wakeup(req);
+	}
+}
+
+/* One check at a time, at most once a CHECK_MS unless invalidated. */
+bool
+cplugs_read(struct http_request *req)
+{
+	struct cplug_waiter	*w = req->cplug_waiter;
+	struct cplug_scan	*scan;
+
+	if (cp.scanned && now_ms() - cp.checked < CHECK_MS)
+		return (true);
+	if (w == NULL) {
+		w = xcalloc(1, sizeof(*w));
+		w->req = req;
+		req->cplug_waiter = w;
+		TAILQ_INSERT_TAIL(&inventory_waiters, w, link);
+	}
+	http_request_sleep(req);
+	if (inventory_scan == NULL) {
+		scan = xcalloc(1, sizeof(*scan));
+		scan->inventory = cp;
+		cp = (struct cplug_inventory){0};
+		scan->root = xstrdup(cfg.plugins_dir != NULL ? cfg.plugins_dir : "");
+		inventory_scan = scan;
+		task_create(&scan->task, inventory_run);
+		task_bind_callback(&scan->task, inventory_done);
+		task_run(&scan->task);
+	}
+	return (false);
 }
 
 /* NULL sb means there was no file. Keep an unreadable file distinct. */
@@ -1392,22 +1469,22 @@ cplugs_refresh(void)
 	present = stat(path, &sb) == 0;
 	if (!present)
 		memset(&sb, 0, sizeof(sb));
-	if (cp.state_read && same_time(&sb.st_mtim, &cp.state_mtim))
+	if (enablement.read && same_time(&sb.st_mtim, &enablement.mtim))
 		return;
-	ucl_object_unref(cp.state);
-	if ((cp.state = state_load(present ? &sb : NULL)) == NULL)
-		cp.state = state_load(NULL);
-	if (cp.state_read)
+	ucl_object_unref(enablement.doc);
+	if ((enablement.doc = state_load(present ? &sb : NULL)) == NULL)
+		enablement.doc = state_load(NULL);
+	if (enablement.read)
 		cyang_changed("plugins");
-	cp.state_mtim = sb.st_mtim;
-	cp.state_read = true;
+	enablement.mtim = sb.st_mtim;
+	enablement.read = true;
 }
 
 static bool
 enabled(const char *id)
 {
 
-	return (ucl_object_lookup(ucl_object_lookup(cp.state, "enabled"), id)
+	return (ucl_object_lookup(ucl_object_lookup(enablement.doc, "enabled"), id)
 	    != NULL);
 }
 
@@ -1458,7 +1535,6 @@ cplugs_yang(struct http_request *req)
 	size_t			 i;
 	int			 k, j;
 
-	cplug_check();
 	list = ucl_object_typed_new(UCL_ARRAY);
 	for (k = 0; k < cp.n; k++) {
 		o = ucl_object_typed_new(UCL_OBJECT);
@@ -1572,7 +1648,7 @@ cplugs_yang_changes(struct http_request *req, const ucl_object_t *was,
 	put(*changes, "edits", edits);
 	if (http_request_header(req, "if-match", &match) &&
 	    strcmp(match, "*") != 0)
-		put(*changes, "expected", ucl_object_copy(cp.state));
+		put(*changes, "expected", ucl_object_copy(enablement.doc));
 	return (0);
 }
 
@@ -1691,7 +1767,8 @@ api_cplug_file(struct http_request *req)
 	rel = req->path + strlen("/plugins/") + strlen(id) + 1;
 	if (!path_ok(rel, false))
 		return (not_found(req));
-	cplug_check();
+	if (!cplugs_read(req))
+		return (WEB_RETRY);
 	cplugs_refresh();
 	if ((p = plug_find(id)) == NULL || p->error != NULL || !enabled(id))
 		return (not_found(req));
@@ -1965,6 +2042,7 @@ api_cplug_store_free(struct http_request *req)
 	struct pstore_write	*w = req->hdlr_extra, *next;
 	bool			 first;
 
+	cplugs_read_free(req);
 	if (w == NULL || (w->started && !task_finished(&w->task)))
 		return;
 	first = TAILQ_FIRST(&pstore_writes) == w;
@@ -2059,7 +2137,8 @@ api_cplug_store(struct http_request *req)
 		    "console user's, not an API token's"));
 	if (!plug_id_of(req, id, sizeof(id)))
 		return (reply_error(req, 404, "not_found", "no such plugin"));
-	cplug_check();
+	if (!cplugs_read(req))
+		return (WEB_RETRY);
 	cplugs_refresh();
 	if ((p = plug_find(id)) == NULL || p->error != NULL || !enabled(id))
 		return (reply_error(req, 404, "not_found", "no plugin %s "

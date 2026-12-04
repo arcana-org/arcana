@@ -887,6 +887,8 @@ int		 push_yang_changes(struct http_request *, const ucl_object_t *,
 		    const ucl_object_t *, ucl_object_t **, char *, size_t);
 int		 push_save(const ucl_object_t *, char *, size_t);
 void		 cyang_push_expire(ucl_object_t *);
+bool		 cplugs_read(struct http_request *);
+void		 cplugs_read_free(struct http_request *);
 ucl_object_t	*cplugs_yang(struct http_request *);
 int		 cplugs_yang_changes(struct http_request *, const ucl_object_t *,
 		    const ucl_object_t *, ucl_object_t **, char *, size_t);

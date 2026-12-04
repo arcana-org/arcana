@@ -807,7 +807,8 @@ Written and tested with stand-ins only:
 - Safe interface alias edits restore the live prefix and the original
   boot alias slots independently. The `safe_alias_*` cases cover a
   failed save, a timed-out point-to-point removal, jail replacement and
-  a boot-only save.
+  a boot-only save. They also check a write or unset that takes effect
+  before failure, inherited slots and later independent edits.
 - Safe shared-network jail address jobs restore the live address order
   and the edited jail.conf file independently. `agent_test:address_safe`
   checks included files, failed verification and later edits to either

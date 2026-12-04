@@ -1078,29 +1078,6 @@ undo_destroy_rc_prepare(struct qjob *j)
 	return (NULL);
 }
 
-/* Compare the override itself: a later expression may expand to it. */
-static int
-undo_destroy_rc_override(struct work *w, const struct arc_variable *saved,
-    const char *assigned, const char **errp)
-{
-	const char	*value, *current;
-	int		 error;
-
-	exec_set_secret(true);
-	error = rc_read_raw_override(w, saved->key, &value, &current, errp);
-	if (error == 0 && !rc_same(current, saved->value)) {
-		if (rc_same(current, assigned))
-			error = rc_restore_value(w, saved->key, saved->value, errp);
-		else {
-			*errp = wfmt(w, "%s changed since the interface removal",
-			    saved->key);
-			error = -1;
-		}
-	}
-	exec_set_secret(false);
-	return (error);
-}
-
 static const char *
 undo_wg_prepare(struct qjob *j)
 {
@@ -1153,8 +1130,8 @@ undo_destroy_rc_vars(struct work *w, const struct if_destroy_change *change,
 
 	*errp = NULL;
 	for (i = 0; i < change->attempted; i++) {
-		if (undo_destroy_rc_override(w, &change->saved[i], NULL,
-		    &e) != 0 && *errp == NULL)
+		if (rc_restore_raw_override(w, &change->saved[i], NULL, NULL,
+		    "interface removal", &e) != 0 && *errp == NULL)
 			*errp = e;
 	}
 	return (*errp == NULL ? 0 : -1);
@@ -1849,13 +1826,13 @@ undo_if_alias(struct qjob *j, struct work *w, const char **errp)
 	int				 rc;
 
 	*errp = NULL;
-	if ((change->live || change->kept.nsaved != 0) &&
+	if ((change->live || change->kept.attempted != 0) &&
 	    undo_jail_scope(w, "interface address change", errp) != 0)
 		return (-1);
 	rc = 0;
 	if (change->live)
 		rc = if_alias_undo_live(w, j->spec.interface, change, errp);
-	if (rc_restore_vars(w, change->kept.saved, change->kept.nsaved, &e) != 0) {
+	if (rc_alias_undo(w, &change->kept, &e) != 0) {
 		if (rc == 0)
 			*errp = e;
 		rc = -1;
@@ -2009,8 +1986,9 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 			break;
 		rc = undo_if_destroy_live(j, w, &e);
 		if ((j->if_destroy_change.flags & IF_DESTROY_CLONE_LIST) != 0 &&
-		    undo_destroy_rc_override(w, &j->undo_rc[0],
-		    j->if_destroy_list_after, &ce) != 0) {
+		    rc_restore_raw_override(w, &j->undo_rc[0],
+		    j->if_destroy_list_after, NULL, "interface removal",
+		    &ce) != 0) {
 			if (rc == 0)
 				e = ce;
 			rc = -1;
@@ -2317,7 +2295,7 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 		    sp->remove, sp->persist, sp->safe ? &j->alias_change : NULL,
 		    &error) == 0;
 		if (ok && sp->safe && !w->dry && !j->alias_change.live &&
-		    j->alias_change.kept.nsaved == 0)
+		    j->alias_change.kept.attempted == 0)
 			j->undo_none = true;
 		break;
 	case ARC_JOB_KIND_IF_SET:
@@ -2710,7 +2688,7 @@ run(struct qjob *j, bool lane)
 	    j->wg_change.attempted != 0 ||
 	    j->if_destroy_change.flags != 0 ||
 	    j->route_change.live || j->route_change.attempted != 0 ||
-	    j->alias_change.live || j->alias_change.kept.nsaved != 0 ||
+	    j->alias_change.live || j->alias_change.kept.attempted != 0 ||
 	    jail_address_changed(j->jail_address) || l2_changed(&j->l2_change) ||
 	    j->sysfile_change.attempted != 0 ||
 	    j->service_file_change.after != NULL ||

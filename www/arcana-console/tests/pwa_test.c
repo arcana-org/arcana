@@ -178,14 +178,19 @@ wait_js(const char *expr, int seconds)
 	shot("failed");
 	/* With what the page last said, which is most often why. */
 	v = js("return document.readyState + ' ' + document.title + ' at ' + "
-	    "location.pathname + ' / ' + ([...document.querySelectorAll("
+	    "document.documentURI.split(/[?#]/, 1)[0] + ' / location: ' + "
+	    "location.origin + location.pathname + ' / browser error: ' + "
+	    "((document.querySelector('#main-frame-error .error-code, "
+	    ".error-code') || {}).textContent || 'none').trim().slice(0, 160) + "
+	    "' / ' + ([...document.querySelectorAll("
 	    "'.toast, .err, .notice')].map("
 	    "t => t.textContent.slice(0, 120)).join(' | ').slice(-700) + ' / "
 	    "the box: ' + ((document.querySelector('.modal h2') || {}).textContent "
 	    "|| 'none open') + ' / loaders: ' + document.querySelectorAll("
 	    "'.loader').length + ' / the textarea: ' + JSON.stringify(("
 	    "document.querySelector('.modal textarea') || {}).value || ''));");
-	atf_tc_fail("timed out waiting for %s; the page says: %s", expr,
+	atf_tc_fail("timed out waiting for %s; console origin %s; the page says: %s",
+	    expr, harness_origin,
 	    v != NULL && ucl_object_tostring(v) != NULL ?
 	    ucl_object_tostring(v) : "nothing");
 }
@@ -445,6 +450,20 @@ go(const char *path)
 		ucl_object_unref(v);
 }
 
+/* Chromium blocks HTTP and HTTPS on port 10080. */
+static int
+browser_port(void)
+{
+	int i, port;
+
+	for (i = 0; i < 100; i++) {
+		port = free_port();
+		if (port != 10080)
+			return (port);
+	}
+	atf_tc_fail("no free port usable by Chromium");
+}
+
 /* The viewport of a phone, or the window's own again. */
 static void
 phone(bool on)
@@ -528,7 +547,7 @@ prologue_at(const atf_tc_t *tc, int nservers, bool copy)
 	}
 	shots = atf_tc_has_config_var(tc, "shots") ?
 	    atf_tc_get_config_var(tc, "shots") : NULL;
-	start(tc, free_port(), web);
+	start(tc, browser_port(), web);
 	browser_start(tc);
 	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
 
@@ -9156,7 +9175,7 @@ ATF_TC_BODY(pwa_tabs, tc)
 	char		 hd[TABS_N][128], body[256];
 	int		 i, k;
 
-	harness_tls_port = free_port();
+	harness_tls_port = browser_port();
 	harness_origin_tls = true;
 	browser_flags = ",\"--ignore-certificate-errors\"";
 	prologue(tc, 1);
@@ -9249,7 +9268,7 @@ ATF_TC_BODY(pwa_unreached, tc)
 
 	browser_webroot(tc, web);
 	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
-	start(tc, free_port(), web);
+	start(tc, browser_port(), web);
 	browser_start(tc);
 
 	/* Opened while the console does not answer: not blank, not an
@@ -9985,7 +10004,7 @@ ATF_TC_BODY(pwa_transport_switch, tc)
 	if ((fd = socket(AF_INET, SOCK_STREAM, IPPROTO_SCTP)) == -1)
 		atf_tc_skip("cannot open an SCTP socket: %s", strerror(errno));
 	close(fd);
-	harness_tls_port = free_port();
+	harness_tls_port = browser_port();
 	harness_origin_tls = true;
 	browser_flags = ",\"--ignore-certificate-errors\"";
 	prologue(tc, 0);

@@ -1348,8 +1348,10 @@ serve_file(struct lws *wsi, const char *path)
 		(void)lws_hdr_copy(wsi, ua, sizeof(ua),
 		    WSI_TOKEN_HTTP_USER_AGENT);
 	p = hdrs;
-	if (sec_add(wsi, ua, &p, hdrs + sizeof(hdrs)) != 0)
+	if (sec_add(wsi, ua, &p, hdrs + sizeof(hdrs) - 1) != 0)
 		return (-2);
+	/* lws_serve_http_file also inspects the extra headers as a string. */
+	*p = '\0';
 	return (lws_serve_http_file(wsi, full, type, (const char *)hdrs,
 	    (int)(p - hdrs)) < 0 ? -2 : 0);
 }

@@ -5918,6 +5918,127 @@ cdata_theme(const char *id, const char *tokens)
 	put(path, json);
 }
 
+CONSOLE_TC(cplug_reads_responsive, "Plugin catalogue revalidation waiting for "
+    "disk leaves health responsive, even after a reader disconnects")
+ATF_TC_BODY(cplug_reads_responsive, tc)
+{
+	static const char path[] = CC "plugins";
+	static const char js[] = "window.x = 1;\n";
+	static const char changed[] = "window.x = 2;\n";
+	struct authn	 a;
+	struct resp	 r;
+	struct timespec	 begin, end;
+	const char	*value;
+	char		 cwd[MAXPATHLEN], manifest[MAXPATHLEN], sri[80];
+	pid_t		 reader, health, root;
+	int		 status;
+	bool		 responsive;
+
+	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
+	ATF_REQUIRE(mkdir("plugins", 0755) == 0);
+	ATF_REQUIRE(mkdir("plugins/good", 0755) == 0);
+	put("plugins/good/plugin.json", "{\"id\":\"good\",\"name\":\"Good\","
+	    "\"version\":\"1\",\"arcana\":\"0.1.0\",\"trusted\":true,"
+	    "\"entry\":[\"main.js\"]}");
+	put("plugins/good/main.js", js);
+	snprintf(manifest, sizeof(manifest), "%s/plugins/good/plugin.json", cwd);
+	ATF_REQUIRE(setenv("FAKE_CPLUG_READ", manifest, 1) == 0);
+	snprintf(harness_webconf, sizeof(harness_webconf), "plugins_dir = "
+	    "\"%s/plugins\";\n", cwd);
+	start(tc, 0, NULL);
+	enrol(&a);
+	http("GET", "/api/health", NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+
+	sri_of(js, sri, sizeof(sri));
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE_STREQ(sri, cplug_str(&r, "good", "file.0.integrity"));
+	resp_free(&r);
+	/* The next catalogue read revalidates already cached metadata. */
+	usleep(1200 * 1000);
+	put("plugin-read.hold", "");
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		http("GET", path, NULL, &r);
+		value = cplug_str(&r, "good", "file.0.integrity");
+		put("read.replied", "");
+		_exit(r.status == 200 && value != NULL && strcmp(value, sri) ==
+		    0 ? 0 : 1);
+	}
+	wait_for("read.started");
+	ATF_REQUIRE(clock_gettime(CLOCK_MONOTONIC, &begin) == 0);
+	ATF_REQUIRE((health = fork()) != -1);
+	if (health == 0) {
+		http("GET", "/api/health", NULL, &r);
+		if (r.status != 200)
+			_exit(1);
+		put("read.checked", "");
+		_exit(0);
+	}
+	for (int j = 0; j < 150 && access("read.checked", F_OK) == -1; j++)
+		usleep(20000);
+	responsive = access("read.checked", F_OK) == 0;
+	ATF_REQUIRE(clock_gettime(CLOCK_MONOTONIC, &end) == 0);
+	ATF_CHECK(access("read.replied", F_OK) == -1);
+	put("read.release", "");
+	ATF_REQUIRE(waitpid(health, &status, 0) == health);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "the catalogue did not return the fixture's integrity");
+	ATF_CHECK_MSG(responsive, "health waited for the warm plugin catalogue "
+	    "at least %.3f s", (double)(end.tv_sec - begin.tv_sec) +
+	    (end.tv_nsec - begin.tv_nsec) / 1e9);
+	ATF_REQUIRE(unlink("read.started") == 0);
+	ATF_REQUIRE(unlink("read.finished") == 0);
+	ATF_REQUIRE(unlink("read.release") == 0);
+
+	/* Let the catalogue's one-second check interval expire. */
+	usleep(1200 * 1000);
+	put("plugins/good/main.js", changed);
+	put("plugin-read.hold", "");
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		http("GET", path, NULL, &r);
+		_exit(1);
+	}
+	wait_for("read.started");
+	/* The root request reaches its own snapshot while the scan waits. */
+	sri_of(changed, sri, sizeof(sri));
+	put("plugin-root.hold", "");
+	ATF_REQUIRE((root = fork()) != -1);
+	if (root == 0) {
+		http("GET", "/restconf/data", NULL, &r);
+		value = cplug_str(&r, "good", "file.0.integrity");
+		put("plugin-root.replied", "");
+		_exit(r.status == 200 && value != NULL && strcmp(value, sri) ==
+		    0 ? 0 : 1);
+	}
+	wait_for("plugin-root.started");
+	put("plugin-root.release", "");
+	http("GET", "/api/health", NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	ATF_CHECK(access("plugin-root.replied", F_OK) == -1);
+	ATF_REQUIRE(kill(reader, SIGTERM) == 0);
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_REQUIRE(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
+	put("read.release", "");
+	wait_for("read.finished");
+	ATF_REQUIRE(waitpid(root, &status, 0) == root);
+	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "the waiting root did not return the new integrity");
+	http("GET", "/api/health", NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ(sri, cplug_str(&r, "good", "file.0.integrity"));
+	resp_free(&r);
+}
+
 CONSOLE_TC(cplug_enable_order, "Plugin enablement waits off the loop and "
     "saves a batch with the latest state")
 ATF_TC_BODY(cplug_enable_order, tc)
@@ -36095,6 +36216,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, csrf);
 	ATF_TP_ADD_TC(tp, console_plugins);
 	ATF_TP_ADD_TC(tp, console_plugins_data);
+	ATF_TP_ADD_TC(tp, cplug_reads_responsive);
 	ATF_TP_ADD_TC(tp, cplug_enable_order);
 	ATF_TP_ADD_TC(tp, jails);
 	ATF_TP_ADD_TC(tp, restconf);

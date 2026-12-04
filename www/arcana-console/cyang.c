@@ -625,6 +625,8 @@ cyang_into(struct http_request *req, ucl_object_t *top)
 		return (false);
 	if (may(req, CYANG_DATA "transfers", false) && !transfers_read(req))
 		return (false);
+	if (may(req, CYANG_DATA "plugins", false) && !cplugs_read(req))
+		return (false);
 	for (size_t i = 0; i < nitems(parts); i++) {
 		snprintf(path, sizeof(path), CYANG_DATA "%s", parts[i].name);
 		if (!may(req, path, false))
@@ -1166,6 +1168,7 @@ api_cyang_free(struct http_request *req)
 
 	runs_read_free(req);
 	transfers_read_free(req);
+	cplugs_read_free(req);
 	if (w == NULL) {
 		servers_dns_free(req);
 		return;
@@ -1279,6 +1282,8 @@ serve_ordered(struct http_request *req, const struct part *p)
 			return (WEB_RETRY);
 		if (p->writes == &tokens_writes)
 			tokens_refresh();
+		if (p->writes == &plugin_writes && !cplugs_read(req))
+			return (WEB_RETRY);
 		refresh_view(p);
 		rc = req->method == HTTP_METHOD_POST ? action(req, w) : -1;
 		if (rc == -1)

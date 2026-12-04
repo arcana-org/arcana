@@ -291,6 +291,31 @@ rc_restore_override(struct work *w, const struct arc_variable *saved,
 	return (rc);
 }
 
+/* A later expression may expand to a value assigned by the job. */
+int
+rc_restore_raw_override(struct work *w, const struct arc_variable *saved,
+    const char *assigned, const char *previous, const char *edit,
+    const char **errp)
+{
+	const char	*current, *effective;
+	int		 rc;
+
+	exec_set_secret(true);
+	rc = rc_read_raw_override(w, saved->key, &effective, &current, errp);
+	if (rc == 0 && !rc_same(current, saved->value)) {
+		if (rc_same(current, assigned) || (previous != NULL &&
+		    rc_same(current, previous)))
+			rc = rc_restore_value(w, saved->key, saved->value, errp);
+		else {
+			*errp = wfmt(w, "%s changed since the %s", saved->key,
+			    edit);
+			rc = -1;
+		}
+	}
+	exec_set_secret(false);
+	return (rc);
+}
+
 int
 rc_restore_value(struct work *w, const char *name, const char *value,
     const char **errp)
@@ -356,8 +381,10 @@ rc_alias_tracked(struct work *w, const char *ifname, const char *af,
     const char *addr, const char *spec, bool remove,
     struct rc_alias_change *change, const char **errp)
 {
-	const char	*names[ALIAS_MAX], *values[ALIAS_MAX], *v;
-	int		 n, at, first, end, i;
+	struct rc_alias_slot	*slot;
+	const char		*names[ALIAS_MAX], *values[ALIAS_MAX];
+	const char		*v, *effective, *override;
+	int			 n, at, first, end, i;
 
 	if (change != NULL)
 		memset(change, 0, sizeof(*change));
@@ -391,23 +418,35 @@ rc_alias_tracked(struct work *w, const char *ifname, const char *af,
 		end = n;
 	}
 	if (change != NULL) {
-		change->saved = wcalloc(w, (size_t)(end - first),
-		    sizeof(*change->saved));
+		change->slots = wcalloc(w, (size_t)(end - first),
+		    sizeof(*change->slots));
 		for (i = first; i < end; i++) {
-			if (!rc_value_ok(values[i])) {
+			if (rc_read_raw_override(w, names[i], &effective,
+			    &override, errp) != 0)
+				return (-1);
+			if (!rc_same(effective, values[i])) {
+				*errp = wfmt(w, "%s changed while reading "
+				    "the boot aliases", names[i]);
+				return (-1);
+			}
+			if (!rc_value_ok(override)) {
 				*errp = wfmt(w, "%s cannot be put back through "
 				    "sysrc", names[i]);
 				return (-1);
 			}
-			change->saved[i - first].key =
-			    (char *)(uintptr_t)names[i];
-			change->saved[i - first].value =
-			    (char *)(uintptr_t)values[i];
+			slot = &change->slots[i - first];
+			slot->saved.key = (char *)(uintptr_t)names[i];
+			slot->saved.value = (char *)(uintptr_t)override;
 		}
 	}
 	for (i = first; i < end; i++) {
 		v = !remove ? wfmt(w, "%s %s", af, spec) :
 		    i + 1 < n ? values[i + 1] : NULL;
+		/* An assignment or unset can take effect before sysrc fails. */
+		if (change != NULL && !w->dry) {
+			change->slots[i - first].assigned = v;
+			change->attempted++;
+		}
 		if (v != NULL) {
 			if (rc_set(w, names[i], "=", v, errp) != 0)
 				return (-1);
@@ -415,10 +454,27 @@ rc_alias_tracked(struct work *w, const char *ifname, const char *af,
 			*errp = wfmt(w, "could not unset %s", names[i]);
 			return (-1);
 		}
-		if (change != NULL && !w->dry)
-			change->nsaved++;
 	}
 	return (0);
+}
+
+/* Restore each attempted slot only while it holds the job's override. */
+int
+rc_alias_undo(struct work *w, const struct rc_alias_change *change,
+    const char **errp)
+{
+	const struct rc_alias_slot	*slot;
+	const char			*e;
+	size_t				 i;
+
+	*errp = NULL;
+	for (i = 0; i < change->attempted; i++) {
+		slot = &change->slots[i];
+		if (rc_restore_raw_override(w, &slot->saved, slot->assigned,
+		    NULL, "address edit", &e) != 0 && *errp == NULL)
+			*errp = e;
+	}
+	return (*errp == NULL ? 0 : -1);
 }
 
 int

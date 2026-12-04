@@ -1718,7 +1718,7 @@ pause_once(const char *hold, const char *started, const char *release)
 int
 stat(const char *path, struct stat *sb)
 {
-	const char	*base, *hold;
+	const char	*base, *hold, *plugin;
 	int		(*getstat)(const char *, struct stat *);
 
 	if ((getstat = (int (*)(const char *, struct stat *))real("stat")) ==
@@ -1745,6 +1745,13 @@ stat(const char *path, struct stat *sb)
 	if (base != NULL && getenv("FAKE_TRANSFER_READ") != NULL &&
 	    strcmp(base + 1, "transfers.json") == 0)
 		hold = "transfer-read.hold";
+	if ((plugin = getenv("FAKE_CPLUG_READ")) != NULL) {
+		if (strcmp(path, plugin) == 0)
+			hold = "plugin-read.hold";
+		else if (base != NULL && strcmp(base + 1, "transfers.json") == 0)
+			pause_once("plugin-root.hold", "plugin-root.started",
+			    "plugin-root.release");
+	}
 	if (hold != NULL && pause_once(hold, "read.started", "read.release")) {
 		int fd;
 

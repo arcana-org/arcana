@@ -93,6 +93,16 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.21, Console 0.495.9
+
+- Safe interface address changes restore individual boot alias entries
+  after an interrupted save. Rollback preserves inherited settings and
+  reports any entry edited by an operator while the job was pending.
+- The Console checks installed plugin files in a worker. Unrelated
+  requests can continue during a slow catalogue refresh.
+  Overlapping catalogue readers share the completed scan and receive
+  the updated asset digests.
+
 ### Agent 0.352.20
 
 - Safe IPsec configuration jobs check the original jail before asking

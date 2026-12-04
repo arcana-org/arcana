@@ -14308,9 +14308,22 @@ EOF
 	mv fake-sysrc fake-sysrc.original
 	cat > fake-sysrc <<'EOF'
 #!/bin/sh
+if [ "$*" = '-j 4 -i -n ifconfig_edge0_alias0' ] &&
+    [ "$(./fake-sysrc.original -j 4 -i -rn ifconfig_edge0_alias0)" = '$alias_source' ]; then
+	exec ./fake-sysrc.original -j 4 -i -n alias_source
+fi
 if [ -f refuse-second ] &&
     [ "$*" = '-j 4 ifconfig_edge0_alias1=inet 203.0.113.14/27' ]; then
+	if [ -f write-before-refusal ]; then
+		./fake-sysrc.original "$@" || exit 1
+	fi
 	echo 'second alias write refused' >&2
+	exit 1
+fi
+if [ -f refuse-last-unset ] &&
+    [ "$*" = '-j 4 -i -x ifconfig_edge0_alias2' ]; then
+	./fake-sysrc.original "$@" || exit 1
+	echo 'last alias unset refused' >&2
 	exit 1
 fi
 exec ./fake-sysrc.original "$@"
@@ -14356,6 +14369,106 @@ safe_alias_partial_cleanup()
 	stop_daemon
 }
 
+atf_test_case safe_alias_boot_failure cleanup
+safe_alias_boot_failure_head()
+{
+	atf_set descr 'Safe boot alias compaction restores a slot changed by a failing sysrc call'
+}
+safe_alias_boot_failure_body()
+{
+	safe_alias_start
+	touch refuse-second write-before-refusal
+	atf_check -s exit:1 -o match:'second alias write refused.*undone' \
+	    "$JGC" -s -p -j edge -c "$SOCK" interface edge0 remove 198.51.100.10
+	safe_alias_expect_unchanged
+	atf_check -o not-match:'^-j 4 (-i -x ifconfig_edge0_alias2|ifconfig_edge0_alias2=)' \
+	    cat sysrc.log
+
+	rm refuse-second write-before-refusal
+	touch refuse-last-unset
+	atf_check -s exit:1 -o match:'could not unset ifconfig_edge0_alias2.*undone' \
+	    "$JGC" -s -p -j edge -c "$SOCK" interface edge0 remove 198.51.100.10
+	safe_alias_expect_unchanged
+}
+safe_alias_boot_failure_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_alias_boot_conflict cleanup
+safe_alias_boot_conflict_head()
+{
+	atf_set descr 'Safe rollback preserves an edited boot alias and restores the other slots'
+}
+safe_alias_boot_conflict_body()
+{
+	local rcfile id
+
+	safe_alias_start
+	rcfile=edge-root/etc/rc.conf
+	atf_check -o save:queued.out "$JGC" -q -s -p -W 30 -j edge -c "$SOCK" \
+	    interface edge0 remove 198.51.100.10
+	id=$(queued_id queued.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the address removal did not reach confirmation"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	atf_check -o match:'^ifconfig_edge0_alias0="inet6 2001:db8::5/64"$' \
+	    -o match:'^ifconfig_edge0_alias1="inet 203.0.113.14/27"$' \
+	    -o not-match:'^ifconfig_edge0_alias2=' cat "$rcfile"
+
+	# The operator's expression has the same expansion as the shifted alias.
+	./fake-sysrc.original -j 4 'alias_source=inet6 2001:db8::5/64'
+	./fake-sysrc.original -j 4 'ifconfig_edge0_alias0=$alias_source'
+	./fake-sysrc.original -j 4 'ifconfig_edge0_alias3=inet 192.0.2.90/24'
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o save:job.out "$JGC" -c "$SOCK" job -w "$id"
+	atf_check -o match:'^ifconfig_edge0_alias0="\$alias_source"$' \
+	    -o match:'^ifconfig_edge0_alias1="inet6 2001:db8::5/64"$' \
+	    -o match:'^ifconfig_edge0_alias2="inet 203.0.113.14/27"$' \
+	    -o match:'^ifconfig_edge0_alias3="inet 192.0.2.90/24"$' cat "$rcfile"
+	atf_check -o inline:'198.51.100.10/26\n' cat live-address
+	atf_check -o match:'could not be undone: ifconfig_edge0_alias0 changed' \
+	    cat job.out
+}
+safe_alias_boot_conflict_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_alias_boot_inherited cleanup
+safe_alias_boot_inherited_head()
+{
+	atf_set descr 'Safe rollback reveals the inherited alias after removing its temporary override'
+}
+safe_alias_boot_inherited_body()
+{
+	local rcfile id
+
+	safe_alias_start
+	rcfile=edge-root/etc/rc.conf
+	grep '^ifconfig_edge0_alias0=' "$rcfile" > rc.defaults
+	cp rc.defaults defaults.before
+	./fake-sysrc.original -j 4 -i -x ifconfig_edge0_alias0
+	sort "$rcfile" > before-boot
+	atf_check -o save:queued.out "$JGC" -q -s -p -W 30 -j edge -c "$SOCK" \
+	    interface edge0 remove 198.51.100.10
+	id=$(queued_id queued.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the address removal did not reach confirmation"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	atf_check -o match:'^ifconfig_edge0_alias0="inet6 2001:db8::5/64"$' \
+	    cat "$rcfile"
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'cancelled.*undone' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	safe_alias_expect_unchanged
+	atf_check cmp defaults.before rc.defaults
+}
+safe_alias_boot_inherited_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case safe_alias_timeout cleanup
 safe_alias_timeout_head()
 {
@@ -14388,8 +14501,7 @@ safe_alias_timeout_body()
 	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
 	    atf_fail "the address removal did not reach confirmation"
 	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
-	printf 'edge 5 new %s/edge-root\nreplacement 4 new %s\n' \
-	    "$(pwd)" "$replacement" > jails
+	printf 'edge 4 new %s\n' "$replacement" > jails
 	: > if-address.calls
 	: > sysrc.log
 	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
@@ -33034,6 +33146,9 @@ atf_init_test_cases()
 	atf_add_test_case sdwan_bmp
 	atf_add_test_case vpn_wireguard
 	atf_add_test_case safe_alias_partial
+	atf_add_test_case safe_alias_boot_failure
+	atf_add_test_case safe_alias_boot_conflict
+	atf_add_test_case safe_alias_boot_inherited
 	atf_add_test_case safe_alias_timeout
 	atf_add_test_case safe_alias_keep
 	atf_add_test_case safe_if_set_partial

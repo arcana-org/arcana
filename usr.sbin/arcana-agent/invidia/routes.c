@@ -391,30 +391,14 @@ route_undo_boot(struct work *w, const struct route_change *change,
     const char **errp)
 {
 	const struct route_boot_setting *boot;
-	const char	*current, *effective, *e;
+	const char	*e;
 	size_t		 i;
-	int		 rc;
 
 	*errp = NULL;
 	for (i = change->attempted; i > 0; i--) {
 		boot = &change->boot[i - 1];
-		exec_set_secret(true);
-		rc = rc_read_raw_override(w, boot->saved.key, &effective, &current,
-		    &e);
-		if (rc == 0 && !rc_same(current, boot->saved.value)) {
-			if (rc_same(current, boot->assigned) ||
-			    (boot->previous != NULL &&
-			    rc_same(current, boot->previous)))
-				rc = rc_restore_value(w, boot->saved.key,
-				    boot->saved.value, &e);
-			else {
-				e = wfmt(w, "%s changed since the route boot edit",
-				    boot->saved.key);
-				rc = -1;
-			}
-		}
-		exec_set_secret(false);
-		if (rc != 0 && *errp == NULL)
+		if (rc_restore_raw_override(w, &boot->saved, boot->assigned,
+		    boot->previous, "route boot edit", &e) != 0 && *errp == NULL)
 			*errp = e;
 	}
 	return (*errp == NULL ? 0 : -1);

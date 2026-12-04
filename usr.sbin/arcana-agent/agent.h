@@ -876,9 +876,13 @@ int		 do_resolvers(struct work *, struct json_rsp *);
 int		 do_interfaces(struct work *, uint8_t, struct net_rsp *);
 int		 do_if_address(struct work *, const char *, const char *, bool,
 		    bool, const char **);
+struct rc_alias_slot {
+	struct arc_variable	 saved;
+	const char		*assigned;
+};
 struct rc_alias_change {
-	struct arc_variable	*saved;
-	size_t			 nsaved;
+	struct rc_alias_slot	*slots;
+	size_t			 attempted;
 };
 struct if_alias_change {
 	struct rc_alias_change	 kept;
@@ -1032,12 +1036,17 @@ const char	*rc_assigned(const struct arc_variable *);
 int		 rc_restore_override(struct work *, const struct arc_variable *,
 		    const char *, const struct arc_variable *, const char *,
 		    const char **);
+int		 rc_restore_raw_override(struct work *,
+		    const struct arc_variable *, const char *, const char *,
+		    const char *, const char **);
 int		 rc_restore_vars(struct work *, const struct arc_variable *,
 		    size_t, const char **);
 int		 rc_alias(struct work *, const char *, const char *,
 		    const char *, const char *, bool, const char **);
 int		 rc_alias_tracked(struct work *, const char *, const char *,
 		    const char *, const char *, bool, struct rc_alias_change *,
+		    const char **);
+int		 rc_alias_undo(struct work *, const struct rc_alias_change *,
 		    const char **);
 int		 rc_word(struct work *, const char *, const char *,
 		    const char *, const char **);

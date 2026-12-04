@@ -197,7 +197,7 @@ const struct route routes[] = {
 	    HTTP_METHOD_GET },
 	{ "/api/terminal", api_terminal, NULL,
 	    HTTP_METHOD_GET },
-	{ "^/plugins/[a-z0-9-]{1,40}/.+$", api_cplug_file, NULL,
+	{ "^/plugins/[a-z0-9-]{1,40}/.+$", api_cplug_file, cplugs_read_free,
 	    HTTP_METHOD_GET },
 };
 const size_t nroutes = nitems(routes);
