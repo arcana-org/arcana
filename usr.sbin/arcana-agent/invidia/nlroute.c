@@ -18,6 +18,8 @@
  *		have filter in them, and only those the address cover is
  *		in, when they are not "-".  The last line is "#total n",
  *		the routes the table has.
+ *	route-filter family fib text
+ *		the same read, treating text as a literal filter including "-".
  *	route-get address fib
  *		the route the kernel would take to the address, one object.
  *	route-snapshot family fib prefixlen cover
@@ -1112,6 +1114,9 @@ route_helper(int argc, char **argv)
 		return (route_list(stdout, atoi(argv[1]), (uint32_t)strtoul(
 		    argv[2], NULL, 10), strcmp(argv[3], "-") != 0 ? argv[3] :
 		    NULL, strcmp(argv[4], "-") != 0 ? argv[4] : NULL, snapshot));
+	if (strcmp(argv[0], "route-filter") == 0 && argc == 4)
+		return (route_list(stdout, atoi(argv[1]), (uint32_t)strtoul(
+		    argv[2], NULL, 10), argv[3], NULL, false));
 	if (strcmp(argv[0], "route-get") == 0 && argc == 3)
 		return (route_lookup(stdout, argv[1], (uint32_t)strtoul(
 		    argv[2], NULL, 10)));

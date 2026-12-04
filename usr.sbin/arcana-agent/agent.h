@@ -2232,6 +2232,8 @@ int		 pcb_helper(int, char **);
 int		 pcb_list(FILE *, bool, int);
 int		 helper_lines(struct work *, const char *, size_t,
 		    const char *const [], void (*)(const char *, void *), void *);
+int		 helper_route_lines(struct work *, uint8_t, uint32_t, const char *,
+		    void (*)(const char *, void *), void *);
 struct cbl_dump_state;
 bool		 network_part(struct cbl_dump_state *,
 		    const struct net_parts_req *, char **, uint64_t *,

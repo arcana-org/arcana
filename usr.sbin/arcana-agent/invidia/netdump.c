@@ -133,7 +133,7 @@ nd_run(void *arg)
 {
 	struct netdump		*nd = arg;
 	struct work		 w;
-	const char		*err, *words[4];
+	const char		*err, *words[1];
 
 	work_init(&w);
 	err = NULL;
@@ -147,18 +147,18 @@ nd_run(void *arg)
 		nd_unref(nd);
 		return (NULL);
 	}
-	words[0] = nd->family == ARC_NET_FAMILY_INET ? "4" : nd->family ==
-	    ARC_NET_FAMILY_INET6 ? "6" : "0";
 	if (nd->kind == ARC_NET_KIND_ROUTES) {
-		words[1] = wfmt(&w, "%u", nd->fib);
-		words[2] = nd->filter != NULL ? nd->filter : "-";
-		words[3] = "-";
 		nd->six = nd->family == ARC_NET_FAMILY_INET6;
-		if (helper_lines(&w, "routes", 4, words, nd_line, nd) != 0)
+		if (helper_route_lines(&w, nd->family, nd->fib, nd->filter,
+		    nd_line, nd) != 0)
 			err = "the kernel did not list its routes";
-	} else if (helper_lines(&w, nd->kind == ARC_NET_KIND_SOCKETS ?
-	    "pcb-socks" : "pcb-conns", 1, words, nd_line, nd) != 0)
-		err = "the kernel did not list them";
+	} else {
+		words[0] = nd->family == ARC_NET_FAMILY_INET ? "4" : nd->family ==
+		    ARC_NET_FAMILY_INET6 ? "6" : "0";
+		if (helper_lines(&w, nd->kind == ARC_NET_KIND_SOCKETS ?
+		    "pcb-socks" : "pcb-conns", 1, words, nd_line, nd) != 0)
+			err = "the kernel did not list them";
+	}
 	pthread_mutex_lock(&nd->lock);
 	if (err != NULL)
 		snprintf(nd->error, sizeof(nd->error), "%s", err);

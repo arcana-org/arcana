@@ -632,6 +632,9 @@ helper_lines(struct work *w, const char *verb, size_t n,
 		    NULL, 10), strcmp(words[2], "-") != 0 ? words[2] : NULL,
 		    strcmp(words[3], "-") != 0 ? words[3] : NULL,
 		    strcmp(verb, "route-snapshot") == 0);
+	else if (strcmp(verb, "route-filter") == 0 && n == 3)
+		rc = route_list(fp, atoi(words[0]), (uint32_t)strtoul(words[1],
+		    NULL, 10), words[2], NULL, false);
 	else if (strcmp(verb, "route-get") == 0 && n == 2)
 		rc = route_lookup(fp, words[0], (uint32_t)strtoul(words[1],
 		    NULL, 10));
@@ -649,6 +652,23 @@ helper_lines(struct work *w, const char *verb, size_t n,
 	free(l.buf);
 	step_end(w, step, rc == 0, NULL);
 	return (rc == 0 ? 0 : -1);
+}
+
+/* The old routes command reserves "-" for the absence of a filter. */
+int
+helper_route_lines(struct work *w, uint8_t family, uint32_t fib,
+    const char *filter, void (*fn)(const char *, void *), void *arg)
+{
+	const char	*words[4];
+
+	words[0] = family == ARC_NET_FAMILY_INET ? "4" : family ==
+	    ARC_NET_FAMILY_INET6 ? "6" : "0";
+	words[1] = wfmt(w, "%u", fib);
+	words[2] = filter != NULL && filter[0] != '\0' ? filter : "-";
+	words[3] = "-";
+	if (filter != NULL && strcmp(filter, "-") == 0)
+		return (helper_lines(w, "route-filter", 3, words, fn, arg));
+	return (helper_lines(w, "routes", nitems(words), words, fn, arg));
 }
 
 /*

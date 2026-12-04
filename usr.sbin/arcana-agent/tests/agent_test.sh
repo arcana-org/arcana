@@ -7628,6 +7628,52 @@ network_cleanup()
 	stop_daemon
 }
 
+atf_test_case network_route_hyphen cleanup
+network_route_hyphen_head()
+{
+	atf_set descr "A literal hyphen filters both paged and streamed routes"
+}
+network_route_hyphen_body()
+{
+
+	mkdir -p edge
+	printf 'edge 4 new %s/edge\n' "$(pwd)" > jails
+	cat > fake-helper <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> helper.log
+plain='{"destination":"192.0.2.0/24","gateway":"link#1","flags":"U","nhop":1,"mtu":1500,"interface-name":"em0","metric":1,"weight":1,"fib":0,"prefixlen":24}'
+match='{"destination":"198.51.100.0/24","gateway":"link#2","flags":"U","nhop":2,"mtu":1500,"interface-name":"wan-edge","metric":1,"weight":1,"fib":0,"prefixlen":24}'
+case "$*" in
+	'--scope-helper 0 routes 4 0 - -')
+		printf '%s\n' "$plain" "$match" '#total 2' ;;
+	'--scope-helper 0 route-filter 4 0 -'|'--scope-helper 4 route-filter 4 0 -')
+		printf '%s\n' "$match" '#total 2' ;;
+	*) exit 2 ;;
+esac
+EOF
+	chmod +x fake-helper
+	start_daemon
+
+	# The legacy placeholder still means no filter for an ordinary read.
+	atf_check -o match:'"interface-name":"em0"' \
+	    -o match:'"interface-name":"wan-edge"' \
+	    "$JGC" -c "$SOCK" net routes -4
+	atf_check -o match:'"interface-name":"wan-edge"' \
+	    -o not-match:'"interface-name":"em0"' \
+	    "$JGC" -c "$SOCK" net routes -4 -- -
+	atf_check -o not-match:'"destination"' \
+	    "$JGC" -c "$SOCK" net routes -4 -o 1 -- -
+	atf_check -o match:'"interface-name":"wan-edge"' \
+	    -o not-match:'"interface-name":"em0"' \
+	    "$JGC" -j edge -c "$SOCK" net routes -4 parts -
+	atf_check -o match:'^--scope-helper 4 route-filter 4 0 -$' cat helper.log
+}
+network_route_hyphen_cleanup()
+{
+
+	stop_daemon
+}
+
 atf_test_case packages cleanup
 packages_head()
 {
@@ -35364,6 +35410,7 @@ atf_init_test_cases()
 	atf_add_test_case exec_drain
 	atf_add_test_case service_config
 	atf_add_test_case network
+	atf_add_test_case network_route_hyphen
 	atf_add_test_case ipsec
 	atf_add_test_case packages
 	atf_add_test_case pkg_bootstrap

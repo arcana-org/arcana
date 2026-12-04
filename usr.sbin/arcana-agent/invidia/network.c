@@ -169,7 +169,6 @@ routes_scan(struct work *w, uint8_t family, const char *filter, uint32_t fib,
     uint32_t offset, struct net_rsp *rsp)
 {
 	struct scan	 sc;
-	const char	*words[4];
 	char		*json;
 	size_t		 len;
 	int		 rc;
@@ -185,12 +184,7 @@ routes_scan(struct work *w, uint8_t family, const char *filter, uint32_t fib,
 	}
 	fputs("{\"statistics\":{\"route-information\":{\"route-table\":{"
 	    "\"rt-family\":[", sc.out);
-	words[0] = family == ARC_NET_FAMILY_INET ? "4" : family ==
-	    ARC_NET_FAMILY_INET6 ? "6" : "0";
-	words[1] = wfmt(w, "%u", fib);
-	words[2] = filter != NULL && filter[0] != '\0' ? filter : "-";
-	words[3] = "-";
-	rc = helper_lines(w, "routes", 4, words, scan_line, &sc);
+	rc = helper_route_lines(w, family, fib, filter, scan_line, &sc);
 	if (!sc.open)
 		scan_family(&sc);
 	fputs("]}]}}}}", sc.out);
