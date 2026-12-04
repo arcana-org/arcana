@@ -2384,6 +2384,24 @@ call_access(struct call *c)
 	return (NULL);
 }
 
+/* Read the host's event data and keep RESTCONF entity-tags in step. */
+static int
+events_read(cbl_conn *conn, const char *uri, bool has_after, uint64_t after,
+    ucl_object_t **data, bool *has_last, char *err, size_t errlen)
+{
+	unsigned char	*json;
+	int		 rc;
+
+	rc = ygula_events_with_last(conn, has_after, after, data, has_last, err,
+	    errlen);
+	if (*data != NULL && (json = ucl_object_emit(*data,
+	    UCL_EMIT_JSON_COMPACT)) != NULL) {
+		restconf_events(uri, (const char *)json);
+		free(json);
+	}
+	return (rc);
+}
+
 static int
 call_run(struct task *t)
 {
@@ -3246,24 +3264,14 @@ connected:
 			put(top, "data", e);
 		break;
 	case OP_EVENTS:
-		/* arcana-events' read (ygula.c). */
 		ysteps_begin(conn, c, &ys);
-		ok = ygula_events(conn, c->has_pos, c->pos, &e, ywhy,
-		    sizeof(ywhy)) == 0;
+		ok = events_read(conn, c->uri, c->has_pos, c->pos, &e, NULL,
+		    ywhy, sizeof(ywhy)) == 0;
 		ysteps_end(conn, &ys, &steps, &nsteps);
 		if (!ok)
 			put_str(top, "error", ywhy);
-		/* One that says the configuration changed: the host's
-		 * datastores' entity-tags (restconf.c). */
-		if (e != NULL) {
-			unsigned char	*ej;
-
-			if ((ej = ucl_object_emit(e, UCL_EMIT_JSON_COMPACT)) !=
-			    NULL)
-				restconf_events(c->uri, (const char *)ej);
-			free(ej);
+		if (e != NULL)
 			put(top, "data", e);
-		}
 		break;
 	case OP_FW_TRACE:
 		/* arcana-firewall's trace (ytshoot.c); how long rides in fib,
@@ -5671,6 +5679,21 @@ hosts_sysctl_in(const char *uri, const char *peer, const char *name,
 	if (jail != NULL)
 		snprintf(c->scope, sizeof(c->scope), "%s", jail);
 	return (self_call(c, uri, peer, name, "sysctl", status));
+}
+
+/* Read on the workflow's own subscription and as the same reader. */
+int
+hosts_events_on(cbl_conn *conn, const char *uri, uint64_t after,
+    ucl_object_t **data, bool *has_last)
+{
+	char	 why[512];
+
+	*data = NULL;
+	if (hosts_may(uri, ROLE_VIEWER) != NULL)
+		return (EACCES);
+	hosts_count(false);
+	return (events_read(conn, uri, true, after, data, has_last, why,
+	    sizeof(why)));
 }
 
 /* The host's events after the number after, for a workflow's trigger. */

@@ -93,6 +93,15 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.22
+
+- After an Agent restarts and reports a lower event counter, workflow
+  subscriptions resume at the new counter. New sensor events can start
+  a workflow immediately. Reconnecting to the same event history still
+  catches up on events the Console missed. An Agent whose counter has
+  already caught up to the old value cannot be identified by its event
+  number alone.
+
 ### Console 0.495.21
 
 - Installing a cluster snapshot preserves the receiving Console's CA

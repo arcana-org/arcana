@@ -52,11 +52,11 @@
  * the one holding workflows.lock: a thread of it looks every few
  * seconds at what is due, and keeps a subscription to the events of
  * each host a workflow waits on, in a thread of its own: an event runs
- * what it begins as soon as it is told.  What a host said while it was
- * not heard (a connection that dropped, a console that restarted) is
- * read once it answers again.  When each workflow last ran by its
- * interval is kept in every.json, so that the interval counts from
- * then after a restart.  Threads never look at the servers themselves:
+ * what it begins as soon as it is told. A reconnection to the same
+ * history catches up on missed events. A first attachment or a lower
+ * counter establishes a checkpoint without firing for retained history.
+ * A workflow's last interval run is kept in every.json, so the interval
+ * counts from then after a restart. Threads never look at the servers:
  * a timer of the worker's copies where each is reached into a table
  * they read.
  *
@@ -2592,38 +2592,38 @@ sub_event(struct watched *x, const ucl_object_t *e)
 }
 
 /*
- * What the host said since it was last heard: read, as the events it
- * keeps.  The first look only says where the events are.  False when
- * it does not answer.
+ * Read on the subscription itself, so a reply and queued notifications
+ * are from the same Agent. With no history identifier, only a lower
+ * last tells that its counter restarted. Treat it like the first look.
  */
 static bool
-sub_catch_up(struct watched *x, const struct hostref *h)
+sub_catch_up(struct watched *x, cbl_conn *conn, const struct hostref *h)
 {
-	ucl_object_t		*ans;
+	ucl_object_t		*data;
 	const ucl_object_t	*e;
 	ucl_object_iter_t	 it;
-	char			*json;
-	int			 status;
+	uint64_t		 n;
+	bool			 has_last;
 
-	json = hosts_events(h->uri, h->peer, h->name, x->known ? x->last : 0,
-	    &status);
-	ans = parse(json);
-	free(json);
-	if (status != 200 || ans == NULL) {
-		if (ans != NULL)
-			ucl_object_unref(ans);
+	if (hosts_events_on(conn, h->uri, x->known ? x->last : 0, &data,
+	    &has_last) != 0 || data == NULL) {
+		if (data != NULL)
+			ucl_object_unref(data);
 		return (false);
 	}
-	it = NULL;
-	while ((e = ucl_object_iterate(path_get(ans, "data.events"), &it,
-	    true)) != NULL)
-		sub_event(x, e);
-	if (path_get(ans, "data.last") != NULL && (uint64_t)ucl_object_toint(
-	    path_get(ans, "data.last")) > x->last)
-		x->last = (uint64_t)ucl_object_toint(path_get(ans,
-		    "data.last"));
+	n = (uint64_t)ucl_object_toint(ucl_object_lookup(data, "last"));
+	if (x->known && has_last && n < x->last)
+		x->last = n;
+	else {
+		it = NULL;
+		while ((e = ucl_object_iterate(ucl_object_lookup(data, "events"),
+		    &it, true)) != NULL)
+			sub_event(x, e);
+		if (has_last && n > x->last)
+			x->last = n;
+	}
 	x->known = true;
-	ucl_object_unref(ans);
+	ucl_object_unref(data);
 	return (true);
 }
 
@@ -2653,9 +2653,9 @@ sub_heard(cbl_conn *conn, cbl_msg *msg, void *arg)
 	pthread_mutex_unlock(&x->qlock);
 }
 
-/* What was heard, looked at in order; true when some were lost. */
+/* Consume queued notifications, discarding them if setup failed. */
 static bool
-sub_drain(struct watched *x)
+sub_drain(struct watched *x, bool deliver)
 {
 	char		*q[SUB_QUEUE];
 	ucl_object_t	*e;
@@ -2670,7 +2670,7 @@ sub_drain(struct watched *x)
 	x->lost = false;
 	pthread_mutex_unlock(&x->qlock);
 	for (i = 0; i < n; i++) {
-		if ((e = parse(q[i])) != NULL) {
+		if (deliver && (e = parse(q[i])) != NULL) {
 			sub_event(x, e);
 			ucl_object_unref(e);
 		}
@@ -2732,20 +2732,22 @@ sub_run(void *arg)
 		if (cbl_subscribe(conn, "cblink.yang", "notify", sub_heard, x,
 		    &sub) != 0) {
 			hosts_release(h.uri, h.peer, conn, tls, false);
+			(void)sub_drain(x, false);
 			sub_state(x, false);
 			sub_pause(x, SUB_RETRY_S);
 			continue;
 		}
 		/* Subscribed first, read after: nothing falls between. */
-		if (!sub_catch_up(x, &h)) {
+		if (!sub_catch_up(x, conn, &h)) {
 			hosts_release(h.uri, h.peer, conn, tls, false);
+			(void)sub_drain(x, false);
 			sub_state(x, false);
 			sub_pause(x, SUB_RETRY_S);
 			continue;
 		}
 		sub_state(x, true);
 		while (!atomic_load(&x->stop)) {
-			if (sub_drain(x) && !sub_catch_up(x, &h))
+			if (sub_drain(x, true) && !sub_catch_up(x, conn, &h))
 				break;
 			ev = 0;
 			ms = -1;
@@ -2763,7 +2765,7 @@ sub_run(void *arg)
 			if (cbl_conn_process(conn, ev) != 0)
 				break;
 		}
-		(void)sub_drain(x);
+		(void)sub_drain(x, true);
 		/* A connection with a subscription on it is no one else's. */
 		hosts_release(h.uri, h.peer, conn, tls, false);
 		if (!atomic_load(&x->stop)) {

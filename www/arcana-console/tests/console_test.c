@@ -8597,6 +8597,261 @@ ATF_TC_BODY(workflows_events, tc)
 	ATF_CHECK(system("! grep -q 'exited with status' console.out") == 0);
 }
 
+/* A local transport gate. Pause closes the relay's sockets, not the Agent. */
+static int
+workflow_sensor_bridge(void)
+{
+	struct sockaddr_un	 local, agent;
+	struct pollfd		 p[66];
+	char			 buf[8192], cmd;
+	ssize_t			 n, off, wrote;
+	int			 ctl[2], listener, i, j, client, upstream;
+	bool			 ready;
+	pid_t			 pid;
+
+	memset(&local, 0, sizeof(local));
+	local.sun_family = AF_UNIX;
+	strlcpy(local.sun_path, "sensor.sock", sizeof(local.sun_path));
+	agent = local;
+	strlcpy(agent.sun_path, "jgd.sock", sizeof(agent.sun_path));
+	ATF_REQUIRE(pipe2(ctl, O_CLOEXEC) == 0);
+	ATF_REQUIRE((listener = socket(AF_UNIX, SOCK_STREAM, 0)) != -1);
+	ATF_REQUIRE(bind(listener, (struct sockaddr *)&local, sizeof(local)) == 0);
+	ATF_REQUIRE(listen(listener, 16) == 0);
+	ATF_REQUIRE((pid = fork()) != -1);
+	if (pid != 0) {
+		close(ctl[0]);
+		close(listener);
+		return (ctl[1]);
+	}
+	close(ctl[1]);
+	(void)signal(SIGPIPE, SIG_IGN);
+	p[0] = (struct pollfd){ .fd = ctl[0], .events = POLLIN };
+	p[1] = (struct pollfd){ .fd = listener, .events = POLLIN };
+	for (i = 2; i < (int)nitems(p); i++)
+		p[i] = (struct pollfd){ .fd = -1, .events = POLLIN };
+	ready = false;
+	while (poll(p, nitems(p), -1) > 0) {
+		if (p[0].revents != 0) {
+			if (read(ctl[0], &cmd, 1) != 1)
+				break;
+			ready = cmd == '+';
+			if (!ready)
+				for (i = 2; i < (int)nitems(p); i++) {
+					if (p[i].fd != -1)
+						close(p[i].fd);
+					p[i].fd = -1;
+				}
+		}
+		for (i = 2; i < (int)nitems(p); i += 2) {
+			if (p[i].fd == -1)
+				continue;
+			for (j = i; j <= i + 1; j++) {
+				if (p[j].revents == 0)
+					continue;
+				n = read(p[j].fd, buf, sizeof(buf));
+				for (off = 0; off < n; off += wrote) {
+					wrote = write(p[j ^ 1].fd, buf + off,
+					    (size_t)(n - off));
+					if (wrote <= 0)
+						break;
+				}
+				if (n <= 0 || off != n) {
+					close(p[i].fd);
+					close(p[i + 1].fd);
+					p[i].fd = p[i + 1].fd = -1;
+					break;
+				}
+			}
+		}
+		if (p[1].revents == 0 || (client = accept(listener, NULL,
+		    NULL)) == -1)
+			continue;
+		for (i = 2; i < (int)nitems(p) && p[i].fd != -1; i += 2)
+			;
+		if (!ready || i == (int)nitems(p) || (upstream =
+		    socket(AF_UNIX, SOCK_STREAM, 0)) == -1)
+			close(client);
+		else if (connect(upstream, (struct sockaddr *)&agent,
+		    sizeof(agent)) == -1) {
+			close(client);
+			close(upstream);
+		} else {
+			p[i].fd = client;
+			p[i + 1].fd = upstream;
+		}
+	}
+	_exit(0);
+}
+
+struct workflow_sensor {
+	const char	*name;
+	const char	*event;
+	const char	*text;
+	char		 id[16];
+};
+
+static void
+workflow_sensors(const char *sid, struct workflow_sensor *v, size_t n)
+{
+	char		 body[512], match[160];
+	size_t		 i;
+
+	for (i = 0; i < n; i++) {
+		match[0] = '\0';
+		if (v[i].text != NULL)
+			snprintf(match, sizeof(match), ",\"match\":[{"
+			    "\"name\":\"text\",\"value\":\"%s\"}]", v[i].text);
+		snprintf(body, sizeof(body), "\"name\":\"%s\",\"host\":[\"%s\"],"
+		    "\"on\":[{\"index\":0,\"event\":\"%s\"%s}],"
+		    "\"step\":[{\"id\":\"see\",\"read\":\"hello\"}]",
+		    v[i].name, sid, v[i].event, match);
+		r2_wf_new(body, v[i].id, sizeof(v[i].id));
+	}
+}
+
+/* Count runs by name, or only the runs that have settled. */
+static int
+workflow_sensor_runs(const char *name, bool settled)
+{
+	struct resp	 r;
+	char		 key[128];
+	const char	*v;
+	int		 i, n;
+
+	http("GET", CC "runs", NULL, &r);
+	EXPECT(&r, 200);
+	for (i = n = 0; ; i++) {
+		snprintf(key, sizeof(key), "arcana-console:runs.run.%d.name", i);
+		if ((v = jstr(&r, key)) == NULL)
+			break;
+		if (strcmp(v, name) != 0)
+			continue;
+		snprintf(key, sizeof(key), "arcana-console:runs.run.%d.state", i);
+		v = jstr(&r, key);
+		if (!settled || (v != NULL && strcmp(v, "running") != 0))
+			n++;
+	}
+	resp_free(&r);
+	return (n);
+}
+
+static void
+workflow_sensor_wait(const char *name, int n)
+{
+	int	 i;
+
+	for (i = 0; i < 150; i++) {
+		if (workflow_sensor_runs(name, true) == n)
+			return;
+		usleep(100000);
+	}
+	atf_tc_fail("workflow '%s' did not reach %d completed runs", name, n);
+}
+
+/* Append harmless lines to the Agent's stand-in kernel message buffer. */
+static void
+workflow_sensor_lines(const char *text, int count)
+{
+	FILE	*fp;
+	int	 i;
+
+	ATF_REQUIRE((fp = fopen("msgbuf", "a")) != NULL);
+	for (i = 1; i < count; i++)
+		ATF_REQUIRE(fprintf(fp, "%s warmup %d\n", text, i) > 0);
+	ATF_REQUIRE(fprintf(fp, "%s\n", text) > 0);
+	ATF_REQUIRE(fclose(fp) == 0);
+}
+
+/* Wait for the Agent's retained log to contain a fixture line. */
+static uint64_t
+workflow_sensor_event(const char *sid, const char *text)
+{
+	struct resp	 r;
+	const char	*head;
+	char		 path[128];
+	uint64_t	 last;
+	int		 i;
+
+	snprintf(path, sizeof(path), FLEET "%s/arcana-events:events/read", sid);
+	for (i = 0; i < 100; i++) {
+		rc_act(path, NULL, &r);
+		if (r.status == 200 && r.body != NULL &&
+		    strstr(r.body, text) != NULL &&
+		    (head = jstr(&r, "last")) != NULL) {
+			last = strtoull(head, NULL, 10);
+			resp_free(&r);
+			return (last);
+		}
+		resp_free(&r);
+		usleep(100000);
+	}
+	atf_tc_fail("the Agent never recorded '%s'", text);
+}
+
+CONSOLE_TC(workflows_event_restart, "A workflow resumes sensor observations "
+    "after an agent restart and does not replay older runs on reconnect")
+ATF_TC_BODY(workflows_event_restart, tc)
+{
+	struct workflow_sensor sensors[] = {
+		{ "went down", "host-down", NULL, "" },
+		{ "came back", "host-up", NULL, "" },
+		{ "first sensor", "kmsg", "lab sensor first", "" },
+		{ "ordinary catch-up", "kmsg", "lab sensor ordinary", "" },
+		{ "retained after restart", "kmsg", "lab sensor retained", "" },
+		{ "new after restart", "kmsg", "lab sensor live", "" },
+	};
+	struct authn	 a;
+	char		 sid[16], direct[16];
+	uint64_t	 old, retained, live;
+	int		 relay;
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	relay = workflow_sensor_bridge();
+	cc_host("sensor", "sensor.sock", sid, sizeof(sid));
+	cc_host("control", "jgd.sock", direct, sizeof(direct));
+	workflow_sensors(sid, sensors, nitems(sensors));
+	/* Observe the first subscription through the initially paused relay. */
+	workflow_sensor_wait("went down", 1);
+	ATF_REQUIRE(write(relay, "+", 1) == 1);
+	workflow_sensor_wait("came back", 1);
+	workflow_sensor_lines("lab sensor warm", 18);
+	(void)workflow_sensor_event(direct, "lab sensor warm\"");
+	workflow_sensor_lines("lab sensor first", 18);
+	workflow_sensor_wait("first sensor", 1);
+
+	/* The same Agent keeps an event during a transport reconnect. */
+	ATF_REQUIRE(write(relay, "-", 1) == 1);
+	workflow_sensor_wait("went down", 2);
+	workflow_sensor_lines("lab sensor ordinary", 18);
+	old = workflow_sensor_event(direct, "lab sensor ordinary\"");
+	ATF_REQUIRE(write(relay, "+", 1) == 1);
+	workflow_sensor_wait("came back", 2);
+	workflow_sensor_wait("ordinary catch-up", 1);
+	ATF_CHECK_EQ(1, workflow_sensor_runs("first sensor", false));
+
+	/* Hold off the reconnect until the restarted Agent has retained
+	 * a sensor event. It is a checkpoint, then live events resume. */
+	ATF_REQUIRE(write(relay, "-", 1) == 1);
+	workflow_sensor_wait("went down", 3);
+	agent_restart();
+	workflow_sensor_lines("lab sensor retained", 1);
+	retained = workflow_sensor_event(direct, "lab sensor retained\"");
+	ATF_REQUIRE_MSG(retained < old, "the Agent counter did not regress");
+	ATF_REQUIRE(write(relay, "+", 1) == 1);
+	workflow_sensor_wait("came back", 3);
+	ATF_CHECK_EQ(0, workflow_sensor_runs("retained after restart", false));
+
+	workflow_sensor_lines("lab sensor live", 1);
+	live = workflow_sensor_event(direct, "lab sensor live\"");
+	ATF_REQUIRE_MSG(live < old, "the live sensor did not reuse an old number");
+	workflow_sensor_wait("new after restart", 1);
+	ATF_CHECK_EQ(0, workflow_sensor_runs("retained after restart", false));
+	ATF_CHECK_EQ(1, workflow_sensor_runs("new after restart", false));
+	close(relay);
+}
+
 /* Wait for a step of a run's first host to reach a state; the run's
  * entry in r. */
 static void
@@ -36291,6 +36546,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, workflows_every_replace);
 	ATF_TP_ADD_TC(tp, fleet_stream_rejoin);
 	ATF_TP_ADD_TC(tp, workflows_events);
+	ATF_TP_ADD_TC(tp, workflows_event_restart);
 	ATF_TP_ADD_TC(tp, notify_cooldown_sessions);
 	ATF_TP_ADD_TC(tp, notify_cases_ways);
 	ATF_TP_ADD_TC(tp, notify_cases_cooldown);

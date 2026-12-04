@@ -649,8 +649,8 @@ ygula_history_set(cbl_conn *conn, uint32_t step, uint32_t keep, int hold,
 }
 
 int
-ygula_events(cbl_conn *conn, bool has_after, uint64_t after,
-    ucl_object_t **data, char *err, size_t errlen)
+ygula_events_with_last(cbl_conn *conn, bool has_after, uint64_t after,
+    ucl_object_t **data, bool *has_last, char *err, size_t errlen)
 {
 	struct arcana_events_events_read_input	 in;
 	struct arcana_events_events_read_output	 out;
@@ -659,6 +659,8 @@ ygula_events(cbl_conn *conn, bool has_after, uint64_t after,
 	int					 error;
 
 	*data = NULL;
+	if (has_last != NULL)
+		*has_last = false;
 	err[0] = '\0';
 	if ((n = yq_top("arcana-events", "events")) == NULL ||
 	    (act = yq_child(n, "read")) == NULL) {
@@ -672,12 +674,24 @@ ygula_events(cbl_conn *conn, bool has_after, uint64_t after,
 		return (ENOMEM);
 	memset(&out, 0, sizeof(out));
 	if ((error = yq_call(conn, n, NULL, act, &in, &out, a, err,
-	    errlen)) == 0)
+	    errlen)) == 0) {
+		if (has_last != NULL)
+			*has_last = out.has_last;
 		*data = yev_list_json(out.has_last, out.last, out.has_first,
 		    out.first, out.has_kept, out.kept, out.event.v,
 		    out.event.n);
+	}
 	cbl_yarena_free(a);
 	return (error);
+}
+
+int
+ygula_events(cbl_conn *conn, bool has_after, uint64_t after,
+    ucl_object_t **data, char *err, size_t errlen)
+{
+
+	return (ygula_events_with_last(conn, has_after, after, data, NULL, err,
+	    errlen));
 }
 
 const struct cbl_ynode *

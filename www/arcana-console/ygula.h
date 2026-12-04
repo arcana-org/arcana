@@ -66,6 +66,8 @@ int	ygula_history_set(cbl_conn *conn, uint32_t step, uint32_t keep,
  */
 int	ygula_events(cbl_conn *conn, bool has_after, uint64_t after,
 	    ucl_object_t **data, char *err, size_t errlen);
+int	ygula_events_with_last(cbl_conn *, bool, uint64_t, ucl_object_t **,
+	    bool *, char *, size_t);
 ucl_object_t *ygula_event_of(const cbl_msg *msg);
 const struct cbl_ynode *ygula_event_node(void);
 
