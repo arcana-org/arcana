@@ -14295,6 +14295,18 @@ case "$6" in
 	if [ -f edit-boot-during-live ]; then
 		./fake-sysrc.original -j 4 \
 		    'ifconfig_edge0_alias1=inet 192.0.2.90/24'
+	fi
+	if [ -f edit-sparse-during-live ]; then
+		./fake-sysrc.original -j 4 \
+		    'ifconfig_edge0_alias4=inet 192.0.2.94/24'
+	fi
+	if [ -f add-sparse-during-live ]; then
+		./fake-sysrc.original -j 4 \
+		    'ifconfig_edge0_alias4=inet 198.51.100.10/27'
+	fi
+	if [ -f shift-service-during-live ]; then
+		printf 'ifconfig_edge0_alias1="inet 192.0.2.92/24"\n' \
+		    > edge-root/etc/rc.conf.d/netif/40-override.conf
 	fi ;;
 alias)
 	if [ -f refuse-live-update ] && [ "$5" = 198.51.100.10/25 ]; then
@@ -14337,21 +14349,66 @@ case "$*" in
 	[ -f rc.defaults ] && grep -q "^$5=" rc.defaults || exit 1
 	sed -n "s/^$5=\"\(.*\)\"\$/\1/p" rc.defaults
 	exit ;;
-'-j 4 -i -Fn -s netif ifconfig_edge0_alias'[0-9]*)
+'-j 4 -i -F -n ifconfig_edge0_alias'[0-9]*)
+	if [ -f edge-root/etc/rc.conf.local ] && grep -q "^$6=" edge-root/etc/rc.conf.local; then
+		printf '/etc/rc.conf.local\n'
+		exit
+	fi
+	origin=$(./fake-sysrc.original "$@") || exit $?
+	printf '%s\n' "${origin#"$(pwd)/edge-root"}"
+	exit ;;
+'-j 4 -i -Fn -s netif ifconfig_edge0_alias'[0-9]*|\
+'-j 4 -i -n -s netif ifconfig_edge0_'*|\
+'-j 4 -i -n -s netif ipv6_ifconfig_edge0_alias'*|\
+'-j 4 -i -n -s netif ipv4_addrs_edge0')
 	[ "$FAKE_SYSRC_INSIDE_JAIL" = yes ] || exit 2
 	netif_conf=$(netif_files | while IFS= read -r file; do
 		grep -q "^$7=" "$file" && printf '%s\n' "$file"
 	done | tail -n 1)
+	if [ -z "$netif_conf" ] && [ -f edge-root/etc/rc.conf.local ] &&
+	    grep -q "^$7=" edge-root/etc/rc.conf.local; then
+		netif_conf=edge-root/etc/rc.conf.local
+	fi
 	if [ -n "$netif_conf" ]; then
-		printf '/%s\n' "${netif_conf#edge-root/}"
+		if [ "$4" = -Fn ]; then
+			printf '/%s\n' "${netif_conf#edge-root/}"
+		else
+			sed -n "s/^$7=\"\(.*\)\"\$/\1/p" "$netif_conf"
+		fi
 		exit
 	fi
-	exec ./fake-sysrc.original -j 4 -i -F -n "$7" ;;
+	if [ "$4" = -Fn ]; then
+		exec ./fake-sysrc -j 4 -i -F -n "$7"
+	fi
+	if grep -q "^$7=" edge-root/etc/rc.conf; then
+		sed -n "s/^$7=\"\(.*\)\"\$/\1/p" edge-root/etc/rc.conf | tail -n 1
+		exit
+	fi
+	exec ./fake-sysrc.original -j 4 -i -n "$7" ;;
+'-j 4 -i -s netif '*)
+	[ "$FAKE_SYSRC_INSIDE_JAIL" = yes ] || exit 2
+	shift 5
+	for key; do
+		value=$(./fake-sysrc -j 4 -i -n -s netif "$key") || exit $?
+		printf '%s: %s\n' "$key" "$value"
+		if [ -f multiline-netif ] && [ "$key" = ifconfig_edge0_alias4 ]; then
+			printf 'continuation of the previous value\n'
+		fi
+	done
+	exit ;;
 '-j 4 -AN -s netif')
 	[ "$FAKE_SYSRC_INSIDE_JAIL" = yes ] || exit 2
-	for file in rc.defaults edge-root/etc/rc.conf $(netif_files); do
+	for file in rc.defaults edge-root/etc/rc.conf edge-root/etc/rc.conf.local $(netif_files); do
 		[ ! -f "$file" ] || sed -n 's/=.*//p' "$file"
 	done | sort -u
+	exit ;;
+'-j 4 -l -s netif')
+	[ "$FAKE_SYSRC_INSIDE_JAIL" = yes ] || exit 2
+	printf '/etc/rc.conf /etc/rc.conf.local'
+	netif_files | while IFS= read -r file; do
+		printf ' /%s' "${file#edge-root/}"
+	done
+	printf '\n'
 	exit ;;
 esac
 if [ "$*" = '-j 4 -i -n ifconfig_edge0_alias0' ] &&
@@ -14672,6 +14729,41 @@ safe_alias_terminal_service_cleanup()
 	stop_daemon
 }
 
+atf_test_case safe_alias_shifted_service cleanup
+safe_alias_shifted_service_head()
+{
+	atf_set descr 'Safe compaction refuses a service override of a shifted middle alias'
+}
+safe_alias_shifted_service_body()
+{
+	local file
+
+	safe_alias_start
+	mkdir -p edge-root/etc/rc.conf.d/netif
+	file=edge-root/etc/rc.conf.d/netif/40-override.conf
+	printf 'ifconfig_edge0_alias1="inet 192.0.2.92/24"\n' > "$file"
+	: > if-address.calls
+	atf_check -s exit:1 \
+	    -o match:'ifconfig_edge0_alias1 has a service-specific boot assignment' \
+	    "$JGC" -s -p -j edge -c "$SOCK" interface edge0 remove 198.51.100.10
+	safe_alias_expect_unchanged
+	atf_check -o empty cat if-address.calls
+	atf_check -o inline:'ifconfig_edge0_alias1="inet 192.0.2.92/24"\n' cat "$file"
+
+	rm "$file"
+	touch shift-service-during-live
+	atf_check -s exit:1 \
+	    -o match:'ifconfig_edge0_alias1 has a service-specific boot assignment.*undone' \
+	    "$JGC" -s -p -j edge -c "$SOCK" interface edge0 remove 198.51.100.10
+	safe_alias_expect_unchanged
+	atf_check -o inline:'ifconfig_edge0_alias1="inet 192.0.2.92/24"\n' cat "$file"
+	atf_check -o not-match:'^-j 4 ifconfig_edge0_alias0=' cat sysrc.log
+}
+safe_alias_shifted_service_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case safe_alias_terminal_sparse cleanup
 safe_alias_terminal_sparse_head()
 {
@@ -14729,6 +14821,351 @@ safe_alias_terminal_sparse_body()
 	atf_check -o empty cat live-address
 }
 safe_alias_terminal_sparse_cleanup()
+{
+	stop_daemon
+}
+
+safe_alias_sparse_start()
+{
+	export FAKE_SPARSE_RC_REPLACE=yes
+	safe_alias_start
+	cat > edge-root/etc/rc.conf <<'EOF'
+ifconfig_edge0_alias0="inet6 2001:db8::5/64"
+ifconfig_edge0_alias4="inet 198.51.100.10/27"
+ifconfig_edge0_alias7="inet 192.0.2.97/24"
+EOF
+	cp edge-root/etc/rc.conf sparse.before
+	sort sparse.before > sparse.sorted
+	: > if-address.calls
+}
+
+atf_test_case safe_alias_sparse_local cleanup
+safe_alias_sparse_local_head()
+{
+	atf_set descr 'Safe removal unsets only the sparse local slot and cancellation restores it'
+}
+safe_alias_sparse_local_body()
+{
+	local action file id
+
+	safe_alias_sparse_start
+	file=edge-root/etc/rc.conf
+	grep -v '^ifconfig_edge0_alias4=' sparse.before > sparse.after
+	chmod 0640 "$file"
+	stat -f '%u:%g:%Lp' "$file" > original.metadata
+	for action in cancel confirm; do
+		cp sparse.before "$file"
+		printf '198.51.100.10/26\n' > live-address
+		atf_check -o save:queued.out "$JGC" -q -s -p -W 30 \
+		    -j edge -c "$SOCK" interface edge0 remove 198.51.100.10
+		id=$(queued_id queued.out)
+		wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+		    atf_fail 'the sparse removal did not reach confirmation'
+		atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+		atf_check cmp sparse.after "$file"
+		atf_check -o file:original.metadata stat -f '%u:%g:%Lp' "$file"
+		atf_check -o empty cat live-address
+		if [ "$action" = cancel ]; then
+			printf 'ifconfig_edge0_alias9="inet 192.0.2.99/24"\n' >> "$file"
+			{ cat sparse.before; grep '^ifconfig_edge0_alias9=' "$file"; } |
+			    sort > cancelled.sorted
+			atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+			atf_check -s exit:1 -o match:'cancelled.*undone' \
+			    "$JGC" -c "$SOCK" job -w "$id"
+			atf_check -o file:cancelled.sorted sort "$file"
+			atf_check -o file:original.metadata stat -f '%u:%g:%Lp' "$file"
+			atf_check -o inline:'198.51.100.10/26\n' cat live-address
+		else
+			atf_check -o match:'confirmed: it stays' \
+			    "$JGC" -c "$SOCK" job -w "$id"
+			atf_check cmp sparse.after "$file"
+		fi
+	done
+}
+safe_alias_sparse_local_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_alias_sparse_refused cleanup
+safe_alias_sparse_refused_head()
+{
+	atf_set descr 'Safe sparse removal refuses duplicate, foreign and unsupported boot aliases before touching live state'
+}
+safe_alias_sparse_refused_body()
+{
+	local dir file kind
+
+	safe_alias_sparse_start
+	file=edge-root/etc/rc.conf
+	dir=edge-root/etc/rc.conf.d/netif
+	mkdir -p "$dir"
+	for kind in duplicate across_gap consecutive same_key foreign service inherited \
+	    unsupported empty legacy range hostname latent; do
+		cp sparse.before "$file"
+		case "$kind" in
+		duplicate)
+			printf 'ifconfig_edge0_alias8="inet 198.51.100.10/25"\n' >> "$file" ;;
+		across_gap)
+			printf 'ifconfig_edge0_alias1="inet 198.51.100.10/27"\n' >> "$file" ;;
+		consecutive)
+			grep -v '^ifconfig_edge0_alias4=' sparse.before > "$file"
+			printf 'ifconfig_edge0_alias1="inet 198.51.100.10/27"\n' >> "$file"
+			printf 'ifconfig_edge0_alias2="inet 198.51.100.10/27"\n' >> "$file" ;;
+		same_key)
+			printf 'ifconfig_edge0_alias4="inet 198.51.100.10/27"\n' >> "$file" ;;
+		foreign)
+			grep -v '^ifconfig_edge0_alias4=' sparse.before > "$file"
+			grep '^ifconfig_edge0_alias4=' sparse.before > edge-root/etc/rc.conf.local ;;
+		service)
+			grep -v '^ifconfig_edge0_alias4=' sparse.before > "$file"
+			grep '^ifconfig_edge0_alias4=' sparse.before > "$dir/40-alias.conf" ;;
+		inherited)
+			printf 'ifconfig_edge0_alias4="inet 192.0.2.98/24"\n' > rc.defaults ;;
+		unsupported)
+			grep -v '^ifconfig_edge0_alias4=' sparse.before > "$file"
+			printf 'ifconfig_edge0_alias4="inet vhid 4 198.51.100.10/27"\n' >> "$file" ;;
+		empty)
+			printf 'ifconfig_edge0_alias2=""\n' >> "$file" ;;
+		legacy)
+			printf 'ifconfig_edge0_aliases="inet 198.51.100.10/27"\n' >> "$file" ;;
+		range)
+			grep -v '^ifconfig_edge0_alias4=' sparse.before > "$file"
+			printf 'ifconfig_edge0_alias4="inet 198.51.100.8-12/27"\n' >> "$file" ;;
+		hostname)
+			grep -v '^ifconfig_edge0_alias4=' sparse.before > "$file"
+			printf 'ifconfig_edge0_alias4="inet lab.invalid/27"\n' >> "$file" ;;
+		latent)
+			printf '%s\n' 'other="${ifconfig_edge0_alias4:=inet 192.0.2.94/24}"' \
+			    > edge-root/etc/rc.conf.local ;;
+		esac
+		cp "$file" rc.before
+		atf_check -s exit:1 -o match:'ifconfig_edge0_alias(1|4|es)' \
+		    "$JGC" -s -p -j edge -c "$SOCK" interface edge0 remove 198.51.100.10
+		atf_check cmp rc.before "$file"
+		atf_check -o empty cat if-address.calls
+		atf_check -o inline:'198.51.100.10/26\n' cat live-address
+		rm -f rc.defaults edge-root/etc/rc.conf.local "$dir/40-alias.conf"
+	done
+	cp sparse.before "$file"
+	touch multiline-netif
+	atf_check -s exit:1 -o match:'could not read the boot alias values' \
+	    "$JGC" -s -p -j edge -c "$SOCK" interface edge0 remove 198.51.100.10
+	atf_check cmp sparse.before "$file"
+	atf_check -o empty cat if-address.calls
+	atf_check -o inline:'198.51.100.10/26\n' cat live-address
+}
+safe_alias_sparse_refused_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_alias_sparse_conflict cleanup
+safe_alias_sparse_conflict_head()
+{
+	atf_set descr 'Safe sparse removal preserves a newer boot edit and restores a failed unset'
+}
+safe_alias_sparse_conflict_body()
+{
+	local file
+
+	safe_alias_sparse_start
+	file=edge-root/etc/rc.conf
+	touch edit-sparse-during-live
+	atf_check -s exit:1 -o match:'ifconfig_edge0_alias4.*changed before the address edit' \
+	    "$JGC" -s -p -j edge -c "$SOCK" interface edge0 remove 198.51.100.10
+	atf_check -o match:'^ifconfig_edge0_alias4="inet 192.0.2.94/24"$' cat "$file"
+	atf_check -o inline:'198.51.100.10/26\n' cat live-address
+	rm edit-sparse-during-live
+	grep -v '^ifconfig_edge0_alias4=' sparse.before > "$file"
+	touch add-sparse-during-live
+	atf_check -s exit:1 -o match:'ifconfig_edge0_alias4.*changed before the address edit' \
+	    "$JGC" -s -p -j edge -c "$SOCK" interface edge0 remove 198.51.100.10
+	atf_check -o file:sparse.sorted sort "$file"
+	atf_check -o inline:'198.51.100.10/26\n' cat live-address
+	rm add-sparse-during-live
+	cp sparse.before "$file"
+	touch refuse-sparse-unset
+	atf_check -s exit:1 -o match:'/etc/rc.conf: Input/output error.*undone' \
+	    "$JGC" -s -p -j edge -c "$SOCK" interface edge0 remove 198.51.100.10
+	atf_check -o file:sparse.sorted sort "$file"
+	atf_check -o inline:'198.51.100.10/26\n' cat live-address
+
+	touch edit-sparse-during-save
+	atf_check -s exit:1 -o match:'/etc/rc.conf: Stale.*undone' \
+	    "$JGC" -s -p -j edge -c "$SOCK" interface edge0 remove 198.51.100.10
+	{ cat sparse.before; printf 'ifconfig_edge0_alias9="inet 192.0.2.99/24"\n'; } |
+	    sort > edited.sorted
+	atf_check -o file:edited.sorted sort "$file"
+	atf_check -o inline:'198.51.100.10/26\n' cat live-address
+}
+safe_alias_sparse_conflict_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_alias_sparse_ownership cleanup
+safe_alias_sparse_ownership_head()
+{
+	atf_set descr 'Sparse removal keeps the original file if its owner cannot be retained'
+}
+safe_alias_sparse_ownership_body()
+{
+	local file
+
+	safe_alias_sparse_start
+	file=edge-root/etc/rc.conf
+	stat -f '%i:%u:%g:%Lp' "$file" > original.metadata
+	touch refuse-sparse-chown
+	atf_check -s exit:1 -o match:'/etc/rc.conf: Operation not permitted.*undone' \
+	    "$JGC" -s -p -j edge -c "$SOCK" interface edge0 remove 198.51.100.10
+	atf_check -s exit:1 test -e refuse-sparse-chown
+	atf_check cmp sparse.before "$file"
+	atf_check -o file:original.metadata stat -f '%i:%u:%g:%Lp' "$file"
+	atf_check -o inline:'198.51.100.10/26\n' cat live-address
+}
+safe_alias_sparse_ownership_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_alias_sparse_undo_duplicate cleanup
+safe_alias_sparse_undo_duplicate_head()
+{
+	atf_set descr 'Sparse rollback preserves a newer alias for the same boot address'
+}
+safe_alias_sparse_undo_duplicate_body()
+{
+	local file id
+
+	safe_alias_sparse_start
+	file=edge-root/etc/rc.conf
+	atf_check -o save:queued.out "$JGC" -q -s -p -W 30 \
+	    -j edge -c "$SOCK" interface edge0 remove 198.51.100.10
+	id=$(queued_id queued.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail 'the sparse removal did not reach confirmation'
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	printf 'ifconfig_edge0_alias9="inet 198.51.100.10/27"\n' >> "$file"
+	cp "$file" newer
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'ifconfig_edge0_alias9 now keeps.*ifconfig_edge0_alias4' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check cmp newer "$file"
+	atf_check -o inline:'198.51.100.10/26\n' cat live-address
+}
+safe_alias_sparse_undo_duplicate_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_alias_sparse_host cleanup
+safe_alias_sparse_host_head()
+{
+	atf_set descr 'A host sparse removal edits only the rooted canonical fixture'
+}
+safe_alias_sparse_host_body()
+{
+	local root file
+
+	root="$(pwd)/root"
+	mkdir -p "$root/etc"
+	DAEMON_ARGS="--root $root"
+	start_daemon
+	file="$root/etc/rc.conf"
+	cat > "$file" <<'EOF'
+ifconfig_lo0_alias0="inet 192.0.2.1/24"
+ifconfig_lo0_alias4="inet 127.0.0.1/8"
+EOF
+	printf 'unrelated="first\n\rifconfig_lo0_alias4=keep this\nlast"\n' >> "$file"
+	cp "$file" original
+	sed '/^ifconfig_lo0_alias4=/d' "$file" > expected
+	cat > "$root/etc/defaults" <<'EOF'
+source_rc_confs()
+{
+	local f
+
+	for f in $rc_conf_files; do
+		if [ -r "$f" ]; then
+			. "$f"
+		fi
+	done
+}
+rc_conf_files="${RC_DEFAULTS%/*}/rc.conf ${RC_DEFAULTS%/*}/rc.conf.local"
+EOF
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+root="$(pwd)/root/etc"
+export RC_DEFAULTS="$root/defaults"
+case "$*" in
+'-l -s netif')
+	printf '/etc/rc.conf /etc/rc.conf.local\n' ;;
+'-i -s netif '*)
+	shift 3
+	exec /usr/sbin/sysrc -i "$@" ;;
+'-AN -s netif')
+	exec /usr/sbin/sysrc -AN ;;
+'-i -Fn -s netif ifconfig_lo0_alias4')
+	path=$(/usr/sbin/sysrc -i -Fn "$5") || exit $?
+	[ "$path" = "$root/rc.conf" ] || exit 2
+	printf '/etc/rc.conf\n' ;;
+'-i -n -s netif ifconfig_lo0_alias'[0-9]*)
+	exec /usr/sbin/sysrc -i -n "$5" ;;
+'-i -n ifconfig_lo0_alias'[0-9]*|'-i -Dn ifconfig_lo0_alias4')
+	exec /usr/sbin/sysrc "$@" ;;
+*) exit 2 ;;
+esac
+EOF
+	cat > fake-ifconfig <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> if-address.calls
+[ "$*" = 'lo0 inet 127.0.0.1 -alias' ]
+EOF
+	chmod +x fake-sysrc fake-ifconfig
+	printf '%s\n' 'other="${ifconfig_lo0_alias4:=inet 192.0.2.94/24}"' \
+	    > "$file.local"
+	atf_check -s exit:1 -o match:'ifconfig_lo0_alias4 needs one literal' \
+	    "$JGC" -s -p -c "$SOCK" interface lo0 remove 127.0.0.1
+	atf_check -s exit:1 test -e if-address.calls
+	atf_check cmp original "$file"
+	rm "$file.local"
+	atf_check -o match:'done' "$JGC" -s -p -c "$SOCK" interface lo0 remove 127.0.0.1
+	atf_check cmp expected "$file"
+	atf_check -o inline:'lo0 inet 127.0.0.1 -alias\n' cat if-address.calls
+}
+safe_alias_sparse_host_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_alias_sparse_peer cleanup
+safe_alias_sparse_peer_head()
+{
+	atf_set descr 'A sparse peer or broadcast address is not itself a boot alias'
+}
+safe_alias_sparse_peer_body()
+{
+	local file id
+
+	safe_alias_sparse_start
+	file=edge-root/etc/rc.conf
+	grep -v '^ifconfig_edge0_alias4=' sparse.before > "$file"
+	cat >> "$file" <<'EOF'
+ifconfig_edge0_alias4="inet 192.0.2.94 198.51.100.10 netmask 255.255.255.0"
+ifconfig_edge0_alias5="inet 192.0.2.95/24 broadcast 198.51.100.10"
+EOF
+	cp "$file" rc.before
+	atf_check -o save:queued.out "$JGC" -q -s -p -W 30 \
+	    -j edge -c "$SOCK" interface edge0 remove 198.51.100.10
+	id=$(queued_id queued.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail 'the live-only removal did not reach confirmation'
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	atf_check -o match:'confirmed: it stays' "$JGC" -c "$SOCK" job -w "$id"
+	atf_check cmp rc.before "$file"
+	atf_check -o empty cat live-address
+}
+safe_alias_sparse_peer_cleanup()
 {
 	stop_daemon
 }
@@ -33418,7 +33855,15 @@ atf_init_test_cases()
 	atf_add_test_case safe_alias_changed_before_save
 	atf_add_test_case alias_untracked_changed_during_live
 	atf_add_test_case safe_alias_terminal_service
+	atf_add_test_case safe_alias_shifted_service
 	atf_add_test_case safe_alias_terminal_sparse
+	atf_add_test_case safe_alias_sparse_local
+	atf_add_test_case safe_alias_sparse_refused
+	atf_add_test_case safe_alias_sparse_conflict
+	atf_add_test_case safe_alias_sparse_ownership
+	atf_add_test_case safe_alias_sparse_undo_duplicate
+	atf_add_test_case safe_alias_sparse_host
+	atf_add_test_case safe_alias_sparse_peer
 	atf_add_test_case safe_alias_timeout
 	atf_add_test_case safe_alias_keep
 	atf_add_test_case safe_if_set_partial

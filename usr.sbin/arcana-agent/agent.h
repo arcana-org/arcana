@@ -881,8 +881,10 @@ struct rc_alias_slot {
 	const char		*effective;
 	const char		*assigned;
 };
+struct rc_alias_remove;
 struct rc_alias_change {
 	struct rc_alias_slot	*slots;
+	struct rc_alias_remove	*remove;
 	size_t			 nslots;
 	size_t			 attempted;
 };
@@ -2142,6 +2144,8 @@ char		*scope_slurp_stat(struct work *, const char *, size_t *,
 char		*scope_slurp(struct work *, const char *, size_t *);
 int		 scope_replace(struct work *, const char *, const char *,
 		    size_t, mode_t, const char *);
+int		 scope_replace_checked(struct work *, const char *, const char *,
+		    size_t, const struct stat *);
 int		 file_replace(const char *, const char *, size_t, mode_t);
 /* invidia/ynetconf.c: an undo that failed, logged and told */
 void		 undo_report(const char *, int, const char *);

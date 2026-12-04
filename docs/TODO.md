@@ -810,8 +810,10 @@ Written and tested with stand-ins only:
   a boot-only save. They also check a write or unset that takes effect
   before failure, inherited slots and later independent edits. The
   terminal-slot cases cover inherited defaults, service files in the
-  target jail and later aliases past a gap. Locating a removal target
-  beyond the first gap remains open.
+  target jail and later aliases past a gap. The sparse-alias cases
+  remove and restore one literal alias beyond a gap in /etc/rc.conf,
+  preserve neighboring settings and file ownership, and reject
+  duplicate addresses or a netif service override on a shifted slot.
 - Safe shared-network jail address jobs restore the live address order
   and the edited jail.conf file independently. `agent_test:address_safe`
   checks included files, failed verification and later edits to either

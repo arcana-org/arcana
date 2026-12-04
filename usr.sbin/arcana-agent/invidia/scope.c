@@ -991,7 +991,7 @@ scope_mkdirs(struct work *w, const char *dir)
  */
 static int
 replace_at(int dfd, const char *base, const char *text, size_t len,
-    mode_t mode, const char *keep)
+    mode_t mode, const char *keep, const struct stat *before)
 {
 	struct stat	 sb;
 	char		 tmp[NAME_MAX + 1], backup[NAME_MAX + 1];
@@ -1017,9 +1017,10 @@ replace_at(int dfd, const char *base, const char *text, size_t len,
 		if (n <= 0)
 			break;
 	}
-	/* Another's file stays another's: only root may give it away. */
+	/* A guarded replacement must retain the original ownership. */
 	if (off < len || (there && fchown(fd, sb.st_uid, sb.st_gid) == -1 &&
-	    errno != EPERM) || fchmod(fd, mode) == -1 || fsync(fd) == -1) {
+	    (before != NULL || errno != EPERM)) || fchmod(fd, mode) == -1 ||
+	    fsync(fd) == -1) {
 		e = errno;
 		close(fd);
 		(void)unlinkat(dfd, tmp, 0);
@@ -1043,6 +1044,14 @@ replace_at(int dfd, const char *base, const char *text, size_t len,
 		} else if (errno != ENOENT)
 			goto fail;
 	}
+	if (before != NULL && (fstatat(dfd, base, &sb, AT_SYMLINK_NOFOLLOW) !=
+	    0 || before->st_dev != sb.st_dev || before->st_ino != sb.st_ino ||
+	    before->st_size != sb.st_size ||
+	    timespeccmp(&before->st_mtim, &sb.st_mtim, !=) ||
+	    timespeccmp(&before->st_ctim, &sb.st_ctim, !=))) {
+		errno = ESTALE;
+		goto fail;
+	}
 	if (renameat(dfd, tmp, dfd, base) == -1)
 		goto fail;
 	(void)fsync(dfd);
@@ -1059,9 +1068,9 @@ fail:
  * does: whole or as it was, its owner kept, mode its mode (0: the one it
  * has).  With keep, the file as it was stays beside it under that name.
  */
-int
-scope_replace(struct work *w, const char *path, const char *text, size_t len,
-    mode_t mode, const char *keep)
+static int
+scope_replace_version(struct work *w, const char *path, const char *text,
+    size_t len, mode_t mode, const char *keep, const struct stat *before)
 {
 	const char	*base;
 	int		 dfd, rc, e;
@@ -1073,11 +1082,28 @@ scope_replace(struct work *w, const char *path, const char *text, size_t len,
 		return (0);
 	if ((dfd = scope_open_dir(w, path, &base)) == -1)
 		return (-1);
-	rc = replace_at(dfd, base, text, len, mode, keep);
+	rc = replace_at(dfd, base, text, len, mode, keep, before);
 	e = errno;
 	close(dfd);
 	errno = e;
 	return (rc);
+}
+
+int
+scope_replace(struct work *w, const char *path, const char *text, size_t len,
+    mode_t mode, const char *keep)
+{
+
+	return (scope_replace_version(w, path, text, len, mode, keep, NULL));
+}
+
+/* Recheck the read version immediately before publishing the new file. */
+int
+scope_replace_checked(struct work *w, const char *path, const char *text,
+    size_t len, const struct stat *before)
+{
+
+	return (scope_replace_version(w, path, text, len, 0, NULL, before));
 }
 
 /*
@@ -1101,7 +1127,7 @@ file_replace(const char *path, const char *text, size_t len, mode_t mode)
 	if ((dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) == -1)
 		return (-1);
 	rc = replace_at(dfd, slash != NULL ? slash + 1 : path, text, len, mode,
-	    NULL);
+	    NULL, NULL);
 	e = errno;
 	close(dfd);
 	errno = e;

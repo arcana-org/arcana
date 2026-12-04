@@ -6,18 +6,25 @@
 
 /*
  * Invidia: what of the network is kept in rc.conf, so that a change
- * made live is there again after a boot.  Everything is read and
- * written through sysrc(8), each run a step of the trace.
+ * made live is there again after a boot. sysrc(8) resolves the boot
+ * settings. A confirmed single-owner sparse alias is edited in its
+ * canonical file.
  */
 
 #include <sys/types.h>
 
+#include <netinet/in.h>
+#include <arpa/inet.h>
+
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "agent.h"
+#include "varconf.h"
 
 #define	ALIAS_MAX	256	/* aliases of one interface looked through */
 
@@ -389,6 +396,59 @@ rc_alias_netif(struct work *w, const char *mode, const char *key,
 	return (run_read(w, scope_jexec(w, argv), res));
 }
 
+static int
+rc_alias_netif_read(struct work *w, const char *key, const char **value,
+    const char **errp)
+{
+	struct execres	 res;
+	size_t		 n;
+
+	*value = NULL;
+	if (rc_alias_netif(w, "-n", key, &res) != 0) {
+		if (rc_missing(&res))
+			return (0);
+	} else if (!res.truncated && res.errlen == 0 && res.out != NULL) {
+		n = strcspn(res.out, "\n");
+		if (res.out[n] == '\0' || res.out[n + 1] == '\0') {
+			*value = wstrndup(w, res.out, n);
+			return (0);
+		}
+	}
+	*errp = wfmt(w, "could not read boot alias %s", key);
+	return (-1);
+}
+
+/* A shifted slot needs the same value and source in the boot service. */
+static int
+rc_alias_same_source(struct work *w, const char *key, const char *value,
+    const char **errp)
+{
+	struct execres	 global, netif;
+	const char	*effective, *current;
+
+	if (rc_alias_netif_read(w, key, &effective, errp) != 0)
+		return (-1);
+	if (rc_origin(w, key, &global) != 0 || global.truncated ||
+	    global.outlen == 0 || global.errlen != 0 ||
+	    rc_alias_netif(w, "-Fn", key, &netif) != 0 || netif.truncated ||
+	    netif.outlen == 0 || netif.errlen != 0) {
+		*errp = wfmt(w, "could not check the boot source of %s", key);
+		return (-1);
+	}
+	if (rc_same(global.out, netif.out)) {
+		if (rc_same(effective, value))
+			return (0);
+		if (rc_read(w, key, &current, errp) != 0)
+			return (-1);
+		if (!rc_same(current, value)) {
+			*errp = wfmt(w, "%s changed before the address edit", key);
+			return (-1);
+		}
+	}
+	*errp = wfmt(w, "%s has a service-specific boot assignment", key);
+	return (-1);
+}
+
 /* An empty slot stops boot's scan. Missing slots alone do not stop it. */
 static int
 rc_alias_check_empty(struct work *w, const char *key, const char **errp)
@@ -428,10 +488,9 @@ rc_alias_check_empty(struct work *w, const char *key, const char **errp)
 }
 
 static int
-rc_alias_terminal(struct work *w, const char *key, const char **value,
-    const char **errp)
+rc_alias_terminal(struct work *w, const char *key, const char *current,
+    const char **value, const char **errp)
 {
-	struct execres	 global, netif;
 	const char	*fallback, *e;
 
 	*value = NULL;
@@ -439,17 +498,8 @@ rc_alias_terminal(struct work *w, const char *key, const char **value,
 		*errp = wfmt(w, "could not read the default for %s: %s", key, e);
 		return (-1);
 	}
-	if (rc_origin(w, key, &global) != 0 || global.truncated ||
-	    global.outlen == 0 || global.errlen != 0 ||
-	    rc_alias_netif(w, "-Fn", key, &netif) != 0 || netif.truncated ||
-	    netif.outlen == 0 || netif.errlen != 0) {
-		*errp = wfmt(w, "could not check the boot source of %s", key);
+	if (rc_alias_same_source(w, key, current, errp) != 0)
 		return (-1);
-	}
-	if (!rc_same(global.out, netif.out)) {
-		*errp = wfmt(w, "%s has a service-specific boot assignment", key);
-		return (-1);
-	}
 	if (fallback != NULL) {
 		if (rc_alias_check_empty(w, key, errp) != 0)
 			return (-1);
@@ -459,6 +509,428 @@ rc_alias_terminal(struct work *w, const char *key, const char **value,
 	return (0);
 }
 
+#define SPARSE_RC "/etc/rc.conf"
+
+struct rc_alias_hit {
+	const char	*key;
+	const char	*value;
+	unsigned long	 number;
+	bool		 standalone;
+};
+
+struct rc_alias_remove {
+	const char	*ifname;
+	const char	*addr;
+	struct rc_alias_hit boot;
+	int		 gap;
+	bool		 sparse;
+};
+
+static const char *
+rc_alias_rooted(struct work *w, const char *path)
+{
+
+	if (w->jail == NULL && opts.root != NULL)
+		return (wfmt(w, "%s%s", opts.root, path));
+	return (path);
+}
+
+/* Return the family and binary address of a numeric ifconfig operand. */
+static int
+rc_alias_numeric(const char *word, unsigned char *ip)
+{
+	char	 name[INET6_ADDRSTRLEN];
+	size_t	 n;
+
+	n = strcspn(word, "/%");
+	if (n >= sizeof(name))
+		return (AF_UNSPEC);
+	memcpy(name, word, n);
+	name[n] = '\0';
+	if (inet_pton(AF_INET, name, ip) == 1)
+		return (AF_INET);
+	if (inet_pton(AF_INET6, name, ip) == 1)
+		return (AF_INET6);
+	return (AF_UNSPEC);
+}
+
+enum rc_alias_match {
+	RC_ALIAS_NO_MATCH,
+	RC_ALIAS_STANDALONE,
+	RC_ALIAS_OPTIONS,
+	RC_ALIAS_AMBIGUOUS,
+};
+
+/*
+ * Only a group's first address is primary. network.subr accepts another
+ * group at each family keyword and ifconfig accepts options after the
+ * primary address. A secondary group would be lost if we unset its key.
+ */
+static enum rc_alias_match
+rc_alias_match(struct work *w, const char *value, const char *addr, int family)
+{
+	unsigned char	 ip[sizeof(struct in6_addr)], want[sizeof(ip)];
+	char		*words, *word, *end, *suffix, *start;
+	size_t		 len;
+	int		 af, got;
+	bool		 primary, group, first;
+	enum rc_alias_match match;
+
+	af = rc_alias_numeric(addr, want);
+	len = af == AF_INET ? sizeof(struct in_addr) : sizeof(struct in6_addr);
+	start = words = wstrdup(w, value);
+	primary = group = first = false;
+	match = RC_ALIAS_NO_MATCH;
+	while ((word = strsep(&words, " \t")) != NULL) {
+		if (*word == '\0')
+			continue;
+		if (strcmp(word, "inet") == 0 || strcmp(word, "inet6") == 0 ||
+		    strcmp(word, "link") == 0 || strcmp(word, "ether") == 0) {
+			if (match != RC_ALIAS_NO_MATCH)
+				return (RC_ALIAS_AMBIGUOUS);
+			family = strcmp(word, "inet") == 0 ? AF_INET :
+			    strcmp(word, "inet6") == 0 ? AF_INET6 : AF_LINK;
+			group = word != start;
+			first = !group;
+			primary = false;
+			continue;
+		}
+		if (primary || family != af)
+			continue;
+		primary = true;
+		got = rc_alias_numeric(word, ip);
+		/* Ranges, hostnames and other unparsed addresses may match. */
+		if (got == AF_UNSPEC)
+			return (RC_ALIAS_AMBIGUOUS);
+		if (got != af || memcmp(ip, want, len) != 0)
+			continue;
+		if (group || strchr(word, '%') != NULL)
+			return (RC_ALIAS_AMBIGUOUS);
+		suffix = strchr(word, '/');
+		if (suffix != NULL && (!isdigit((unsigned char)suffix[1]) ||
+		    strtoul(suffix + 1, &end, 10) > (af == AF_INET ? 32 : 128) ||
+		    *end != '\0'))
+			return (RC_ALIAS_AMBIGUOUS);
+		match = first && (words == NULL || words[strspn(words, " \t")] ==
+		    '\0') ? RC_ALIAS_STANDALONE : RC_ALIAS_OPTIONS;
+	}
+	return (match);
+}
+
+static int
+rc_alias_file(struct work *w, const char *path, struct vc_file *f,
+    struct stat *sb)
+{
+	char	*buf;
+	size_t	 len;
+	int	 rc;
+
+	buf = scope_slurp_stat(w, rc_alias_rooted(w, path), &len, sb);
+	if (buf == NULL)
+		return (-1);
+	rc = vc_parse(f, VC_SH, buf, len, NULL, 0);
+	explicit_bzero(buf, len);
+	return (rc);
+}
+
+static int
+rc_alias_literal(const struct vc_file *f, const char *key, const char **value)
+{
+	const struct vc_assign *a;
+	size_t			 i;
+
+	*value = NULL;
+	if (!vc_sh_settled(f, key))
+		return (-1);
+	for (i = 0; i < f->na; i++) {
+		a = &f->a[i];
+		if (strcmp(a->name, key) != 0)
+			continue;
+		if (*value != NULL || a->nstmt != 1 || a->value == NULL)
+			return (-1);
+		*value = a->value;
+	}
+	return (0);
+}
+
+/* Unsetting one local literal must not expose a second assignment. */
+static int
+rc_alias_sparse_literal(struct work *w, const char *key, const char **value,
+    const char **errp)
+{
+	struct execres	 list;
+	struct vc_file	 f;
+	struct stat	 sb;
+	const char	*v;
+	char		*files, *path;
+	bool		 canonical, seen, valid;
+
+	*value = NULL;
+	if (rc_alias_netif(w, "-l", NULL, &list) != 0 || list.outlen == 0 ||
+	    list.truncated || list.errlen != 0)
+		goto ambiguous;
+	files = wstrdup(w, list.out);
+	seen = false;
+	while ((path = strsep(&files, " \t\n")) != NULL) {
+		if (*path == '\0')
+			continue;
+		if (*path != '/')
+			goto ambiguous;
+		canonical = strcmp(path, SPARSE_RC) == 0;
+		if (rc_alias_file(w, path, &f, &sb) != 0) {
+			if (!canonical && errno == ENOENT)
+				continue;
+			goto ambiguous;
+		}
+		valid = rc_alias_literal(&f, key, &v) == 0 &&
+		    (v == NULL || (canonical && !seen));
+		if (canonical && valid && v != NULL)
+			*value = wstrdup(w, v);
+		seen |= canonical;
+		vc_free(&f);
+		if (!valid)
+			goto ambiguous;
+	}
+	if (seen)
+		return (0);
+ambiguous:
+	*errp = wfmt(w, "%s needs one literal assignment in " SPARSE_RC, key);
+	return (-1);
+}
+
+/* The native boot inventory includes names beyond a gap and legacy keys. */
+static int
+rc_alias_find(struct work *w, const struct rc_alias_remove *remove,
+    struct rc_alias_hit *hit, const char **errp)
+{
+	struct execres	 res;
+	enum rc_alias_match match;
+	const char	*v, *prefix, *legacy, *list, *range;
+	char		**argv, *lines, *name, *end, *items, *item;
+	unsigned long	 n, empty;
+	size_t		 len, oldlen, namelen, argc, cap, i;
+	bool		 numbered, old;
+
+	memset(hit, 0, sizeof(*hit));
+	if (rc_alias_netif(w, "-AN", NULL, &res) != 0 || res.truncated ||
+	    res.errlen != 0) {
+		*errp = "could not read all boot alias names";
+		return (-1);
+	}
+	prefix = wfmt(w, "ifconfig_%s_alias", remove->ifname);
+	legacy = wfmt(w, "ipv6_%s", prefix);
+	list = wfmt(w, "%ses", prefix);
+	range = wfmt(w, "ipv4_addrs_%s", remove->ifname);
+	len = strlen(prefix);
+	oldlen = strlen(legacy);
+	lines = res.out != NULL ? wstrdup(w, res.out) : NULL;
+	cap = 0;
+	argv = wgrow(w, NULL, 0, &cap, sizeof(*argv));
+	argv[0] = (char *)(uintptr_t)opts.sysrc_bin;
+	argv[1] = (char *)(uintptr_t)"-i";
+	argv[2] = (char *)(uintptr_t)"-s";
+	argv[3] = (char *)(uintptr_t)"netif";
+	argc = 4;
+	while ((name = strsep(&lines, "\n")) != NULL) {
+		numbered = strncmp(name, prefix, len) == 0 &&
+		    isdigit((unsigned char)name[len]);
+		old = strncmp(name, legacy, oldlen) == 0 &&
+		    isdigit((unsigned char)name[oldlen]);
+		if (!numbered && !old && strcmp(name, list) != 0 &&
+		    strcmp(name, range) != 0)
+			continue;
+		if (!rc_name_ok(name))
+			goto unavailable;
+		argv = wgrow(w, argv, argc, &cap, sizeof(*argv));
+		argv[argc++] = name;
+	}
+	if (argc == 4)
+		return (0);
+
+	/* Named output must have one line for each requested key, in order. */
+	argv = wgrow(w, argv, argc, &cap, sizeof(*argv));
+	argv[argc] = NULL;
+	if (run_read(w, scope_jexec(w, argv), &res) != 0 || res.truncated ||
+	    res.errlen != 0 || res.outlen == 0)
+		goto unavailable;
+	lines = wstrdup(w, res.out);
+	empty = ULONG_MAX;
+	for (i = 4; i < argc; i++) {
+		name = argv[i];
+		namelen = strlen(name);
+		item = strsep(&lines, "\n");
+		if (item == NULL || strncmp(item, name, namelen) != 0 ||
+		    strncmp(item + namelen, ": ", 2) != 0)
+			goto unavailable;
+		v = item + namelen + 2;
+		numbered = strncmp(name, prefix, len) == 0 &&
+		    isdigit((unsigned char)name[len]);
+		old = strncmp(name, legacy, oldlen) == 0;
+		end = NULL;
+		n = numbered ? strtoul(name + len, &end, 10) : ULONG_MAX;
+		if (numbered && *v == '\0' && n < empty)
+			empty = n;
+		if (strcmp(name, range) == 0) {
+			items = wstrdup(w, v);
+			while ((item = strsep(&items, " \t")) != NULL)
+				if (rc_alias_match(w, item, remove->addr,
+				    AF_INET) != RC_ALIAS_NO_MATCH)
+					goto ambiguous;
+			continue;
+		}
+		match = rc_alias_match(w, v, remove->addr, numbered ? AF_INET :
+		    old ? AF_INET6 : AF_LINK);
+		if (match == RC_ALIAS_NO_MATCH)
+			continue;
+		if (match == RC_ALIAS_AMBIGUOUS || !numbered || *end != '\0' ||
+		    n == ULONG_MAX || (name[len] == '0' && name[len + 1] != '\0'))
+			goto ambiguous;
+		if (hit->key != NULL) {
+			*errp = wfmt(w, "%s and %s contain the same boot address",
+			    hit->key, name);
+			return (-1);
+		}
+		hit->key = name;
+		hit->number = n;
+		hit->value = v;
+		hit->standalone = match == RC_ALIAS_STANDALONE;
+	}
+	if (lines != NULL && *lines != '\0')
+		goto unavailable;
+	if (hit->key != NULL && empty <= hit->number) {
+		*errp = wfmt(w, "%s is beyond an empty boot alias", hit->key);
+		return (-1);
+	}
+	return (0);
+ambiguous:
+	*errp = wfmt(w, "%s may keep the address in an unsupported boot alias",
+	    name);
+	return (-1);
+unavailable:
+	*errp = "could not read the boot alias values";
+	return (-1);
+}
+
+static int
+rc_alias_sparse_owner(struct work *w, const struct rc_alias_remove *remove,
+    const char **errp)
+{
+	struct execres	 netif;
+	const char	*key, *v, *raw;
+
+	key = remove->boot.key;
+	if (rc_alias_netif(w, "-Fn", key, &netif) != 0 || netif.truncated ||
+	    netif.errlen != 0 || netif.outlen == 0)
+		goto unknown;
+	if (!remove->boot.standalone || !rc_same(netif.out, SPARSE_RC "\n")) {
+		*errp = wfmt(w, "%s needs a standalone alias in " SPARSE_RC, key);
+		return (-1);
+	}
+	if (rc_alias_netif_read(w, wfmt(w, "ifconfig_%s_alias%d",
+	    remove->ifname, remove->gap), &v, errp) != 0)
+		return (-1);
+	if (v != NULL) {
+		*errp = wfmt(w, "the gap before %s is no longer missing", key);
+		return (-1);
+	}
+	if (rc_read_mode(w, key, "-Dn", &v, errp) != 0)
+		return (-1);
+	if (v != NULL) {
+		*errp = wfmt(w, "%s has an inherited boot assignment", key);
+		return (-1);
+	}
+	if (rc_alias_sparse_literal(w, key, &raw, errp) != 0)
+		return (-1);
+	if (!rc_same(raw, remove->boot.value)) {
+		*errp = wfmt(w, "%s is not a literal boot assignment", key);
+		return (-1);
+	}
+	return (0);
+unknown:
+	*errp = wfmt(w, "could not check the boot source of %s", key);
+	return (-1);
+}
+
+/* Edit the parsed assignment without rewriting any unrelated line. */
+static int
+rc_alias_sparse_edit(struct work *w, const struct arc_variable *saved,
+    bool restore, const char **errp)
+{
+	struct vc_file	 f;
+	struct stat	 sb;
+	const char	*path, *current;
+	int		 step, rc;
+
+	path = rc_alias_rooted(w, SPARSE_RC);
+	if (rc_alias_file(w, SPARSE_RC, &f, &sb) != 0) {
+		*errp = wfmt(w, "%s: %s", SPARSE_RC, strerror(errno));
+		return (-1);
+	}
+	rc = -1;
+	if (rc_alias_literal(&f, saved->key, &current) != 0 ||
+	    !rc_same(current, restore ? NULL : saved->value)) {
+		*errp = wfmt(w, "%s changed before the address edit", saved->key);
+		goto done;
+	}
+	if ((restore ? vc_set(&f, saved->key, saved->value, NULL, 0) :
+	    vc_unset(&f, saved->key, NULL, 0)) != 0) {
+		*errp = wfmt(w, "could not edit %s: %s", saved->key, strerror(errno));
+		goto done;
+	}
+	if (undo_jail_scope(w, "interface address change", errp) != 0)
+		goto done;
+	step = step_begin(w, STEP_FILE, "write", "%s", SPARSE_RC);
+	if (scope_replace_checked(w, path, f.text, f.len, &sb) != 0) {
+		*errp = wfmt(w, "%s: %s", SPARSE_RC, strerror(errno));
+		step_end(w, step, false, "%s", *errp);
+		goto done;
+	}
+	step_end(w, step, true, NULL);
+	if (!w->dry) {
+		if (rc_alias_netif_read(w, saved->key, &current, errp) != 0)
+			goto done;
+		if (!rc_same(current, restore ? saved->value : NULL)) {
+			*errp = wfmt(w, "could not verify the edit to %s", saved->key);
+			goto done;
+		}
+	}
+	rc = 0;
+done:
+	vc_free(&f);
+	return (rc);
+}
+
+static int
+rc_alias_sparse_undo(struct work *w, const struct rc_alias_change *change,
+    const char **errp)
+{
+	const struct arc_variable *saved;
+	const char	*current, *effective;
+	struct rc_alias_hit hit;
+
+	saved = &change->slots[0].saved;
+
+	if (rc_alias_sparse_literal(w, saved->key, &current, errp) != 0 ||
+	    rc_alias_netif_read(w, saved->key, &effective, errp) != 0)
+		return (-1);
+	if (rc_same(current, saved->value) && rc_same(current, effective))
+		return (0);
+	if (current != NULL || effective != NULL) {
+		*errp = wfmt(w, "%s changed since the address edit", saved->key);
+		return (-1);
+	}
+	if (rc_alias_find(w, change->remove, &hit, errp) != 0)
+		return (-1);
+	if (hit.key != NULL) {
+		*errp = wfmt(w, "%s now keeps the address of %s", hit.key,
+		    saved->key);
+		return (-1);
+	}
+	if (undo_jail_scope(w, "interface address change", errp) != 0)
+		return (-1);
+	return (rc_alias_sparse_edit(w, saved, true, errp));
+}
+
 /* Plan edits to the contiguous slots. Boot may read beyond a missing slot. */
 static int
 rc_alias_plan(struct work *w, const char *ifname, const char *af,
@@ -466,6 +938,7 @@ rc_alias_plan(struct work *w, const char *ifname, const char *af,
     struct rc_alias_change *change, const char **errp)
 {
 	struct rc_alias_slot	*slot;
+	struct rc_alias_remove	*saved;
 	const char		*names[ALIAS_MAX], *values[ALIAS_MAX];
 	const char		*v, *effective, *override, *tail;
 	int			 n, at, first, end, i;
@@ -482,8 +955,35 @@ rc_alias_plan(struct work *w, const char *ifname, const char *af,
 		values[n] = v;
 		if (v == NULL || v[0] == '\0')
 			break;
-		if (at == -1 && has_word(v, addr))
+		if (!(remove && tracked) && at == -1 && has_word(v, addr))
 			at = n;
+	}
+	if (remove && tracked) {
+		saved = wcalloc(w, 1, sizeof(*saved));
+		saved->ifname = ifname;
+		saved->addr = addr;
+		saved->gap = n;
+		change->remove = saved;
+		if (rc_alias_find(w, saved, &saved->boot, errp) != 0)
+			return (-1);
+		if (saved->boot.key == NULL)
+			return (0);
+		saved->sparse = saved->boot.number >= (unsigned long)n;
+		if (saved->sparse) {
+			if (rc_alias_sparse_owner(w, saved, errp) != 0)
+				return (-1);
+			slot = change->slots = wcalloc(w, 1, sizeof(*slot));
+			change->nslots = 1;
+			slot->saved.key = saved->boot.key;
+			slot->saved.value = saved->boot.value;
+			return (0);
+		}
+		at = (int)saved->boot.number;
+		if (!rc_same(values[at], saved->boot.value)) {
+			*errp = wfmt(w, "%s differs from its boot assignment",
+			    saved->boot.key);
+			return (-1);
+		}
 	}
 	tail = NULL;
 	if (!remove) {
@@ -500,8 +1000,8 @@ rc_alias_plan(struct work *w, const char *ifname, const char *af,
 			return (0);	/* not kept: nothing to forget */
 		first = at;
 		end = n;
-		if (tracked && rc_alias_terminal(w, names[end - 1], &tail,
-		    errp) != 0)
+		if (tracked && rc_alias_terminal(w, names[end - 1],
+		    values[end - 1], &tail, errp) != 0)
 			return (-1);
 	}
 	change->nslots = (size_t)(end - first);
@@ -509,6 +1009,9 @@ rc_alias_plan(struct work *w, const char *ifname, const char *af,
 	for (i = first; i < end; i++) {
 		override = NULL;
 		if (tracked) {
+			if (remove && i + 1 < end &&
+			    rc_alias_same_source(w, names[i], values[i], errp) != 0)
+				return (-1);
 			if (rc_read_raw_override(w, names[i], &effective, &override,
 			    errp) != 0)
 				return (-1);
@@ -539,13 +1042,40 @@ rc_alias_write(struct work *w, struct rc_alias_change *change, bool recheck,
 {
 	const struct rc_alias_slot	*slot;
 	const char			*key, *v, *effective, *current, *tail;
+	const struct rc_alias_remove	*remove;
+	struct rc_alias_hit		 hit;
 	size_t				 i;
+	bool				 sparse;
 
+	remove = change->remove;
+	sparse = remove != NULL && remove->sparse;
+	if (recheck && remove != NULL) {
+		if (rc_alias_find(w, remove, &hit, errp) != 0)
+			return (-1);
+		if (!rc_same(remove->boot.key, hit.key) ||
+		    !rc_same(remove->boot.value, hit.value)) {
+			key = remove->boot.key != NULL ? remove->boot.key : hit.key;
+			*errp = wfmt(w, "%s changed before the address edit", key);
+			return (-1);
+		}
+		if (sparse && rc_alias_sparse_owner(w, remove, errp) != 0)
+			return (-1);
+		if (!sparse) {
+			for (i = 0; i + 1 < change->nslots; i++) {
+				slot = &change->slots[i];
+				if (rc_alias_same_source(w, slot->saved.key,
+				    slot->effective, errp) != 0)
+					return (-1);
+			}
+		}
+		if (undo_jail_scope(w, "interface address change", errp) != 0)
+			return (-1);
+	}
 	for (i = 0; i < change->nslots; i++) {
 		slot = &change->slots[i];
 		key = slot->saved.key;
 		v = slot->assigned;
-		if (recheck) {
+		if (recheck && !sparse) {
 			if (rc_read_raw_override(w, key, &effective, &current,
 			    errp) != 0)
 				return (-1);
@@ -556,7 +1086,8 @@ rc_alias_write(struct work *w, struct rc_alias_change *change, bool recheck,
 				return (-1);
 			}
 			if (i + 1 == change->nslots) {
-				if (rc_alias_terminal(w, key, &tail, errp) != 0)
+				if (rc_alias_terminal(w, key, slot->effective, &tail,
+				    errp) != 0)
 					return (-1);
 				if (!rc_same(v, tail)) {
 					*errp = wfmt(w, "the default for %s changed "
@@ -570,7 +1101,10 @@ rc_alias_write(struct work *w, struct rc_alias_change *change, bool recheck,
 		/* An assignment or unset can take effect before sysrc fails. */
 		if (!w->dry)
 			change->attempted++;
-		if (v != NULL) {
+		if (sparse) {
+			if (rc_alias_sparse_edit(w, &slot->saved, false, errp) != 0)
+				return (-1);
+		} else if (v != NULL) {
 			if (rc_set(w, key, "=", v, errp) != 0)
 				return (-1);
 		} else if (rc_unset(w, key) != 0) {
@@ -624,8 +1158,16 @@ rc_alias_undo(struct work *w, const struct rc_alias_change *change,
 	const struct rc_alias_slot	*slot;
 	const char			*e;
 	size_t				 i;
+	int				 rc;
 
 	*errp = NULL;
+	if (change->attempted != 0 && change->remove != NULL &&
+	    change->remove->sparse) {
+		exec_set_secret(true);
+		rc = rc_alias_sparse_undo(w, change, errp);
+		exec_set_secret(false);
+		return (rc);
+	}
 	for (i = 0; i < change->attempted; i++) {
 		slot = &change->slots[i];
 		if (rc_restore_raw_override(w, &slot->saved, slot->assigned,

@@ -93,6 +93,17 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.23
+
+- Safe removal of an interface address now finds numbered boot aliases
+  after a gap. It removes a single literal assignment in the host or
+  jail's `/etc/rc.conf` and preserves the numbering of neighboring
+  entries. Cancellation restores that assignment. If the address has
+  multiple definitions or netif gets a shifted alias from a service
+  file, the job reports the conflict before changing the live address.
+- Incremental Console UI builds pick up changes to bundled fonts and
+  relink when either the JavaScript loader or its WASM module is missing.
+
 ### Console 0.495.10
 
 - The fleet network map combines background replies received within

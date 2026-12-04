@@ -1824,6 +1824,44 @@ fchmod(int fd, mode_t mode)
 	return (chmod_fd(fd, mode));
 }
 
+/* Refuse the ownership change of a sparse rc.conf temporary file. */
+int
+fchown(int fd, uid_t owner, gid_t group)
+{
+	int	(*chown_fd)(int, uid_t, gid_t);
+
+	if (getenv("FAKE_SPARSE_RC_REPLACE") != NULL &&
+	    file_is(fd, ".rc.conf.", true) && unlink("refuse-sparse-chown") == 0) {
+		errno = EPERM;
+		return (-1);
+	}
+	chown_fd = (int (*)(int, uid_t, gid_t))real("fchown");
+	if (chown_fd == NULL)
+		return (-1);
+	return (chown_fd(fd, owner, group));
+}
+
+/* A sparse rc.conf replacement may be published even if it reports EIO. */
+int
+renameat(int fromdir, const char *from, int todir, const char *to)
+{
+	int	(*rename_file)(int, const char *, int, const char *);
+	int	 rc;
+
+	rename_file = (int (*)(int, const char *, int, const char *))
+	    real("renameat");
+	if (rename_file == NULL)
+		return (-1);
+	rc = rename_file(fromdir, from, todir, to);
+	if (rc == 0 && getenv("FAKE_SPARSE_RC_REPLACE") != NULL &&
+	    strcmp(to, "rc.conf") == 0 && strncmp(from, ".rc.conf.", 9) == 0 &&
+	    unlink("refuse-sparse-unset") == 0) {
+		errno = EIO;
+		return (-1);
+	}
+	return (rc);
+}
+
 /* Interpose state saves before the atomic rename. */
 int
 fsync(int fd)
@@ -1837,6 +1875,18 @@ fsync(int fd)
 
 	if ((sync = (int (*)(int))real("fsync")) == NULL)
 		return (-1);
+	if (getenv("FAKE_SPARSE_RC_REPLACE") != NULL &&
+	    file_is(fd, ".rc.conf.", true) &&
+	    unlink("edit-sparse-during-save") == 0) {
+		const char line[] = "ifconfig_edge0_alias9=\"inet 192.0.2.99/24\"\n";
+		int boot;
+
+		boot = open("edge-root/etc/rc.conf", O_WRONLY | O_APPEND);
+		if (boot != -1) {
+			(void)write(boot, line, sizeof(line) - 1);
+			close(boot);
+		}
+	}
 	if (getenv("FAKE_SDWAN_STATE_SAVE") != NULL &&
 	    access("state-save.hold", F_OK) == 0 &&
 	    file_is(fd, "sdwan-state.json.", true))

@@ -98,6 +98,7 @@ void		 vc_free(struct vc_file *);
 bool		 vc_name_ok(enum vc_dialect, const char *);
 const struct vc_assign *vc_get(const struct vc_file *, const char *);
 bool		 vc_settled(const struct vc_file *, const char *);
+bool		 vc_sh_settled(const struct vc_file *, const char *);
 int		 vc_set(struct vc_file *, const char *, const char *, char *,
 		    size_t);
 int		 vc_unset(struct vc_file *, const char *, char *, size_t);

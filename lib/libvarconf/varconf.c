@@ -2091,7 +2091,8 @@ by_str(const void *a, const void *b)
  * "${name...}" read it; "${name=...}" and "${name:=...}" may write it.
  */
 static int
-written(const struct vc_file *f, const char **sorted, size_t n)
+written(const struct vc_file *f, const char **sorted, size_t n,
+    bool literals)
 {
 	const char *t = f->text, *key;
 	char word[VC_MAX_NAME + 1];
@@ -2130,12 +2131,36 @@ written(const struct vc_file *f, const char **sorted, size_t n)
 		if (i > 1 && t[i - 1] == '{' && t[i - 2] == '$' &&
 		    t[e] != '=' && !(t[e] == ':' && t[e + 1] == '='))
 			continue;
-		for (k = 0; k < f->na && f->a[k].off != i; k++)
-			;
+		for (k = 0; k < f->na; k++)
+			if (f->a[k].off == i || (literals && f->a[k].flags == 0 &&
+			    i >= f->a[k].voff && i < f->a[k].vend))
+				break;
 		if (k == f->na)
 			return (line);
 	}
 	return (0);
+}
+
+static bool
+vc_value_may_assign(const struct vc_file *f, const struct vc_assign *a)
+{
+
+	return ((a->flags & VC_COMPUTED) != 0 &&
+	    memchr(f->text + a->voff, '=', a->vend - a->voff) != NULL);
+}
+
+/* A standalone layer cannot assign the name indirectly. */
+bool
+vc_sh_settled(const struct vc_file *f, const char *name)
+{
+	const char *names[] = { name };
+
+	if (f->dialect != VC_SH || f->cmdline != 0 || !vc_settled(f, name))
+		return (false);
+	for (size_t i = 0; i < f->na; i++)
+		if (vc_value_may_assign(f, &f->a[i]))
+			return (false);
+	return (written(f, names, 1, true) == 0);
 }
 
 /* A list of absolute paths, which sh(1) neither expands nor looks up. */
@@ -2213,9 +2238,7 @@ vc_rc_values(const char *root, const char *const *names, size_t n,
 			goto inval;
 		}
 		for (size_t k = 0; k < f->na; k++)
-			if ((f->a[k].flags & VC_COMPUTED) && memchr(f->text +
-			    f->a[k].voff, '=', f->a[k].vend - f->a[k].voff) !=
-			    NULL) {
+			if (vc_value_may_assign(f, &f->a[k])) {
 				fail(err, errlen, "%s line %d: %s's value may "
 				    "assign", out.v[i + 1], f->a[k].line,
 				    f->a[k].name);
@@ -2229,7 +2252,7 @@ vc_rc_values(const char *root, const char *const *names, size_t n,
 	qsort(sorted, n, sizeof(*sorted), by_str);
 	for (size_t i = 0; i <= s.nfiles; i++) {
 		f = i == 0 ? &s.dflt : &s.files[i - 1];
-		if ((line = written(f, sorted, n)) != 0) {
+		if ((line = written(f, sorted, n, false)) != 0) {
 			fail(err, errlen, "%s line %d: a variable asked for, "
 			    "set as sh(1) alone tells", out.v[i], line);
 			goto inval;
