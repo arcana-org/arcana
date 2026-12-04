@@ -497,8 +497,6 @@
 
 Written and tested with stand-ins only:
 
-- Game mode's kernel dumps (2026-11-21): reading a savecore info.N
-  from a real panic is still to verify.
 - Ping in a jail and a FIB (agent_root_test:ping_fib, pending a
   privileged lab run). The case creates two vnets with one epair and
   checks that Arcana reaches the peer only with the source jail's
@@ -561,6 +559,13 @@ Written and tested with stand-ins only:
 
 ## Verified for real
 
+- Agent 0.352.30 read savecore metadata from two reported FreeBSD
+  panics through `arcanactl crashes dumps`. Sanitized copies of the
+  published headers retained the panic string, kernel version, dump
+  time and status. The inventory returned all four fields and the
+  staged file sizes and modification times. Chromium also verified
+  the core Console’s System → Crashes table and its info disclosure
+  against the staged FreeBSD 12.1 header. [FreeBSD 12.1 info.0](https://lists.freebsd.org/pipermail/freebsd-bugs/2020-April/093685.html) · [FreeBSD 14.1 dump header](https://lists.freebsd.org/archives/freebsd-bugs/2024-December/024583.html)
 - HTTP/1.1 and HTTP/2 preserve literal and encoded equals signs in
   Console query values, including a literal percent escape. RESTCONF
   accepts `with-origin` after another parameter and retains the origin
@@ -737,8 +742,11 @@ Written and tested with stand-ins only:
   Configuration exports include its contents only when secrets are
   requested (agent_test:speeder, relay_rc, config_bundle;
   console_test:speeder; pwa_test:pwa_storage_relay).
-  Speederv2 takes the key on its command line. The page has no field
-  for an agent downgrade (the API's `downgrade`).
+  Speederv2 takes the key on its command line.
+- The Devices page offers an explicit downgrade to host administrators
+  for a newer Agent with signed and compressed update support. Settings
+  distinguishes known newer, older, equal and unknown Agent versions
+  (`pwa_agent_downgrade`).
 - The console signs an update's program alone for an agent without
   `signed-update` (zprog.h): the one compatibility the update path
   keeps. It goes once no deployed agent predates 0.284.0.
@@ -920,6 +928,11 @@ Written and tested with stand-ins only:
   `services_jail_rollback` covers conflicts with later overrides, a
   write or start that reports failure after taking effect, and a
   replacement jail under the same name.
+  Safe jail service jobs record the original assignment in each
+  configured rc.conf file. The `services_jail_rc_layers`,
+  `services_jail_rc_layer_conflict` and `services_jail_rc_layer_guard`
+  cases cover layered removals, independent edits, partial writes
+  and refusal when the original jail or assignment cannot be verified.
 - Safe host service jobs check the files they installed before undoing
   them, including the ledger in system config mode. The host rollback
   cases cover intervening edits, independent restoration and symlinks.
