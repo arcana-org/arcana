@@ -441,7 +441,7 @@ button {
 	transition: border-color .2s, background .2s, box-shadow .2s, color .2s;
 }
 
-button:hover:not(:disabled) {
+button:hover:not(:disabled):not(:where(.titem)) {
 	border-color: var(--cyan);
 	box-shadow: 0 0 0 1px rgba(var(--accent-rgb), .25),
 	    0 0 18px -6px var(--cyan);
@@ -1146,8 +1146,19 @@ form.settings dl.kv { font-size: .74rem; }
 	padding: .4rem .55rem;
 	border: 1px solid transparent;
 	border-radius: 6px;
+	background: transparent;
 	cursor: pointer;
 }
+.tree button.titem {
+	width: 100%;
+	min-height: 0;
+	color: inherit;
+	font: inherit;
+	letter-spacing: inherit;
+	text-align: left;
+	text-transform: none;
+}
+.tree button.titem:focus-visible { outline-offset: -2px; }
 .tree .titem:hover { background: rgba(var(--accent-rgb), .05); }
 .tree .titem.selected {
 	border-color: var(--line-2);
@@ -4650,7 +4661,7 @@ html:not(.neon) button {
 	line-height: 1.2;
 	box-shadow: none;
 }
-html:not(.neon) button:hover:not(:disabled) {
+html:not(.neon) button:hover:not(:disabled):not(:where(.titem)) {
 	border-color: color-mix(in srgb, var(--fg) 30%, transparent);
 	background: color-mix(in srgb, var(--panel-2) 85%, var(--fg));
 	box-shadow: none;

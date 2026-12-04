@@ -93,6 +93,20 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.12, Console 0.495.4
+
+- Interface creation rolls back boot settings after partial writes and
+  preserves overrides changed while a job waited for confirmation.
+- Bridge, Geneve and route rollback verify the original jail. Route
+  lookup reports failed or incomplete helper replies. Sysctl persistence
+  recognizes both assignment delimiters accepted by FreeBSD.
+- Fleet destinations in the sidebar work with the keyboard. Choosing one
+  on a narrow screen leaves focus at the destination.
+- The Packages view keeps the last results visible during a check,
+  shows failures and empty or filtered results, and ignores stale replies.
+- Browser tests serve the built UI directly. The shell update test keeps
+  its own copy for the files it changes.
+
 ### Agent 0.352.11, Console 0.495.3
 
 - The source updater builds in parallel according to the host's CPU

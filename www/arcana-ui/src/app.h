@@ -286,8 +286,9 @@ struct pkgview {
 	char		 jail[256];	/* "" for the host */
 	ucl_object_t	*data;		/* the reply, or NULL */
 	double		 fetched;
+	unsigned int	 gen;		/* the current package read */
 	bool		 loading;
-	bool		 busy;		/* an upgrade runs */
+	bool		 dry_busy;	/* a dry-run upgrade is pending */
 	char		 error[256];
 	char		 result[256];	/* what the last upgrade said */
 	char		*names;		/* what it was asked of: JSON, or NULL */
@@ -885,8 +886,10 @@ bool		 job_lanes(const struct server *, int *, int *);
 void		 cancel_job(struct server *, long long, const char *);
 void		 cancel_queued_jobs(struct server *);
 void		 open_job(struct server *, long long, const char *);
+void		 forget_packages(void);
 void		 refresh_packages(struct server *, bool);
 void		 pkg_upgrade(struct server *, const char *, bool, bool);
+void		 pkg_upgrade_retry(struct server *, int);
 const char	*pkg_job_net(void);
 const char	*pkg_repo_kept(const struct server *, const char *,
 		    const char *);

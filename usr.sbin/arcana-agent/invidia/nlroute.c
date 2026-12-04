@@ -615,6 +615,7 @@ route_get(struct rl *c, struct snl_state *ss, const char *address,
     uint32_t fib)
 {
 	struct snl_parsed_route	 r = { .rtax_weight = RT_DEFAULT_WEIGHT };
+	struct snl_errmsg_data	 e = { 0 };
 	struct sockaddr_storage	 dst;
 	struct snl_writer	 nw;
 	struct nlmsghdr		*hdr;
@@ -633,8 +634,13 @@ route_get(struct rl *c, struct snl_state *ss, const char *address,
 	snl_add_msg_attr_ip(&nw, RTA_DST, (struct sockaddr *)&dst);
 	snl_add_msg_attr_u32(&nw, RTA_TABLE, fib);
 	if ((hdr = snl_finalize_msg(&nw)) == NULL || !snl_send_message(ss,
-	    hdr) || (hdr = snl_read_reply(ss, hdr->nlmsg_seq)) == NULL ||
-	    hdr->nlmsg_type != NL_RTM_NEWROUTE || !snl_parse_nlmsg(ss, hdr,
+	    hdr) || (hdr = snl_read_reply(ss, hdr->nlmsg_seq)) == NULL)
+		return (1);
+	/* A completed lookup with no route has no row. */
+	if (hdr->nlmsg_type == NLMSG_ERROR)
+		return (snl_parse_errmsg(ss, hdr, &e) && e.error == ESRCH ?
+		    0 : 1);
+	if (hdr->nlmsg_type != NL_RTM_NEWROUTE || !snl_parse_nlmsg(ss, hdr,
 	    &snl_rtm_route_parser, &r))
 		return (1);
 	ifname(c->ifs, r.rta_oif, ifn);

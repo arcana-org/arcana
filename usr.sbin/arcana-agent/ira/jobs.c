@@ -1110,37 +1110,6 @@ undo_sysfile_rc_prepare(struct qjob *j)
 	return (NULL);
 }
 
-static const char *
-rc_assigned(const struct arc_variable *var)
-{
-
-	return (var->remove ? NULL : var->value != NULL ? var->value : "");
-}
-
-/* Put back one override if it still holds a value written by the job. */
-static int
-undo_rc_override(struct work *w, const struct arc_variable *saved,
-    const char *assigned, const struct arc_variable *previous, const char *edit,
-    const char **errp)
-{
-	const char	*current, *effective;
-	int		 rc;
-
-	exec_set_secret(true);
-	rc = rc_read_override(w, saved->key, &effective, &current, errp);
-	if (rc == 0 && !rc_same(current, saved->value)) {
-		if (!rc_same(current, assigned) && (previous == NULL ||
-		    !rc_same(current, rc_assigned(previous)))) {
-			*errp = wfmt(w, "%s changed since the %s", saved->key,
-			    edit);
-			rc = -1;
-		} else
-			rc = rc_restore_value(w, saved->key, saved->value, errp);
-	}
-	exec_set_secret(false);
-	return (rc);
-}
-
 static int
 undo_destroy_rc_vars(struct work *w, const struct if_destroy_change *change,
     const char **errp)
@@ -1150,7 +1119,7 @@ undo_destroy_rc_vars(struct work *w, const struct if_destroy_change *change,
 
 	*errp = NULL;
 	for (i = 0; i < change->attempted; i++) {
-		if (undo_rc_override(w, &change->saved[i], NULL, NULL,
+		if (rc_restore_override(w, &change->saved[i], NULL, NULL,
 		    "interface removal", &e) != 0 && *errp == NULL)
 			*errp = e;
 	}
@@ -1186,7 +1155,7 @@ undo_sysfile_rc(struct qjob *j, struct work *w, const char **errp)
 				break;
 			}
 		}
-		if (undo_rc_override(w, saved, assigned, previous,
+		if (rc_restore_override(w, saved, assigned, previous,
 		    "system-file edit", &e) != 0 && *errp == NULL)
 			*errp = e;
 	}
@@ -1238,8 +1207,9 @@ undo_service_config(struct qjob *j, struct work *w, const char **errp)
 					previous = &vars[k - 1];
 					break;
 				}
-		if (undo_rc_override(w, &j->undo_rc[i], rc_assigned(&vars[i]), previous,
-		    "service configuration edit", &e) != 0 && *errp == NULL)
+		if (rc_restore_override(w, &j->undo_rc[i], rc_assigned(&vars[i]),
+		    previous, "service configuration edit", &e) != 0 &&
+		    *errp == NULL)
 			*errp = e;
 	}
 	return (*errp == NULL ? 0 : -1);
@@ -1261,7 +1231,7 @@ undo_service_action(struct qjob *j, struct work *w, const char **errp)
 	sp = &j->spec;
 	if (sp->service_action == ARC_SERVICE_ACTION_ENABLE ||
 	    sp->service_action == ARC_SERVICE_ACTION_DISABLE)
-		return (undo_rc_override(w, &j->undo_rc[0],
+		return (rc_restore_override(w, &j->undo_rc[0],
 		    sp->service_action == ARC_SERVICE_ACTION_ENABLE ? "YES" :
 		    "NO", NULL, "service action", errp));
 	if (!service_state(w, sp->service, &running, NULL)) {
@@ -1895,6 +1865,9 @@ undo_route(struct qjob *j, struct work *w, const char **errp)
 	int				 rc;
 
 	*errp = NULL;
+	if ((change->live || change->nsaved != 0) &&
+	    undo_jail_scope(w, "route change", errp) != 0)
+		return (-1);
 	rc = 0;
 	if (change->live) {
 		if (change->multipath != NULL)
@@ -1965,6 +1938,14 @@ undo_if_destroy_live(struct qjob *j, struct work *w, const char **errp)
 	    errp));
 }
 
+static bool
+l2_changed(const struct l2_change *change)
+{
+
+	return (change->bridge_live || change->member_raised ||
+	    change->created != NULL || change->nsaved != 0);
+}
+
 /*
  * The steps that take j's change back, in w: the job's own, or a dry
  * run's that says them (jobs_undo_preview()).  -1 and *ep: failed.
@@ -1987,7 +1968,7 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 			break;
 		rc = undo_if_destroy_live(j, w, &e);
 		if ((j->if_destroy_change.flags & IF_DESTROY_CLONE_LIST) != 0 &&
-		    undo_rc_override(w, &j->undo_rc[0], j->if_destroy_list_after,
+		    rc_restore_override(w, &j->undo_rc[0], j->if_destroy_list_after,
 		    NULL, "interface removal", &ce) != 0) {
 			if (rc == 0)
 				e = ce;
@@ -2002,11 +1983,16 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 	}
 	case ARC_JOB_KIND_BRIDGE:
 	case ARC_JOB_KIND_GENEVE: {
-		const char	*ce;
+		const struct l2_change	*change;
+		const char		*ce;
 
-		rc = l2_undo_live(w, sp, &j->l2_change, &e);
-		if (rc_restore_vars(w, j->l2_change.saved, j->l2_change.nsaved,
-		    &ce) != 0) {
+		change = &j->l2_change;
+		if (l2_changed(change) && (rc = undo_jail_scope(w,
+		    sp->kind == ARC_JOB_KIND_BRIDGE ? "bridge change" :
+		    "Geneve creation", &e)) != 0)
+			break;
+		rc = l2_undo_live(w, sp, change, &e);
+		if (rc_restore_vars(w, change->saved, change->nsaved, &ce) != 0) {
 			if (rc == 0)
 				e = ce;
 			rc = -1;
@@ -2677,9 +2663,8 @@ run(struct qjob *j, bool lane)
 	    j->if_destroy_change.flags != 0 ||
 	    j->route_change.live || j->route_change.nsaved != 0 ||
 	    j->alias_change.live || j->alias_change.kept.nsaved != 0 ||
-	    jail_address_changed(j->jail_address) || j->l2_change.bridge_live ||
-	    j->l2_change.member_raised || j->l2_change.created != NULL ||
-	    j->l2_change.nsaved != 0 || j->sysfile_change.attempted != 0 ||
+	    jail_address_changed(j->jail_address) || l2_changed(&j->l2_change) ||
+	    j->sysfile_change.attempted != 0 ||
 	    j->service_file_change.after != NULL ||
 	    j->service_config_progress.attempted != 0 ||
 	    j->service_action_attempted ||

@@ -207,16 +207,6 @@ routes_scan(struct work *w, uint8_t family, const char *filter, uint32_t fib,
 	return (0);
 }
 
-/* The first line given, kept. */
-static void
-first_line(const char *line, void *arg)
-{
-	char	**p = arg;
-
-	if (*p == NULL && line[0] == '{')
-		*p = strdup(line);
-}
-
 /* A row of the connections, sockets or neighbours, into the array. */
 struct pscan {
 	FILE		*out;
@@ -581,10 +571,34 @@ do_network(struct work *w, uint8_t kind, uint8_t family, const char *filter,
 	return (0);
 }
 
-/* A covering route, a line of the helper's, among the candidates. */
+/* A lookup prints one route, or no line if there is no route. */
+struct best_route {
+	ucl_object_t	*obj;
+	bool		 invalid;
+};
+
+static void
+best_line(const char *line, void *arg)
+{
+	struct best_route	*best;
+
+	best = arg;
+	if (best->invalid)
+		return;
+	if (best->obj != NULL || line[0] != '{') {
+		best->invalid = true;
+		return;
+	}
+	best->obj = parse(line, strlen(line));
+	best->invalid = best->obj == NULL ||
+	    ucl_object_lookup(best->obj, "interface") == NULL;
+}
+
+/* The covering routes end with the helper's total for the table. */
 struct cands {
 	ucl_object_t	*arr;
 	size_t		 max;
+	bool		 complete, invalid;
 };
 
 static void
@@ -592,12 +606,31 @@ cand_line(const char *line, void *arg)
 {
 	struct cands	*c;
 	ucl_object_t	*o;
+	const char	*n;
 
 	c = arg;
-	if (line[0] != '{' || ucl_array_size(c->arr) >= c->max)
+	if (!c->complete && strncmp(line, "#total ", 7) == 0) {
+		n = line + 7;
+		c->complete = *n != '\0' &&
+		    n[strspn(n, "0123456789")] == '\0';
+		if (!c->complete)
+			c->invalid = true;
 		return;
-	if ((o = parse(line, strlen(line))) != NULL)
+	}
+	if (c->complete || line[0] != '{') {
+		c->invalid = true;
+		return;
+	}
+	if (ucl_array_size(c->arr) >= c->max)
+		return;
+	o = parse(line, strlen(line));
+	if (o != NULL && ucl_object_lookup(o, "destination") != NULL)
 		ucl_array_append(c->arr, o);
+	else {
+		if (o != NULL)
+			ucl_object_unref(o);
+		c->invalid = true;
+	}
 }
 
 /*
@@ -612,13 +645,13 @@ int
 do_route_lookup(struct work *w, const char *address, uint32_t fib,
     struct json_rsp *rsp)
 {
-	struct cands	 cands;
-	char		*got;
-	ucl_object_t	*top, *best;
-	unsigned char	*json;
-	const char	*words[4];
-	uint8_t		 raw[16];
-	int		 af;
+	struct best_route	 best = { 0 };
+	struct cands		 cands = { 0 };
+	ucl_object_t		*top;
+	unsigned char		*json;
+	const char		*words[4];
+	uint8_t			 raw[16];
+	int			 af;
 
 	rsp->has_ok = true;
 	rsp->ok = false;
@@ -631,33 +664,38 @@ do_route_lookup(struct work *w, const char *address, uint32_t fib,
 		    address);
 		return (0);
 	}
+	/* No route is an answer too: nothing is said, and best stays out. */
+	words[0] = address;
+	words[1] = wfmt(w, "%u", fib);
+	if (helper_lines(w, "route-get", 2, words, best_line, &best) != 0 ||
+	    best.invalid) {
+		if (best.obj != NULL)
+			ucl_object_unref(best.obj);
+		rsp->error = wfmt(w, "cannot look up the route in FIB %u", fib);
+		return (0);
+	}
 	top = ucl_object_typed_new(UCL_OBJECT);
 	ucl_object_insert_key(top, ucl_object_fromstring(address), "address", 0,
 	    false);
 	ucl_object_insert_key(top, ucl_object_fromstring(af == AF_INET ?
 	    "inet" : "inet6"), "family", 0, false);
 	ucl_object_insert_key(top, ucl_object_fromint(fib), "fib", 0, false);
-
-	/* No route is an answer too: nothing is said, and best stays out. */
-	words[0] = address;
-	words[1] = wfmt(w, "%u", fib);
-	got = NULL;
-	(void)helper_lines(w, "route-get", 2, words, first_line, &got);
-	if (got != NULL && (best = parse(got, strlen(got))) != NULL) {
-		if (ucl_object_lookup(best, "interface") != NULL)
-			ucl_object_insert_key(top, best, "best", 0, false);
-		else
-			ucl_object_unref(best);
-	}
-	free(got);
+	if (best.obj != NULL)
+		ucl_object_insert_key(top, best.obj, "best", 0, false);
 	cands.arr = ucl_object_typed_new(UCL_ARRAY);
 	cands.max = CANDIDATES_MAX;
 	words[0] = "0";
 	words[1] = wfmt(w, "%u", fib);
 	words[2] = "-";
 	words[3] = address;
-	(void)helper_lines(w, "routes", 4, words, cand_line, &cands);
 	ucl_object_insert_key(top, cands.arr, "candidates", 0, false);
+	if (helper_lines(w, "routes", 4, words, cand_line, &cands) != 0 ||
+	    !cands.complete || cands.invalid) {
+		ucl_object_unref(top);
+		rsp->error = wfmt(w, "cannot list covering routes in FIB %u",
+		    fib);
+		return (0);
+	}
 
 	json = ucl_object_emit(top, UCL_EMIT_JSON_COMPACT);
 	ucl_object_unref(top);

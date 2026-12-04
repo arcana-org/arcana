@@ -617,8 +617,18 @@ control_lane_body()
 {
 	has_sctp || atf_skip "the kernel has no SCTP"
 	printf '#!/bin/sh\nexit 0\n' > fake-ipfw
-	chmod +x fake-ipfw
-	DAEMON_ARGS="-h $(pwd)/fake-ipfw -1 $(pwd)/history.conf"
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+case "$*" in
+'-i -n firewall_enable') echo NO ;;
+'-i -n firewall_type') echo UNKNOWN ;;
+'-i -n firewall_script') echo /etc/rc.firewall ;;
+*) exit 1 ;;
+esac
+EOF
+	chmod +x fake-ipfw fake-sysrc
+	DAEMON_ARGS="-h $(pwd)/fake-ipfw -J $(pwd)/ipfw.rules -y $(pwd)/fake-sysrc
+	    -1 $(pwd)/history.conf"
 	start_daemon
 	C="$JGC -c tcp://127.0.0.1:$PORT -A ca.pem -C client.pem -K client.key"
 	atf_check -o empty $C sdwan rules \

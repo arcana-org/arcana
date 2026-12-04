@@ -1215,7 +1215,8 @@ addToLibrary({
 
 		arcPlug.init();
 		document.addEventListener("click", function (e) {
-			var t = e.target.closest("[data-act]"), more, c;
+			var t = e.target.closest("[data-act]"), more, c, rail,
+			    stage;
 
 			/* A key or a value to paste elsewhere: copied, and
 			 * the page told so it can say it was. */
@@ -1274,10 +1275,21 @@ addToLibrary({
 				return;
 			if (t.tagName === "A" || t.tagName === "BUTTON")
 				e.preventDefault();
+			rail = e.detail === 0 && document.activeElement === t &&
+			    t.matches("aside.rail.open button.titem.fleet");
 			arcBusy.begin([t.tagName === "BUTTON" ? t : null]);
 			act(t.dataset.act, t.dataset.arg || "",
 			    t.dataset.value || "");
 			arcBusy.end();
+			/* The action redraws the rail. If it hid the focused
+			 * destination, continue from the page it opened. */
+			if (rail && t.getClientRects().length === 0 &&
+			    (document.activeElement === t ||
+			    document.activeElement === document.body)) {
+				stage = document.querySelector("main.stage");
+				if (stage !== null)
+					stage.focus({ preventScroll: true });
+			}
 		});
 		/* Back, forward, or an address typed: go where it says. */
 		window.addEventListener("popstate", function () {
@@ -1462,7 +1474,7 @@ addToLibrary({
 			if (sect && tabs === null)
 				return;
 			list = tabs !== null ? tabs.querySelectorAll("button.tab") :
-			    document.querySelectorAll("aside.rail li.titem");
+			    document.querySelectorAll("aside.rail :is(li, button).titem");
 			list = Array.prototype.filter.call(list, padVisible);
 			if (list.length === 0)
 				return;

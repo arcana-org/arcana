@@ -37,12 +37,13 @@ struct ctx {
 	bool	read;		/* packages: the pending read, not an upgrade */
 	enum pending pend;
 	int	net_kind;	/* the network table asked for */
+	unsigned int pkg_gen;
 	bool	more;		/* rows to add to those there are */
 	int	op_family;	/* and its family */
 	ucl_object_t *held;	/* a first read's, while a second is asked */
 };
 
-static void	osversion_ask(const char *, bool, bool);
+static void	osversion_ask(const char *, bool, const struct op *);
 static void	 who_set(const ucl_object_t *);
 static void	 kput(ucl_object_t *, const char *, ucl_object_t *);
 static struct ctx *ctx_new(void);
@@ -858,7 +859,9 @@ job_finished(struct op *op, bool ok, const char *err)
 			s->loading = false;
 			refresh_jails(s, false);
 		}
-		app.pkg.busy = false;
+		/* The refresh adds a quiet activity entry and moves the ops. */
+		if (!ok && op->what == JOB_PACKAGES)
+			osversion_ask(err, false, op);
 		if (strcmp(app.pkg.sid, s->id) == 0 &&
 		    strcmp(app.pkg.jail, op->target) == 0) {
 			snprintf(app.pkg.result, sizeof(app.pkg.result),
@@ -868,8 +871,6 @@ job_finished(struct op *op, bool ok, const char *err)
 			    ok ? "finished" : "failed");
 			refresh_packages(s, false);
 		}
-		if (!ok)
-			osversion_ask(err, false, false);
 		break;
 	}
 	app.quiet = false;
@@ -3036,6 +3037,52 @@ refresh_stats(struct server *s)
 	    c);
 }
 
+static bool
+pkg_job_here(const struct op *op, const struct server *s)
+{
+
+	return (s != NULL && app.node == NODE_HOST && app.tab == TAB_PACKAGES &&
+	    op->what == JOB_PACKAGES && op->state == OP_FAILED &&
+	    strcmp(s->id, op->sid) == 0 && strcmp(app.pkg.sid, op->sid) == 0 &&
+	    strcmp(app.pkg.jail, op->target) == 0);
+}
+
+static ucl_object_t *
+pkg_upgrade_input(const struct op *op)
+{
+	ucl_object_t	*o;
+	const char	*kind;
+
+	if (op->again == NULL || (o = json_parse(op->again)) == NULL)
+		return (NULL);
+	kind = jstr(o, "kind");
+	if (kind != NULL && strcmp(kind, "pkg-upgrade") == 0)
+		return (o);
+	ucl_object_unref(o);
+	return (NULL);
+}
+
+/* Retry the job's own package selection, jail and repository. */
+void
+pkg_upgrade_retry(struct server *s, int id)
+{
+	struct op	*op;
+	ucl_object_t	*o;
+	char		 title[200], *json;
+
+	if (!app.online || (op = op_find(id)) == NULL || !pkg_job_here(op, s) ||
+	    app.pkg.dry_busy || packages_busy(s) ||
+	    (o = pkg_upgrade_input(op)) == NULL)
+		return;
+	ucl_object_replace_key(o, ucl_object_frombool(true), "force", 0, false);
+	json = emit(o);
+	ucl_object_unref(o);
+	if (!app.queue_on)
+		app.pkg.result[0] = '\0';
+	snprintf(title, sizeof(title), "%s, ignoring OSVERSION", op->title);
+	job_send(s, json, title, JOB_PACKAGES, op->target);
+}
+
 /*
  * pkg refused packages built for a newer FreeBSD than the host's: the
  * same asked again past OSVERSION, once it is approved.  A read (the
@@ -3043,11 +3090,14 @@ refresh_stats(struct server *s)
  * reads past it; an upgrade or a dry run asks each time.
  */
 static void
-osversion_ask(const char *err, bool dry_run, bool read)
+osversion_ask(const char *err, bool read, const struct op *op)
 {
-	char	body[700];
+	ucl_object_t	*o;
+	char		 arg[32], body[700];
+	bool		 dry_run;
 
-	if (err == NULL || strstr(err, "OSVERSION") == NULL)
+	if (err == NULL || strstr(err, "OSVERSION") == NULL ||
+	    app.modal != MODAL_NONE)
 		return;
 	if (read) {
 		if (app.pkg.asked)
@@ -3063,6 +3113,16 @@ osversion_ask(const char *err, bool dry_run, bool read)
 		    "", "do-pkg-read-anyos", "", "");
 		return;
 	}
+	dry_run = op == NULL;
+	if (dry_run)
+		snprintf(arg, sizeof(arg), "%s", app.pkg.names != NULL ? "some" : "");
+	else {
+		if (!pkg_job_here(op, cur_server()) ||
+		    (o = pkg_upgrade_input(op)) == NULL)
+			return;
+		ucl_object_unref(o);
+		snprintf(arg, sizeof(arg), "%d", op->id);
+	}
 	snprintf(body, sizeof(body), "pkg refused: the repository's packages "
 	    "are built for a newer FreeBSD than %s runs (its OSVERSION is "
 	    "lower than theirs). Installed anyway, a package may need what "
@@ -3073,14 +3133,13 @@ osversion_ask(const char *err, bool dry_run, bool read)
 	    "packages anyway");
 	confirm("Packages for a newer FreeBSD", body, dry_run ? "Dry run "
 	    "anyway" : "Upgrade anyway", true, "", dry_run ? "do-pkg-dry-anyos" :
-	    "do-pkg-anyos", app.pkg.names != NULL ? "some" : "", "");
-	app.confirm.pkgnet = true;
+	    "do-pkg-anyos", arg, "");
+	app.confirm.pkgnet = dry_run;
 }
 
 static const char *const pkg_top_map[] = { "pkgbase", "pkgbase",
-    "upgraded", "upgraded", "pkgbase-jail", "pkgbase_jails", "audit-error",
-    "audit_error", "jail-pkg", "jail_pkg", "bootstrap-jail",
-    "bootstrap_jail", NULL };
+    "pkgbase-jail", "pkgbase_jails", "audit-error", "audit_error",
+    "jail-pkg", "jail_pkg", "bootstrap-jail", "bootstrap_jail", NULL };
 static const char *const pkg_map[] = { "name", "name", "installed",
     "installed", "available", "available", "origin", "origin", "comment",
     "comment", "automatic", "automatic", "size", "size", "vulnerable",
@@ -3131,67 +3190,68 @@ packages_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 {
 	struct ctx	*c;
 	struct op	*op;
-	bool		 ok;
+	struct server	*s;
+	ucl_object_t	*nd;
+	bool		 ok, current;
 
 	c = arg;
 	op = c->op != 0 ? op_find(c->op) : NULL;
-	ok = status == 200 && o != NULL;
+	ok = status == 200 && o != NULL && ucl_object_type(o) == UCL_OBJECT;
 	op_done(op, ok, NULL, err);
-	if (strcmp(app.pkg.sid, c->sid) == 0 &&
-	    strcmp(app.pkg.jail, c->jail) == 0 && (c->dry_run || c->net_kind ==
-	    app.pkg.mode)) {
+	current = c->pkg_gen == app.pkg.gen &&
+	    strcmp(app.pkg.sid, c->sid) == 0 &&
+	    strcmp(app.pkg.jail, c->jail) == 0 && c->net_kind == app.pkg.mode;
+	if (c->dry_run) {
+		/* An upgrade preview says what it would do. The last
+		 * package read still says what is pending. */
+		app.pkg.dry_busy = false;
+		if (current && ok && jget(o, "upgraded") != NULL)
+			snprintf(app.pkg.result, sizeof(app.pkg.result),
+			    "%s: %lld package%s would be upgraded",
+			    c->jail[0] != '\0' ? c->jail : "host", (long long)
+			    jint(o, "upgraded", 0), jint(o, "upgraded", 0) == 1 ?
+			    "" : "s");
+	} else if (current) {
 		app.pkg.loading = false;
-		app.pkg.busy = false;
 		if (ok) {
-			ucl_object_t	*nd;
-
-			/* arcana-packages' as the tab draws it.  An upgrade's
-			 * reply says no repositories: those the read before
-			 * said are kept, the choice with them. */
 			nd = jmap(o, pkg_top_map);
 			ucl_object_insert_key(nd, jmap_each(jget(o, "package"),
 			    pkg_map), "packages", 0, false);
-			if (jget(o, "repository") != NULL || !c->dry_run)
-				ucl_object_insert_key(nd, jget(o, "repository") !=
-				    NULL ? ucl_object_copy(jget(o, "repository")) :
-				    ucl_object_typed_new(UCL_ARRAY), "repos", 0,
-				    false);
-			o = nd;
-			if (jget(nd, "repos") == NULL && app.pkg.data != NULL &&
-			    jget(app.pkg.data, "repos") != NULL)
-				ucl_object_insert_key(nd, ucl_object_copy(jget(
-				    app.pkg.data, "repos")), "repos", 0, false);
-			/* The host's jails on pkgbase, which only its reads
-			 * say: kept past an upgrade's reply. */
-			if (jget(nd, "pkgbase_jails") == NULL && jget(o,
-			    "upgraded") != NULL && app.pkg.data != NULL &&
-			    jget(app.pkg.data, "pkgbase_jails") != NULL)
-				ucl_object_insert_key(nd, ucl_object_copy(jget(
-				    app.pkg.data, "pkgbase_jails")),
-				    "pkgbase_jails", 0, false);
+			ucl_object_insert_key(nd, jget(o, "repository") !=
+			    NULL ? ucl_object_copy(jget(o, "repository")) :
+			    ucl_object_typed_new(UCL_ARRAY), "repos", 0, false);
 			if (app.pkg.data != NULL)
 				ucl_object_unref(app.pkg.data);
 			app.pkg.data = nd;
 			app.pkg.fetched = arc_now();
 			app.pkg.error[0] = '\0';
-			if (jget(o, "upgraded") != NULL && c->user)
-				snprintf(app.pkg.result, sizeof(app.pkg.result),
-				    "%s: %lld package%s%s", c->jail[0] != '\0' ?
-				    c->jail : "host", (long long)jint(o,
-				    "upgraded", 0), jint(o, "upgraded", 0) == 1 ?
-				    "" : "s", c->dry_run ? " would be upgraded" :
-				    " upgraded");
 		} else
 			snprintf(app.pkg.error, sizeof(app.pkg.error), "%s",
 			    err != NULL ? err : "no answer from the console");
 	}
-	if (!ok && (c->user || c->read))
-		osversion_ask(err, c->dry_run, c->read);
+	s = cur_server();
+	if (current && !ok && (c->user || c->read) &&
+	    app.node == NODE_HOST && app.tab == TAB_PACKAGES && s != NULL &&
+	    strcmp(s->id, c->sid) == 0)
+		osversion_ask(err, c->read, NULL);
 	if (c->user)
 		toast(ok ? false : true, "%s: %s", c->jail[0] != '\0' ? c->jail :
 		    "host", ok ? (op != NULL ? op->title : "done") : err != NULL ?
 		    err : "failed");
 	free(c);
+}
+
+/* A different package view cannot use the old rows or their reply. */
+void
+forget_packages(void)
+{
+
+	app.pkg.gen++;
+	if (app.pkg.data != NULL)
+		ucl_object_unref(app.pkg.data);
+	app.pkg.data = NULL;
+	app.pkg.error[0] = '\0';
+	app.pkg.loading = false;
 }
 
 /* Pending upgrades of app.pkg.jail on the server; refresh: pkg update. */
@@ -3202,13 +3262,8 @@ refresh_packages(struct server *s, bool refresh)
 	struct op	*op;
 	char		 url[512], title[160], in[128];
 
-	if (!app.online)
-		return;
 	if (strcmp(app.pkg.sid, s->id) != 0) {
-		if (app.pkg.data != NULL)
-			ucl_object_unref(app.pkg.data);
-		app.pkg.data = NULL;
-		app.pkg.error[0] = '\0';
+		forget_packages();
 		app.pkg.result[0] = '\0';
 		/* Another host: its own packages, not a jail of the last. */
 		app.pkg.jail[0] = '\0';
@@ -3217,8 +3272,11 @@ refresh_packages(struct server *s, bool refresh)
 		app.pkg.anyos = app.pkg.asked = false;
 	}
 	snprintf(app.pkg.sid, sizeof(app.pkg.sid), "%s", s->id);
+	if (!app.online)
+		return;
 	app.pkg.loading = true;
 	c = ctx_new();
+	c->pkg_gen = ++app.pkg.gen;
 	snprintf(c->sid, sizeof(c->sid), "%s", s->id);
 	snprintf(c->jail, sizeof(c->jail), "%s", app.pkg.jail);
 	c->read = app.pkg.mode == 1;
@@ -3254,10 +3312,9 @@ pkg_upgrade(struct server *s, const char *names, bool dry_run, bool anyos)
 	struct op	*op;
 	char		 url[512], title[200], *qj, *qr, *body;
 
-	if (!app.online || app.pkg.busy)
+	if (!app.online || app.pkg.dry_busy || packages_busy(s))
 		return;
-	/* What it is asked of, to ask it again past OSVERSION; asked again,
-	 * names is that already. */
+	/* Keep a dry run's selection for its OSVERSION confirmation. */
 	if (names != app.pkg.names) {
 		free(app.pkg.names);
 		app.pkg.names = names != NULL ? strdup(names) : NULL;
@@ -3282,20 +3339,20 @@ pkg_upgrade(struct server *s, const char *names, bool dry_run, bool anyos)
 			abort();
 		free(qj);
 		free(qr);
-		if (!app.queue_on) {
-			app.pkg.busy = true;
+		if (!app.queue_on)
 			app.pkg.result[0] = '\0';
-		}
 		job_send(s, json, title, JOB_PACKAGES, app.pkg.jail);
 		return;
 	}
-	app.pkg.busy = true;
+	app.pkg.dry_busy = true;
 	app.pkg.result[0] = '\0';
 	c = ctx_new();
 	snprintf(c->sid, sizeof(c->sid), "%s", s->id);
 	snprintf(c->jail, sizeof(c->jail), "%s", app.pkg.jail);
 	c->user = true;
 	c->dry_run = dry_run;
+	c->pkg_gen = app.pkg.gen;
+	c->net_kind = app.pkg.mode;
 	snprintf(title, sizeof(title), "pkg upgrade%s%s%s%s", dry_run ?
 	    " (dry run)" : "", app.pkg.jail[0] != '\0' ? " in " : "",
 	    app.pkg.jail, names != NULL ? " of some" : "");

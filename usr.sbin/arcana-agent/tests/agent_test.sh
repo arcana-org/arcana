@@ -148,7 +148,7 @@ case "\$1" in
 	else
 		exit 1
 	fi ;;
--n)	grep -q "^\$2=" "\$conf" || conf=rc.defaults
+-n|-rn)	grep -q "^\$2=" "\$conf" || conf=rc.defaults
 	[ -f "\$conf" ] && grep -q "^\$2=" "\$conf" || exit 1
 	sed -n "s/^\$2=\"\(.*\)\"\\\$/\1/p" "\$conf" ;;
 -x)	grep -q "^\$2=" "\$conf" || { [ \$ign = yes ] && exit 0; exit 1; }
@@ -259,6 +259,8 @@ case "\$verb" in
 routes)
 	if [ "\$4" != - ]; then
 		[ -f $(pwd)/covers ] && cat $(pwd)/covers
+		[ -f $(pwd)/cover-failed ] && exit 1
+		[ -f $(pwd)/cover-truncated ] && exit 0
 		echo '{"destination":"default","gateway":"192.0.2.1","flags":"UGS","nhop":1,"mtu":1500,"interface-name":"em0","metric":1,"weight":1,"fib":0,"prefixlen":0}'
 		echo "#total 5"; exit 0
 	fi
@@ -271,7 +273,12 @@ routes)
 	[ "\$1" != 4 ] && echo '{"destination":"::1","gateway":"link#2","flags":"UHS","nhop":1,"mtu":16384,"interface-name":"lo0","metric":1,"weight":1,"fib":'\$2',"prefixlen":128}'
 	echo "#total 2" ;;
 route-get)
-	case "\$1" in 203.0.113.*) exit 1 ;; esac
+	[ -f $(pwd)/lookup-failed ] && exit 1
+	if [ -f $(pwd)/lookup-incomplete ]; then
+		echo '{}'
+		exit 0
+	fi
+	case "\$1" in 203.0.113.*) exit 0 ;; esac
 	echo '{"to":"'\$1'","destination":"10.77.0.0","prefixlen":16,"gateway":"10.0.0.1","fib":"'\$2'","interface":"em0","flags":"UGS","metric":1,"weight":1}' ;;
 pcb-conns)
 	[ "\$1" != 6 ] && echo '{"protocol":"tcp4","receive-bytes-waiting":0,"send-bytes-waiting":0,"local":{"address":"10.0.0.1","port":"22"},"remote":{"address":"10.0.0.2","port":"4000"},"tcp-state":"ESTABLISHED"}'
@@ -9758,6 +9765,25 @@ EOS
 	atf_check -o match:'fake-helper --scope-helper 0 route-get 10.77.5.5 4' \
 	    "$JGC" -t -F 4 -c "$SOCK" route get 10.77.5.5
 
+	# A failed kernel read cannot supply a route lookup. The covering
+	# dump can fail after emitting some rows.
+	touch lookup-failed
+	atf_check -s exit:1 -e match:'cannot look up the route in FIB 4' \
+	    -o ignore "$JGC" -F 4 -c "$SOCK" route get 10.77.5.5
+	rm lookup-failed
+	touch cover-failed
+	atf_check -s exit:1 -e match:'cannot list covering routes in FIB 4' \
+	    -o ignore "$JGC" -F 4 -c "$SOCK" route get 10.77.5.5
+	rm cover-failed
+	touch lookup-incomplete
+	atf_check -s exit:1 -e match:'cannot look up the route in FIB 4' \
+	    -o ignore "$JGC" -F 4 -c "$SOCK" route get 10.77.5.5
+	rm lookup-incomplete
+	touch cover-truncated
+	atf_check -s exit:1 -e match:'cannot list covering routes in FIB 4' \
+	    -o ignore "$JGC" -F 4 -c "$SOCK" route get 10.77.5.5
+	rm cover-truncated
+
 	# Netgraph: the nodes with their hooks (arcana-netgraph's read
 	# action), and the few commands.
 	atf_check -o match:'\{"hook":\[\{"name":"lower","peer":"bridge0","peer-hook":"link0","peer-id":"0000000c","peer-type":"bridge"\}\],"id":"00000002","name":"em0","type":"ether"\}' \
@@ -11370,6 +11396,27 @@ EOF
 	    "$JGC" -c "$SOCK" job "$(safe_settled)"
 	atf_check -o match:'^kern.ipc.somaxconn=2048$' cat sysctl.values
 	atf_check cmp want sysctl.conf
+
+	# FreeBSD accepts both assignment delimiters. The last assignment
+	# sets the boot value, and cancellation restores both originals.
+	printf '%s\n' '# jail configuration' 'net.inet.tcp.blackhole=0' \
+	    'net.inet.tcp.blackhole : 0' > "$r/etc/sysctl.conf"
+	cp "$r/etc/sysctl.conf" jail.sysctl.before
+	cp sysctl.conf host.sysctl.before
+	atf_check -o save:q.out "$JGC" -q -s -p -W 30 -j gateway -c "$SOCK" \
+	    sysctl net.inet.tcp.blackhole=2
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the jail sysctl edit did not reach confirmation"
+	atf_check -o match:'^net.inet.tcp.blackhole=2$' cat sysctl.values
+	atf_check -o inline:'# jail configuration\nnet.inet.tcp.blackhole=2\n' \
+	    cat "$r/etc/sysctl.conf"
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'undone' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o match:'^net.inet.tcp.blackhole=0$' cat sysctl.values
+	atf_check cmp jail.sysctl.before "$r/etc/sysctl.conf"
+	atf_check cmp host.sysctl.before sysctl.conf
 }
 safe_sysctl_cleanup()
 {
@@ -11598,7 +11645,7 @@ safe_route_persist_head()
 }
 safe_route_persist_body()
 {
-	local i r
+	local i id r replacement
 
 	cat > fake-helper <<'EOF'
 #!/bin/sh
@@ -11704,6 +11751,45 @@ EOF
 	atf_check cmp route.before route.live
 	sort rc.conf > rc.after
 	atf_check cmp rc.before rc.after
+
+	# A later jail occupying the old JID has its own live and boot
+	# routes, even when the original jail's name now has a new JID.
+	rm refuse-list
+	atf_check -o save:q.out "$JGC" -q -s -p -W 30 -j gateway -c "$SOCK" \
+	    route add 192.0.2.0/24 198.51.100.1 name trial
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the route change did not reach confirmation"
+	atf_check test -f route.4.live
+	atf_check -o match:'^route_trial=' cat "$r/etc/rc.conf"
+	cp "$r/etc/rc.conf" original.rc
+
+	replacement=$(pwd)/replacement-jail
+	mkdir -p "$replacement/etc"
+	printf '198.51.100.9 0 0 -\n' > replacement.live
+	cp replacement.live route.4.live
+	cat > replacement.rc <<'EOF'
+static_routes="trial"
+route_trial="192.0.2.0/24 198.51.100.9"
+EOF
+	cp replacement.rc "$replacement/etc/rc.conf"
+	printf 'gateway 5 new %s\nreplacement 4 new %s\n' \
+	    "$r" "$replacement" > jails.new
+	mv jails.new jails
+	: > route.calls
+	: > sysrc.log
+	atf_check -o match:'the undo would fail: jail gateway changed during the route change' \
+	    "$JGC" -n -c "$SOCK" job-cancel "$id"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 \
+	    -o match:'could not be undone: jail gateway changed during the route change' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check -o empty cat route.calls
+	atf_check -o empty cat sysrc.log
+	atf_check cmp replacement.live route.4.live
+	atf_check cmp replacement.rc "$replacement/etc/rc.conf"
+	atf_check cmp original.rc "$r/etc/rc.conf"
 }
 safe_route_persist_cleanup()
 {
@@ -13416,6 +13502,9 @@ EOF
 	cat > fake-ifconfig <<'EOF'
 #!/bin/sh
 [ "$1 $2" = '-j 4' ] || exit 0
+case "$(awk -v j="$2" '$2 == j { print $4 }' jails)" in
+*/replacement-root) cd replacement-root || exit 1 ;;
+esac
 shift 2
 bridge_status()
 {
@@ -13460,6 +13549,9 @@ case "$*" in
 	'geneve7 create'|'geneve7 create genevemode l3') touch tunnel-exists ;;
 	'geneve7 create '*|'geneve7 geneveid '*)
 		touch tunnel-exists
+		if [ -f successor-jails ]; then
+			mv successor-jails jails || exit 1
+		fi
 		echo 'refused to configure the tunnel' >&2
 		exit 1 ;;
 	'geneve7 destroy') rm -f tunnel-exists ;;
@@ -13471,9 +13563,15 @@ EOF
 	mv fake-sysrc fake-sysrc.original
 	cat > fake-sysrc <<'EOF'
 #!/bin/sh
-if [ -f refuse-save ] && [ "$*" = '-j 4 ifconfig_bridge7=up addm tap9' ]; then
-	echo 'refused to save bridge members' >&2
-	exit 1
+if [ "$*" = '-j 4 ifconfig_bridge7=up addm tap9' ]; then
+	if [ -f refuse-save ]; then
+		echo 'refused to save bridge members' >&2
+		exit 1
+	fi
+	if [ -f successor-jails ]; then
+		./fake-sysrc.original "$@" || exit 1
+		exec mv successor-jails jails
+	fi
 fi
 exec ./fake-sysrc.original "$@"
 EOF
@@ -13527,7 +13625,7 @@ bridge_recovery_save_cleanup()
 atf_test_case bridge_recovery_timeout cleanup
 bridge_recovery_timeout_head()
 {
-	atf_set descr 'An unconfirmed bridge addition restores the original member state'
+	atf_set descr 'A bridge addition is undone only in its original jail'
 }
 bridge_recovery_timeout_body()
 {
@@ -13542,6 +13640,29 @@ bridge_recovery_timeout_body()
 	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
 	    "$JGC" -c "$SOCK" job "$id"
 	bridge_recovery_check
+
+	# The original JID is reassigned after the last boot write.
+	mkdir -p replacement-root/etc
+	touch replacement-root/member-attached
+	echo up > replacement-root/member-state
+	cat > replacement-root/etc/rc.conf <<'EOF'
+ifconfig_bridge7="up addm tap9"
+ifconfig_tap9="mtu 1400 down up"
+EOF
+	cp replacement-root/etc/rc.conf replacement.before
+	printf 'edge 5 new %s/edge-root\nreplacement 4 new %s/replacement-root\n' \
+	    "$(pwd)" "$(pwd)" > successor-jails
+	atf_check -o save:queued.out "$JGC" -q -s -p -j edge -c "$SOCK" \
+	    bridge bridge7 addm tap9
+	id=$(queued_id queued.out)
+	wait_match "^ *$id failed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the bridge addition did not time out"
+	atf_check -s exit:1 \
+	    -o match:'could not be undone: jail edge changed during the bridge change' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check test -f replacement-root/member-attached
+	atf_check -o inline:'up\n' cat replacement-root/member-state
+	atf_check cmp replacement.before replacement-root/etc/rc.conf
 }
 bridge_recovery_timeout_cleanup()
 {
@@ -13597,7 +13718,7 @@ bridge_noop_flag_cleanup()
 atf_test_case geneve_recovery_partial cleanup
 geneve_recovery_partial_head()
 {
-	atf_set descr 'A safe Geneve creation rolls back a clone left by failed configuration'
+	atf_set descr 'Failed Geneve creation removes a clone only in its original jail'
 }
 geneve_recovery_partial_body()
 {
@@ -13607,6 +13728,16 @@ geneve_recovery_partial_body()
 	    mode l3 id 7 local 192.0.2.1 remote 192.0.2.2
 	atf_check -s exit:1 test -f tunnel-exists
 	bridge_recovery_check
+
+	# Reuse both the name and the JID with a different root.
+	mkdir replacement-root
+	touch replacement-root/tunnel-exists
+	printf 'edge 4 new %s/replacement-root\n' "$(pwd)" > successor-jails
+	atf_check -s exit:1 \
+	    -o match:'could not be undone: jail edge changed during the Geneve creation' \
+	    "$JGC" -s -p -j edge -c "$SOCK" geneve geneve7 create \
+	    mode l3 id 7 local 192.0.2.1 remote 192.0.2.2
+	atf_check test -f replacement-root/tunnel-exists
 }
 geneve_recovery_partial_cleanup()
 {
@@ -13955,7 +14086,14 @@ EOF
 	mv fake-sysrc fake-sysrc.original
 	cat > fake-sysrc <<'EOF'
 #!/bin/sh
+if [ -f clone-expression ] && [ "$*" = '-j 4 -i -n cloned_interfaces' ]; then
+	echo 'lo8 tap9'
+	exit 0
+fi
 if [ -f refuse-save ] && [ "$*" = '-j 4 ifconfig_tap9=up' ]; then
+	if [ -f write-then-fail ]; then
+		./fake-sysrc.original "$@" || exit 1
+	fi
 	if [ -f successor-jails ]; then
 		mv successor-jails jails
 	fi
@@ -13986,6 +14124,25 @@ safe_clone_failed_save_body()
 	atf_check -s exit:1 -o match:'refused interface save' "$JGC" -s -p \
 	    -j edge -c "$SOCK" interface tap9 create
 	safe_clone_check
+	touch write-then-fail
+	atf_check -s exit:1 -o match:'refused interface save' "$JGC" -s -p \
+	    -j edge -c "$SOCK" interface tap9 create
+	safe_clone_check
+	rm write-then-fail
+
+	# sysrc expands the list when reading, but appends to the raw words.
+	cp edge-root/etc/rc.conf clone-literal
+	./fake-sysrc.original -j 4 'cloned_interfaces=$my_clones'
+	printf 'my_clones="lo8 tap9"\n' >> edge-root/etc/rc.conf
+	cp edge-root/etc/rc.conf clone-expression
+	rm refuse-save
+	atf_check -s exit:1 -o match:'cloned_interfaces cannot be put back' \
+	    "$JGC" -s -p -j edge -c "$SOCK" interface tap9 create
+	atf_check test ! -f live-clone
+	atf_check cmp clone-expression edge-root/etc/rc.conf
+	mv clone-literal edge-root/etc/rc.conf
+	rm clone-expression
+	touch refuse-save
 
 	mkdir -p replacement-jail/etc
 	printf 'cloned_interfaces="tap9"\nifconfig_tap9_descr="Existing port"\n' \
@@ -14028,6 +14185,28 @@ safe_clone_cancel_body()
 	atf_check -s exit:1 -o match:'cancelled.*undone' "$JGC" -c "$SOCK" \
 	    job -w "$id"
 	safe_clone_check
+
+	# Preserve a later edit while restoring the other settings, including
+	# a clone list with spacing that sysrc += leaves intact.
+	./fake-sysrc.original -j 4 'cloned_interfaces=lo8  lo9'
+	atf_check -o save:queued.out "$JGC" -q -s -W 60 -p -j edge -c "$SOCK" \
+	    interface tap9 create address 198.51.100.99/24 description 'New port'
+	id=$(queued_id queued.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the clone job did not run"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	atf_check -o match:'^cloned_interfaces="lo8  lo9 tap9"$' \
+	    cat edge-root/etc/rc.conf
+	./fake-sysrc.original -j 4 'ifconfig_tap9_descr=Edited port'
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 \
+	    -o match:'could not be undone: ifconfig_tap9_descr changed' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check test ! -f live-clone
+	atf_check -o match:'^cloned_interfaces="lo8  lo9"$' \
+	    -o match:'^ifconfig_tap9_alias0="inet 198\.51\.100\.20/24"$' \
+	    -o match:'^ifconfig_tap9_descr="Edited port"$' \
+	    -o not-match:'^ifconfig_tap9=' cat edge-root/etc/rc.conf
 
 	replacement=$(pwd)/replacement-jail
 	mkdir -p "$replacement/etc"

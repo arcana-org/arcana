@@ -24,7 +24,7 @@
 
 #include "textfit.h"
 
-#define	ARCANA_AGENT_VERSION	"0.352.11"
+#define	ARCANA_AGENT_VERSION	"0.352.12"
 
 /* The nice(1) value of a program a read runs. */
 #define	READ_NICE		10
@@ -936,8 +936,11 @@ int		 do_if_set_tracked(struct work *, const char *,
 int		 do_if_create(struct work *, const struct arc_job_spec *,
 		    const char **, const char **);
 struct if_create_change {
-	struct arc_variable	 saved[5];
-	size_t			 nsaved;
+	struct {
+		struct arc_variable	 saved;
+		const char		*assigned;
+	} boot[5];
+	size_t			 attempted;
 };
 int		 do_if_create_tracked(struct work *, const struct arc_job_spec *,
 		    const char **, struct if_create_change *, const char **);
@@ -1008,6 +1011,8 @@ const char	*rc_ifname(struct work *, const char *);
 const char	*rc_get(struct work *, const char *);
 int		 rc_read(struct work *, const char *, const char **,
 		    const char **);
+int		 rc_read_raw(struct work *, const char *, const char **,
+		    const char **);
 int		 rc_read_override(struct work *, const char *, const char **,
 		    const char **, const char **);
 int		 rc_set(struct work *, const char *, const char *, const char *,
@@ -1016,6 +1021,10 @@ int		 rc_unset(struct work *, const char *);
 int		 rc_restore_value(struct work *, const char *, const char *,
 		    const char **);
 bool		 rc_same(const char *, const char *);
+const char	*rc_assigned(const struct arc_variable *);
+int		 rc_restore_override(struct work *, const struct arc_variable *,
+		    const char *, const struct arc_variable *, const char *,
+		    const char **);
 int		 rc_restore_vars(struct work *, const struct arc_variable *,
 		    size_t, const char **);
 int		 rc_alias(struct work *, const char *, const char *,

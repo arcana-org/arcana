@@ -1502,9 +1502,7 @@ dispatch(const char *act, const char *arg, const char *value)
 		/* The repository chosen there last time, kept by the console. */
 		snprintf(app.pkg.repo, sizeof(app.pkg.repo), "%s",
 		    pkg_repo_kept(s, arg, "upgrade"));
-		if (app.pkg.data != NULL)
-			ucl_object_unref(app.pkg.data);
-		app.pkg.data = NULL;
+		forget_packages();
 		app.pkg.result[0] = '\0';
 		refresh_packages(s, false);
 	} else if (strcmp(act, "pkg-check") == 0 && s != NULL) {
@@ -1679,11 +1677,7 @@ dispatch(const char *act, const char *arg, const char *value)
 		/* The installed, or what the repository has newer: the
 		 * repository is asked only for the second. */
 		app.pkg.mode = atoi(arg) == 1 ? 1 : 0;
-		if (app.pkg.data != NULL)
-			ucl_object_unref(app.pkg.data);
-		app.pkg.data = NULL;
-		app.pkg.error[0] = '\0';
-		app.pkg.loading = false;
+		forget_packages();
 		refresh_packages(s, false);
 	} else if (strcmp(act, "pkg-upgrade-all") == 0 && s != NULL) {
 		snprintf(body, sizeof(body), "pkg upgrade -y %s%s: every "
@@ -1701,11 +1695,12 @@ dispatch(const char *act, const char *arg, const char *value)
 		/* Approved: the pending read past OSVERSION, this session. */
 		app.pkg.anyos = true;
 		refresh_packages(s, true);
-	} else if ((strcmp(act, "do-pkg-anyos") == 0 || strcmp(act,
-	    "do-pkg-dry-anyos") == 0) && s != NULL) {
+	} else if (strcmp(act, "do-pkg-anyos") == 0 && s != NULL) {
+		pkg_upgrade_retry(s, atoi(arg));
+	} else if (strcmp(act, "do-pkg-dry-anyos") == 0 && s != NULL) {
 		/* Approved: the same again, OSVERSION ignored. */
 		pkg_upgrade(s, strcmp(arg, "some") == 0 ? app.pkg.names : NULL,
-		    act[7] == 'd', true);
+		    true, true);
 	} else if (strcmp(act, "do-chflags-retry") == 0 && s != NULL) {
 		chflags_retry(s);
 	} else if (strcmp(act, "queue") == 0) {
@@ -2086,9 +2081,7 @@ dispatch(const char *act, const char *arg, const char *value)
 	} else if (strcmp(act, "jail-packages") == 0 && s != NULL) {
 		/* The jail's packages: the host's tab, aimed at the jail. */
 		snprintf(app.pkg.jail, sizeof(app.pkg.jail), "%s", arg);
-		if (app.pkg.data != NULL)
-			ucl_object_unref(app.pkg.data);
-		app.pkg.data = NULL;
+		forget_packages();
 		app.pkg.result[0] = '\0';
 		app.node = NODE_HOST;
 		app.tab = TAB_PACKAGES;

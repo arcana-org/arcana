@@ -534,10 +534,13 @@ conf_line_sets(const char *line, const char *name, size_t nl)
 	const char	*s;
 
 	s = line + strspn(line, " \t");
-	if (strncmp(s, name, nl) != 0 || (s[nl] != '=' && s[nl] != ' ' &&
-	    s[nl] != '\t') || s[nl + strspn(s + nl, " \t")] != '=')
+	if (strncmp(s, name, nl) != 0)
 		return (NULL);
-	s += nl + strspn(s + nl, " \t") + 1;
+	s += nl;
+	s += strspn(s, " \t");
+	if (*s != '=' && *s != ':')
+		return (NULL);
+	s++;
 	return (s + strspn(s, " \t"));
 }
 

@@ -395,6 +395,22 @@ banner(struct html *h)
 	"title=\"Drag to resize; double-click for the usual size\"></div>"
 
 static void
+rail_item(struct html *h, const char *style, const char *action,
+    bool selected, const char *icon, const char *name)
+{
+
+	h_fmt(h, "<li><button type=\"button\" class=\"titem fleet%s%s\""
+	    " data-act=\"%s\"", style, selected ? " selected" : "", action);
+	if (selected)
+		h_raw(h, " aria-current=\"page\"");
+	h_raw(h, "><span class=\"twig\" aria-hidden=\"true\">");
+	h_raw(h, icon);
+	h_raw(h, "</span><span class=\"name\">");
+	h_txt(h, name);
+	h_raw(h, "</span>");
+}
+
+static void
 rail(struct html *h)
 {
 	struct server		*s;
@@ -432,46 +448,38 @@ rail(struct html *h)
 	    "title=\"Add a server\">");
 	h_raw(h, icon_plus);
 	h_raw(h, "</button></div><ul class=\"tree\">");
-	h_rawf(h, "<li class=\"titem fleet%s\" data-act=\"select-fleet\">"
-	    "<span class=\"twig\">%s</span><span class=\"name\">All hosts</span>"
-	    "<span class=\"count\">%d</span></li>"
-	    "<li class=\"titem fleet devnode%s\" data-act=\"select-devices\">"
-	    "<span class=\"twig\">%s</span><span class=\"name\">Devices</span>"
-	    "</li>"
-	    "<li class=\"titem fleet netnode%s\" data-act=\"select-network\">"
-	    "<span class=\"twig\">%s</span><span class=\"name\">Network</span>"
-	    "</li><li class=\"titem fleet usagenode%s\" data-act=\""
-	    "select-usage\"><span class=\"twig\">%s</span><span class=\"name\">"
-	    "Utilization</span></li><li class=\"titem fleet wfnode%s\" "
-	    "data-act=\"select-workflows\"><span class=\"twig\">%s</span>"
-	    "<span class=\"name\">Workflows</span></li><li class=\"titem fleet "
-	    "sdnode%s\" data-act=\"select-sdwan\"><span class=\"twig\">%s"
-	    "</span><span class=\"name\">SD-WAN</span></li><li class=\"titem "
-	    "fleet secnode%s\" data-act=\"select-security\"><span class=\""
-	    "twig\">%s</span><span class=\"name\">Security</span></li>"
-	    "<li class=\"titem fleet nasnode%s\" data-act=\"select-storage\">"
-	    "<span class=\"twig\">%s</span><span class=\"name\">Storage</span>"
-	    "</li>"
-	    "<li class=\"titem fleet bldnode%s\" data-act=\"select-builder\">"
-	    "<span class=\"twig\">%s</span><span class=\"name\">Builder</span>"
-	    "</li><li class=\"titem "
-	    "fleet tsnode%s\" data-act=\"select-trouble\"><span class=\"twig\">"
-	    "%s</span><span class=\"name\">Troubleshoot</span></li>", app.node ==
-	    NODE_FLEET ? " selected" : "", icon_hosts, app.nservers,
-	    app.node == NODE_DEVICES ? " selected" : "", icon_hosts,
-	    app.node == NODE_NETWORK ? " selected" : "", icon_network,
-	    app.node == NODE_USAGE ? " selected" : "", icon_usage,
-	    app.node == NODE_WORKFLOWS ? " selected" : "", icon_flows,
-	    app.node == NODE_SDWAN ? " selected" : "", icon_sdwan,
-	    app.node == NODE_SECURITY ? " selected" : "", icon_shield,
-	    app.node == NODE_STORAGE ? " selected" : "", icon_disks,
-	    app.node == NODE_BUILDER ? " selected" : "", icon_builder,
-	    app.node == NODE_TROUBLE ? " selected" : "", icon_trouble);
-	/* At the foot of the side bar: the console's own settings. */
-	h_rawf(h, "</ul><ul class=\"tree rail-foot\"><li class=\"titem fleet "
-	    "setnode%s\" data-act=\"settings\"><span class=\"twig\">%s"
-	    "</span><span class=\"name\">Settings</span>",
-	    app.node == NODE_SETTINGS ? " selected" : "", icon_gear);
+	rail_item(h, "", "select-fleet", app.node == NODE_FLEET, icon_hosts,
+	    "All hosts");
+	h_fmt(h, "<span class=\"count\">%d</span></button></li>", app.nservers);
+	rail_item(h, " devnode", "select-devices", app.node == NODE_DEVICES,
+	    icon_hosts, "Devices");
+	h_raw(h, "</button></li>");
+	rail_item(h, " netnode", "select-network", app.node == NODE_NETWORK,
+	    icon_network, "Network");
+	h_raw(h, "</button></li>");
+	rail_item(h, " usagenode", "select-usage", app.node == NODE_USAGE,
+	    icon_usage, "Utilization");
+	h_raw(h, "</button></li>");
+	rail_item(h, " wfnode", "select-workflows", app.node == NODE_WORKFLOWS,
+	    icon_flows, "Workflows");
+	h_raw(h, "</button></li>");
+	rail_item(h, " sdnode", "select-sdwan", app.node == NODE_SDWAN,
+	    icon_sdwan, "SD-WAN");
+	h_raw(h, "</button></li>");
+	rail_item(h, " secnode", "select-security", app.node == NODE_SECURITY,
+	    icon_shield, "Security");
+	h_raw(h, "</button></li>");
+	rail_item(h, " nasnode", "select-storage", app.node == NODE_STORAGE,
+	    icon_disks, "Storage");
+	h_raw(h, "</button></li>");
+	rail_item(h, " bldnode", "select-builder", app.node == NODE_BUILDER,
+	    icon_builder, "Builder");
+	h_raw(h, "</button></li>");
+	rail_item(h, " tsnode", "select-trouble", app.node == NODE_TROUBLE,
+	    icon_trouble, "Troubleshoot");
+	h_raw(h, "</button></li></ul><ul class=\"tree rail-foot\">");
+	rail_item(h, " setnode", "settings", app.node == NODE_SETTINGS,
+	    icon_gear, "Settings");
 	/* The console's version, where a phone shows it: the top bar
 	 * has no room for it there. */
 	if (app.version[0] != '\0') {
@@ -479,7 +487,7 @@ rail(struct html *h)
 		h_txt(h, app.version);
 		h_raw(h, "</span>");
 	}
-	h_raw(h, "</li></ul>");
+	h_raw(h, "</button></li></ul>");
 	h_raw(h, RESIZER("x", "rail") "</aside>");
 }
 
@@ -842,7 +850,7 @@ stage(struct html *h)
 	struct server		*s;
 	int			 shown, n;
 
-	h_raw(h, "<main class=\"stage\">");
+	h_raw(h, "<main class=\"stage\" tabindex=\"-1\">");
 	if (!app.servers_loaded) {
 		h_raw(h, "<div class=\"empty\"><div class=\"loader\"></div>"
 		    "</div></main>");
@@ -4612,9 +4620,13 @@ view_packages(struct html *h, struct server *s)
 	ucl_object_iter_t	 it;
 	char			 age[32], fname[300];
 	int			 n, pr;
-	bool			 mine;
+	bool			 same, mine, loading, failed, upgrading;
 
-	mine = app.pkg.data != NULL && strcmp(app.pkg.sid, s->id) == 0;
+	same = strcmp(app.pkg.sid, s->id) == 0;
+	mine = same && app.pkg.data != NULL;
+	loading = same && app.pkg.loading;
+	failed = same && !loading && app.pkg.error[0] != '\0';
+	upgrading = packages_busy(s);
 	h_raw(h, "<div class=\"toolbar\"><nav class=\"sub\">");
 	h_fmt(h, "<button class=\"ghost small%s\" data-act=\"pkg-target\" "
 	    "data-arg=\"\">host</button>", app.pkg.jail[0] == '\0' ? " on" : "");
@@ -4690,8 +4702,13 @@ view_packages(struct html *h, struct server *s)
 	if (app.pkg.mode == 1)
 		h_fmt(h, "<button class=\"ghost small\" data-act=\"pkg-check\""
 		    "%s title=\"pkg update, then list what has a newer version"
-		    "\">Check</button>", app.pkg.loading || packages_busy(s) ?
-		    " disabled" : "");
+		    "\">%s</button>", loading || upgrading ?
+		    " disabled" : "", loading ? "Checking…" : "Check");
+	h_raw(h, "<input class=\"filter\" id=\"filter\" data-input=\"filter\" "
+	    "aria-label=\"Filter packages\" placeholder=\"Filter packages\" "
+	    "autocomplete=\"off\" spellcheck=\"false\"");
+	h_attr(h, "value", app.filter);
+	h_raw(h, ">");
 	if (mine) {
 		fmt_age(age, sizeof(age), app.pkg.fetched);
 		h_raw(h, "<span class=\"tally\">");
@@ -4699,9 +4716,14 @@ view_packages(struct html *h, struct server *s)
 		h_raw(h, "</span>");
 	}
 	h_raw(h, "</div>");
-	if (app.pkg.error[0] != '\0' && strcmp(app.pkg.sid, s->id) == 0) {
+	if (app.pkg.mode == 1 && loading)
+		h_raw(h, "<p class=\"dim\" role=\"status\">Checking for package "
+		    "upgrades…</p>");
+	if (failed) {
 		h_raw(h, "<div class=\"notice bad\">");
 		h_txt(h, app.pkg.error);
+		if (app.pkg.mode == 1)
+			h_raw(h, "<p>Use Check to retry.</p>");
 		h_raw(h, "</div>");
 	}
 	if (app.pkg.result[0] != '\0' && mine) {
@@ -4712,13 +4734,12 @@ view_packages(struct html *h, struct server *s)
 	if (mine)
 		pkg_bootstrap_notice(h);
 	if (!mine) {
-		h_raw(h, !app.pkg.loading ? "<div class=\"empty\"><h2>No data"
-		    "</h2><p>The host has not answered yet.</p></div>" :
-		    app.pkg.mode == 0 ? "<div class=\"empty\"><div class="
-		    "\"loader\"></div><p class=\"dim\">pkg query, the "
-		    "installed packages…</p></div>" : "<div class=\"empty\"><div "
-		    "class=\"loader\"></div><p class=\"dim\">pkg version "
-		    "against the repository…</p></div>");
+		if (!failed && !(loading && app.pkg.mode == 1))
+			h_raw(h, loading ? "<div class=\"empty\"><div class="
+			    "\"loader\"></div><p class=\"dim\">pkg query, the "
+			    "installed packages…</p></div>" : "<div class=\""
+			    "empty\"><h2>No data</h2><p>The host has not answered "
+			    "yet.</p></div>");
 		return;
 	}
 	if (app.pkg.mode == 0) {
@@ -4765,21 +4786,27 @@ view_packages(struct html *h, struct server *s)
 	}
 	free(prows);
 	h_raw(h, "</tbody></table>");
-	if (n == 0)
-		h_raw(h, "<div class=\"empty\"><p>Everything is up to date."
-		    "</p></div>");
-	else {
+	if (n == 0) {
+		if (!loading && !failed)
+			h_raw(h, ucl_array_size(jget(app.pkg.data,
+			    "packages")) != 0 ? "<div class=\"empty\"><p>No "
+			    "package upgrades match the filter.</p></div>" :
+			    "<div class=\"empty\"><p>Everything is up to date."
+			    "</p></div>");
+	} else {
+		const char *disabled = upgrading || app.pkg.dry_busy ?
+		    " disabled" : "";
+
 		h_fmt(h, "<div class=\"buttons\"><span class=\"dim\">%d pending; "
 		    "none selected means all</span>", n);
 		/* From one of pkg's repositories, or any. */
 		pkg_repo_select(h, "upgrade");
 		h_fmt(h, "<button class=\"ghost\" value=\"dry\"%s>Dry run"
 		    "</button><button class=\"danger\" value=\"go\"%s>Upgrade"
-		    "</button></div>", packages_busy(s) ? " disabled" : "",
-		    packages_busy(s) ? " disabled" : "");
+		    "</button></div>", disabled, disabled);
 	}
 	h_raw(h, "</form>");
-	if (packages_busy(s))
+	if (upgrading)
 		h_raw(h, "<div class=\"notice\"><div class=\"loader\"></div>"
 		    "pkg upgrade is running; its output lands in the activity "
 		    "trace.</div>");

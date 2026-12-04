@@ -1427,19 +1427,21 @@ if_create_undo(struct work *w, const char *name,
     const struct if_create_change *change, const char **errp)
 {
 	const char	*e;
+	size_t		 i;
 	int		 rc;
 
 	*errp = NULL;
-	if ((name != NULL || change->nsaved != 0) &&
+	if ((name != NULL || change->attempted != 0) &&
 	    undo_jail_scope(w, "interface creation", errp) != 0)
 		return (-1);
 	rc = name != NULL ? do_if_destroy(w, name, false, errp) : 0;
-	if (rc_restore_vars(w, change->saved, change->nsaved, &e) != 0) {
-		if (rc == 0)
+	for (i = 0; i < change->attempted; i++) {
+		if (rc_restore_override(w, &change->boot[i].saved,
+		    change->boot[i].assigned, NULL, "interface creation",
+		    &e) != 0 && *errp == NULL)
 			*errp = e;
-		rc = -1;
 	}
-	return (rc);
+	return (*errp != NULL ? -1 : rc);
 }
 
 struct clone_setting {
@@ -1448,42 +1450,76 @@ struct clone_setting {
 	const char	*value;
 };
 
-/* Read every setting first and record the prefix actually written. */
+/*
+ * The value of sysrc's += for one interface name. Keep existing spaces
+ * and duplicates as sysrc does, stripping one leading separator.
+ */
+static const char *
+clone_list_after(struct work *w, const char *list, const char *name)
+{
+	const char	*p;
+	size_t		 len, n;
+
+	if (list == NULL || *list == '\0')
+		return (name);
+	len = strlen(name);
+	for (p = list + strspn(list, " "); *p != '\0';
+	    p += n + strspn(p + n, " ")) {
+		n = strcspn(p, " ");
+		if (n == len && memcmp(p, name, n) == 0)
+			return (list + (*list == ' '));
+	}
+	return (wfmt(w, "%s %s", list + (*list == ' '), name));
+}
+
+/* Read every override first and record which writes were attempted. */
 static int
 clone_keep(struct work *w, const struct clone_setting *settings, size_t n,
     struct if_create_change *change, const char **errp)
 {
 	const struct clone_setting	*s;
-	const char			*before;
+	const char			*effective, *before, *assigned, *raw;
 	size_t				 i, k;
 	int				 rc;
+	bool				 append;
 
 	for (i = 0, k = 0; i < n; i++) {
 		s = &settings[i];
 		if (s->value == NULL)
 			continue;
+		append = strcmp(s->op, "+=") == 0;
+		raw = NULL;
 		exec_set_secret(true);
-		rc = rc_read(w, s->name, &before, errp);
+		rc = rc_read_override(w, s->name, &effective, &before, errp);
+		if (rc == 0 && append)
+			rc = rc_read_raw(w, s->name, &raw, errp);
 		exec_set_secret(false);
 		if (rc != 0)
 			return (-1);
-		if (!rc_value_ok(before)) {
-			*errp = wfmt(w, "%s cannot be put back through sysrc",
-			    s->name);
-			return (-1);
+		assigned = s->value;
+		if (append) {
+			/* sysrc += merges the raw words. Restoring the
+			 * expanded value would overwrite an expression. */
+			if (!rc_same(raw, effective) || !rc_value_ok(raw)) {
+				*errp = wfmt(w, "%s cannot be put back through "
+				    "sysrc after appending", s->name);
+				return (-1);
+			}
+			assigned = clone_list_after(w, raw, s->value);
 		}
-		change->saved[k].key = (char *)(uintptr_t)s->name;
-		change->saved[k].value = (char *)(uintptr_t)before;
+		change->boot[k].saved.key = (char *)(uintptr_t)s->name;
+		change->boot[k].saved.value = (char *)(uintptr_t)before;
+		change->boot[k].assigned = assigned;
 		k++;
 	}
 	for (i = 0; i < n; i++) {
 		s = &settings[i];
 		if (s->value == NULL)
 			continue;
+		if (!w->dry)
+			change->attempted++;
 		if (rc_set(w, s->name, s->op, s->value, errp) != 0)
 			return (-1);
-		if (!w->dry)
-			change->nsaved++;
 	}
 	return (0);
 }
@@ -1506,7 +1542,7 @@ if_create(struct work *w, const struct arc_job_spec *sp, bool restoring,
 
 	if (change == NULL)
 		change = &local;
-	change->nsaved = 0;
+	change->attempted = 0;
 	*namep = NULL;
 	if ((how = cloner_of(sp->interface)) == -1) {
 		*errp = wfmt(w, "%s is not an interface that can be made: "
@@ -1744,7 +1780,7 @@ if_create(struct work *w, const struct arc_job_spec *sp, bool restoring,
 			    '\0' ? sp->description : NULL },
 		};
 
-		_Static_assert(nitems(settings) == nitems(change->saved),
+		_Static_assert(nitems(settings) == nitems(change->boot),
 		    "clone boot settings must fit rollback");
 		if (clone_keep(w, settings, nitems(settings), change, &e) != 0)
 			goto undo_said;
@@ -1758,7 +1794,7 @@ undo_said:
 		*errp = wfmt(w, "%s. Clone rollback failed: %s", *errp, e);
 	else {
 		*namep = NULL;
-		change->nsaved = 0;
+		change->attempted = 0;
 	}
 	return (-1);
 }

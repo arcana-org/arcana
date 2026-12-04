@@ -75,9 +75,10 @@ rc_missing(const struct execres *res)
 	return (res->status == 1 && res->outlen == 0 && res->errlen == 0);
 }
 
-/* Read a variable exactly. An unset variable has no value or diagnostic. */
-int
-rc_read(struct work *w, const char *name, const char **value, const char **errp)
+/* An unset variable has no value or diagnostic. */
+static int
+rc_read_mode(struct work *w, const char *name, bool raw, const char **value,
+    const char **errp)
 {
 	struct execres	 res;
 	char		*argv[5];
@@ -92,7 +93,7 @@ rc_read(struct work *w, const char *name, const char **value, const char **errp)
 
 	argv[0] = (char *)(uintptr_t)opts.sysrc_bin;
 	argv[1] = (char *)(uintptr_t)"-i";
-	argv[2] = (char *)(uintptr_t)"-n";
+	argv[2] = (char *)(uintptr_t)(raw ? "-rn" : "-n");
 	argv[3] = (char *)(uintptr_t)name;
 	argv[4] = NULL;
 	if (run_read(w, argv, &res) != 0) {
@@ -111,6 +112,21 @@ rc_read(struct work *w, const char *name, const char **value, const char **errp)
 		*value = wstrndup(w, res.out, n);
 	}
 	return (0);
+}
+
+int
+rc_read(struct work *w, const char *name, const char **value, const char **errp)
+{
+
+	return (rc_read_mode(w, name, false, value, errp));
+}
+
+int
+rc_read_raw(struct work *w, const char *name, const char **value,
+    const char **errp)
+{
+
+	return (rc_read_mode(w, name, true, value, errp));
 }
 
 /* Find the file that defines the setting without reading its value. */
@@ -221,6 +237,37 @@ rc_same(const char *a, const char *b)
 {
 
 	return (a == b || (a != NULL && b != NULL && strcmp(a, b) == 0));
+}
+
+const char *
+rc_assigned(const struct arc_variable *var)
+{
+
+	return (var->remove ? NULL : var->value != NULL ? var->value : "");
+}
+
+/* Put back one override if it still holds a value written by the job. */
+int
+rc_restore_override(struct work *w, const struct arc_variable *saved,
+    const char *assigned, const struct arc_variable *previous, const char *edit,
+    const char **errp)
+{
+	const char	*current, *effective;
+	int		 rc;
+
+	exec_set_secret(true);
+	rc = rc_read_override(w, saved->key, &effective, &current, errp);
+	if (rc == 0 && !rc_same(current, saved->value)) {
+		if (!rc_same(current, assigned) && (previous == NULL ||
+		    !rc_same(current, rc_assigned(previous)))) {
+			*errp = wfmt(w, "%s changed since the %s", saved->key,
+			    edit);
+			rc = -1;
+		} else
+			rc = rc_restore_value(w, saved->key, saved->value, errp);
+	}
+	exec_set_secret(false);
+	return (rc);
 }
 
 int

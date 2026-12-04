@@ -25524,7 +25524,17 @@ ATF_TC_BODY(cluster_snapshot_lease, tc)
 	follower = cl_pid(cwd, 1, "console.pid");
 	ATF_REQUIRE(chdir(cl_nodes[1]) == 0);
 	ATF_REQUIRE(killpg(agent, SIGSTOP) == 0);
-	rc_act(CC "sdwan/rekey", tunnel, &r);
+	/* The apply document can arrive before the cluster publishes the
+	 * lease release. Retry only pre-start refusals during setup. */
+	for (int i = 0; ; i++) {
+		rc_act(CC "sdwan/rekey", tunnel, &r);
+		if (r.status != 409 || r.body == NULL || strstr(r.body,
+		    "SD-WAN is busy on another node of the cluster") == NULL ||
+		    i == 49)
+			break;
+		resp_free(&r);
+		usleep(100000);
+	}
 	EXPECT(&r, 200);
 	resp_free(&r);
 	ATF_REQUIRE(chdir(cwd) == 0);
