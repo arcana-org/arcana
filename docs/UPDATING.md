@@ -93,6 +93,15 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.29
+
+- A viewer reading services in a replacement jail sees unknown state
+  until the Agent observes that jail. A slow read from the earlier
+  jail can no longer overwrite the replacement's service list.
+- When a service status command is interrupted or times out, the Agent
+  reports its diagnostic and leaves the state and PID unknown. A later
+  confirmed change still emits a service-state event.
+
 ### Console 0.495.16
 
 - Switching routing tables in Routes or Each nexthop now shows rows

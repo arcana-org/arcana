@@ -124,10 +124,19 @@ struct script {
 	int		 on;	/* a jail's: enabled 1, 0, -1 not read */
 };
 
+/* The jail whose service was read, JID 0 for the host, -1 if unknown. */
+struct svc_identity {
+	int	 jid;
+	dev_t	 dev;
+	ino_t	 ino;
+};
+
 /* A service as the collector saw it last: the host's, jail "". */
 struct collected {
 	char		 jail[MAXHOSTNAMELEN];
 	char		 name[65];
+	struct svc_identity identity;
+	uint64_t	 revision;
 	char		 rcvar[65];
 	char		 status[256];
 	char		 pidfile[MAXPATHLEN];
@@ -138,6 +147,13 @@ struct collected {
 	bool		 running;
 	bool		 has_pid;
 	bool		 has_pidfile_pid;
+	/* Previous confirmed state for notifications after an unknown read. */
+	struct {
+		uint32_t pid;
+		bool seen;
+		bool running;
+		bool has_pid;
+	} confirmed;
 	uint32_t	 quiet;		/* a look saw nothing new at it */
 	/* Its script's pidfile and program (svc_rcproc()), the watcher's:
 	 * RP_NONE when it has no pidfile, read at rp_at. */
@@ -173,6 +189,7 @@ static pthread_mutex_t	 coll_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct collected	*coll;
 static size_t		 ncoll;
 static time_t		 coll_at;
+static uint64_t		 coll_revision;
 /* The watcher's kqueue(2), -1 none: poked by collect_keep() and by
  * services_procs_started(). */
 static int		 svc_kq = -1;
@@ -203,8 +220,9 @@ static int	enabled_all(struct work *, const struct script *, size_t,
 static const char *last_line(struct work *, const char *, size_t);
 static void	svc_about(struct work *, const char *,
 		    struct service_config_rsp *);
-static void	collect_keep(const char *, const struct arc_service *,
-		    size_t, bool);
+static struct svc_identity svc_root_identity(int, const char *);
+static void	collect_keep(const char *, const struct svc_identity *,
+			    const struct arc_service *, size_t, bool);
 static void	jail_scripts(struct work *, struct script **, size_t *);
 
 static int
@@ -586,6 +604,14 @@ enabled_all(struct work *w, const struct script *sc, size_t n, bool *on,
 	return (0);
 }
 
+/* rc.subr reports a stopped service with status 1 on stdout. */
+static bool
+svc_status_known(const struct execres *res)
+{
+	return (!res->timedout && !res->cancelled && (res->status == 0 ||
+	    (res->status == 1 && res->errlen == 0)));
+}
+
 /* "service <name> status": running, and the pid if it says one. */
 static void
 svc_status_result(struct work *w, struct arc_service *s,
@@ -593,19 +619,24 @@ svc_status_result(struct work *w, struct arc_service *s,
 {
 	const char	*p;
 
-	s->has_running = res->status != -1;
-	s->running = res->status == 0;
+	s->has_running = svc_status_known(res);
+	s->running = s->has_running && res->status == 0;
 	s->status = last_line(w, res->out, res->outlen);
 	if (s->status == NULL)
 		s->status = last_line(w, res->err, res->errlen);
-	if (s->status != NULL && (p = strstr(s->status, "pid ")) != NULL &&
-	    isdigit((unsigned char)p[4])) {
+	if (!s->has_running) {
+		if (s->status == NULL || res->timedout || res->cancelled)
+			s->status = wtext(w, exec_error(w, res, "service status"));
+		return;
+	}
+	if (s->running && s->status != NULL && (p = strstr(s->status,
+	    "pid ")) != NULL && isdigit((unsigned char)p[4])) {
 		s->has_pid = true;
 		s->pid = (uint32_t)strtoul(p + 4, NULL, 10);
 	}
 	/* Not running to rc: is its program running all the same?  Not in
 	 * a dry run: what it read follows a change it did not make. */
-	if (s->has_running && !s->running && s->path != NULL && !w->dry)
+	if (!s->running && s->path != NULL && !w->dry)
 		(void)svc_stale(w, s, NULL);
 }
 
@@ -616,14 +647,6 @@ svc_status(struct work *w, struct arc_service *s)
 
 	svc_run(w, s->name, "status", &res);
 	svc_status_result(w, s, &res);
-}
-
-/* rc.subr reports a stopped service with status 1 on stdout. */
-static bool
-svc_status_known(const struct execres *res)
-{
-	return (!res->timedout && !res->cancelled && (res->status == 0 ||
-	    (res->status == 1 && res->errlen == 0)));
 }
 
 /*
@@ -1116,11 +1139,13 @@ service_rollback_state(struct work *w, const char *name, bool was_running,
     bool *restored, const char **errp)
 {
 	struct arc_service	 s = { .name = name };
+	struct svc_identity	 identity;
 	const struct script	*sc;
 	struct script		*all;
 	struct execres		 res;
 	size_t			 n;
 
+	identity = svc_root_identity(w->jid, w->jroot);
 	svc_run(w, name, "status", &res);
 	if (!svc_status_known(&res)) {
 		*errp = "the current service status could not be read for rollback";
@@ -1138,7 +1163,7 @@ service_rollback_state(struct work *w, const char *name, bool was_running,
 	if (undo_jail_scope(w, "service job", errp) != 0)
 		return (-1);
 	if (*restored && !w->dry)
-		collect_keep(w->jail, &s, 1, false);
+		collect_keep(w->jail, &identity, &s, 1, false);
 	return (0);
 }
 
@@ -1202,6 +1227,7 @@ int
 do_services(struct work *w, struct services_rsp *rsp)
 {
 	struct arc_service	*v;
+	struct svc_identity	 identity;
 	struct script		*sc;
 	const char		*e;
 	size_t			 n, i;
@@ -1209,6 +1235,7 @@ do_services(struct work *w, struct services_rsp *rsp)
 
 	rsp->has_ok = true;
 	rsp->ok = true;
+	identity = svc_root_identity(w->jid, w->jroot);
 	scan_scripts(w, &sc, &n);
 	on = wcalloc(w, n + 1, sizeof(*on));
 	if (enabled_all(w, sc, n, on, &e) != 0) {
@@ -1227,7 +1254,7 @@ do_services(struct work *w, struct services_rsp *rsp)
 	}
 	rsp->services.v = v;
 	rsp->services.n = n;
-	collect_keep(w->jail, v, n, true);
+	collect_keep(w->jail, &identity, v, n, true);
 	return (0);
 }
 
@@ -1236,6 +1263,7 @@ static struct arc_service *
 svc_current(struct work *w, const struct script *sc)
 {
 	struct arc_service	*s;
+	struct svc_identity	 identity;
 	const char		*e;
 	bool			 on;
 
@@ -1246,10 +1274,11 @@ svc_current(struct work *w, const struct script *sc)
 		s->has_enabled = true;
 		s->enabled = on;
 	}
+	identity = svc_root_identity(w->jid, w->jroot);
 	svc_status(w, s);
 	/* What a viewer is told, and the watcher, at once. */
 	if (!w->dry)
-		collect_keep(w->jail, s, 1, false);
+		collect_keep(w->jail, &identity, s, 1, false);
 	return (s);
 }
 
@@ -1483,6 +1512,7 @@ service_read(struct work *w, const char *name, struct service_config_rsp *rsp)
 	const struct script	*sc;
 	struct script		*all;
 	struct arc_service	*s;
+	struct svc_identity	 identity;
 	struct execres		 res;
 	const char		*e;
 	size_t			 n;
@@ -1504,11 +1534,12 @@ service_read(struct work *w, const char *name, struct service_config_rsp *rsp)
 	s->rcvar = svc_rcvar(w, name, &e);
 	s->has_enabled = true;
 	s->enabled = svc_run(w, name, "enabled", &res) == 0;
+	identity = svc_root_identity(w->jid, w->jroot);
 	svc_status(w, s);
 	rsp->service_result = s;
 	svc_about(w, name, rsp);
 	rsp->ok = true;
-	collect_keep(w->jail, s, 1, false);
+	collect_keep(w->jail, &identity, s, 1, false);
 	return (0);
 }
 
@@ -1549,6 +1580,56 @@ coll_find(const char *jail, const char *name)
 	return (k);
 }
 
+static bool
+same_identity(const struct svc_identity *a, const struct svc_identity *b)
+{
+
+	return (a->jid >= 0 && a->jid == b->jid && a->dev == b->dev &&
+	    a->ino == b->ino);
+}
+
+/* The live jail must still own the observation made by the request. */
+static bool
+current_identity(const char *jail, const struct svc_identity *identity)
+{
+	struct svc_identity	 current;
+	char			 path[MAXPATHLEN];
+	int			 jid;
+
+	jid = jail_getv(0, "name", jail, "path", path, NULL);
+	if (jid != identity->jid)
+		return (false);
+	current = svc_root_identity(jid, path);
+	return (same_identity(identity, &current));
+}
+
+/* A different identity published since validation began; coll_lock held. */
+static bool
+newer_identity(const char *jail, const struct svc_identity *identity,
+    uint64_t before)
+{
+	size_t k;
+
+	if (before == coll_revision)
+		return (false);
+	for (k = 0; k < ncoll; k++)
+		if (coll[k].revision > before && strcmp(coll[k].jail, jail) == 0 &&
+		    !same_identity(identity, &coll[k].identity))
+			return (true);
+	return (false);
+}
+
+static void
+coll_init(struct collected *c, const char *jail, const char *name,
+    const struct svc_identity *identity)
+{
+
+	memset(c, 0, sizeof(*c));
+	(void)strlcpy(c->jail, jail, sizeof(c->jail));
+	(void)strlcpy(c->name, name, sizeof(c->name));
+	c->identity = *identity;
+}
+
 /* The watcher told to look at what is kept again. */
 static void
 svc_poke(void)
@@ -1570,18 +1651,36 @@ svc_poke(void)
  * (svc_told()); the watcher looks again.
  */
 static void
-collect_keep(const char *jail, const struct arc_service *v, size_t n,
-    bool all)
+collect_keep(const char *jail, const struct svc_identity *identity,
+    const struct arc_service *v, size_t n, bool all)
 {
 	struct collected	*c, *nc;
 	size_t			 i, k, m;
+	uint64_t		 before = 0, revision = 0;
 	bool			*tell;
 
+	if (identity->jid < 0)
+		return;
 	if (jail == NULL)
 		jail = "";
+	if (jail[0] != '\0') {
+		pthread_mutex_lock(&coll_lock);
+		before = coll_revision;
+		pthread_mutex_unlock(&coll_lock);
+		if (!current_identity(jail, identity))
+			return;
+	}
 	if ((tell = calloc(n + 1, sizeof(*tell))) == NULL)
 		return;
 	pthread_mutex_lock(&coll_lock);
+	if (jail[0] != '\0') {
+		if (newer_identity(jail, identity, before)) {
+			pthread_mutex_unlock(&coll_lock);
+			free(tell);
+			return;
+		}
+		revision = ++coll_revision;
+	}
 	if (all) {
 		/* Kept: those of v, what was said of them before, and the
 		 * others' as they were. */
@@ -1596,10 +1695,11 @@ collect_keep(const char *jail, const struct arc_service *v, size_t n,
 		for (i = 0; i < n; i++) {
 			if (!v[i].has_enabled || !v[i].enabled)
 				continue;
-			if ((k = coll_find(jail, v[i].name)) < ncoll)
+			if ((k = coll_find(jail, v[i].name)) < ncoll &&
+			    same_identity(identity, &coll[k].identity))
 				nc[m] = coll[k];
-			(void)strlcpy(nc[m].jail, jail, sizeof(nc[m].jail));
-			(void)strlcpy(nc[m].name, v[i].name, sizeof(nc[m].name));
+			else
+				coll_init(&nc[m], jail, v[i].name, identity);
 			m++;
 		}
 		free(coll);
@@ -1616,17 +1716,23 @@ collect_keep(const char *jail, const struct arc_service *v, size_t n,
 			    sizeof(*coll))) == NULL)
 				break;
 			coll = nc;
-			memset(&coll[ncoll], 0, sizeof(coll[ncoll]));
-			(void)strlcpy(coll[ncoll].jail, jail,
-			    sizeof(coll[ncoll].jail));
-			(void)strlcpy(coll[ncoll].name, v[i].name,
-			    sizeof(coll[ncoll].name));
+			coll_init(&coll[ncoll], jail, v[i].name, identity);
 			ncoll++;
 		}
 		c = &coll[k];
-		tell[i] = c->has_running && v[i].has_running && (c->running !=
-		    v[i].running || (v[i].running && v[i].has_pid &&
-		    (!c->has_pid || c->pid != v[i].pid)));
+		if (!same_identity(identity, &c->identity))
+			coll_init(c, jail, v[i].name, identity);
+		c->revision = revision;
+		if (v[i].has_running) {
+			tell[i] = c->confirmed.seen &&
+			    (c->confirmed.running != v[i].running ||
+			    (v[i].running && v[i].has_pid &&
+			    (!c->confirmed.has_pid || c->confirmed.pid != v[i].pid)));
+			c->confirmed.seen = true;
+			c->confirmed.running = v[i].running;
+			c->confirmed.has_pid = v[i].has_pid;
+			c->confirmed.pid = v[i].pid;
+		}
 		c->has_running = v[i].has_running;
 		c->running = v[i].running;
 		c->has_pid = v[i].has_pid;
@@ -1672,7 +1778,8 @@ collect_jails(char *const *names, size_t n)
 /* Service s as the collector saw it last, into s; true when it did.
  * The trace says how old it is. */
 static bool
-collected_of(struct work *w, struct arc_service *s)
+collected_of(struct work *w, const struct svc_identity *identity,
+    struct arc_service *s)
 {
 	size_t	k;
 	bool	seen = false;
@@ -1683,7 +1790,8 @@ collected_of(struct work *w, struct arc_service *s)
 	pthread_mutex_lock(&coll_lock);
 	for (k = 0; k < ncoll; k++) {
 		if (strcmp(coll[k].name, s->name) != 0 || strcmp(coll[k].jail,
-		    w->jail != NULL ? w->jail : "") != 0)
+		    w->jail != NULL ? w->jail : "") != 0 ||
+		    !same_identity(identity, &coll[k].identity))
 			continue;
 		s->has_running = coll[k].has_running;
 		s->running = coll[k].running;
@@ -1717,6 +1825,7 @@ int
 do_services_collected(struct work *w, struct services_rsp *rsp)
 {
 	struct arc_service	*v;
+	struct svc_identity	 identity;
 	struct script		*sc;
 	const char		*e;
 	size_t			 n, i;
@@ -1724,6 +1833,7 @@ do_services_collected(struct work *w, struct services_rsp *rsp)
 
 	rsp->has_ok = true;
 	rsp->ok = true;
+	identity = svc_root_identity(w->jid, w->jroot);
 	scan_scripts(w, &sc, &n);
 	on = wcalloc(w, n + 1, sizeof(*on));
 	if (enabled_all(w, sc, n, on, &e) != 0) {
@@ -1738,7 +1848,7 @@ do_services_collected(struct work *w, struct services_rsp *rsp)
 		v[i].has_enabled = true;
 		v[i].enabled = on[i];
 		if (v[i].enabled)
-			(void)collected_of(w, &v[i]);
+			(void)collected_of(w, &identity, &v[i]);
 	}
 	rsp->services.v = v;
 	rsp->services.n = n;
@@ -1754,6 +1864,7 @@ service_read_collected(struct work *w, const char *name,
 	const struct script	*sc;
 	struct script		*all;
 	struct arc_service	*s;
+	struct svc_identity	 identity;
 	const char		*e;
 	size_t			 n;
 	bool			 on;
@@ -1764,6 +1875,7 @@ service_read_collected(struct work *w, const char *name,
 		rsp->error = "invalid service name";
 		return (0);
 	}
+	identity = svc_root_identity(w->jid, w->jroot);
 	scan_scripts(w, &all, &n);
 	if ((sc = script_find(all, n, name)) == NULL) {
 		rsp->error = no_script(w, name);
@@ -1776,7 +1888,7 @@ service_read_collected(struct work *w, const char *name,
 		s->has_enabled = true;
 		s->enabled = on;
 	}
-	(void)collected_of(w, s);
+	(void)collected_of(w, &identity, s);
 	rsp->service_result = s;
 	rsp->ok = true;
 	return (0);
@@ -1864,6 +1976,7 @@ static size_t		 nwatched, capwatched;
 struct look {
 	char		 jail[MAXHOSTNAMELEN];
 	char		 name[65];
+	struct svc_identity identity;
 	bool		 has_running;
 	bool		 running;
 	bool		 has_pid;
@@ -2038,16 +2151,15 @@ vnode_sweep(void)
 }
 
 static struct svc_vnode *
-vnode_find(struct work *w, const struct stat *root, const char *path,
-    bool directory)
+vnode_find(const struct svc_identity *root, const char *path, bool directory)
 {
 	struct svc_vnode *v;
 	size_t i;
 
 	for (i = 0; i < nvnode; i++) {
 		v = &vnodes[i];
-		if (v->path != NULL && v->jid == w->jid &&
-		    v->rootdev == root->st_dev && v->rootino == root->st_ino &&
+		if (v->path != NULL && v->jid == root->jid &&
+		    v->rootdev == root->dev && v->rootino == root->ino &&
 		    v->directory == directory && strcmp(v->path, path) == 0)
 			return (v);
 	}
@@ -2060,8 +2172,8 @@ vnode_find(struct work *w, const struct stat *root, const char *path,
  * descriptor removes its kevent. Registration failures leave polling in use.
  */
 static bool
-vnode_keep(struct work *w, int kq, const struct stat *root, const char *path,
-    bool directory, bool rearm)
+vnode_keep(struct work *w, int kq, const struct svc_identity *root,
+    const char *path, bool directory, bool rearm)
 {
 	struct svc_vnode *v, *new;
 	struct kevent	 ev;
@@ -2073,7 +2185,7 @@ vnode_keep(struct work *w, int kq, const struct stat *root, const char *path,
 	unsigned int	 notes;
 	bool		 changed;
 
-	v = vnode_find(w, root, path, directory);
+	v = vnode_find(root, path, directory);
 	changed = v != NULL && v->notes != 0;
 	if (v != NULL) {
 		v->seen = true;
@@ -2132,8 +2244,8 @@ vnode_keep(struct work *w, int kq, const struct stat *root, const char *path,
 		}
 	}
 	vnodes[i] = (struct svc_vnode){
-	    .path = copy, .jid = w->jid, .fd = fd, .rootdev = root->st_dev,
-	    .rootino = root->st_ino, .dev = st.st_dev, .ino = st.st_ino,
+	    .path = copy, .jid = root->jid, .fd = fd, .rootdev = root->dev,
+	    .rootino = root->ino, .dev = st.st_dev, .ino = st.st_ino,
 	    .cookie = vnode_cookie, .directory = directory, .seen = true,
 	    .checked = true, .changed = true,
 	};
@@ -2153,8 +2265,8 @@ unavailable:
 
 /* Arm the parent before inspecting the named file, then watch its writes. */
 static bool
-watch_pidfile(struct work *w, int kq, const struct stat *root, const char *path,
-    bool rearm)
+watch_pidfile(struct work *w, int kq, const struct svc_identity *root,
+    const char *path, bool rearm)
 {
 	const char *base, *parent;
 
@@ -2165,19 +2277,23 @@ watch_pidfile(struct work *w, int kq, const struct stat *root, const char *path,
 	return (vnode_keep(w, kq, root, path, false, rearm));
 }
 
-static bool
-watch_root(struct work *w, struct stat *root)
+static struct svc_identity
+svc_root_identity(int jid, const char *path)
 {
-	int fd, rc;
+	struct stat	 st;
+	int		 fd, rc;
 
-	memset(root, 0, sizeof(*root));
-	if (w->jail == NULL)
-		return (true);
-	if ((fd = scope_dirfd(w, "/")) == -1)
-		return (false);
-	rc = fstat(fd, root);
+	if (jid == 0)
+		return ((struct svc_identity){0});
+	if (path[0] != '/' ||
+	    (fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) == -1)
+		return ((struct svc_identity){ .jid = -1 });
+	rc = fstat(fd, &st);
 	close(fd);
-	return (rc == 0);
+	if (rc == -1)
+		return ((struct svc_identity){ .jid = -1 });
+	return ((struct svc_identity){ .jid = jid, .dev = st.st_dev,
+	    .ino = st.st_ino });
 }
 
 /* The pid rp's pidfile names, when it is a process of rp's program
@@ -2232,7 +2348,7 @@ pass_script(struct work *w, struct pass_scripts *scripts,
 /* l's pidfile and program read by its script, and kept with it. */
 static void
 pass_rp(struct work *w, const struct script *f, struct look *l,
-    const struct stat *root)
+    const struct svc_identity *root)
 {
 	struct collected	*c;
 	size_t			 k;
@@ -2240,12 +2356,12 @@ pass_rp(struct work *w, const struct script *f, struct look *l,
 	l->rp_state = f != NULL && svc_rcproc(w, f->path, &l->rp) ?
 	    RP_READ : RP_NONE;
 	l->rp_at = time(NULL);
-	l->rp_rootdev = root->st_dev;
-	l->rp_rootino = root->st_ino;
+	l->rp_rootdev = root->dev;
+	l->rp_rootino = root->ino;
 	pthread_mutex_lock(&coll_lock);
 	for (k = 0; k < ncoll; k++) {
 		if (strcmp(coll[k].name, l->name) != 0 || strcmp(coll[k].jail,
-		    l->jail) != 0)
+		    l->jail) != 0 || !same_identity(&l->identity, &coll[k].identity))
 			continue;
 		c = &coll[k];
 		c->rp_state = l->rp_state;
@@ -2269,12 +2385,14 @@ pass_rp(struct work *w, const struct script *f, struct look *l,
 
 /* A look that saw nothing new at pid: none again for the same pid. */
 static void
-pass_quiet(const char *jail, const char *name, uint32_t pid)
+pass_quiet(const char *jail, const char *name, const struct svc_identity *root,
+    uint32_t pid)
 {
 	size_t	k;
 
 	pthread_mutex_lock(&coll_lock);
-	if ((k = coll_find(jail, name)) < ncoll)
+	if ((k = coll_find(jail, name)) < ncoll &&
+	    same_identity(root, &coll[k].identity))
 		coll[k].quiet = pid;
 	pthread_mutex_unlock(&coll_lock);
 }
@@ -2348,15 +2466,15 @@ svc_pass(int kq, const pid_t *gone, size_t ngone, bool pidfiles,
 	struct look		*lv, *l;
 	struct arc_service	 s;
 	struct pass_scripts	 host = {0}, jail = {0}, *scripts;
-	struct stat		 root = {0};
+	struct svc_identity	 root = {0};
 	const struct script	*f;
 	struct collected	*c;
 	const char		*e;
 	size_t			 nl, i;
 	time_t			 now;
 	pid_t			 pid;
-	bool			 full, refresh, moved, vnode;
-	bool			 scoped = true, root_known = true;
+	bool			 full, refresh, moved, replaced, vnode;
+	bool			 scoped = true;
 
 	vnode_trim();
 	work_init(&w);
@@ -2368,6 +2486,7 @@ svc_pass(int kq, const pid_t *gone, size_t ngone, bool pidfiles,
 		l = &lv[i];
 		(void)strlcpy(l->jail, c->jail, sizeof(l->jail));
 		(void)strlcpy(l->name, c->name, sizeof(l->name));
+		l->identity = c->identity;
 		l->has_running = c->has_running;
 		l->running = c->running;
 		l->has_pid = c->has_pid;
@@ -2395,17 +2514,26 @@ svc_pass(int kq, const pid_t *gone, size_t ngone, bool pidfiles,
 		    strcmp(w.jail, l->jail) != 0)) {
 			jail = (struct pass_scripts){0};
 			scoped = scope_enter_jail(&w, l->jail, &e, false) == 0;
-			root_known = scoped && watch_root(&w, &root);
+			if (scoped)
+				root = svc_root_identity(w.jid, w.jroot);
 		}
-		if (!scoped)
+		if (!scoped || root.jid < 0)
 			continue;
 		scripts = w.jail != NULL ? &jail : &host;
 		pid = 0;
-		moved = w.jail != NULL && ((root_known &&
-		    (l->rp_rootdev != root.st_dev || l->rp_rootino != root.st_ino)) ||
+		replaced = !same_identity(&root, &l->identity);
+		moved = w.jail != NULL && ((l->rp_rootdev != root.dev ||
+		    l->rp_rootino != root.ino) ||
 		    (l->rp_state == RP_READ && l->rp.jid != w.jid));
 		refresh = l->rp_state == RP_UNREAD || now - l->rp_at >=
 		    COLLECT_S || moved;
+		if (replaced) {
+			/* The old running PID cannot establish the new state. A
+			 * stopped service can already have a rearmed vnode. */
+			if (l->running && !pidfiles && !unknown)
+				continue;
+			full = l->running;
+		}
 		if (!l->has_running)
 			full = full || unknown;
 		else if (!full && !l->running) {
@@ -2420,7 +2548,7 @@ svc_pass(int kq, const pid_t *gone, size_t ngone, bool pidfiles,
 			if (l->rp_state != RP_READ)
 				full = unknown;
 			else {
-				vnode = root_known && watch_pidfile(&w, kq, &root,
+				vnode = watch_pidfile(&w, kq, &root,
 				    l->rp.pidfile, rearm || (refresh && pidfiles));
 				if ((vnode || pidfiles) &&
 				    (pid = rp_pid(&w, &l->rp)) != 0)
@@ -2443,21 +2571,21 @@ svc_pass(int kq, const pid_t *gone, size_t ngone, bool pidfiles,
 			continue;
 		memset(&s, 0, sizeof(s));
 		f = pass_script(&w, scripts, l->name);
-		if (f == NULL && w.jail == NULL)
+		if (f == NULL && (w.jail == NULL || replaced))
 			continue;
 		s.name = wtext(&w, l->name);
 		if (f != NULL)
 			s.path = wtext(&w, f->path);
 		svc_status(&w, &s);
-		collect_keep(l->jail, &s, 1, false);
+		collect_keep(l->jail, &root, &s, 1, false);
 		/* Nothing new at that pid: not looked at again for it. */
 		if (s.running && s.has_pid && !watch_pid(kq, l->jail, s.name,
 		    (pid_t)s.pid))
-			pass_quiet(l->jail, s.name, s.pid);
+			pass_quiet(l->jail, s.name, &root, s.pid);
 		else if (!s.running && pid != 0)
-			pass_quiet(l->jail, s.name, (uint32_t)pid);
+			pass_quiet(l->jail, s.name, &root, (uint32_t)pid);
 		else
-			pass_quiet(l->jail, s.name, 0);
+			pass_quiet(l->jail, s.name, &root, 0);
 	}
 	vnode_sweep();
 	work_free(&w);

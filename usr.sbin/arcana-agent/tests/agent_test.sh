@@ -17375,6 +17375,87 @@ services_status_retry_cleanup()
 	stop_daemon
 }
 
+atf_test_case services_status_interrupted cleanup
+services_status_interrupted_head()
+{
+	atf_set descr "Interrupted service status leaves the running state and PID unknown"
+}
+services_status_interrupted_body()
+{
+	local events start
+
+	mkdir -p root/etc/defaults
+	cp /etc/defaults/rc.conf root/etc/defaults/
+	printf 'sshd_enable="YES"\nntpd_enable="NO"\n' > root/etc/rc.conf
+	DAEMON_ARGS="--root $(pwd)/root"
+	start=$(date +%s)
+	export FAKETIME_FIXED="$(pwd)/clock"
+	echo "$start" > clock
+	start_daemon
+	mv fake-service fake-service.original
+	cat > fake-service <<'EOF'
+#!/bin/sh
+if [ "$1" = sshd ] && [ "$2" = status ] && [ -f interrupt-sshd ]; then
+	echo 'status probe interrupted after reading pid 4242' >&2
+	kill -TERM "$$"
+	exit 2
+fi
+if [ "$1" = ntpd ] && [ "$2" = status ] && [ -f timeout.clock ]; then
+	# Drain through the Agent's pipe before stepping its clock. The
+	# Agent sets the deadline before reading the first output.
+	yes 'status still in progress' | head -c 262144
+	mv timeout.clock clock || exit 2
+	exec /bin/sleep 10
+fi
+exec ./fake-service.original "$@"
+EOF
+	chmod +x fake-service
+	events='"kind":"service-state","data":\{"service":"sshd","state":'
+	: > interrupt-sshd
+	atf_check -o not-match:'^Running:' "$JGC" -c "$SOCK" service sshd config
+	rm interrupt-sshd
+	atf_check -o match:'^Running: no$' -o match:'sshd is not running\.' \
+	    "$JGC" -c "$SOCK" service sshd config
+	atf_check -o not-match:"$events" "$JGC" -c "$SOCK" events
+
+	echo "$$" > running.sshd
+	atf_check -o match:"^Running: yes.*pid $$" \
+	    "$JGC" -c "$SOCK" service sshd config
+	atf_check -o match:"${events}\"running\",\"pid\":$$" \
+	    "$JGC" -c "$SOCK" events
+
+	: > interrupt-sshd
+	atf_check -o save:signal.out \
+	    "$JGC" --libxo json -c "$SOCK" service sshd config
+	atf_check -o not-match:'^Running:' "$JGC" -c "$SOCK" -u viewer \
+	    service sshd config
+	rm interrupt-sshd
+	atf_check -o match:"^Running: yes.*pid $$" \
+	    "$JGC" -c "$SOCK" service sshd config
+	atf_check -o save:recovered.events "$JGC" -c "$SOCK" events
+	atf_check -o inline:'1\n' grep -Ec "$events" recovered.events
+
+	: > interrupt-sshd
+	atf_check -o not-match:'^Running:' "$JGC" -c "$SOCK" service sshd config
+	rm interrupt-sshd running.sshd
+	atf_check -o match:'^Running: no$' "$JGC" -c "$SOCK" service sshd config
+	atf_check -o save:stopped.events "$JGC" -c "$SOCK" events
+	atf_check -o inline:'1\n' grep -Ec "${events}\"stopped\"" stopped.events
+	# The collector skips disabled ntpd. Its explicit read owns the clock step.
+	echo "$((start + 7200))" > timeout.clock
+	atf_check -o save:timeout.out \
+	    "$JGC" --libxo json -c "$SOCK" service ntpd config
+	atf_check test ! -e timeout.clock
+	# An interrupted read leaves both the running state and PID absent.
+	atf_check -o match:'"status": *"status probe interrupted after reading pid 4242"' \
+	    -o match:'"status": *"service status was killed: it did not finish in time"' \
+	    -o not-match:'"(running|pid)":' cat signal.out timeout.out
+}
+services_status_interrupted_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case services_pidfile_late cleanup
 services_pidfile_late_head()
 {
@@ -17532,6 +17613,142 @@ EOS
 services_pidfile_host_after_jail_cleanup()
 {
 
+	services_jail_watch_cleanup
+}
+
+atf_test_case services_viewer_replaced_jail cleanup
+services_viewer_replaced_jail_head()
+{
+	atf_set descr 'Viewer service reads follow the current jail identity'
+}
+services_viewer_replaced_jail_body()
+{
+	local sp
+
+	# The collector reaches this jail after it has observed the old root.
+	mkdir -p other-root/etc/rc.d
+	printf '#!/bin/sh\n' > other-root/etc/rc.d/collectord
+	chmod +x other-root/etc/rc.d/collectord
+	printf 'collectord_enable="YES"\n' > other-root/etc/rc.conf
+	services_pidfile_fixture
+	wait_match '^collectord +enabled +stopped' \
+	    "$JGC" -c "$SOCK" -u viewer services -j other ||
+	    atf_fail 'the collector did not finish looking at the old root'
+
+	cp -Rp jroot replacement
+	# The new script names a different executable while the old PID lives.
+	sed -i '' 's|^command=.*|command=/nonexistent/replacement-standd|' \
+	    replacement/etc/rc.d/standd replacement/etc/rc.d/idled
+	"$(pwd)/standd" 300 &
+	sp=$!
+	echo "$sp" > procs
+	echo "$sp 7" > pid-jails
+	echo "$sp" > jroot/running.standd
+	atf_check -o match:"^standd +enabled +running +$sp" \
+	    "$JGC" -c "$SOCK" services -j lab
+	atf_check -o match:"^standd +enabled +running +$sp" \
+	    "$JGC" -c "$SOCK" -u viewer services -j lab
+
+	# The name and JID are reused while the old synthetic process lives.
+	: > jail-service.log
+	printf 'lab 7 new %s/replacement\nother 8 new %s/other-root\n' \
+	    "$(pwd)" "$(pwd)" > jails.next
+	mv jails.next jails
+	atf_check -o match:'^standd +enabled +$' \
+	    "$JGC" -c "$SOCK" -u viewer services -j lab
+	atf_check -o match:'^Service: standd ' -o not-match:'^(Running|Status):' \
+	    -o not-match:"pid $sp" \
+	    "$JGC" -c "$SOCK" -u viewer service -j lab standd config
+	atf_check -s exit:1 -o empty grep -e '^-j 7 standd status$' jail-service.log
+
+	# An ordinary watcher pass discovers the new service without an
+	# operator read or the predecessor's process exiting.
+	services_pidfile_hot
+	atf_check -o match:'^standd +enabled +stopped' \
+	    -o not-match:"^standd.* $sp$" "$JGC" -c "$SOCK" -u viewer \
+	    services -j lab
+	atf_check -o not-match:'"kind":"service-state","data":\{"service":"standd","state":"stopped","jail":"lab"\}' \
+	    "$JGC" -c "$SOCK" events
+	atf_check kill -0 "$sp"
+}
+services_viewer_replaced_jail_cleanup()
+{
+
+	services_jail_watch_cleanup
+}
+
+atf_test_case services_viewer_late_jail_read cleanup
+services_viewer_late_jail_read_head()
+{
+	atf_set descr 'A late service read cannot replace a newer jail inventory'
+}
+services_viewer_late_jail_read_body()
+{
+	local mode pending sp
+
+	services_pidfile_fixture
+	cp -Rp jroot replacement
+	mv replacement/etc/rc.d/idled replacement/etc/rc.d/newd
+	printf 'standd_enable="YES"\nnewd_enable="YES"\n' > replacement/etc/rc.conf
+	# The live PID belongs to the old status reply. No rc process probe
+	# for the replacement's standd command can match it.
+	/bin/sleep 300 &
+	sp=$!
+	echo "$sp" > procs
+	echo "$sp" > jroot/running.standd
+
+	mv fake-service fake-service.normal
+	cat > fake-service <<'EOS'
+#!/bin/sh
+if [ "$*" = '-j 7 standd status' ] &&
+    mv hold-service waiting-service 2>/dev/null; then
+	rc=0
+	./fake-service.normal "$@" > waiting-status || rc=$?
+	i=0
+	while [ -f waiting-service ] && [ "$i" -lt 300 ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+	cat waiting-status
+	exit "$rc"
+fi
+exec ./fake-service.normal "$@"
+EOS
+	chmod +x fake-service
+
+	for mode in list detail; do
+		printf 'lab 7 new %s/jroot\n' "$(pwd)" > jails.next
+		mv jails.next jails
+		atf_check -o match:"^standd +enabled +running +$sp" \
+		    "$JGC" -c "$SOCK" services -j lab
+		: > hold-service
+		if [ "$mode" = list ]; then
+			"$JGC" -c "$SOCK" services -j lab > previous.out &
+		else
+			"$JGC" -c "$SOCK" service -j lab standd config > previous.out &
+		fi
+		pending=$!
+		soon_match "running as pid $sp" cat waiting-status ||
+		    atf_fail "the previous $mode did not capture its old status"
+
+		printf 'lab 7 new %s/replacement\n' "$(pwd)" > jails.next
+		mv jails.next jails
+		atf_check -o match:'^standd +enabled +stopped' \
+		    -o match:'^newd +enabled +stopped' \
+		    "$JGC" -c "$SOCK" services -j lab
+		rm waiting-service
+		wait "$pending" || atf_fail "the previous $mode could not finish"
+		atf_check -o match:"$sp" cat previous.out
+		rm waiting-status
+		atf_check -o match:'^standd +enabled +stopped' \
+		    -o match:'^newd +enabled +stopped' \
+		    "$JGC" -c "$SOCK" -u viewer services -j lab
+	done
+}
+services_viewer_late_jail_read_cleanup()
+{
+
+	rm -f hold-service waiting-service
 	services_jail_watch_cleanup
 }
 
@@ -35074,9 +35291,12 @@ atf_init_test_cases()
 	atf_add_test_case services_jail_rollback
 	atf_add_test_case services_jail_watch
 	atf_add_test_case services_status_retry
+	atf_add_test_case services_status_interrupted
 	atf_add_test_case services_pidfile_late
 	atf_add_test_case services_pidfile_reused_root
 	atf_add_test_case services_pidfile_host_after_jail
+	atf_add_test_case services_viewer_replaced_jail
+	atf_add_test_case services_viewer_late_jail_read
 	atf_add_test_case services_pidfile_fallback
 	atf_add_test_case services_pidfile_timer_fallback
 	atf_add_test_case services_pidfile_fd_limit
