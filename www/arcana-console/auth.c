@@ -2072,6 +2072,7 @@ status_reply_as(struct http_request *req, bool authenticated, bool by_token,
     enum by by)
 {
 	ucl_object_t	*o;
+	bool		 keys, password, setup_required;
 
 	o = ucl_object_typed_new(UCL_OBJECT);
 	put(o, "authenticated", ucl_object_frombool(authenticated));
@@ -2105,15 +2106,19 @@ status_reply_as(struct http_request *req, bool authenticated, bool by_token,
 			put(o, "console", ucl_object_fromstring("operator"));
 	}
 	/* The page offers a user and password when a directory is set,
-	 * or a user has a password of the console's own. */
+	 * or a user has a password of the console's own. An empty local
+	 * view of those sign-in methods falls back to the log's setup. */
+	keys = ucl_array_size(cred_list()) > 0;
+	password = users_any_password();
+	setup_required = !(keys || password || setup_done());
 	put(o, "ldap", ucl_object_frombool(ldap_enabled()));
-	put(o, "password", ucl_object_frombool(users_any_password()));
+	put(o, "password", ucl_object_frombool(password));
 	put(o, "password_full", ucl_object_frombool(cfg.password_full));
-	put(o, "setup_required", ucl_object_frombool(!setup_done()));
+	put(o, "setup_required", ucl_object_frombool(setup_required));
 #ifdef ARCANA_CLUSTER
 	/* A cluster's setup token: the node whose data directory has it,
 	 * the same on every node; or why there is none yet. */
-	if (cluster_on() && !setup_done()) {
+	if (cluster_on() && setup_required) {
 		uint8_t	h[32];
 		char	node[64], why[256];
 
@@ -2126,7 +2131,7 @@ status_reply_as(struct http_request *req, bool authenticated, bool by_token,
 #endif
 	/* Whether there is a key to sign in with: a console set up by a
 	 * password alone has none yet. */
-	put(o, "keys", ucl_object_frombool(ucl_array_size(cred_list()) > 0));
+	put(o, "keys", ucl_object_frombool(keys));
 	put(o, "rp_id", ucl_object_fromstring(cfg.rp_id));
 	/* The browser checks both against its address before any key is
 	 * asked: the page says so when they do not match. */

@@ -13792,7 +13792,10 @@ ATF_TC_BODY(mtls_move, tc)
 		/* Not in arcana_agent_listen: added to it. */
 		snprintf(b2, sizeof(b2), "grep -q '^arcana_agent_listen=\"tcp://"
 		    "127.0.0.1:1 keep %s\"$' rc.conf", moved);
-		ATF_CHECK_MSG(system(b2) == 0, "%s", b2);
+		/* The old listener closes before the boot setting is saved. */
+		for (i = 0; i < 50 && system(b2) != 0; i++)
+			usleep(100000);
+		ATF_CHECK_MSG(i < 50, "%s", b2);
 		/* And back, its word put in place of the other. */
 		snprintf(b2, sizeof(b2), "\"uri\":\"%s\"", was);
 		r3_verb(sid, "move", b2, &r);
@@ -24647,9 +24650,9 @@ ATF_TC_BODY(cluster_account_reload, tc)
 	struct authn	 a, b;
 	struct resp	 r;
 	char		 cwd[MAXPATHLEN], before[128], after[128];
-	pid_t		 writer, health, reader;
+	pid_t		 writer, health, reader, auth_read;
 	int		 status, i;
-	bool		 responsive;
+	bool		 responsive, auth_responsive;
 
 	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
 	ATF_REQUIRE(setenv("FAKE_CLUSTER_ACCOUNT_SAVE", "1", 1) == 0);
@@ -24659,6 +24662,7 @@ ATF_TC_BODY(cluster_account_reload, tc)
 	ATF_REQUIRE(chdir(cwd) == 0);
 	ATF_REQUIRE(cl_until(cwd, 1, CC "users/user=delegate",
 	    "\"name\":\"delegate\""));
+	ATF_REQUIRE(cl_until(cwd, 1, "/api/auth/status", "\"keys\":true"));
 	ATF_REQUIRE(chdir(cl_nodes[1]) == 0);
 	http("GET", CC "users", NULL, &r);
 	EXPECT(&r, 200);
@@ -24689,6 +24693,18 @@ ATF_TC_BODY(cluster_account_reload, tc)
 	wait_for("account-save.status");
 	/* Let the 500 ms reload timer fire while the write is still held. */
 	usleep(750000);
+	ATF_REQUIRE((auth_read = fork()) != -1);
+	if (auth_read == 0) {
+		cookie[0] = '\0';
+		http("GET", "/api/auth/status", NULL, &r);
+		if (r.status != 200 || r.body == NULL ||
+		    strstr(r.body, "\"authenticated\":false") == NULL ||
+		    strstr(r.body, "\"keys\":true") == NULL ||
+		    strstr(r.body, "\"setup_required\":false") == NULL)
+			_exit(1);
+		put("account-save.auth", "");
+		_exit(0);
+	}
 	ATF_REQUIRE((health = fork()) != -1);
 	if (health == 0) {
 		cookie[0] = '\0';
@@ -24698,15 +24714,22 @@ ATF_TC_BODY(cluster_account_reload, tc)
 		put("account-save.health", "");
 		_exit(0);
 	}
-	for (i = 0; i < 100 && access("account-save.health", F_OK) == -1; i++)
+	for (i = 0; i < 100 && (access("account-save.health", F_OK) == -1 ||
+	    access("account-save.auth", F_OK) == -1); i++)
 		usleep(20000);
 	responsive = access("account-save.health", F_OK) == 0;
+	auth_responsive = access("account-save.auth", F_OK) == 0;
 	put("account-save.release", "");
 	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
 	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 	ATF_REQUIRE(waitpid(health, &status, 0) == health);
 	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 	ATF_CHECK_MSG(responsive, "the follower's health waited for fsync");
+	ATF_REQUIRE(waitpid(auth_read, &status, 0) == auth_read);
+	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "the follower's auth status did not describe a set-up console");
+	ATF_CHECK_MSG(auth_responsive,
+	    "the follower's auth status waited for fsync");
 	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
 	ATF_REQUIRE_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
 	    "the leader's account edits failed, child status %d", status);

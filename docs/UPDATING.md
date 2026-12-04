@@ -93,6 +93,11 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.5
+
+- On a clustered Console with a registered key or local password,
+  sign-in status can respond while replication is writing to disk.
+
 ### Agent 0.352.12, Console 0.495.4
 
 - Interface creation rolls back boot settings after partial writes and
