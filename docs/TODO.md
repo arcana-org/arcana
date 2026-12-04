@@ -458,19 +458,24 @@
   viewer's service read, what the agent last saw (ira/services.c), is
   kept as services start and stop, by one thread on one kqueue(2): a
   running service's main process (rc's status pid, or its pidfile's)
-  watched for its exit (EVFILT_PROC NOTE_EXIT); a stopped one's
-  pidfile read, and its process checked as rc checks it, when the
-  host's processes start (gula/hostwatch.c), each second for three
-  seconds after a start or an exit, and every 15 s; only a service
-  that changed has its status run.  An operator's action keeps what it
+  watched for its exit (EVFILT_PROC NOTE_EXIT). For a stopped service
+  with a known pidfile, vnode notifications cover creation, replacement
+  and writes on the host or in the jail. Directory changes share a
+  75 ms timer. The watcher checks the process as rc checks it before
+  refreshing status. The existing checks also run when host processes
+  start, each second for three seconds after a start or exit, and every
+  15 s. An operator's action keeps what it
   read too.  A change is the event service-state ({service, state,
   pid}), which the page's Services tab reads again on, and a
   workflow's trigger (a service starts, stops).  Left: a service that
   says no pid while it runs and has no pidfile, or has no pidfile
-  while stopped, is seen within a minute (its status run every 60 s);
-  a start whose pidfile is written later than three seconds after,
-  or by a process the agent's own children made (hostwatch counts
-  none of those), within 15 s.
+  while stopped, is seen within a minute (its status run every 60 s).
+  Known pidfiles on missing or unwatchable paths and those beyond the
+  descriptor budget keep the 15 s polling fallback. Covered by
+  agent_test:services_pidfile_late, services_pidfile_reused_root,
+  services_pidfile_fallback, services_pidfile_timer_fallback and
+  services_pidfile_fd_limit, services_pidfile_effective_ceiling and
+  services_pidfile_host_after_jail.
 - The kernel message buffer's end found by its contents
   (gula/kmsg.c): when the ring wrapped and the kernel said the last
   line read again, which of its places is the old one stays a guess (the
@@ -927,6 +932,10 @@ Written and tested with stand-ins only:
   `agent_test:nfs_server_rollback` and `netstore_jail` cover the host
   and jail paths.
 - Safe service starts and stops refuse when the status probe fails.
+  If an operator has already restored the original state, rollback
+  publishes its scoped status observation to viewers. An unreadable
+  status or replacement jail prevents publication
+  (agent_test:safe_service_status).
   `agent_test:safe_mode_restore` and `agent_test:services_jail` check that
   Arcana leaves the running service alone on the host and in a jail.
   `agent_test:dry_run` checks refusal of the Agent's own safe stop.

@@ -4,6 +4,7 @@
 
 SHLIB_NAME=	libfakejail.so
 SRCS=		fakejail.c
+LDADD+=		-lutil
 MAN=
 
 .include "${.CURDIR}/../../../../share/mk/arcana.mk"

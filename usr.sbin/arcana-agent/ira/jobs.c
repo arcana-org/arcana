@@ -1231,7 +1231,7 @@ undo_service_action(struct qjob *j, struct work *w, const char **errp)
 {
 	struct service_action_rsp	 rsp;
 	const struct arc_job_spec	*sp;
-	bool				 running;
+	bool				 restored;
 
 	if (j->undo_rca != NULL)
 		return (service_job_undo(w, j->undo_rca, errp));
@@ -1245,11 +1245,10 @@ undo_service_action(struct qjob *j, struct work *w, const char **errp)
 		return (rc_restore_override(w, &j->undo_rc[0],
 		    sp->service_action == ARC_SERVICE_ACTION_ENABLE ? "YES" :
 		    "NO", NULL, "service action", errp));
-	if (!service_state(w, sp->service, &running, NULL)) {
-		*errp = "the current service status could not be read for rollback";
+	if (service_rollback_state(w, sp->service, j->service_was_running,
+	    &restored, errp) != 0)
 		return (-1);
-	}
-	if (running == j->service_was_running)
+	if (restored)
 		return (0);
 	memset(&rsp, 0, sizeof(rsp));
 	do_service_action(w, sp->service, svc_reverse[sp->service_action], &rsp);

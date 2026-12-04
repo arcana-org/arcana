@@ -93,6 +93,17 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.25
+
+- Services on the host or in a jail can now report a start as soon
+  as their known pidfile appears or is written, even well after the
+  daemon forks. The Agent checks the process before refreshing its
+  status. It polls paths it cannot watch and reserves descriptors
+  for management connections and helper processes.
+- Canceling a safe service action now refreshes the service state
+  shown to viewers when an operator has already restored it. The
+  Agent reuses the status it read while checking the rollback.
+
 ### Console 0.495.13
 
 - The fleet map groups redraws as jail and host details arrive for

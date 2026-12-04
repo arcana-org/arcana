@@ -16234,6 +16234,119 @@ safe_mode_restore_cleanup()
 	stop_daemon
 }
 
+atf_test_case safe_service_status cleanup
+safe_service_status_head()
+{
+	atf_set "descr" "Safe service rollback publishes a known pidless" \
+	    "state it already read, only to the same jail"
+	atf_set "timeout" "90"
+}
+safe_service_status_body()
+{
+	local id
+
+	mkdir -p jroot/etc/rc.d replacement/etc/rc.d
+	printf '#!/bin/sh\n' > jroot/etc/rc.d/quietfw
+	chmod +x jroot/etc/rc.d/quietfw
+	printf 'quietfw_enable="YES"\n' > jroot/etc/rc.conf
+	cp -p jroot/etc/rc.d/quietfw replacement/etc/rc.d/quietfw
+	cp jroot/etc/rc.conf replacement/etc/rc.conf
+	printf 'lab 7 new %s/jroot\n' "$(pwd)" > jails
+	start_daemon
+	mv fake-service fake-service.orig
+	cat > fake-service <<'EOS'
+#!/bin/sh
+if [ "$*" = '-j 7 quietfw status' ]; then
+	echo "$*" >> quietfw-status.log
+	if [ -f status-error ]; then
+		echo 'cannot read the service' >&2
+		exit 1
+	fi
+	if [ -f replace-jail ]; then
+		printf 'lab 8 new %s/replacement\n' "$(pwd)" > jails.new
+		mv jails.new jails
+	fi
+	if [ -f jroot/running.quietfw ]; then
+		echo 'quietfw is enabled'
+		exit 0
+	fi
+	echo 'quietfw is disabled'
+	exit 1
+fi
+exec ./fake-service.orig "$@"
+EOS
+	chmod +x fake-service
+
+	# Start after the first collector publication, so it cannot account
+	# for the state changing while the safe job waits for confirmation.
+	wait_match '^quietfw +enabled +stopped' "$JGC" -c "$SOCK" -u viewer \
+	    services -j lab || atf_fail "the initial stopped state was not collected"
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" service \
+	    -j lab quietfw start
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the service start did not reach confirmation"
+	atf_check -o match:'^quietfw +enabled +running' "$JGC" -c "$SOCK" \
+	    -u viewer services -j lab
+	# The operator has already restored the actual state. The Agent
+	# notices through its rollback read, without running a stop command.
+	rm jroot/running.quietfw
+	: > quietfw-status.log
+	: > jail-service.log
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone$' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o inline:'-j 7 quietfw status\n' cat quietfw-status.log
+	atf_check -o not-match:'quietfw (start|stop)' cat jail-service.log
+	atf_check -o match:'^quietfw +enabled +stopped' "$JGC" -c "$SOCK" \
+	    -u viewer services -j lab
+	atf_check -o save:events.out "$JGC" -c "$SOCK" events
+	atf_check -o inline:'1\n' grep -c \
+	    '"kind":"service-state","data":{"service":"quietfw","state":"stopped","jail":"lab"}' \
+	    events.out
+
+	# Exit 1 plus stderr is indeterminate. It must neither reverse the
+	# operation nor publish a stopped state from the failing probe.
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" service \
+	    -j lab quietfw start
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the second service start did not reach confirmation"
+	touch status-error
+	: > quietfw-status.log
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'current service status could not be read for rollback' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o inline:'-j 7 quietfw status\n' cat quietfw-status.log
+	atf_check -o match:'^quietfw +enabled +running' "$JGC" -c "$SOCK" \
+	    -u viewer services -j lab
+	atf_check test -f jroot/running.quietfw
+	rm status-error jroot/running.quietfw
+
+	# A successful read from the old jail must not publish to a new jail
+	# whose name now resolves to a different jid and root.
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" service \
+	    -j lab quietfw start
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the third service start did not reach confirmation"
+	rm jroot/running.quietfw
+	touch replace-jail
+	: > quietfw-status.log
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'jail lab changed during the service job' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o inline:'-j 7 quietfw status\n' cat quietfw-status.log
+	atf_check -o save:events.out "$JGC" -c "$SOCK" events
+	atf_check -o inline:'1\n' grep -c \
+	    '"kind":"service-state","data":{"service":"quietfw","state":"stopped","jail":"lab"}' \
+	    events.out
+}
+safe_service_status_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case safe_mode_queue cleanup
 safe_mode_queue_head()
 {
@@ -17158,6 +17271,356 @@ services_jail_watch_cleanup()
 {
 	[ -f procs ] && kill $(cat procs) 2>/dev/null
 	stop_daemon
+}
+
+services_pidfile_fixture()
+{
+	local name
+
+	mkdir -p jroot/etc/rc.d jroot/var/run other-root
+	printf 'standd_enable="YES"\nidled_enable="YES"\n' > jroot/etc/rc.conf
+	printf '# rc.subr for the fixture\n' > jroot/etc/rc.subr
+	for name in standd idled; do
+		cat > "jroot/etc/rc.d/$name" <<EOS
+#!/bin/sh
+name=$name
+pidfile=/var/run/$name.pid
+command=$(pwd)/standd
+run_rc_command "\$1"
+EOS
+		chmod +x "jroot/etc/rc.d/$name"
+	done
+	printf 'lab 7 new %s/jroot\nother 8 new %s/other-root\n' \
+	    "$(pwd)" "$(pwd)" > jails
+	export FAKEPROCJIDS="$(pwd)/pid-jails" FAKESERVICEWATCH=yes
+	start_daemon
+	cat > fake-jexec <<EOS
+#!/bin/sh
+[ "\$1" = 7 -a "\$2" = /bin/sh -a "\$3" = -c ] || exit 1
+r=\$(awk '\$2 == 7 {print \$4}' $(pwd)/jails)
+exec /bin/sh -c "\$4" "\$5" "\$r\$6" "\$r\$7"
+EOS
+	chmod +x fake-jexec
+	cp /bin/sleep standd
+	atf_check -o match:'^standd +enabled +stopped' \
+	    "$JGC" -c "$SOCK" services -j lab
+	wait_match '^settled$' cat svc-watch.rechecked ||
+	    atf_fail 'the first service recheck did not finish'
+}
+
+services_pidfile_hot()
+{
+
+	rm -f svc-watch.hot-drained
+	touch svc-watch.allow-start
+	wait_match '^settled$' cat svc-watch.hot-drained ||
+	    atf_fail 'the three immediate pidfile checks did not finish'
+}
+
+atf_test_case services_pidfile_late cleanup
+services_pidfile_late_head()
+{
+	atf_set descr 'Late pidfile creation and writes use the watcher without a global status refresh'
+}
+services_pidfile_late_body()
+{
+	local other sp next
+
+	services_pidfile_fixture
+	"$(pwd)/standd" 300 &
+	other=$!
+	"$(pwd)/standd" 300 &
+	sp=$!
+	"$(pwd)/standd" 300 &
+	next=$!
+	printf '%s\n' "$other" "$sp" "$next" > procs
+	printf '%s 8\n%s 7\n%s 7\n' "$other" "$sp" "$next" > pid-jails
+	services_pidfile_hot
+
+	# A directory change for the wrong jail must not run status.
+	: > jail-service.log
+	echo "$other" > jroot/running.idled
+	echo "$other" > jroot/var/run/idled.pid
+	echo "$sp" > jroot/running.standd
+	echo "$sp" > jroot/var/run/standd.new
+	mv jroot/var/run/standd.new jroot/var/run/standd.pid
+	soon_match "^standd +enabled +running +$sp" \
+	    "$JGC" -c "$SOCK" -u viewer services -j lab ||
+	    atf_fail 'the late pidfile creation was missed'
+	atf_check -o inline:'-j 7 standd status\n' grep ' status$' jail-service.log
+	atf_check -o match:"\"kind\":\"service-state\",\"data\":\{\"service\":\"standd\",\"state\":\"running\",\"pid\":$sp,\"jail\":\"lab\"\}" \
+	    "$JGC" -c "$SOCK" events
+
+	# The same inode is written after the old process exited and the
+	# immediate checks drained. No directory entry changes this time.
+	rm svc-watch.hot-drained
+	kill "$sp"
+	wait "$sp" 2>/dev/null
+	printf '%s\n' "$other" "$next" > procs
+	soon_match '^standd +enabled +(stopped|stale)' \
+	    "$JGC" -c "$SOCK" -u viewer services -j lab ||
+	    atf_fail 'the watcher did not see the old process exit'
+	wait_match '^settled$' cat svc-watch.hot-drained ||
+	    atf_fail 'the checks following the process exit did not finish'
+	: > jail-service.log
+	echo "$next" > jroot/running.standd
+	echo "$next" > jroot/var/run/standd.pid
+	soon_match "^standd +enabled +running +$next" \
+	    "$JGC" -c "$SOCK" -u viewer services -j lab ||
+	    atf_fail 'the watcher missed the late pidfile write'
+	atf_check -o inline:'-j 7 standd status\n' grep ' status$' jail-service.log
+}
+services_pidfile_late_cleanup()
+{
+
+	services_jail_watch_cleanup
+}
+
+atf_test_case services_pidfile_reused_root cleanup
+services_pidfile_reused_root_head()
+{
+	atf_set descr 'A pidfile notification from a replaced jail root cannot refresh service status'
+}
+services_pidfile_reused_root_body()
+{
+	local sp
+
+	services_pidfile_fixture
+	cp -Rp jroot replacement
+	"$(pwd)/standd" 300 &
+	sp=$!
+	echo "$sp" > procs
+	echo "$sp 7" > pid-jails
+	services_pidfile_hot
+
+	: > jail-service.log
+	printf 'lab 7 new %s/replacement\nother 8 new %s/other-root\n' \
+	    "$(pwd)" "$(pwd)" > jails.next
+	mv jails.next jails
+	touch svc-watch.await-vnode
+	echo "$sp" > jroot/running.standd
+	echo "$sp" > jroot/var/run/standd.pid
+	soon_match '^settled$' cat svc-watch.vnode-settled ||
+	    atf_fail 'the old root did not deliver its pending event'
+	atf_check -s exit:1 -o empty grep ' status$' jail-service.log
+
+	services_pidfile_hot
+	echo "$sp" > replacement/running.standd
+	echo "$sp" > replacement/var/run/standd.pid
+	soon_match "^standd +enabled +running +$sp" \
+	    "$JGC" -c "$SOCK" -u viewer services -j lab ||
+	    atf_fail 'the reopened watcher missed the new jail root'
+	atf_check -o inline:'-j 7 standd status\n' grep ' status$' jail-service.log
+}
+services_pidfile_reused_root_cleanup()
+{
+
+	services_jail_watch_cleanup
+}
+
+atf_test_case services_pidfile_host_after_jail cleanup
+services_pidfile_host_after_jail_head()
+{
+	atf_set descr 'A vanished jail leaves the following host pidfile watches active'
+}
+services_pidfile_host_after_jail_body()
+{
+	local sp
+
+	mkdir -p root/etc/defaults run
+	cp /etc/defaults/rc.conf root/etc/defaults/
+	printf 'hostd_enable="YES"\n' > root/etc/rc.conf
+	printf '# rc.subr for the fixture\n' > rc.subr
+	DAEMON_ARGS="--root $(pwd)/root --rc-subr $(pwd)/rc.subr"
+	services_pidfile_fixture
+	cat > rc.d/hostd <<EOS
+#!/bin/sh
+name=hostd
+pidfile=$(pwd)/run/hostd.pid
+command=$(pwd)/standd
+run_rc_command "\$1"
+EOS
+	chmod +x rc.d/hostd
+	# Refresh the host list so its entries follow the cached jail entries.
+	atf_check -o match:'^hostd +enabled +stopped' "$JGC" -c "$SOCK" services
+	"$(pwd)/standd" 300 &
+	sp=$!
+	echo "$sp" > procs
+	echo "$sp 0" > pid-jails
+	services_pidfile_hot
+
+	: > jails
+	: > service.log
+	touch svc-watch.await-vnode
+	echo "$sp" > running.hostd
+	echo "$sp" > run/hostd.pid
+	soon_match '^settled$' cat svc-watch.vnode-settled ||
+	    atf_fail 'the host pidfile directory event was not delivered'
+	soon_match "^hostd +enabled +running +$sp" "$JGC" -c "$SOCK" \
+	    -u viewer services || atf_fail 'the missing jail suppressed the host pidfile check'
+	atf_check -o inline:'hostd status\n' grep '^hostd status$' service.log
+}
+services_pidfile_host_after_jail_cleanup()
+{
+
+	services_jail_watch_cleanup
+}
+
+services_pidfile_fallback_case()
+{
+	local refusal sp
+
+	refusal=$1
+	touch "svc-watch.refuse-$refusal"
+	services_pidfile_fixture
+	"$(pwd)/standd" 300 &
+	sp=$!
+	echo "$sp" > procs
+	echo "$sp 7" > pid-jails
+	: > jail-service.log
+	echo "$sp" > jroot/running.standd
+	echo "$sp" > jroot/var/run/standd.pid
+	soon_match '^settled$' cat "svc-watch.$refusal-refused" ||
+	    atf_fail 'registration did not reach the forced failure'
+	atf_check -o match:'^standd +enabled +stopped' \
+	    "$JGC" -c "$SOCK" -u viewer services -j lab
+	atf_check -s exit:1 -o empty grep ' status$' jail-service.log
+	wait_match "^standd +enabled +running +$sp" \
+	    "$JGC" -c "$SOCK" -u viewer services -j lab ||
+	    atf_fail 'the fallback recheck did not find the pidfile'
+	atf_check -o inline:'-j 7 standd status\n' grep ' status$' jail-service.log
+}
+atf_test_case services_pidfile_fallback cleanup
+services_pidfile_fallback_head()
+{
+	atf_set descr 'A stopped service is still found when vnode registration fails'
+}
+services_pidfile_fallback_body()
+{
+
+	services_pidfile_fallback_case vnode
+}
+services_pidfile_fallback_cleanup()
+{
+
+	services_jail_watch_cleanup
+}
+
+atf_test_case services_pidfile_timer_fallback cleanup
+services_pidfile_timer_fallback_head()
+{
+	atf_set descr 'A stopped service is still found when the directory timer cannot arm'
+}
+services_pidfile_timer_fallback_body()
+{
+
+	services_pidfile_fallback_case dir-timer
+}
+services_pidfile_timer_fallback_cleanup()
+{
+
+	services_jail_watch_cleanup
+}
+
+atf_test_case services_pidfile_fd_limit cleanup
+services_pidfile_fd_limit_head()
+{
+	atf_set descr 'Pidfile watches leave descriptors for management reads under a low Agent limit'
+	atf_set require.progs 'timeout'
+}
+services_pidfile_fd_limit_case()
+{
+	local names name sp soft_limit
+
+	soft_limit=$1
+	names=$(jot -w 'fdwatch%02d' 64)
+	mkdir -p root/etc/defaults run
+	cp /etc/defaults/rc.conf root/etc/defaults/
+	for name in $names; do
+		printf '%s_enable="YES"\n' "$name"
+	done > root/etc/rc.conf
+	printf '# rc.subr for the fixture\n' > rc.subr
+	DAEMON_ARGS="--root $(pwd)/root --rc-subr $(pwd)/rc.subr"
+	export FAKESERVICEWATCH=yes FAKESERVICEWATCHPRESSURE=yes
+	(
+		ulimit -Sn "$soft_limit" || atf_fail 'could not lower the Agent fd limit'
+		start_daemon
+	)
+	programs
+	SOCK="unix:$(pwd)/s.sock"
+	cp /bin/sleep standd
+	for name in $names; do
+		cat > "rc.d/$name" <<EOS
+#!/bin/sh
+name=$name
+pidfile=$(pwd)/run/$name.pid
+command=$(pwd)/standd
+printf '%s\n' '$name' >> "$(pwd)/rcprobe.log"
+run_rc_command "\$1"
+EOS
+		chmod +x "rc.d/$name"
+	done
+	atf_check -o match:'^fdwatch64 +enabled +stopped' "$JGC" -c "$SOCK" services
+	: > rcprobe.log
+	services_pidfile_hot
+	atf_check -o match:'^fdwatch64$' cat rcprobe.log
+
+	# Warm the script metadata with absent pidfiles, then present all the
+	# files together. The marker is written to the Agent's existing stderr,
+	# including when the process cannot open a new descriptor.
+	[ "$soft_limit" = 48 ] || touch svc-watch.lower-ceiling
+	touch svc-watch.await-vnode
+	for name in $names; do
+		: > "run/$name.pid"
+	done
+	soon_match "svc-watch open=[0-9]+ limit=$soft_limit pidfiles=[0-9]+ target=" \
+	    cat daemon.out || atf_fail 'the descriptor-pressure pass did not finish'
+	grep '^svc-watch open=' daemon.out
+	if [ "$soft_limit" != 48 ]; then
+		atf_check -o match:"open=([0-9]|[12][0-9]|3[0-2]) limit=$soft_limit " \
+		    cat daemon.out
+	fi
+	atf_check -o match:'"transport":"unix"' timeout 3 "$JGC" -c "$SOCK" get agent
+	atf_check -o match:'^fdwatch64 +enabled +stopped' timeout 5 "$JGC" \
+	    -c "$SOCK" -u viewer services
+	atf_check -o match:"limit=$soft_limit pidfiles=[1-9][0-9]* target=0" cat daemon.out
+
+	# Updating an unregistered existing file is caught by the periodic
+	# poll. There is no parent-directory entry change.
+	"$(pwd)/standd" 300 &
+	sp=$!
+	echo "$sp" > procs
+	echo "$sp" > running.fdwatch64
+	echo "$sp" > run/fdwatch64.pid
+	wait_match "^fdwatch64 +enabled +running +$sp" "$JGC" -c "$SOCK" \
+	    -u viewer services || atf_fail 'the poll did not see the unwatched pidfile'
+}
+services_pidfile_fd_limit_body()
+{
+
+	services_pidfile_fd_limit_case 48
+}
+services_pidfile_fd_limit_cleanup()
+{
+
+	services_jail_watch_cleanup
+}
+
+atf_test_case services_pidfile_effective_ceiling cleanup
+services_pidfile_effective_ceiling_head()
+{
+	atf_set descr 'The effective Agent descriptor ceiling can be lower than its soft limit'
+	atf_set require.progs 'timeout'
+}
+services_pidfile_effective_ceiling_body()
+{
+
+	services_pidfile_fd_limit_case 128
+}
+services_pidfile_effective_ceiling_cleanup()
+{
+
+	services_jail_watch_cleanup
 }
 
 atf_test_case storage_dev cleanup
@@ -33913,6 +34376,7 @@ atf_init_test_cases()
 	atf_add_test_case sdwan_jail_proxy_ids
 	atf_add_test_case vpn_bird_gone
 	atf_add_test_case safe_mode_restore
+	atf_add_test_case safe_service_status
 	atf_add_test_case sdwan_ids_forms
 	atf_add_test_case history_hold_mem
 	atf_add_test_case sdwan_ids_run
@@ -34177,6 +34641,13 @@ atf_init_test_cases()
 	atf_add_test_case services_jail
 	atf_add_test_case services_jail_rollback
 	atf_add_test_case services_jail_watch
+	atf_add_test_case services_pidfile_late
+	atf_add_test_case services_pidfile_reused_root
+	atf_add_test_case services_pidfile_host_after_jail
+	atf_add_test_case services_pidfile_fallback
+	atf_add_test_case services_pidfile_timer_fallback
+	atf_add_test_case services_pidfile_fd_limit
+	atf_add_test_case services_pidfile_effective_ceiling
 	atf_add_test_case storage_dev
 	atf_add_test_case agent_build
 	atf_add_test_case stop

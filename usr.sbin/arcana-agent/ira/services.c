@@ -31,9 +31,10 @@
  *
  * - a running one's main process (rc's status line's pid, or else its
  *   pidfile's) is watched for its exit (EVFILT_PROC, NOTE_EXIT);
- * - a stopped one is looked at by its pidfile alone (a file read, and
- *   the process it names checked as rc checks it, rc_proc_is()): when
- *   the host's processes start (gula/hostwatch.c's tick says so,
+ * - a stopped one's known pidfile and its directory are watched for
+ *   writes and replacement (EVFILT_VNODE). Only a valid new pid runs
+ *   status (rc_proc_is()). Its pidfile is also looked at when the
+ *   host's processes start (gula/hostwatch.c's tick says so,
  *   services_procs_started()), each second for a few seconds after
  *   that or after an exit (a daemon writes its pidfile a moment after
  *   it forks), and every RECHECK_S seconds for a start nothing else
@@ -113,6 +114,8 @@
 #define	RECHECK_S	15	/* the stopped ones' pidfiles looked at */
 #define	UNKNOWN_S	60	/* status of those no pid or pidfile tells of */
 #define	HOT_LOOKS	3	/* seconds of looks after a start or an exit */
+#define	PIDDIR_MS	75	/* coalesce a stopped pidfile directory's changes */
+#define	PIDFILE_RESERVE	16	/* room for connections and helper pipes */
 #define	JAIL_RC_DIRS	"/etc/rc.d:/usr/local/etc/rc.d"	/* jails' */
 
 struct script {
@@ -145,12 +148,14 @@ struct collected {
 	char		 rp_interp[MAXPATHLEN];
 	char		 rp_svcj[MAXHOSTNAMELEN];
 	int		 rp_jid;
+	dev_t		 rp_rootdev;
+	ino_t		 rp_rootino;
 };
 
 enum { RP_UNREAD, RP_READ, RP_NONE };
 
-/* The watcher's kevents: its two pokes, its two timers. */
-enum { K_REARM = 1, K_STARTED, K_RECHECK, K_HOT };
+/* The watcher's pokes and timers. */
+enum { K_REARM = 1, K_STARTED, K_RECHECK, K_HOT, K_PIDDIR };
 
 /*
  * A service's pidfile and program, as its script sets them for
@@ -583,17 +588,16 @@ enabled_all(struct work *w, const struct script *sc, size_t n, bool *on,
 
 /* "service <name> status": running, and the pid if it says one. */
 static void
-svc_status(struct work *w, struct arc_service *s)
+svc_status_result(struct work *w, struct arc_service *s,
+    const struct execres *res)
 {
-	struct execres	 res;
 	const char	*p;
 
-	svc_run(w, s->name, "status", &res);
-	s->has_running = res.status != -1;
-	s->running = res.status == 0;
-	s->status = last_line(w, res.out, res.outlen);
+	s->has_running = res->status != -1;
+	s->running = res->status == 0;
+	s->status = last_line(w, res->out, res->outlen);
 	if (s->status == NULL)
-		s->status = last_line(w, res.err, res.errlen);
+		s->status = last_line(w, res->err, res->errlen);
 	if (s->status != NULL && (p = strstr(s->status, "pid ")) != NULL &&
 	    isdigit((unsigned char)p[4])) {
 		s->has_pid = true;
@@ -603,6 +607,23 @@ svc_status(struct work *w, struct arc_service *s)
 	 * a dry run: what it read follows a change it did not make. */
 	if (s->has_running && !s->running && s->path != NULL && !w->dry)
 		(void)svc_stale(w, s, NULL);
+}
+
+static void
+svc_status(struct work *w, struct arc_service *s)
+{
+	struct execres	res;
+
+	svc_run(w, s->name, "status", &res);
+	svc_status_result(w, s, &res);
+}
+
+/* rc.subr reports a stopped service with status 1 on stdout. */
+static bool
+svc_status_known(const struct execres *res)
+{
+	return (!res->timedout && !res->cancelled && (res->status == 0 ||
+	    (res->status == 1 && res->errlen == 0)));
 }
 
 /*
@@ -1080,16 +1101,45 @@ service_state(struct work *w, const char *name, bool *running, bool *enabled)
 {
 	struct execres	res;
 	bool		known;
-	int		status;
 
-	status = svc_run(w, name, "status", &res);
-	*running = status == 0;
-	/* rc.subr reports a stopped service with status 1 on stdout. */
-	known = !res.timedout && !res.cancelled && (status == 0 ||
-	    (status == 1 && res.errlen == 0));
+	svc_run(w, name, "status", &res);
+	*running = res.status == 0;
+	known = svc_status_known(&res);
 	if (enabled != NULL)
 		*enabled = svc_run(w, name, "enabled", &res) == 0;
 	return (known);
+}
+
+/* If the service is already restored, publish the status rollback read. */
+int
+service_rollback_state(struct work *w, const char *name, bool was_running,
+    bool *restored, const char **errp)
+{
+	struct arc_service	 s = { .name = name };
+	const struct script	*sc;
+	struct script		*all;
+	struct execres		 res;
+	size_t			 n;
+
+	svc_run(w, name, "status", &res);
+	if (!svc_status_known(&res)) {
+		*errp = "the current service status could not be read for rollback";
+		return (-1);
+	}
+	*restored = (res.status == 0) == was_running;
+	if (*restored && !w->dry) {
+		if (!was_running) {
+			scan_scripts(w, &all, &n);
+			if ((sc = script_find(all, n, name)) != NULL)
+				s.path = sc->path;
+		}
+		svc_status_result(w, &s, &res);
+	}
+	if (undo_jail_scope(w, "service job", errp) != 0)
+		return (-1);
+	if (*restored && !w->dry)
+		collect_keep(w->jail, &s, 1, false);
+	return (0);
 }
 
 /* "service <name> rcvar": the first variable it names, or NULL. */
@@ -1821,8 +1871,314 @@ struct look {
 	uint32_t	 quiet;
 	int		 rp_state;
 	time_t		 rp_at;
+	dev_t		 rp_rootdev;
+	ino_t		 rp_rootino;
 	struct rcproc	 rp;
 };
+
+/*
+ * The service watcher alone owns these descriptors. Several stopped
+ * services can share a directory, but a jail replacement must not
+ * inherit another root's registrations. A cookie distinguishes events
+ * queued for an old descriptor from ones for its reused descriptor.
+ */
+struct svc_vnode {
+	char		*path;
+	int		 jid;
+	int		 fd;
+	dev_t		 rootdev;
+	ino_t		 rootino;
+	dev_t		 dev;
+	ino_t		 ino;
+	uintptr_t	 cookie;
+	unsigned int	 notes;
+	unsigned int	 pending;
+	bool		 directory;
+	bool		 seen;
+	bool		 checked;
+	bool		 changed;
+};
+
+static struct svc_vnode	*vnodes;
+static size_t		 nvnode, capvnode, vnode_count;
+static uintptr_t	 vnode_cookie;
+static bool		 vnode_limited;
+
+static void
+vnode_close(struct svc_vnode *v)
+{
+
+	if (v->fd != -1) {
+		close(v->fd);
+		v->fd = -1;
+		vnode_count--;
+	}
+}
+
+static void
+vnode_drop(struct svc_vnode *v)
+{
+
+	vnode_close(v);
+	free(v->path);
+	v->path = NULL;
+}
+
+/*
+ * Spend at most half the capacity remaining after the Agent's other
+ * descriptors, and keep room for incoming connections and helper pipes.
+ * A candidate descriptor already open for inspection is temporary.
+ */
+static bool
+vnode_budget(size_t temporary, uintmax_t *budget)
+{
+#ifdef KERN_PROC_NFDS
+	/* KERN_PROC_NFDS uses zero for the calling process. */
+	int		 mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_NFDS, 0 };
+	size_t		 len, other;
+	int		 limit, opened;
+	uintmax_t	 room;
+
+	len = sizeof(opened);
+	if ((limit = getdtablesize()) <= 0 ||
+	    sysctl(mib, nitems(mib), &opened, &len, NULL, 0) == -1 ||
+	    len != sizeof(opened) || opened < 0 ||
+	    (size_t)opened < vnode_count + temporary)
+		return (false);
+	other = (size_t)opened - vnode_count - temporary;
+	room = (uintmax_t)limit > other ? (uintmax_t)limit - other : 0;
+	*budget = room > PIDFILE_RESERVE ?
+	    MIN(room / 2, room - PIDFILE_RESERVE) : 0;
+	return (true);
+#else
+	return (false);
+#endif
+}
+
+/* Release excess watches if the Agent's other uses have grown. */
+static void
+vnode_trim(void)
+{
+	uintmax_t budget;
+	size_t i;
+
+	vnode_limited = false;
+	if (vnode_count == 0)
+		return;
+	if (!vnode_budget(0, &budget)) {
+		vnode_limited = true;
+		return;
+	}
+	for (i = nvnode; i > 0 && vnode_count > budget; i--)
+		if (vnodes[i - 1].fd != -1)
+			vnode_drop(&vnodes[i - 1]);
+	vnode_limited = vnode_count >= budget;
+}
+
+/* Directory changes are hints and can be coalesced. File writes are direct. */
+static bool
+vnode_event(const struct kevent *ev, bool *file)
+{
+	struct svc_vnode *v;
+	size_t i;
+
+	for (i = 0; i < nvnode; i++) {
+		v = &vnodes[i];
+		if (v->fd != (int)ev->ident || v->cookie != (uintptr_t)ev->udata)
+			continue;
+		if (v->directory) {
+			v->pending |= ev->fflags;
+			return (true);
+		}
+		v->notes |= ev->fflags;
+		*file = true;
+		break;
+	}
+	return (false);
+}
+
+/* Without a timer registration, the existing periodic poll is the fallback. */
+static bool
+vnode_directories(bool due)
+{
+	size_t i;
+	bool ready = false;
+
+	for (i = 0; i < nvnode; i++) {
+		if (vnodes[i].fd == -1 || vnodes[i].pending == 0)
+			continue;
+		if (due) {
+			vnodes[i].notes |= vnodes[i].pending;
+			ready = true;
+		}
+		vnodes[i].pending = 0;
+	}
+	return (ready);
+}
+
+static void
+vnode_sweep(void)
+{
+	size_t i;
+
+	for (i = 0; i < nvnode; i++) {
+		if (vnodes[i].path == NULL)
+			continue;
+		if (!vnodes[i].seen || vnodes[i].fd == -1)
+			vnode_drop(&vnodes[i]);
+		else {
+			vnodes[i].seen = false;
+			vnodes[i].checked = false;
+			vnodes[i].changed = false;
+			vnodes[i].notes = 0;
+		}
+	}
+	while (nvnode > 0 && vnodes[nvnode - 1].path == NULL)
+		nvnode--;
+}
+
+static struct svc_vnode *
+vnode_find(struct work *w, const struct stat *root, const char *path,
+    bool directory)
+{
+	struct svc_vnode *v;
+	size_t i;
+
+	for (i = 0; i < nvnode; i++) {
+		v = &vnodes[i];
+		if (v->path != NULL && v->jid == w->jid &&
+		    v->rootdev == root->st_dev && v->rootino == root->st_ino &&
+		    v->directory == directory && strcmp(v->path, path) == 0)
+			return (v);
+	}
+	return (NULL);
+}
+
+/*
+ * Keep or replace a watch using a descriptor opened in the current scope.
+ * Return whether this path was added, changed or replaced. Closing a
+ * descriptor removes its kevent. Registration failures leave polling in use.
+ */
+static bool
+vnode_keep(struct work *w, int kq, const struct stat *root, const char *path,
+    bool directory, bool rearm)
+{
+	struct svc_vnode *v, *new;
+	struct kevent	 ev;
+	struct stat	 st;
+	char		*copy;
+	size_t		 i, cap;
+	uintmax_t	 budget;
+	int		 fd;
+	unsigned int	 notes;
+	bool		 changed;
+
+	v = vnode_find(w, root, path, directory);
+	changed = v != NULL && v->notes != 0;
+	if (v != NULL) {
+		v->seen = true;
+		if (v->checked)
+			return (v->changed);
+	}
+	if ((!rearm && !changed) || (v == NULL && vnode_limited))
+		return (false);
+	fd = directory ? scope_dirfd(w, path) : scope_open_read(w, path);
+	if (fd == -1 || fstat(fd, &st) == -1 ||
+	    (!directory && !S_ISREG(st.st_mode))) {
+		if (fd != -1)
+			close(fd);
+		goto unavailable;
+	}
+	if (v != NULL && v->dev == st.st_dev && v->ino == st.st_ino &&
+	    (v->notes & NOTE_REVOKE) == 0) {
+		close(fd);
+		v->checked = true;
+		v->changed = changed;
+		return (changed);
+	}
+	if (v == NULL && (!vnode_budget(1, &budget) || vnode_count >= budget)) {
+		vnode_limited = true;
+		close(fd);
+		return (false);
+	}
+	notes = NOTE_WRITE | NOTE_EXTEND | NOTE_DELETE | NOTE_RENAME |
+	    NOTE_REVOKE;
+	EV_SET(&ev, fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, notes, 0,
+	    (void *)++vnode_cookie);
+	if (kevent(kq, &ev, 1, NULL, 0, NULL) == -1) {
+		close(fd);
+		goto unavailable;
+	}
+	if (v != NULL) {
+		i = (size_t)(v - vnodes);
+		copy = v->path;
+		vnode_close(v);
+	} else {
+		for (i = 0; i < nvnode && vnodes[i].path != NULL; i++)
+			;
+		if (i == capvnode) {
+			cap = capvnode * 2 + 8;
+			new = reallocarray(vnodes, cap, sizeof(*new));
+			if (new == NULL) {
+				close(fd);
+				return (false);
+			}
+			vnodes = new;
+			capvnode = cap;
+		}
+		if ((copy = strdup(path)) == NULL) {
+			close(fd);
+			return (false);
+		}
+	}
+	vnodes[i] = (struct svc_vnode){
+	    .path = copy, .jid = w->jid, .fd = fd, .rootdev = root->st_dev,
+	    .rootino = root->st_ino, .dev = st.st_dev, .ino = st.st_ino,
+	    .cookie = vnode_cookie, .directory = directory, .seen = true,
+	    .checked = true, .changed = true,
+	};
+	if (i == nvnode)
+		nvnode++;
+	vnode_count++;
+	return (true);
+unavailable:
+	if (v == NULL)
+		return (false);
+	vnode_close(v);
+	/* Other services sharing this directory must drop their old file. */
+	v->checked = true;
+	v->changed = directory;
+	return (directory);
+}
+
+/* Arm the parent before inspecting the named file, then watch its writes. */
+static bool
+watch_pidfile(struct work *w, int kq, const struct stat *root, const char *path,
+    bool rearm)
+{
+	const char *base, *parent;
+
+	base = strrchr(path, '/');
+	parent = base == path ? "/" : wstrndup(w, path, (size_t)(base - path));
+	if (vnode_keep(w, kq, root, parent, true, rearm))
+		rearm = true;
+	return (vnode_keep(w, kq, root, path, false, rearm));
+}
+
+static bool
+watch_root(struct work *w, struct stat *root)
+{
+	int fd, rc;
+
+	memset(root, 0, sizeof(*root));
+	if (w->jail == NULL)
+		return (true);
+	if ((fd = scope_dirfd(w, "/")) == -1)
+		return (false);
+	rc = fstat(fd, root);
+	close(fd);
+	return (rc == 0);
+}
 
 /* The pid rp's pidfile names, when it is a process of rp's program
  * where rc looks for it (rc_proc_is()); 0 otherwise. */
@@ -1875,7 +2231,8 @@ pass_script(struct work *w, struct pass_scripts *scripts,
 
 /* l's pidfile and program read by its script, and kept with it. */
 static void
-pass_rp(struct work *w, const struct script *f, struct look *l)
+pass_rp(struct work *w, const struct script *f, struct look *l,
+    const struct stat *root)
 {
 	struct collected	*c;
 	size_t			 k;
@@ -1883,6 +2240,8 @@ pass_rp(struct work *w, const struct script *f, struct look *l)
 	l->rp_state = f != NULL && svc_rcproc(w, f->path, &l->rp) ?
 	    RP_READ : RP_NONE;
 	l->rp_at = time(NULL);
+	l->rp_rootdev = root->st_dev;
+	l->rp_rootino = root->st_ino;
 	pthread_mutex_lock(&coll_lock);
 	for (k = 0; k < ncoll; k++) {
 		if (strcmp(coll[k].name, l->name) != 0 || strcmp(coll[k].jail,
@@ -1891,6 +2250,8 @@ pass_rp(struct work *w, const struct script *f, struct look *l)
 		c = &coll[k];
 		c->rp_state = l->rp_state;
 		c->rp_at = l->rp_at;
+		c->rp_rootdev = l->rp_rootdev;
+		c->rp_rootino = l->rp_rootino;
 		if (l->rp_state == RP_READ) {
 			(void)strlcpy(c->rp_pidfile, l->rp.pidfile,
 			    sizeof(c->rp_pidfile));
@@ -1974,27 +2335,30 @@ watch_gone(const char *jail, const char *name, const pid_t *gone,
 
 /*
  * One look over what is kept: a service whose watched process is among
- * gone, or whose pidfile (with pidfiles) names a process of its while
- * it is stopped, or (with unknown) that tells neither, has its status
- * run again and kept, which tells its change (collect_keep()); each
- * running one's process watched.
+ * gone, or whose pidfile names a new process while it is stopped, or
+ * (with unknown) that tells neither, has its status run again and kept,
+ * which tells its change (collect_keep()). A known stopped pidfile is
+ * looked at when its vnode changes or when pidfiles asks for polling.
  */
 static void
 svc_pass(int kq, const pid_t *gone, size_t ngone, bool pidfiles,
-    bool unknown)
+    bool unknown, bool rearm)
 {
 	struct work		 w;
 	struct look		*lv, *l;
 	struct arc_service	 s;
 	struct pass_scripts	 host = {0}, jail = {0}, *scripts;
+	struct stat		 root = {0};
 	const struct script	*f;
 	struct collected	*c;
 	const char		*e;
 	size_t			 nl, i;
 	time_t			 now;
 	pid_t			 pid;
-	bool			 full, refresh;
+	bool			 full, refresh, moved, vnode;
+	bool			 scoped = true, root_known = true;
 
+	vnode_trim();
 	work_init(&w);
 	w.nice = true;
 	pthread_mutex_lock(&coll_lock);
@@ -2011,6 +2375,8 @@ svc_pass(int kq, const pid_t *gone, size_t ngone, bool pidfiles,
 		l->quiet = c->quiet;
 		l->rp_state = c->rp_state;
 		l->rp_at = c->rp_at;
+		l->rp_rootdev = c->rp_rootdev;
+		l->rp_rootino = c->rp_rootino;
 		if (c->rp_state == RP_READ) {
 			l->rp.pidfile = wstrdup(&w, c->rp_pidfile);
 			l->rp.procname = wstrdup(&w, c->rp_procname);
@@ -2025,34 +2391,47 @@ svc_pass(int kq, const pid_t *gone, size_t ngone, bool pidfiles,
 	for (i = 0; i < nl; i++) {
 		l = &lv[i];
 		full = ngone > 0 && watch_gone(l->jail, l->name, gone, ngone);
-		if (w.jail == NULL ? l->jail[0] != '\0' :
-		    strcmp(w.jail, l->jail) != 0) {
+		if (!scoped || (w.jail == NULL ? l->jail[0] != '\0' :
+		    strcmp(w.jail, l->jail) != 0)) {
 			jail = (struct pass_scripts){0};
-			if (scope_enter_jail(&w, l->jail, &e, false) != 0)
-				continue;
+			scoped = scope_enter_jail(&w, l->jail, &e, false) == 0;
+			root_known = scoped && watch_root(&w, &root);
 		}
+		if (!scoped)
+			continue;
 		scripts = w.jail != NULL ? &jail : &host;
 		pid = 0;
+		moved = w.jail != NULL && ((root_known &&
+		    (l->rp_rootdev != root.st_dev || l->rp_rootino != root.st_ino)) ||
+		    (l->rp_state == RP_READ && l->rp.jid != w.jid));
 		refresh = l->rp_state == RP_UNREAD || now - l->rp_at >=
-		    COLLECT_S || (w.jail != NULL && l->rp_state == RP_READ &&
-		    l->rp.jid != w.jid);
+		    COLLECT_S || moved;
 		if (full || !l->has_running)
 			;
 		else if (!l->running) {
-			if (!pidfiles && !unknown)
+			/* A notification from an old root must not use its metadata
+			 * on the jail that replaced it. A poll refreshes it.
+			 */
+			if (moved && !pidfiles && !unknown)
 				continue;
-			if (refresh)
-				pass_rp(&w, pass_script(&w, scripts, l->name), l);
+			if (refresh && (pidfiles || unknown))
+				pass_rp(&w, pass_script(&w, scripts, l->name), l,
+				    &root);
 			if (l->rp_state != RP_READ)
 				full = unknown;
-			else if (pidfiles && (pid = rp_pid(&w, &l->rp)) != 0)
-				full = (uint32_t)pid != l->quiet;
+			else {
+				vnode = root_known && watch_pidfile(&w, kq, &root,
+				    l->rp.pidfile, rearm || (refresh && pidfiles));
+				if ((vnode || pidfiles) &&
+				    (pid = rp_pid(&w, &l->rp)) != 0)
+					full = (uint32_t)pid != l->quiet;
+			}
 			if (w.jail != NULL && unknown)
 				full = true;
 		} else {
 			pid = l->has_pid ? (pid_t)l->pid : 0;
 			if (pid == 0 && refresh)
-				pass_rp(&w, pass_script(&w, scripts, l->name), l);
+				pass_rp(&w, pass_script(&w, scripts, l->name), l, &root);
 			if (pid == 0 && l->rp_state == RP_READ)
 				pid = rp_pid(&w, &l->rp);
 			if (pid == 0)
@@ -2080,13 +2459,15 @@ svc_pass(int kq, const pid_t *gone, size_t ngone, bool pidfiles,
 		else
 			pass_quiet(l->jail, s.name, 0);
 	}
+	vnode_sweep();
 	work_free(&w);
 }
 
 /*
  * The watcher (the comment at the top): one kqueue(2), the running
- * services' processes on it, its pokes and its timers; a look over
- * what is kept (svc_pass()) each time it wakes.
+ * services' processes on it, its pokes and its timers. Directory
+ * notifications share one fixed window before the watcher looks over
+ * what is kept (svc_pass()). File and process events need no window.
  */
 static void *
 svc_watcher(void *arg)
@@ -2096,7 +2477,8 @@ svc_watcher(void *arg)
 	time_t		 unknown_at = 0;
 	size_t		 ngone;
 	int		 kq = (int)(intptr_t)arg, n, i, hot = 0;
-	bool		 pidfiles, unknown, heat;
+	bool		 pidfiles, unknown, heat, rearm, file, directory, dir_due;
+	bool		 dir_armed = false;
 
 	for (;;) {
 		if ((n = kevent(kq, NULL, 0, ev, nitems(ev), NULL)) == -1) {
@@ -2108,9 +2490,13 @@ svc_watcher(void *arg)
 			break;
 		}
 		ngone = 0;
-		pidfiles = unknown = heat = false;
+		pidfiles = unknown = heat = rearm = false;
+		file = directory = dir_due = false;
 		for (i = 0; i < n; i++) {
 			switch (ev[i].filter) {
+			case EVFILT_VNODE:
+				directory |= vnode_event(&ev[i], &file);
+				break;
 			case EVFILT_PROC:
 				if ((ev[i].fflags & NOTE_EXIT) != 0) {
 					gone[ngone++] = (pid_t)ev[i].ident;
@@ -2121,12 +2507,19 @@ svc_watcher(void *arg)
 				if (ev[i].ident == K_STARTED) {
 					pidfiles = true;
 					heat = true;
-				}
+				} else if (ev[i].ident == K_REARM)
+					rearm = true;
 				break;
 			case EVFILT_TIMER:
+				if (ev[i].ident == K_PIDDIR) {
+					dir_due = true;
+					break;
+				}
 				pidfiles = true;
 				if (ev[i].ident == K_HOT && hot > 0)
 					hot--;
+				if (ev[i].ident == K_RECHECK)
+					rearm = true;
 				if (ev[i].ident == K_RECHECK &&
 				    time(NULL) >= unknown_at) {
 					unknown = true;
@@ -2135,7 +2528,20 @@ svc_watcher(void *arg)
 				break;
 			}
 		}
-		svc_pass(kq, gone, ngone, pidfiles, unknown);
+		if (dir_due) {
+			dir_armed = false;
+			file |= vnode_directories(true);
+		} else if (directory && !dir_armed) {
+			/* New writes do not move an already armed deadline. */
+			EV_SET(&ev[0], K_PIDDIR, EVFILT_TIMER, EV_ADD | EV_ONESHOT,
+			    0, PIDDIR_MS, NULL);
+			dir_armed = kevent(kq, &ev[0], 1, NULL, 0, NULL) == 0;
+			if (!dir_armed)
+				(void)vnode_directories(false);
+		}
+		if (ngone == 0 && !pidfiles && !rearm && !file)
+			continue;
+		svc_pass(kq, gone, ngone, pidfiles, unknown, rearm);
 		/* A second's looks for a few seconds: a daemon's pidfile is
 		 * written a moment after it starts, and a restart's start
 		 * follows its stop. */
@@ -2152,6 +2558,8 @@ svc_watcher(void *arg)
 			(void)kevent(kq, &ev[0], 1, NULL, 0, NULL);
 		}
 	}
+	vnode_sweep();
+	free(vnodes);
 	close(kq);
 	return (NULL);
 }

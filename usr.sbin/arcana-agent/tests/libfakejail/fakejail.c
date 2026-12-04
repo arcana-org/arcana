@@ -84,6 +84,7 @@
 #include <sys/ioctl.h>
 #include <sys/jail.h>
 #include <sys/module.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/sockio.h>
 #include <sys/stat.h>
@@ -113,6 +114,7 @@
 #include <limits.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -792,6 +794,150 @@ fk_events(const char *file, struct kevent *ev, int nev)
 	return (out);
 }
 
+/*
+ * Control only the service watcher's process-start input. The host sees
+ * the test's own subprocesses start too. Keep real process/file events
+ * and timers and let the fixture wait for a completed fallback pass.
+ */
+enum { SW_REARM = 1, SW_STARTED, SW_RECHECK, SW_HOT, SW_PIDDIR };
+
+static atomic_int sw_kq = -1;
+static _Thread_local bool sw_hot, sw_rechecked, sw_vnode, sw_dir_due;
+
+static void
+sw_mark(const char *path)
+{
+	int fd;
+
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (fd != -1) {
+		(void)write(fd, "settled\n", 8);
+		close(fd);
+	}
+}
+
+/* A lower kernel allocation ceiling, introduced while the Agent runs. */
+int
+getdtablesize(void)
+{
+	int (*fn)(void);
+
+	if (getenv("FAKESERVICEWATCHPRESSURE") != NULL &&
+	    strcmp(getprogname(), "arcana-agent") == 0 &&
+	    access("svc-watch.lower-ceiling", F_OK) == 0)
+		return (48);
+	fn = (int (*)(void))real("getdtablesize");
+	return (fn != NULL ? fn() : -1);
+}
+
+/* Report the settled pass even when there is no descriptor left to open. */
+static void
+sw_fd_report(void)
+{
+	struct kinfo_file *files;
+	struct rlimit	 limit;
+	char		 line[128];
+	int		 i, n, open, watched, target, len;
+
+	if (getrlimit(RLIMIT_NOFILE, &limit) == -1 ||
+	    (files = kinfo_getfile(getpid(), &n)) == NULL)
+		return;
+	open = watched = target = 0;
+	for (i = 0; i < n; i++) {
+		if (files[i].kf_fd < 0)
+			continue;
+		open++;
+		if (strstr(files[i].kf_path, "/run/fdwatch") != NULL)
+			watched++;
+		if (strstr(files[i].kf_path, "/run/fdwatch64.pid") != NULL)
+			target++;
+	}
+	free(files);
+	len = snprintf(line, sizeof(line), "svc-watch open=%d limit=%ju "
+	    "pidfiles=%d target=%d\n", open, (uintmax_t)limit.rlim_cur, watched,
+	    target);
+	if (len > 0 && (size_t)len < sizeof(line))
+		(void)write(STDERR_FILENO, line, (size_t)len);
+}
+
+static bool
+sw_queue(int kq, const struct kevent *changes, int n)
+{
+
+	if (getenv("FAKESERVICEWATCH") == NULL)
+		return (false);
+	if (n == 3 && changes[0].filter == EVFILT_USER &&
+	    changes[0].ident == SW_REARM && changes[1].filter == EVFILT_USER &&
+	    changes[1].ident == SW_STARTED && changes[2].filter == EVFILT_TIMER &&
+	    changes[2].ident == SW_RECHECK && changes[2].data == 15000)
+		atomic_store(&sw_kq, kq);
+	return (atomic_load(&sw_kq) == kq);
+}
+
+static int
+sw_kevent(kevent_fn *fn, int kq, const struct kevent *changes, int n,
+    struct kevent *events, int nev, const struct timespec *timeout)
+{
+	int i, rc;
+	bool dir_due = false;
+
+	if (n == 1 && changes[0].filter == EVFILT_USER &&
+	    changes[0].ident == SW_STARTED &&
+	    (changes[0].fflags & NOTE_TRIGGER) != 0 &&
+	    unlink("svc-watch.allow-start") == -1)
+		return (0);
+	if (n == 1 && changes[0].filter == EVFILT_VNODE &&
+	    (changes[0].flags & EV_ADD) != 0 &&
+	    access("svc-watch.refuse-vnode", F_OK) == 0) {
+		sw_mark("svc-watch.vnode-refused");
+		errno = ENOSPC;
+		return (-1);
+	}
+	if (n == 1 && changes[0].filter == EVFILT_TIMER &&
+	    changes[0].ident == SW_PIDDIR && (changes[0].flags & EV_ADD) != 0 &&
+	    access("svc-watch.refuse-dir-timer", F_OK) == 0) {
+		sw_mark("svc-watch.dir-timer-refused");
+		errno = ENOSPC;
+		return (-1);
+	}
+	if (n == 0 && nev > 0) {
+		if (sw_rechecked) {
+			sw_rechecked = false;
+			sw_mark("svc-watch.rechecked");
+		}
+		if (sw_dir_due) {
+			sw_vnode = sw_dir_due = false;
+			if (getenv("FAKESERVICEWATCHPRESSURE") != NULL)
+				sw_fd_report();
+			else
+				sw_mark("svc-watch.vnode-settled");
+		}
+	}
+	rc = fn(kq, changes, n, events, nev, timeout);
+	if (rc >= 0 && n == 1 && changes[0].filter == EVFILT_TIMER &&
+	    changes[0].ident == SW_HOT) {
+		if ((changes[0].flags & EV_ADD) != 0)
+			sw_hot = true;
+		if ((changes[0].flags & EV_DELETE) != 0 && sw_hot) {
+			sw_hot = false;
+			sw_mark("svc-watch.hot-drained");
+		}
+	}
+	for (i = 0; i < rc; i++) {
+		if (events[i].filter == EVFILT_TIMER && events[i].ident == SW_RECHECK)
+			sw_rechecked = true;
+		if (events[i].filter == EVFILT_VNODE &&
+		    unlink("svc-watch.await-vnode") == 0)
+			sw_vnode = true;
+		if (events[i].filter == EVFILT_TIMER && events[i].ident == SW_PIDDIR)
+			dir_due = true;
+	}
+	/* The root replacement case creates a new directory entry. */
+	sw_dir_due |= dir_due && sw_vnode;
+	return (rc);
+}
+
+
 int
 kevent(int kq, const struct kevent *changelist, int nchanges,
     struct kevent *eventlist, int nevents, const struct timespec *timeout)
@@ -805,6 +951,9 @@ kevent(int kq, const struct kevent *changelist, int nchanges,
 
 	if ((fn = (kevent_fn *)real("kevent")) == NULL)
 		return (-1);
+	if (sw_queue(kq, changelist, nchanges))
+		return (sw_kevent(fn, kq, changelist, nchanges, eventlist,
+		    nevents, timeout));
 	if ((file = getenv("FAKEJAIL")) == NULL)
 		return (fn(kq, changelist, nchanges, eventlist, nevents,
 		    timeout));
