@@ -16,7 +16,9 @@ ARC_OBJDIR=	${ARC_TOP}/obj
 ARC_OBJDIR=	${ARC_TOP}/obj/${.CURDIR:tA:S,^${ARC_TOP}/,,}
 .endif
 .if ${.OBJDIR:tA} != ${ARC_OBJDIR}
+.if !exists(${ARC_OBJDIR}/.)
 __objdir!=	mkdir -p ${ARC_OBJDIR} && echo ${ARC_OBJDIR}
+.endif
 .OBJDIR:	${ARC_OBJDIR}
 .endif
 # make obj: that directory, made already, not bsd.obj.mk's /usr/obj.

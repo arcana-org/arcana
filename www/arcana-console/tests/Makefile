@@ -8,6 +8,16 @@ ATF_TESTS_C=	pwa_test \
 
 # The page's YANG-CBOR reader, for the pass-through's case.
 SRCS.console_test=	console_test.c harness.c ycbor.c
+# The HTTP test driver is expensive to optimize in a default Clang build.
+# Set CONSOLE_TEST_OPT= to use the inherited optimization flags.
+.if "${CFLAGS:ts,}" == "-O2,-pipe" && empty(.MAKEOVERRIDES:MCFLAGS) && \
+    !defined(CFLAGS.console_test.c) && empty(COPTS) && empty(CFLAGS_LAST) && \
+    empty(CFLAGS.clang) && empty(CFLAGS.gcc) && \
+    empty(CFLAGS.console_test) && empty(CFLAGS_console_test)
+_CONSOLE_TEST_MODE=	${COMPILER_TYPE}-${MK_ASAN}-${MK_UBSAN}
+CONSOLE_TEST_OPT?=	${_CONSOLE_TEST_MODE:Mclang-no-no:S/clang-no-no/-O0/}
+.endif
+CFLAGS.console_test.c+=	${CONSOLE_TEST_OPT:U}
 # The permits nacm-sync writes with deny, as the console's build made
 # them (nacmallow.h).
 CFLAGS.console_test.c+=	-I${.OBJDIR}/..
