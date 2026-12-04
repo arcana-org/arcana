@@ -58,6 +58,7 @@
 #include <cbl_schema.h>
 
 #include "agent.h"
+#include "agent_version.h"
 #include "ymodel.h"
 
 #define	SUBS_FILE_MAX	(1024 * 1024)

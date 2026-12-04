@@ -24,6 +24,7 @@
 #include <time.h>
 
 #include "console.h"
+#include "console_version.h"
 #include "yhostjson.h"
 
 #define	UPDATE_CACHE	(6 * 60 * 60)

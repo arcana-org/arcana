@@ -61,6 +61,7 @@
 #include <ucl.h>
 
 #include "console.h"
+#include "console_version.h"
 #include "restconf.h"
 #include "ydesc.h"
 #include "ymodel.h"

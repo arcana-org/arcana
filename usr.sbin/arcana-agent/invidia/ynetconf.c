@@ -42,6 +42,7 @@
 #include <ucl.h>
 
 #include "agent.h"
+#include "agent_version.h"
 #include "collect.h"
 #include "ymodel.h"
 

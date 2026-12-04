@@ -67,6 +67,7 @@
 #include <ipfeeds.h>
 
 #include "console.h"
+#include "console_version.h"
 #include "ynet.h"
 
 #define	FEEDS_FILE	"feeds.json"

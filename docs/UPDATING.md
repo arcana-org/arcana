@@ -93,6 +93,13 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.16, Console 0.495.7
+
+- Agent and Console versions have their own headers. A version bump
+  rebuilds the files that report or compare the version. On the measured
+  development build, an Agent version bump took 2.14 seconds and a
+  Console version bump took 2.59 seconds.
+
 ### Agent 0.352.15
 
 - Safe WireGuard edits preserve boot lists whose membership already
@@ -2141,6 +2148,7 @@ saves the program.
 
 The agent and the console have versions of their own, and every change
 to one bumps it: `ARCANA_AGENT_VERSION` in
-`usr.sbin/arcana-agent/agent.h`, `ARCW_VERSION` in
-`www/arcana-console/console.h`. A host's header and the tree show the
-agent's; the update dialog shows the one the console would send.
+`usr.sbin/arcana-agent/agent_version.h`, `ARCW_VERSION` in
+`www/arcana-console/console_version.h`. A host's header and the tree
+show the agent version. The update dialog shows the agent version the
+console would send.

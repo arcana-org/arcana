@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "console.h"
+#include "console_version.h"
 #include "restconf.h"
 
 #define	BODY_MAX	(8 * 1024 * 1024)	/* as http_body_max */

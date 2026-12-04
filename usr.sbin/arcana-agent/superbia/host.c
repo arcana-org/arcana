@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "agent.h"
+#include "agent_version.h"
 #include "zprog.h"
 
 /* What this agent takes that one before it did not (hello's features). */

@@ -58,6 +58,7 @@
 
 #include "jailconf.h"
 #include "agent.h"
+#include "agent_version.h"
 
 #define	BUNDLE_FILE_MAX	(1024 * 1024)	/* of one file's text */
 #define	BUNDLE_FILES	512

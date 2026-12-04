@@ -4689,6 +4689,7 @@ part_cron_jail(void)
 static void
 part_hosttabs(void)
 {
+	ucl_object_t	*fold;
 
 	host_tab("utilization");
 	wait_js("location.hash.endsWith('/monitoring/utilization') && "
@@ -4772,6 +4773,38 @@ part_hosttabs(void)
 	wait_js("document.querySelector('section.ucard.uoff h4.boxhead."
 	    "shut')", 20);
 	shot("8h-usage-folded");
+	/*
+	 * A resize redraws the Usage card, whose head and body both
+	 * check the fold. Write the preference directly between draws.
+	 */
+	fold = js("const store = localStorage, key = 'arc_open', "
+	    "get = Storage.prototype.getItem, saved = get.call(store, key), "
+	    "arg = document.querySelector('section.ucard.uoff h4.boxhead.shut')"
+	    ".dataset.arg, selector = 'h4.boxhead[data-arg=' + "
+	    "JSON.stringify(arg) + ']'; let reads = 0; "
+	    "function restore() { if (saved === null) store.removeItem(key); "
+	    "else store.setItem(key, saved); } "
+	    "function redraw() { reads = 0; "
+	    "window.dispatchEvent(new Event('resize')); "
+	    "return [reads, document.querySelector(selector)"
+	    ".classList.contains('shut')]; } "
+	    "Storage.prototype.getItem = function (item) { "
+	    "if (this === store && item === key) reads++; "
+	    "return get.call(this, item); }; "
+	    "try { const folded = JSON.parse(saved) || []; "
+	    "store.setItem(key, JSON.stringify([...folded, arg])); "
+	    "const open = redraw(); restore(); const close = redraw(); "
+	    "return {openReads: open[0], closeReads: close[0], "
+	    "opened: !open[1], closed: close[1]}; } "
+	    "finally { Storage.prototype.getItem = get; restore(); }");
+	ATF_REQUIRE(fold != NULL && ucl_object_type(fold) == UCL_OBJECT);
+	ATF_CHECK_EQ(1, ucl_object_toint(ucl_object_lookup(fold,
+	    "openReads")));
+	ATF_CHECK_EQ(1, ucl_object_toint(ucl_object_lookup(fold,
+	    "closeReads")));
+	ATF_CHECK(ucl_object_toboolean(ucl_object_lookup(fold, "opened")));
+	ATF_CHECK(ucl_object_toboolean(ucl_object_lookup(fold, "closed")));
+	ucl_object_unref(fold);
 	run("document.querySelector('button[data-act=select-fleet]').click()");
 	wait_js("document.querySelector('article.hostcard:not(.folded)"
 	    "[data-arg=\"' + window.fh + '\"] button.fold')", 10);

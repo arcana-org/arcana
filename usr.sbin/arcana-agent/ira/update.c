@@ -47,6 +47,7 @@
 #include <openssl/x509.h>
 
 #include "agent.h"
+#include "agent_version.h"
 #include "zprog.h"
 
 #define	VERSION_PREFIX	"arcana-agent "

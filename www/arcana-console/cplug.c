@@ -63,6 +63,7 @@
 #include <openssl/evp.h>
 
 #include "console.h"
+#include "console_version.h"
 
 #define	CPLUG_STATE	"console-plugins.json"
 #define	CPLUG_LOCK	"console-plugins.lock"

@@ -36,6 +36,7 @@
 #include <openssl/x509.h>
 
 #include "agent.h"
+#include "agent_version.h"
 #include "ystream.h"
 #include "collect.h"
 #include "stamp.h"
