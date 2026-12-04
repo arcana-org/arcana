@@ -853,6 +853,8 @@ Written and tested with stand-ins only:
   bridge setting, including a later edit to that setting.
 - IPsec file rollback covers failed removals, failed authentication
   switches and a removal interrupted by an obstructed backup path.
+  `safe_ipsec_jail_undo` and `safe_ipsec_jail_confirm` check both
+  jails' files and the replacement's daemon commands and IKE session.
   `safe_ipsec_undo_file_conflict` checks that rollback preserves later
   edits, restores the remaining files, and skips the strongSwan reload
   if any file could not be restored. `safe_ipsec` checks that explicit IKE

@@ -1737,8 +1737,12 @@ confirm_apply(struct qjob *j)
 	int		 step;
 
 	if (j->spec.kind == ARC_JOB_KIND_IPSEC && strcmp(j->spec.verb,
-	    "unconn") == 0)
+	    "unconn") == 0) {
+		if (undo_jail_scope(&j->w, "IPsec connection removal", &e) != 0)
+			return (wfmt(&j->w, "saved connection removed. IKE "
+			    "termination skipped (%s)", e));
 		return (ipsec_finish_removal(&j->w, j->spec.conn));
+	}
 	if (j->spec.kind == ARC_JOB_KIND_SPEEDER)
 		return (speeder_confirm(&j->w, &j->undo_speeder));
 	if (j->spec.kind != ARC_JOB_KIND_BIRD || strcmp(j->spec.verb,
@@ -2047,9 +2051,17 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 			rc = ipsec_toggle(w, sp->conn, sp->verb[0] == 'd', &e);
 		else {
 			rc = undo_files_back(j, w, &e);
-			if (rc == 0 && j->ipsec_change.reload_attempted)
-				rc = ipsec_undo(w, sp->conn, !j->undo_kept &&
-				    strcmp(sp->verb, "conn") == 0, &e);
+			/* The files are beneath the captured root. Check the
+			 * live jail before talking to its daemon by ID. */
+			if (rc == 0 && j->ipsec_change.reload_attempted) {
+				rc = undo_jail_scope(w, "IPsec edit", &e);
+				if (rc == 0)
+					rc = ipsec_undo(w, sp->conn, !j->undo_kept &&
+					    strcmp(sp->verb, "conn") == 0, &e);
+				else
+					e = wfmt(w, "IPsec files restored. Daemon "
+					    "update skipped (%s)", e);
+			}
 		}
 		break;
 	case ARC_JOB_KIND_JAIL_ALLOW: {

@@ -93,6 +93,14 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.20
+
+- Safe IPsec configuration jobs check the original jail before asking
+  its daemon to reload or terminate a connection. If the jail was
+  replaced, rollback can still restore its original configuration files.
+  Confirming a saved removal reports that IKE termination was skipped
+  and leaves the replacement jail's sessions alone.
+
 ### Agent 0.352.19
 
 - Safe VNET interface moves remember the original jail's root. If a

@@ -12870,6 +12870,118 @@ ipsec_termination_status_cleanup()
 	stop_daemon
 }
 
+ipsec_jail_fixture()
+{
+	local dir file root
+
+	IPSEC_TEST_FILES="conf.d/arcana-t1.conf conf.d/arcana-t1.json pubkey/arcana-t1.pub"
+	for dir in original replacement; do
+		root="$(pwd)/$dir"
+		mkdir -p "$root$(pwd)/swanctl/conf.d" "$root$(pwd)/swanctl/pubkey"
+		for file in $IPSEC_TEST_FILES; do
+			printf '%s %s\n' "$dir" "$file" > "$root$(pwd)/swanctl/$file"
+		done
+		touch "$root/sa-t1" "$root/commands"
+	done
+	printf 'vpn 4 new %s/original\n' "$(pwd)" > jails
+	cat > fake-jexec <<'EOF'
+#!/bin/sh
+[ "$2" = "$(pwd)/fake-swanctl" ] || exit 1
+root=$(awk -v jid="$1" '$2 == jid { print $4; exit }' jails)
+[ -n "$root" ] || exit 1
+shift
+IPSEC_TEST_ROOT="$root" exec "$@"
+EOF
+	cat > fake-swanctl <<'EOF'
+#!/bin/sh
+[ -n "$IPSEC_TEST_ROOT" ] || exit 1
+printf '%s\n' "$*" >> "$IPSEC_TEST_ROOT/commands"
+case "$*" in
+'--load-all --noprompt') ;;
+'--terminate --ike t1 --force') rm -f "$IPSEC_TEST_ROOT/sa-t1" ;;
+*) exit 1 ;;
+esac
+EOF
+	chmod +x fake-jexec fake-swanctl
+	start_daemon
+
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -j vpn -c "$SOCK" \
+	    ipsec unconn t1
+	IPSEC_TEST_JOB=$(queued_id q.out)
+	wait_match "^ *$IPSEC_TEST_JOB (unconfirmed|failed)" \
+	    "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the jailed removal did not reach confirmation"
+	atf_check -o match:"^ *$IPSEC_TEST_JOB unconfirmed" \
+	    "$JGC" -c "$SOCK" jobs
+	for file in $IPSEC_TEST_FILES; do
+		atf_check test ! -e "original$(pwd)/swanctl/$file"
+	done
+	atf_check -o inline:'--load-all --noprompt\n' cat original/commands
+	atf_check test -f original/sa-t1
+	printf 'vpn 4 new %s/replacement\n' "$(pwd)" > jails
+}
+
+ipsec_replacement_check()
+{
+	local file
+
+	atf_check test -f replacement/sa-t1
+	atf_check -o empty cat replacement/commands
+	for file in $IPSEC_TEST_FILES; do
+		atf_check -o inline:"replacement $file\n" \
+		    cat "replacement$(pwd)/swanctl/$file"
+	done
+}
+
+atf_test_case safe_ipsec_jail_undo cleanup
+safe_ipsec_jail_undo_head()
+{
+	atf_set descr "IPsec rollback restores the original files without reloading a replacement jail"
+}
+safe_ipsec_jail_undo_body()
+{
+	local file
+
+	ipsec_jail_fixture
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$IPSEC_TEST_JOB"
+	atf_check -s exit:1 -o save:job.out "$JGC" -c "$SOCK" \
+	    job -w "$IPSEC_TEST_JOB"
+	for file in $IPSEC_TEST_FILES; do
+		atf_check -o inline:"original $file\n" \
+		    cat "original$(pwd)/swanctl/$file"
+	done
+	ipsec_replacement_check
+	atf_check -o match:'could not be undone: .*jail vpn changed' cat job.out
+}
+safe_ipsec_jail_undo_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_ipsec_jail_confirm cleanup
+safe_ipsec_jail_confirm_head()
+{
+	atf_set descr "Confirming an IPsec removal leaves a replacement jail's SA alive"
+}
+safe_ipsec_jail_confirm_body()
+{
+	local file
+
+	ipsec_jail_fixture
+	atf_check -s exit:1 -o save:job.out "$JGC" -c "$SOCK" \
+	    job -w "$IPSEC_TEST_JOB"
+	ipsec_replacement_check
+	for file in $IPSEC_TEST_FILES; do
+		atf_check test ! -e "original$(pwd)/swanctl/$file"
+	done
+	atf_check -o match:'saved connection removed.*IKE termination skipped.*jail vpn changed' \
+	    cat job.out
+}
+safe_ipsec_jail_confirm_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case ipsec_remove_backup_failure cleanup
 ipsec_remove_backup_failure_head()
 {
@@ -33114,6 +33226,8 @@ atf_init_test_cases()
 	atf_add_test_case safe_ipsec_switch_refused
 	atf_add_test_case safe_ipsec_undo_file_conflict
 	atf_add_test_case ipsec_termination_status
+	atf_add_test_case safe_ipsec_jail_undo
+	atf_add_test_case safe_ipsec_jail_confirm
 	atf_add_test_case ipsec_remove_backup_failure
 	atf_add_test_case ipsec_remove_retained_backup
 	atf_add_test_case safe_sysfile
