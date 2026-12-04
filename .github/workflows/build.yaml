@@ -1,9 +1,9 @@
 name: FreeBSD OCI Image
 
-# By hand only for now (2026-10-11): the images are a 16.0-CURRENT
-# userland and the action's VM a 15.1 kernel, so the test suite cannot
-# pass inside the container (docs/TODO.md, known limits). Put the push
-# and pull_request triggers back once the images match a release:
+# Manual pending a successful native test and runtime-image build on a
+# supported FreeBSD kernel and userland combination (docs/TODO.md).
+# A successful dispatch also publishes the image. Restore the push and
+# pull_request triggers after validating that build:
 #
 #   push:
 #     branches: [ "main" ]

@@ -740,15 +740,20 @@ Written and tested with stand-ins only:
   jail to allow its sockets (`allow.socket_af`) and the node types
   loaded on the host: a jail cannot load a module.
 
-- The GitHub workflow: the images it builds on
-  (ghcr.io/spmzt/freebsd-emscripten, cblink) carry a 16.0-CURRENT
-  userland, and vmactions/freebsd-vm boots 15.1 at most, so inside the
-  container head(1), tail(1) and the like die on casper ("Invalid
-  pdflags at fork") and the agent's test suite fails there while it
-  passes on a 16.0 host; the same skew is the likely cause of the
-  ipsec and vnet cases' garbled arguments.  Until the images' userland
-  and the VM's kernel match, or the tests have a kernel of their own,
-  the build cannot go green; it runs by hand only.
+- The manual GitHub OCI build still needs a native test run and a final
+  runtime-image build on a supported FreeBSD kernel and userland pair.
+  On the 15.1 runner with the October 16.0-CURRENT image, utilities
+  using libcasper failed to fork during the Agent tests. FreeBSD later
+  fixed a libcasper fork path. The December CodeQL capture compiled
+  Arcana on the 15.1 runner with a newer image and skipped native tests
+  by design. A matching 16-CURRENT runner or suitable 15.1 base images
+  would allow the full build to be verified before enabling automatic
+  publication. Both development jails run 16-CURRENT and lack Buildah
+  and Podman. A successful manual OCI dispatch publishes the image.
+  [October OCI run](https://github.com/arcana-org/arcana/actions/runs/38156729262) ·
+  [FreeBSD libcasper change](https://cgit.freebsd.org/src/commit/?id=d0fd70983b6b93d4a6a4671457619eb34786b38d) ·
+  [December CodeQL capture](https://github.com/arcana-org/arcana/actions/runs/47436656296/job/145403436315) ·
+  [FreeBSD jail compatibility](https://docs.freebsd.org/en/books/handbook/jails/#jails-host-configuration)
 
 - Arcana stores relay flags in /usr/local/etc/rc.conf.d/arcana_relay
   (0600), beneath the jail's root for a jailed relay. Reads fall back to
