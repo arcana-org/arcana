@@ -844,7 +844,9 @@ Written and tested with stand-ins only:
   `safe_epair_give_failed` checks the same boot settings when a new
   pair cannot be assigned to a jail.
 - Safe vnet moves restore the live assignment and the original saved
-  configuration independently. `agent_test:safe_vnet_move` checks
+  configuration independently. The live inverse also checks the jail's
+  original root when a replacement reuses its name and ID. The
+  `agent_test:safe_vnet_move` case checks both give and take, plus
   boot entries that already match, a refused save or live undo, a
   replacement jail and an intervening edit. `safe_epair_give_cancel`
   covers removal of a newly created pair and restoration of its host

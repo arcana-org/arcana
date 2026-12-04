@@ -93,6 +93,13 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.19
+
+- Safe VNET interface moves remember the original jail's root. If a
+  replacement jail reuses its name and ID at another root, rollback
+  leaves the live interfaces alone and restores any jail.conf edit the
+  job still owns.
+
 ### Agent 0.352.18
 
 - Safe interface removal checks the literal boot settings before deleting

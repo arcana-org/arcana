@@ -2101,6 +2101,7 @@ void		 plugins_there(struct work *, int, const char *,
 void		 plugins_forget(void);
 struct if_vnet_change {
 	const char	*ifname;
+	const char	*jroot;
 	const char	*path;
 	char		*before;
 	char		*after;

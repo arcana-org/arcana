@@ -47,7 +47,7 @@ do_if_vnet(struct work *w, const char *ifname, const char *jail, bool back,
 	struct jc_conf		 jc;
 	struct jc_file		*f;
 	struct jc_block		*b;
-	const char		*e;
+	const char		*e, *jroot;
 	char			*newbuf, ebuf[512];
 	size_t			 newlen, i;
 	bool			 inside, edit, has;
@@ -57,6 +57,7 @@ do_if_vnet(struct work *w, const char *ifname, const char *jail, bool back,
 	if (scope_enter(w, jail, errp) != 0)
 		return (-1);
 	jid = w->jid;
+	jroot = w->jroot;
 	inside = if_exists(w, ifname);
 	/* The rest is the host's own doing. */
 	w->jail = NULL;
@@ -129,6 +130,7 @@ do_if_vnet(struct work *w, const char *ifname, const char *jail, bool back,
 	if (change != NULL) {
 		change->ifname = ifname;
 		change->jid = jid;
+		change->jroot = jroot;
 		change->live = true;
 	}
 	if (edit) {
@@ -219,7 +221,8 @@ if_vnet_undo(struct work *w, const char *jail, bool back,
 				    jail);
 				rc = -1;
 			}
-		} else if (ji.jid != change->jid || !ji.vnet) {
+		} else if (ji.jid != change->jid || !ji.vnet ||
+		    strcmp(ji.path, change->jroot) != 0) {
 			*errp = wfmt(w, "jail '%s' was replaced", jail);
 			rc = -1;
 		} else

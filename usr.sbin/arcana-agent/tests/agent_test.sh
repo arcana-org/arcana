@@ -14801,15 +14801,15 @@ safe_vnet_move_head()
 }
 safe_vnet_move_body()
 {
-	local conf id
+	local conf direction id owner replacement saved
 
-	mkdir -p vpn-root
+	mkdir -p vpn-root replacement-root
 	printf 'vpn 4 new %s/vpn-root\n' "$(pwd)" > jails
 	printf 'host\n' > live.owner
 	cat > fake-helper <<'EOF'
 #!/bin/sh
 [ "$2 $3 $4" = '4 exists lo0' ] || exit 1
-if grep -qx jail live.owner; then
+if grep -Eqx 'jail|replacement' live.owner; then
 	echo 1
 else
 	echo 0
@@ -14817,13 +14817,18 @@ fi
 EOF
 	cat > fake-ifconfig <<'EOF'
 #!/bin/sh
+printf '%s\n' "$*" >> move.calls
 case "$*" in
 'lo0 vnet 4')
 	grep -qx host live.owner || exit 1
-	echo jail > live.owner
+	if grep -Eq '^vpn 4 new .*/replacement-root$' jails; then
+		echo replacement > live.owner
+	else
+		echo jail > live.owner
+	fi
 	;;
 'lo0 -vnet 4')
-	grep -qx jail live.owner || exit 1
+	grep -Eqx 'jail|replacement' live.owner || exit 1
 	if [ -f refuse-live-undo ]; then
 		echo 'vnet rollback refused' >&2
 		exit 1
@@ -14844,6 +14849,7 @@ vpn {
 }
 EOF
 	cp "$conf" saved.before
+	cp "$conf" saved.with-lo0
 	atf_check -o match:'queued' "$JGC" -q -s -p -c "$SOCK" \
 	    interface lo0 give vpn
 	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
@@ -14898,20 +14904,50 @@ EOF
 	atf_check -o inline:'host\n' cat live.owner
 	atf_check cmp saved.edited "$conf"
 
-	# The name of a replacement jail cannot authorize a live undo.
-	cp saved.before "$conf"
-	atf_check -o save:q.out "$JGC" -q -s -p -W 30 -c "$SOCK" \
-	    interface lo0 give vpn
-	id=$(queued_id q.out)
-	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
-	    atf_fail "the second interface move did not reach confirmation"
-	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
-	printf 'vpn 5 new %s/vpn-root\n' "$(pwd)" > jails
-	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
-	atf_check -s exit:1 -o match:'could not be undone: .*was replaced' \
-	    "$JGC" -c "$SOCK" job "$(safe_settled)"
-	atf_check -o inline:'jail\n' cat live.owner
-	atf_check cmp saved.before "$conf"
+	# A replacement can use the same name and even reuse the same jid.
+	for replacement in give-jid take-root give-root; do
+		direction=give
+		saved=saved.before
+		owner=host
+		if [ "$replacement" = take-root ]; then
+			direction=take
+			saved=saved.with-lo0
+			owner=jail
+		fi
+		cp "$saved" "$conf"
+		printf 'vpn 4 new %s/vpn-root\n' "$(pwd)" > jails
+		printf '%s\n' "$owner" > live.owner
+		atf_check -o save:q.out "$JGC" -q -s -p -W 30 -c "$SOCK" \
+		    interface lo0 "$direction" vpn
+		id=$(queued_id q.out)
+		wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+		    atf_fail "the interface move did not reach confirmation"
+		atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+		owner=jail
+		if [ "$direction" = take ]; then
+			owner=host
+		fi
+		atf_check -o inline:"$owner\n" cat live.owner
+		case "$replacement" in
+		give-jid)
+			printf 'vpn 5 new %s/vpn-root\n' "$(pwd)" > jails ;;
+		give-root|take-root)
+			printf 'vpn 4 new %s/replacement-root\n' "$(pwd)" > jails
+			if [ "$replacement" = give-root ]; then
+				# A same-named interface of the replacement.
+				owner=replacement
+				printf '%s\n' "$owner" > live.owner
+			fi ;;
+		esac
+		: > move.calls
+		atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+		atf_check -s exit:1 -o save:job.out \
+		    "$JGC" -c "$SOCK" job -w "$id"
+		atf_check -o inline:"$owner\n" cat live.owner
+		atf_check -o empty cat move.calls
+		atf_check -o match:'could not be undone: .*was replaced' cat job.out
+		atf_check cmp "$saved" "$conf"
+	done
 }
 safe_vnet_move_cleanup()
 {
