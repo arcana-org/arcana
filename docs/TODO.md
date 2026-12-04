@@ -549,8 +549,15 @@ Written and tested with stand-ins only:
   is delivered to headless Firefox through Mozilla's push service;
   Google's service accepts the console's signature, but the Chromium
   build the tests run cannot receive from it.
-- `arcana-enrol -s` on a real host, the container image, and the update
-  check against GitHub's live feed.
+- `arcana-enrol -s` on a real host and the container image.
+- A disposable Console checked the default Arcana release feed on
+  GitHub. The public repository had no published releases. The Console
+  reported the feed's Not Found response and cached the check without
+  advertising a version. With libyang's public GitHub feed selected in
+  the disposable Console, the update-status read returned v6.4.13
+  and `newer=true`. Chromium displayed the banner and linked to the
+  same release URL. A newer release from Arcana's own feed is still
+  to verify.
 
 ## Verified for real
 
