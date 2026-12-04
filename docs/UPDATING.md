@@ -93,6 +93,14 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.13
+
+- A safe WireGuard change checks the original jail before rollback.
+  A replacement jail keeps its own peers and boot configuration.
+- NTP and router advertisement jobs preserve shell expressions in
+  boot settings. If a requested assignment would replace an expression
+  the Agent cannot restore, the job stops before changing the file.
+
 ### Console 0.495.5
 
 - On a clustered Console with a registered key or local password,

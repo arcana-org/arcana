@@ -12102,7 +12102,7 @@ safe_wireguard_head()
 }
 safe_wireguard_body()
 {
-	local r
+	local id r replacement
 
 	PEER='xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg='
 	mkdir wg
@@ -12262,6 +12262,31 @@ EOF
 	atf_check cmp jail.wg.before "$r$(pwd)/wg/wg0.conf"
 	atf_check cmp wg0.before wg/wg0.conf
 	rm fail-save
+
+	# A queued rollback belongs to the jail where the change ran.
+	atf_check -o save:q.out "$JGC" -q -s -p -W 60 -j gateway -c "$SOCK" \
+	    wg wg0 peer $PEER
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the WireGuard change did not reach confirmation"
+	cp "$r$(pwd)/wg/wg0.conf" applied.wg
+	cp "$r/etc/rc.conf" applied.rc
+	replacement=$(pwd)/replacement
+	mkdir -p "$replacement/etc"
+	cp jail.rc.before "$replacement/etc/rc.conf"
+	printf 'gateway 5 new %s\nreplacement 4 new %s\n' \
+	    "$r" "$replacement" > jails.new
+	mv jails.new jails
+	: > wg.log
+	: > sysrc.log
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: jail gateway changed during the WireGuard change' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check -o not-match:'syncconf' cat wg.log
+	atf_check -o empty cat sysrc.log
+	atf_check cmp applied.wg "$r$(pwd)/wg/wg0.conf"
+	atf_check cmp applied.rc "$r/etc/rc.conf"
+	atf_check cmp jail.rc.before "$replacement/etc/rc.conf"
 
 	# One wg cannot show is not changed.
 	atf_check -s exit:1 -o match:'not changed: wg9 could not be read, so it could not be put back' \
@@ -27550,9 +27575,18 @@ ntp_failed_save_body()
 	mv fake-sysrc fake-sysrc.original
 	cat > fake-sysrc <<'EOF'
 #!/bin/sh
+if [ "$*" = '-i -n ntpd_enable' ] &&
+    grep -Fqx 'ntpd_enable="$site_ntp"' rc.conf; then
+	. ./rc.conf
+	printf '%s\n' "$ntpd_enable"
+	exit 0
+fi
 if [ "$*" = 'ntpd_enable=YES' ]; then
 	if [ -e write-then-fail ]; then
 		./fake-sysrc.original "$@" || exit 1
+	fi
+	if [ -e intervene ]; then
+		printf 'site_ntp="YES"\nntpd_enable="$site_ntp"\n' > rc.conf
 	fi
 	echo 'refused NTP enable' >&2
 	exit 1
@@ -27573,6 +27607,25 @@ EOF
 	atf_check -s exit:1 -o match:'refused NTP enable' "$JGC" -p \
 	    -c "$SOCK" ntp new.example.org
 	atf_check -o inline:'ntpd_enable="NO"\n' cat rc.conf
+	atf_check test ! -e ntp.conf
+	atf_check test ! -e running.ntpd
+
+	# An rc.conf expression cannot be restored as a literal assignment.
+	printf 'site_ntp="NO"\nntpd_enable="$site_ntp"\n' > rc.conf
+	cp rc.conf rc.before
+	: > sysrc.log
+	atf_check -s exit:1 -o match:'ntpd_enable cannot be restored' \
+	    "$JGC" -s -p -c "$SOCK" ntp new.example.org
+	atf_check cmp rc.before rc.conf
+	atf_check test ! -e ntp.conf
+	atf_check -o not-match:'^ntpd_enable=YES$' cat sysrc.log
+
+	# A later expression can resolve to the job's value and still be new.
+	printf 'ntpd_enable="NO"\n' > rc.conf
+	: > intervene
+	atf_check -s exit:1 -o match:'ntpd_enable changed since the job' \
+	    "$JGC" -s -p -c "$SOCK" ntp new.example.org
+	atf_check -o match:'^ntpd_enable="\$site_ntp"$' cat rc.conf
 	atf_check test ! -e ntp.conf
 	atf_check test ! -e running.ntpd
 }

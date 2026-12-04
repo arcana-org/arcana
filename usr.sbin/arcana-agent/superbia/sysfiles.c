@@ -283,6 +283,24 @@ service_restore_running(struct work *w, const char *name, bool was_running,
 	return (0);
 }
 
+/* Rollback owns a literal override, even if an expression expands to it. */
+static int
+service_file_rc_read(struct work *w, const char *name, const char **value,
+    const char **override, const char **errp)
+{
+
+	if (rc_read_override(w, name, value, override, errp) != 0)
+		return (-1);
+	if (*override == NULL)
+		return (0);
+	if (rc_read_raw(w, name, override, errp) != 0)
+		return (-1);
+	if (*override != NULL)
+		return (0);
+	*errp = wfmt(w, "%s changed while reading its override", name);
+	return (-1);
+}
+
 /* Restore the file and boot settings independently after a safe edit. */
 int
 service_file_undo(struct work *w, const struct service_file_change *change,
@@ -321,7 +339,7 @@ service_file_undo(struct work *w, const struct service_file_change *change,
 	for (i = change->attempted; i > 0; i--) {
 		saved = &change->saved[i - 1];
 		e = NULL;
-		rc = rc_read_override(w, saved->key, &value, &current, &e);
+		rc = service_file_rc_read(w, saved->key, &value, &current, &e);
 		if (rc == 0 && !rc_same(current, saved->value)) {
 			if (rc_same(current, change->assigned[i - 1]))
 				rc = rc_restore_value(w, saved->key, saved->value, &e);
@@ -362,8 +380,15 @@ service_file_update(struct work *w, const struct service_file_edit *edit,
 	    n++) {
 		saved = &change->saved[n];
 		saved->key = edit->settings[n].key;
-		if (rc_read_override(w, saved->key, &value, &saved->value, errp) != 0)
+		if (service_file_rc_read(w, saved->key, &value, &saved->value,
+		    errp) != 0)
 			return (-1);
+		if (!rc_value_ok(saved->value) || (saved->value != NULL &&
+		    !rc_same(saved->value, value))) {
+			*errp = wfmt(w, "%s cannot be restored through sysrc",
+			    saved->key);
+			return (-1);
+		}
 		if (edit->verify_settings && !rc_same(value,
 		    edit->settings[n].expected)) {
 			*errp = wfmt(w, "%s changed before the job's edit", saved->key);

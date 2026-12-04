@@ -1834,6 +1834,9 @@ undo_wg(struct qjob *j, struct work *w, const char **errp)
 
 	rc = 0;
 	*errp = NULL;
+	if (j->wg_changes != 0 &&
+	    undo_jail_scope(w, "WireGuard change", errp) != 0)
+		return (-1);
 	if ((j->wg_changes & WG_LIVE) != 0 && wg_syncconf(w,
 	    j->spec.interface, j->undo_secret, errp) != 0)
 		rc = -1;

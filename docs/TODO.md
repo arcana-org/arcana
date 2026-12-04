@@ -767,6 +767,8 @@ Written and tested with stand-ins only:
 - Safe WireGuard jobs roll back completed stages after a failure.
   `agent_test:safe_wireguard` checks a failed save on the host and in
   a vnet jail and a boot settings failure after the file was written.
+  Cancellation checks that the same jail still owns its ID and root
+  before restoring peers, the wg-quick file or boot settings.
 - Safe interface deletion snapshots all clone variables it removes.
   `agent_test:safe_if_destroy` checks alias restoration, a failed boot
   cleanup after live deletion, and a refusal when a jail's interface
@@ -889,6 +891,8 @@ Written and tested with stand-ins only:
   that took effect before sysrc reported an error. Rollback checks the
   attempted value and preserves an intervening override
   (agent_test:ntp_failed_save, rtadvd_failed_save).
+  The check uses the literal boot assignment so an expression can be
+  distinguished from its current value.
 - Persisted router advertisement jobs preserve automatic interface
   selection on hosts and in vnet jails. With an explicit list, removing
   the last Arcana-managed record leaves other listed interfaces in service
