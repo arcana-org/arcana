@@ -536,6 +536,7 @@ do_if_address_tracked(struct work *w, const char *ifname, const char *address,
 {
 	const char	*addr, *before, *e;
 	int		 af, plen, rc;
+	bool		 safe_remove;
 
 	if (change != NULL)
 		memset(change, 0, sizeof(*change));
@@ -575,6 +576,17 @@ do_if_address_tracked(struct work *w, const char *ifname, const char *address,
 			return (-1);
 		}
 	}
+	safe_remove = persist && remove && change != NULL;
+	if (safe_remove) {
+		if (undo_jail_scope(w, "interface address change", errp) != 0)
+			return (-1);
+		exec_set_secret(true);
+		rc = rc_alias_remove_prepare(w, ifname, addr, &change->kept, errp);
+		exec_set_secret(false);
+		if (rc != 0 || undo_jail_scope(w, "interface address change",
+		    errp) != 0)
+			return (-1);
+	}
 	/* Keeping a live alias need not remove and recreate it. */
 	if (remove || before == NULL || plen != change->before_plen) {
 		if (if_live_address(w, ifname, af, addr, remove ? -1 : plen,
@@ -592,9 +604,12 @@ do_if_address_tracked(struct work *w, const char *ifname, const char *address,
 		return (0);
 	if (change != NULL)
 		exec_set_secret(true);
-	rc = rc_alias_tracked(w, ifname, af == AF_INET ? "inet" : "inet6",
-	    addr, wfmt(w, "%s/%d", addr, plen), remove,
-	    change != NULL ? &change->kept : NULL, errp);
+	if (safe_remove)
+		rc = rc_alias_remove_apply(w, &change->kept, errp);
+	else
+		rc = rc_alias_tracked(w, ifname, af == AF_INET ? "inet" : "inet6",
+		    addr, wfmt(w, "%s/%d", addr, plen), remove,
+		    change != NULL ? &change->kept : NULL, errp);
 	if (change != NULL)
 		exec_set_secret(false);
 	else if (rc != 0)

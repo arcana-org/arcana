@@ -14290,7 +14290,12 @@ EOF
 printf '%s\n' "$*" >> if-address.calls
 [ "$1 $2 $3 $4" = '-j 4 edge0 inet' ] || exit 1
 case "$6" in
--alias) : > live-address ;;
+-alias)
+	: > live-address
+	if [ -f edit-boot-during-live ]; then
+		./fake-sysrc.original -j 4 \
+		    'ifconfig_edge0_alias1=inet 192.0.2.90/24'
+	fi ;;
 alias)
 	if [ -f refuse-live-update ] && [ "$5" = 198.51.100.10/25 ]; then
 		: > live-address
@@ -14308,6 +14313,47 @@ EOF
 	mv fake-sysrc fake-sysrc.original
 	cat > fake-sysrc <<'EOF'
 #!/bin/sh
+netif_files()
+{
+	local service conf file
+
+	for service in network netif; do
+		conf=edge-root/etc/rc.conf.d/$service
+		if [ -f "$conf" ]; then
+			printf '%s\n' "$conf"
+		elif [ -d "$conf" ]; then
+			for file in "$conf"/*; do
+				[ ! -f "$file" ] || printf '%s\n' "$file"
+			done
+		fi
+	done
+}
+case "$*" in
+'-j 4 -i -Dn ifconfig_edge0_alias'[0-9]*)
+	if [ -f refuse-default-read ]; then
+		echo 'could not read defaults' >&2
+		exit 1
+	fi
+	[ -f rc.defaults ] && grep -q "^$5=" rc.defaults || exit 1
+	sed -n "s/^$5=\"\(.*\)\"\$/\1/p" rc.defaults
+	exit ;;
+'-j 4 -i -Fn -s netif ifconfig_edge0_alias'[0-9]*)
+	[ "$FAKE_SYSRC_INSIDE_JAIL" = yes ] || exit 2
+	netif_conf=$(netif_files | while IFS= read -r file; do
+		grep -q "^$7=" "$file" && printf '%s\n' "$file"
+	done | tail -n 1)
+	if [ -n "$netif_conf" ]; then
+		printf '/%s\n' "${netif_conf#edge-root/}"
+		exit
+	fi
+	exec ./fake-sysrc.original -j 4 -i -F -n "$7" ;;
+'-j 4 -AN -s netif')
+	[ "$FAKE_SYSRC_INSIDE_JAIL" = yes ] || exit 2
+	for file in rc.defaults edge-root/etc/rc.conf $(netif_files); do
+		[ ! -f "$file" ] || sed -n 's/=.*//p' "$file"
+	done | sort -u
+	exit ;;
+esac
 if [ "$*" = '-j 4 -i -n ifconfig_edge0_alias0' ] &&
     [ "$(./fake-sysrc.original -j 4 -i -rn ifconfig_edge0_alias0)" = '$alias_source' ]; then
 	exec ./fake-sysrc.original -j 4 -i -n alias_source
@@ -14328,7 +14374,13 @@ if [ -f refuse-last-unset ] &&
 fi
 exec ./fake-sysrc.original "$@"
 EOF
-	chmod +x fake-sysrc
+	cat > fake-jexec <<'EOF'
+#!/bin/sh
+[ "$1" = 4 ] && [ "$2" = "$(pwd)/fake-sysrc" ] || exit 1
+shift 2
+FAKE_SYSRC_INSIDE_JAIL=yes exec ./fake-sysrc -j 4 "$@"
+EOF
+	chmod +x fake-sysrc fake-jexec
 }
 
 safe_alias_expect_unchanged()
@@ -14465,6 +14517,218 @@ safe_alias_boot_inherited_body()
 	atf_check cmp defaults.before rc.defaults
 }
 safe_alias_boot_inherited_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_alias_terminal_default cleanup
+safe_alias_terminal_default_head()
+{
+	atf_set descr 'Confirming masks a terminal default, and cancellation restores its previous layer'
+}
+safe_alias_terminal_default_body()
+{
+	local action id layout rcfile
+
+	safe_alias_start
+	rcfile=edge-root/etc/rc.conf
+	cp "$rcfile" original-boot
+	for layout in inherited masked; do
+		for action in confirm cancel; do
+			cp original-boot "$rcfile"
+			printf '198.51.100.10/26\n' > live-address
+			if [ "$layout" = inherited ]; then
+				grep '^ifconfig_edge0_alias2=' original-boot > rc.defaults
+				./fake-sysrc.original -j 4 -i -x ifconfig_edge0_alias2
+			else
+				printf 'ifconfig_edge0_alias2="inet 192.0.2.90/24"\n' > rc.defaults
+			fi
+			cp rc.defaults defaults.before
+			sort "$rcfile" > before-boot
+			atf_check -o save:queued.out "$JGC" -q -s -p -W 30 \
+			    -j edge -c "$SOCK" interface edge0 remove 198.51.100.10
+			id=$(queued_id queued.out)
+			wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+			    atf_fail "the removal did not reach confirmation"
+			atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+			if [ "$action" = confirm ]; then
+				atf_check -o match:'confirmed: it stays' \
+				    "$JGC" -c "$SOCK" job -w "$id"
+				atf_check -o inline:'\n' ./fake-sysrc.original -j 4 -i -n \
+				    ifconfig_edge0_alias2
+				atf_check -o match:'^ifconfig_edge0_alias0="inet6 2001:db8::5/64"$' \
+				    -o match:'^ifconfig_edge0_alias1="inet 203.0.113.14/27"$' \
+				    -o match:'^ifconfig_edge0_alias2=""$' cat "$rcfile"
+				atf_check -o empty cat live-address
+			else
+				atf_check -o match:'^ifconfig_edge0_alias2=""$' cat "$rcfile"
+				atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+				atf_check -s exit:1 -o match:'cancelled.*undone' \
+				    "$JGC" -c "$SOCK" job -w "$id"
+				safe_alias_expect_unchanged
+			fi
+			atf_check cmp defaults.before rc.defaults
+		done
+	done
+}
+safe_alias_terminal_default_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_alias_terminal_read_failure cleanup
+safe_alias_terminal_read_failure_head()
+{
+	atf_set descr 'A defaults read failure leaves live and boot aliases alone'
+}
+safe_alias_terminal_read_failure_body()
+{
+	safe_alias_start
+	touch refuse-default-read
+	: > if-address.calls
+	atf_check -s exit:1 -o match:'could not read the default for ifconfig_edge0_alias2' \
+	    "$JGC" -s -p -j edge -c "$SOCK" interface edge0 remove 198.51.100.10
+	atf_check -o empty cat if-address.calls
+	safe_alias_expect_unchanged
+}
+safe_alias_terminal_read_failure_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_alias_changed_before_save cleanup
+safe_alias_changed_before_save_head()
+{
+	atf_set descr 'A safe alias save preserves a boot slot edited during the live move'
+}
+safe_alias_changed_before_save_body()
+{
+	safe_alias_start
+	touch edit-boot-during-live
+	atf_check -s ignore -o save:job.out "$JGC" -s -p -j edge -c "$SOCK" \
+	    interface edge0 remove 198.51.100.10
+	sed 's/^ifconfig_edge0_alias1=.*/ifconfig_edge0_alias1="inet 192.0.2.90\/24"/' \
+	    before-boot > expected-boot
+	atf_check -o file:expected-boot sort edge-root/etc/rc.conf
+	atf_check -o inline:'198.51.100.10/26\n' cat live-address
+	atf_check -o match:'ifconfig_edge0_alias1 changed before the address edit.*undone' \
+	    cat job.out
+}
+safe_alias_changed_before_save_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case alias_untracked_changed_during_live cleanup
+alias_untracked_changed_during_live_head()
+{
+	atf_set descr 'Ordinary alias removal still reads the boot list after the live change'
+}
+alias_untracked_changed_during_live_body()
+{
+	safe_alias_start
+	touch edit-boot-during-live
+	atf_check -o match:'done' "$JGC" -p -j edge -c "$SOCK" \
+	    interface edge0 remove 198.51.100.10
+	atf_check -o match:'^ifconfig_edge0_alias0="inet 192.0.2.90/24"$' \
+	    -o match:'^ifconfig_edge0_alias1="inet 203.0.113.14/27"$' \
+	    -o not-match:'^ifconfig_edge0_alias2=' cat edge-root/etc/rc.conf
+	atf_check -o empty cat live-address
+}
+alias_untracked_changed_during_live_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_alias_terminal_service cleanup
+safe_alias_terminal_service_head()
+{
+	atf_set descr 'A jail service can supply the tail without a defaults entry'
+}
+safe_alias_terminal_service_body()
+{
+	local dir service
+
+	safe_alias_start
+	: > if-address.calls
+	atf_check -s exit:1 test -e rc.defaults
+	for service in network netif; do
+		dir=edge-root/etc/rc.conf.d/$service
+		mkdir -p "$dir"
+		printf 'ifconfig_edge0_alias2="inet 192.0.2.92/24"\n' \
+		    > "$dir/40-alias.conf"
+		atf_check -s exit:1 \
+		    -o match:'ifconfig_edge0_alias2 has a service-specific boot assignment' \
+		    "$JGC" -s -p -j edge -c "$SOCK" interface edge0 remove 198.51.100.10
+		atf_check -o empty cat if-address.calls
+		safe_alias_expect_unchanged
+		atf_check -o inline:'ifconfig_edge0_alias2="inet 192.0.2.92/24"\n' \
+		    cat "$dir/40-alias.conf"
+		rm "$dir/40-alias.conf"
+	done
+}
+safe_alias_terminal_service_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_alias_terminal_sparse cleanup
+safe_alias_terminal_sparse_head()
+{
+	atf_set descr 'An empty terminal alias must not hide a later boot alias'
+}
+safe_alias_terminal_sparse_body()
+{
+	local file fallback id key location
+
+	safe_alias_start
+	file=edge-root/etc/rc.conf
+	cp "$file" original-boot
+	: > if-address.calls
+	for key in ifconfig_edge0_alias4 ifconfig_edge0_alias2_extra; do
+		for location in global service; do
+			cp original-boot "$file"
+			mkdir -p edge-root/etc/rc.conf.d/netif
+			if [ "$location" = global ]; then
+				printf '%s="inet 192.0.2.91/24"\n' "$key" >> "$file"
+			else
+				printf '%s="inet 192.0.2.91/24"\n' "$key" \
+				    > edge-root/etc/rc.conf.d/netif/40-alias.conf
+			fi
+			sort "$file" > before-boot
+			for fallback in 'inet 192.0.2.90/24' ''; do
+				printf 'ifconfig_edge0_alias2="%s"\n' "$fallback" > rc.defaults
+				cp rc.defaults defaults.before
+				atf_check -s exit:1 \
+				    -o match:'ifconfig_edge0_alias2 cannot be emptied because a later boot alias would be hidden' \
+				    "$JGC" -s -p -j edge -c "$SOCK" interface edge0 remove 198.51.100.10
+				atf_check -o empty cat if-address.calls
+				safe_alias_expect_unchanged
+				atf_check cmp defaults.before rc.defaults
+			done
+			if [ "$location" = service ]; then
+				atf_check -o inline:"$key=\"inet 192.0.2.91/24\"\n" \
+				    cat edge-root/etc/rc.conf.d/netif/40-alias.conf
+				rm edge-root/etc/rc.conf.d/netif/40-alias.conf
+			fi
+		done
+	done
+
+	# Without a fallback, dropping the slot leaves the later alias visible.
+	rm rc.defaults
+	printf 'ifconfig_edge0_alias4="inet 192.0.2.91/24"\n' >> "$file"
+	atf_check -o save:queued.out "$JGC" -q -s -p -W 30 \
+	    -j edge -c "$SOCK" interface edge0 remove 198.51.100.10
+	id=$(queued_id queued.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the removal did not reach confirmation"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	atf_check -o match:'confirmed: it stays' "$JGC" -c "$SOCK" job -w "$id"
+	atf_check -o not-match:'^ifconfig_edge0_alias[23]=' \
+	    -o match:'^ifconfig_edge0_alias4="inet 192.0.2.91/24"$' cat "$file"
+	atf_check -o empty cat live-address
+}
+safe_alias_terminal_sparse_cleanup()
 {
 	stop_daemon
 }
@@ -33149,6 +33413,12 @@ atf_init_test_cases()
 	atf_add_test_case safe_alias_boot_failure
 	atf_add_test_case safe_alias_boot_conflict
 	atf_add_test_case safe_alias_boot_inherited
+	atf_add_test_case safe_alias_terminal_default
+	atf_add_test_case safe_alias_terminal_read_failure
+	atf_add_test_case safe_alias_changed_before_save
+	atf_add_test_case alias_untracked_changed_during_live
+	atf_add_test_case safe_alias_terminal_service
+	atf_add_test_case safe_alias_terminal_sparse
 	atf_add_test_case safe_alias_timeout
 	atf_add_test_case safe_alias_keep
 	atf_add_test_case safe_if_set_partial

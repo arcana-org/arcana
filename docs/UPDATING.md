@@ -93,6 +93,15 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.22
+
+- Safe removal of a saved interface address checks what netif will read
+  at boot. When removing the last alias would expose an inherited
+  address, the Agent writes an empty local setting. Cancellation
+  restores the previous setting. The job refuses the removal before
+  changing the live address if a service file owns that slot or the
+  empty setting would hide a later alias.
+
 ### Agent 0.352.21, Console 0.495.9
 
 - Safe interface address changes restore individual boot alias entries

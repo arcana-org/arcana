@@ -77,8 +77,8 @@ rc_missing(const struct execres *res)
 
 /* An unset variable has no value or diagnostic. */
 static int
-rc_read_mode(struct work *w, const char *name, bool raw, const char **value,
-    const char **errp)
+rc_read_mode(struct work *w, const char *name, const char *mode,
+    const char **value, const char **errp)
 {
 	struct execres	 res;
 	char		*argv[5];
@@ -93,7 +93,7 @@ rc_read_mode(struct work *w, const char *name, bool raw, const char **value,
 
 	argv[0] = (char *)(uintptr_t)opts.sysrc_bin;
 	argv[1] = (char *)(uintptr_t)"-i";
-	argv[2] = (char *)(uintptr_t)(raw ? "-rn" : "-n");
+	argv[2] = (char *)(uintptr_t)mode;
 	argv[3] = (char *)(uintptr_t)name;
 	argv[4] = NULL;
 	if (run_read(w, argv, &res) != 0) {
@@ -118,7 +118,7 @@ int
 rc_read(struct work *w, const char *name, const char **value, const char **errp)
 {
 
-	return (rc_read_mode(w, name, false, value, errp));
+	return (rc_read_mode(w, name, "-n", value, errp));
 }
 
 int
@@ -126,7 +126,7 @@ rc_read_raw(struct work *w, const char *name, const char **value,
     const char **errp)
 {
 
-	return (rc_read_mode(w, name, true, value, errp));
+	return (rc_read_mode(w, name, "-rn", value, errp));
 }
 
 /* Find the file that defines the setting without reading its value. */
@@ -369,30 +369,113 @@ has_word(const char *value, const char *word)
 	return (false);
 }
 
-/*
- * An address of an interface, kept as ifconfig_<if>_alias<n>.  rc(8)
- * reads the aliases from 0 up and stops at the first that is missing,
- * so a new one takes the first free number, and one taken out has the
- * ones after it moved down.  af is "inet" or "inet6"; addr the address
- * without its prefix length, spec what follows the family.
- */
-int
-rc_alias_tracked(struct work *w, const char *ifname, const char *af,
-    const char *addr, const char *spec, bool remove,
+/* Resolve netif's own service files inside its jail, if there is one. */
+static int
+rc_alias_netif(struct work *w, const char *mode, const char *key,
+    struct execres *res)
+{
+	char	*argv[7];
+	int	 n = 0;
+
+	argv[n++] = (char *)(uintptr_t)opts.sysrc_bin;
+	if (key != NULL)
+		argv[n++] = (char *)(uintptr_t)"-i";
+	argv[n++] = (char *)(uintptr_t)mode;
+	argv[n++] = (char *)(uintptr_t)"-s";
+	argv[n++] = (char *)(uintptr_t)"netif";
+	if (key != NULL)
+		argv[n++] = (char *)(uintptr_t)key;
+	argv[n] = NULL;
+	return (run_read(w, scope_jexec(w, argv), res));
+}
+
+/* An empty slot stops boot's scan. Missing slots alone do not stop it. */
+static int
+rc_alias_check_empty(struct work *w, const char *key, const char **errp)
+{
+	struct execres	 res;
+	const char	*digits, *line, *end;
+	unsigned long	 slot;
+	size_t		 prefix, keylen, len;
+
+	if (rc_alias_netif(w, "-AN", NULL, &res) != 0 || res.truncated ||
+	    res.errlen != 0) {
+		*errp = "could not read all boot alias names";
+		return (-1);
+	}
+	keylen = strlen(key);
+	for (digits = key + keylen; digits > key &&
+	    isdigit((unsigned char)digits[-1]); digits--)
+		;
+	slot = strtoul(digits, NULL, 10);
+	prefix = (size_t)(digits - key);
+	for (line = res.out; line != NULL && *line != '\0'; line =
+	    end != NULL ? end + 1 : NULL) {
+		end = strchr(line, '\n');
+		len = end != NULL ? (size_t)(end - line) : strlen(line);
+		if (len <= prefix || strncmp(line, key, prefix) != 0 ||
+		    !isdigit((unsigned char)line[prefix]) ||
+		    (len == keylen && memcmp(line, key, keylen) == 0))
+			continue;
+		/* Boot also matches suffixes, and may sort a numeric tie later. */
+		if (strtoul(line + prefix, NULL, 10) >= slot) {
+			*errp = wfmt(w, "%s cannot be emptied because a later "
+			    "boot alias would be hidden", key);
+			return (-1);
+		}
+	}
+	return (0);
+}
+
+static int
+rc_alias_terminal(struct work *w, const char *key, const char **value,
+    const char **errp)
+{
+	struct execres	 global, netif;
+	const char	*fallback, *e;
+
+	*value = NULL;
+	if (rc_read_mode(w, key, "-Dn", &fallback, &e) != 0) {
+		*errp = wfmt(w, "could not read the default for %s: %s", key, e);
+		return (-1);
+	}
+	if (rc_origin(w, key, &global) != 0 || global.truncated ||
+	    global.outlen == 0 || global.errlen != 0 ||
+	    rc_alias_netif(w, "-Fn", key, &netif) != 0 || netif.truncated ||
+	    netif.outlen == 0 || netif.errlen != 0) {
+		*errp = wfmt(w, "could not check the boot source of %s", key);
+		return (-1);
+	}
+	if (!rc_same(global.out, netif.out)) {
+		*errp = wfmt(w, "%s has a service-specific boot assignment", key);
+		return (-1);
+	}
+	if (fallback != NULL) {
+		if (rc_alias_check_empty(w, key, errp) != 0)
+			return (-1);
+		if (*fallback != '\0')
+			*value = "";
+	}
+	return (0);
+}
+
+/* Plan edits to the contiguous slots. Boot may read beyond a missing slot. */
+static int
+rc_alias_plan(struct work *w, const char *ifname, const char *af,
+    const char *addr, const char *spec, bool remove, bool tracked,
     struct rc_alias_change *change, const char **errp)
 {
 	struct rc_alias_slot	*slot;
 	const char		*names[ALIAS_MAX], *values[ALIAS_MAX];
-	const char		*v, *effective, *override;
+	const char		*v, *effective, *override, *tail;
 	int			 n, at, first, end, i;
 
-	if (change != NULL)
-		memset(change, 0, sizeof(*change));
+	memset(change, 0, sizeof(*change));
 	ifname = rc_ifname(w, ifname);
 	at = -1;
 	for (n = 0; n < ALIAS_MAX; n++) {
 		names[n] = wfmt(w, "ifconfig_%s_alias%d", ifname, n);
-		if (change == NULL)
+		if (!tracked)
 			v = rc_get(w, names[n]);
 		else if (rc_read(w, names[n], &v, errp) != 0)
 			return (-1);
@@ -402,6 +485,7 @@ rc_alias_tracked(struct work *w, const char *ifname, const char *af,
 		if (at == -1 && has_word(v, addr))
 			at = n;
 	}
+	tail = NULL;
 	if (!remove) {
 		if (at != -1)
 			return (0);	/* kept already */
@@ -416,13 +500,17 @@ rc_alias_tracked(struct work *w, const char *ifname, const char *af,
 			return (0);	/* not kept: nothing to forget */
 		first = at;
 		end = n;
+		if (tracked && rc_alias_terminal(w, names[end - 1], &tail,
+		    errp) != 0)
+			return (-1);
 	}
-	if (change != NULL) {
-		change->slots = wcalloc(w, (size_t)(end - first),
-		    sizeof(*change->slots));
-		for (i = first; i < end; i++) {
-			if (rc_read_raw_override(w, names[i], &effective,
-			    &override, errp) != 0)
+	change->nslots = (size_t)(end - first);
+	change->slots = wcalloc(w, change->nslots, sizeof(*change->slots));
+	for (i = first; i < end; i++) {
+		override = NULL;
+		if (tracked) {
+			if (rc_read_raw_override(w, names[i], &effective, &override,
+			    errp) != 0)
 				return (-1);
 			if (!rc_same(effective, values[i])) {
 				*errp = wfmt(w, "%s changed while reading "
@@ -434,28 +522,98 @@ rc_alias_tracked(struct work *w, const char *ifname, const char *af,
 				    "sysrc", names[i]);
 				return (-1);
 			}
-			slot = &change->slots[i - first];
-			slot->saved.key = (char *)(uintptr_t)names[i];
-			slot->saved.value = (char *)(uintptr_t)override;
 		}
+		slot = &change->slots[i - first];
+		slot->saved.key = (char *)(uintptr_t)names[i];
+		slot->saved.value = (char *)(uintptr_t)override;
+		slot->effective = values[i];
+		slot->assigned = !remove ? wfmt(w, "%s %s", af, spec) :
+		    i + 1 < n ? values[i + 1] : tail;
 	}
-	for (i = first; i < end; i++) {
-		v = !remove ? wfmt(w, "%s %s", af, spec) :
-		    i + 1 < n ? values[i + 1] : NULL;
-		/* An assignment or unset can take effect before sysrc fails. */
-		if (change != NULL && !w->dry) {
-			change->slots[i - first].assigned = v;
-			change->attempted++;
-		}
-		if (v != NULL) {
-			if (rc_set(w, names[i], "=", v, errp) != 0)
+	return (0);
+}
+
+static int
+rc_alias_write(struct work *w, struct rc_alias_change *change, bool recheck,
+    const char **errp)
+{
+	const struct rc_alias_slot	*slot;
+	const char			*key, *v, *effective, *current, *tail;
+	size_t				 i;
+
+	for (i = 0; i < change->nslots; i++) {
+		slot = &change->slots[i];
+		key = slot->saved.key;
+		v = slot->assigned;
+		if (recheck) {
+			if (rc_read_raw_override(w, key, &effective, &current,
+			    errp) != 0)
 				return (-1);
-		} else if (rc_unset(w, names[i]) != 0) {
-			*errp = wfmt(w, "could not unset %s", names[i]);
+			if (!rc_same(current, slot->saved.value) ||
+			    !rc_same(effective, slot->effective)) {
+				*errp = wfmt(w, "%s changed before the address edit",
+				    key);
+				return (-1);
+			}
+			if (i + 1 == change->nslots) {
+				if (rc_alias_terminal(w, key, &tail, errp) != 0)
+					return (-1);
+				if (!rc_same(v, tail)) {
+					*errp = wfmt(w, "the default for %s changed "
+					    "before the address edit", key);
+					return (-1);
+				}
+			}
+			if (undo_jail_scope(w, "interface address change", errp) != 0)
+				return (-1);
+		}
+		/* An assignment or unset can take effect before sysrc fails. */
+		if (!w->dry)
+			change->attempted++;
+		if (v != NULL) {
+			if (rc_set(w, key, "=", v, errp) != 0)
+				return (-1);
+		} else if (rc_unset(w, key) != 0) {
+			*errp = wfmt(w, "could not unset %s", key);
 			return (-1);
 		}
 	}
 	return (0);
+}
+
+int
+rc_alias_remove_prepare(struct work *w, const char *ifname, const char *addr,
+    struct rc_alias_change *change, const char **errp)
+{
+
+	return (rc_alias_plan(w, ifname, NULL, addr, NULL, true, true, change,
+	    errp));
+}
+
+int
+rc_alias_remove_apply(struct work *w, struct rc_alias_change *change,
+    const char **errp)
+{
+
+	if (undo_jail_scope(w, "interface address change", errp) != 0)
+		return (-1);
+	return (rc_alias_write(w, change, true, errp));
+}
+
+int
+rc_alias_tracked(struct work *w, const char *ifname, const char *af,
+    const char *addr, const char *spec, bool remove,
+    struct rc_alias_change *change, const char **errp)
+{
+	struct rc_alias_change	 plan;
+	bool			 tracked = change != NULL;
+
+	if (!tracked)
+		change = &plan;
+	if (rc_alias_plan(w, ifname, af, addr, spec, remove, tracked, change,
+	    errp) != 0)
+		return (-1);
+	return (rc_alias_write(w, change, false, errp));
 }
 
 /* Restore each attempted slot only while it holds the job's override. */

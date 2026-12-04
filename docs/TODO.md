@@ -808,7 +808,10 @@ Written and tested with stand-ins only:
   boot alias slots independently. The `safe_alias_*` cases cover a
   failed save, a timed-out point-to-point removal, jail replacement and
   a boot-only save. They also check a write or unset that takes effect
-  before failure, inherited slots and later independent edits.
+  before failure, inherited slots and later independent edits. The
+  terminal-slot cases cover inherited defaults, service files in the
+  target jail and later aliases past a gap. Locating a removal target
+  beyond the first gap remains open.
 - Safe shared-network jail address jobs restore the live address order
   and the edited jail.conf file independently. `agent_test:address_safe`
   checks included files, failed verification and later edits to either

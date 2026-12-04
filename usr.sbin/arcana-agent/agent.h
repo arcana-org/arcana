@@ -878,10 +878,12 @@ int		 do_if_address(struct work *, const char *, const char *, bool,
 		    bool, const char **);
 struct rc_alias_slot {
 	struct arc_variable	 saved;
+	const char		*effective;
 	const char		*assigned;
 };
 struct rc_alias_change {
 	struct rc_alias_slot	*slots;
+	size_t			 nslots;
 	size_t			 attempted;
 };
 struct if_alias_change {
@@ -1045,6 +1047,10 @@ int		 rc_alias(struct work *, const char *, const char *,
 		    const char *, const char *, bool, const char **);
 int		 rc_alias_tracked(struct work *, const char *, const char *,
 		    const char *, const char *, bool, struct rc_alias_change *,
+		    const char **);
+int		 rc_alias_remove_prepare(struct work *, const char *,
+		    const char *, struct rc_alias_change *, const char **);
+int		 rc_alias_remove_apply(struct work *, struct rc_alias_change *,
 		    const char **);
 int		 rc_alias_undo(struct work *, const struct rc_alias_change *,
 		    const char **);
