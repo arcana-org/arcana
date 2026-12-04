@@ -2052,19 +2052,76 @@ part_nettab_kinds(void)
 	 */
 	run("window.netw = []; window.ws1 = WebSocket.prototype.send; "
 	    "WebSocket.prototype.send = function (t) { window.netw.push(t); "
+	    "if (typeof t === 'string' && t.includes('\"what\":\"routes\"')) { "
+	    "const id = JSON.parse(t).id; this.addEventListener('message', "
+	    "function complete(e) { const r = JSON.parse(e.data); "
+	    "if (r.id === id && r.done) { window.routesComplete = true; "
+	    "this.removeEventListener('message', complete); } }); } "
 	    "return window.ws1.call(this, t); };");
 	run("document.querySelector('button[data-act=net-kind]"
 	    "[data-arg=routes]').click()");
 	wait_js("[...document.querySelectorAll('.stage table.net td')].some("
 	    "t => t.textContent === 'default') && !document.querySelector("
-	    "'.routes-cut') && window.netw.some(t => t.includes("
+	    "'.routes-cut') && window.routesComplete && window.netw.some(t => t.includes("
 	    "'\"what\":\"routes\"'))", 20);
+	/* A failed stream for a different FIB must not show the old table. */
+	run("window.pickFib = v => { const i = document.querySelector("
+	    "'input[data-input=net-fib]'); i.value = v; "
+	    "i.dispatchEvent(new Event('input', { bubbles: true })); }; "
+	    "window.netCell = s => [...document.querySelectorAll("
+	    "'.stage table.net td')].some(c => c.textContent === s); "
+	    "window.routeSend = WebSocket.prototype.send; "
+	    "WebSocket.prototype.send = function(t) { "
+	    "if (typeof t !== 'string' || !t.includes('\"what\":\"routes\"')) "
+	    "return window.routeSend.call(this, t); const q = JSON.parse(t); "
+	    "const reply = data => this.dispatchEvent(new MessageEvent("
+	    "'message', { data: JSON.stringify({ id: q.id, ...data }) })); "
+	    "if (q.what === 'routes' && q.fib === 3) { "
+	    "window.routeChunk = () => reply({ rows: [{ family: 'Internet', "
+	    "destination: '198.51.100.0/24' }] }); "
+	    "window.failRoutes = () => reply({ error: 'FIB route read failed' }); "
+	    "return; } "
+	    "if (q.what === 'routes' && q.fib === 0) { "
+	    "window.refreshChunk = () => reply({ rows: [{ family: 'Internet', "
+	    "destination: '198.51.100.1/32' }] }); "
+	    "window.finishRoutes = () => reply({ done: true }); "
+	    "return; } return window.routeSend.call(this, t); }; pickFib('3');");
+	wait_js("window.failRoutes", 10);
+	ATF_CHECK_MSG(js_true("!netCell('default')"),
+	    "The Routes table showed the previous FIB while loading");
+	run("window.routeChunk();");
+	ATF_CHECK_MSG(js_true("netCell('198.51.100.0/24')"),
+	    "The first chunk for a new FIB did not render while loading");
+	run("window.failRoutes();");
+	wait_js("document.querySelector('.stage .notice.bad')?.textContent."
+	    "includes('FIB route read failed')", 10);
+	ATF_CHECK_MSG(js_true("!netCell('default') && netCell('198.51.100.0/24')"),
+	    "The Routes table did not keep only the current FIB's partial rows");
+	run("window.pickFib('');");
+	wait_js("window.finishRoutes", 10);
+	ATF_CHECK_MSG(js_true("netCell('default')"),
+	    "Routes did not reuse the table for its original FIB");
+	ATF_CHECK_MSG(js_true("!document.querySelector('.stage .notice.bad')"),
+	    "Routes showed another FIB's read error");
+	run("window.refreshChunk();");
+	ATF_CHECK_MSG(js_true("netCell('default') && !netCell('198.51.100.1/32')"),
+	    "A same-FIB refresh replaced its rows before it completed");
+	run("window.finishRoutes();");
+	wait_js("netCell('198.51.100.1/32') && !netCell('default')", 10);
 	run("document.querySelector('button[data-act=net-kind]"
 	    "[data-arg=sockets]').click()");
 	wait_js("document.querySelectorAll('.stage table.net tbody tr')."
 	    "length > 0 && window.netw.some(t => t.includes('\"what\":"
 	    "\"sockets\"'))", 20);
-	run("WebSocket.prototype.send = window.ws1;");
+	/* Once Sockets replaces the active rows, a later visit to Routes
+	 * starts without the previously streamed table. */
+	run("delete window.finishRoutes; document.querySelector("
+	    "'button[data-act=net-kind][data-arg=routes]').click();");
+	wait_js("window.finishRoutes", 10);
+	ATF_CHECK_MSG(js_true("!netCell('198.51.100.1/32')"),
+	    "A streamed Routes table was retained after leaving Routes");
+	run("WebSocket.prototype.send = window.ws1; document.querySelector("
+	    "'button[data-act=net-kind][data-arg=sockets]').click();");
 	/* Found by a port: sshd's, alone or as address:port. */
 	run("const i = document.querySelector('input[data-input=filter]'); "
 	    "i.value = '22'; i.dispatchEvent(new Event('input', { bubbles: "
@@ -2282,6 +2339,69 @@ part_nettab_kinds(void)
 	    "[data-arg=nexthops]').click()");
 	wait_js("document.querySelector('nav.sub button[data-act=net-kind]"
 	    "[data-arg=nhgroups]')", 10);
+	wait_js("[...document.querySelectorAll('.stage table.net td')]"
+	    ".some(c => c.textContent === '10.0.0.1')", 10);
+	/* Keep the latest FIB's rows when an older read finishes afterward. */
+	run("window.fetchNhop = window.fetch; window.nhopReply = {}; "
+	    "window.nhopDone = {}; window.fetch = (u, o) => { "
+	    "if (!String(u).endsWith(':network/nexthops')) "
+	    "return window.fetchNhop(u, o); const fib = "
+	    "JSON.parse(o.body)['arcana-network:input'].fib; "
+	    "if (fib < 1 || fib > 3 || fib === undefined) "
+	    "return window.fetchNhop(u, o); "
+	    "return new Promise(ok => { window.nhopReply[fib] = () => { "
+	    "const body = fib === 3 ? { 'ietf-restconf:errors': { error: [{ "
+	    "'error-message': 'FIB nexthop read failed' }] } } : { "
+	    "'arcana-network:output': { fib, 'rt-family': [{ "
+	    "'address-family': 'Internet', 'nh-entry': [{ index: 1, "
+	    "gateway: '192.0.2.' + fib, 'interface-name': 'em0' }] }] } }; "
+	    "const response = new Response(JSON.stringify(body), "
+	    "{ status: fib === 3 ? 500 : 200, headers: { "
+	    "'Content-Type': 'application/yang-data+json' } }); "
+	    "const read = response.text.bind(response); response.text = () => "
+	    "read().then(body => { setTimeout(() => window.nhopDone[fib] = "
+	    "true, 0); return body; }); ok(response); }; }); }; "
+	    "window.pickFib('1');");
+	wait_js("window.nhopReply[1]", 10);
+	run("window.pickFib('2');");
+	wait_js("window.nhopReply[2]", 10);
+	run("window.nhopReply[2]();");
+	wait_js("window.nhopDone[2] && netCell('192.0.2.2')", 10);
+	run("window.nhopReply[1]();");
+	wait_js("window.nhopDone[1]", 10);
+	ATF_REQUIRE_MSG(js_true("document.querySelector('input[data-input="
+	    "net-fib]').value === '2' && netCell('192.0.2.2')"),
+	    "An older nexthop reply replaced the selected FIB's rows");
+	run("window.pickFib('3');");
+	wait_js("window.nhopReply[3]", 10);
+	ATF_CHECK_MSG(js_true("!netCell('192.0.2.2')"),
+	    "Nexthops showed the previous FIB while loading");
+	run("window.nhopReply[3]();");
+	wait_js("document.querySelector('.stage .notice.bad')?.textContent."
+	    "includes('FIB nexthop read failed')", 10);
+	ATF_CHECK_MSG(js_true("!netCell('192.0.2.2')"),
+	    "Nexthops showed the previous FIB after a failed read");
+	run("delete window.nhopReply[2]; delete window.nhopDone[2]; "
+	    "window.pickFib('2');");
+	wait_js("window.nhopReply[2]", 10);
+	ATF_CHECK_MSG(js_true("netCell('192.0.2.2')"),
+	    "Nexthops did not reuse the table for its original FIB");
+	ATF_CHECK_MSG(js_true("!document.querySelector('.stage .notice.bad')"),
+	    "Nexthops showed another FIB's read error");
+	run("window.nhopReply[2]();");
+	wait_js("window.nhopDone[2]", 10);
+	/* An offline selection supersedes the outstanding request too. */
+	run("delete window.nhopReply[1]; delete window.nhopDone[1]; "
+	    "window.pickFib('1');");
+	wait_js("window.nhopReply[1]", 10);
+	run("window.dispatchEvent(new Event('offline')); window.pickFib('3'); "
+	    "window.nhopReply[1]();");
+	wait_js("window.nhopDone[1]", 10);
+	ATF_CHECK_MSG(js_true("!document.querySelector('.stage .loader') && "
+	    "!netCell('192.0.2.1') && !netCell('192.0.2.2')"),
+	    "An offline FIB selection showed stale rows or kept loading");
+	run("window.fetch = window.fetchNhop; "
+	    "window.dispatchEvent(new Event('online')); window.pickFib('');");
 	/*
 	 * What each next hop carried, from the agent's samples: told here
 	 * that em0 sent 3000 bytes a second and em1 1000, for ten minutes,

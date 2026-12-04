@@ -82,6 +82,8 @@ render(void)
 	char			 title[128];
 	int			 r;
 
+	if (app.net.cache[NET_ROUTES].streamed)
+		network_prune_route_cache();
 	/* A draw already asked for also includes all replies so far. */
 	if (poll_draw != 0) {
 		emscripten_clear_timeout(poll_draw);

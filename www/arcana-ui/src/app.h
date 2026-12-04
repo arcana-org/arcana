@@ -325,6 +325,7 @@ enum netkind {
 };
 /* A plugin's view: a tab of its own on a host that has it. */
 #define	NET_PLUGIN(k)	((k) == NET_BIRD || (k) == NET_IPSEC)
+#define	NET_HAS_FIB(k)	((k) == NET_ROUTES || (k) == NET_NEXTHOPS)
 
 /* The network tab's one table: what is shown, from which server. */
 struct netview {
@@ -334,15 +335,21 @@ struct netview {
 	char		 jail[256];	/* and the vnet jail of it, or "" */
 	ucl_object_t	*data;		/* the reply, or NULL */
 	int		 data_kind;	/* the netkind it was read for */
+	int		 data_fib;	/* the FIB it was read for */
 	double		 fetched;
 	bool		 loading;
 	char		 error[256];
+	int		 error_kind;
+	int		 error_family;
+	int		 error_fib;
 	/* The last of each kind read of this host or jail, shown at once
 	 * when its kind is chosen again, while it is read anew. */
 	struct {
 		ucl_object_t	*data;
 		int		 family;
+		int		 fib;
 		double		 fetched;
+		bool		 streamed;
 	}		 cache[NET_CARP + 1];
 	int		 sort;		/* column sorted by, or -1 */
 	bool		 sort_desc;
@@ -831,6 +838,7 @@ void		 jail_commit_note(struct html *, const struct server *,
 bool		 jail_commit_action(const char *);
 void		 jail_commit_tick(double);
 void		 refresh_network(struct server *, bool);
+void		 network_prune_route_cache(void);
 const char	*net_scope(void);
 bool		 net_jail_ok(const ucl_object_t *);
 const char	*plugin_where(const struct server *, const char *);

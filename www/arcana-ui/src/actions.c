@@ -38,6 +38,8 @@ struct ctx {
 	bool	read;		/* packages: the pending read, not an upgrade */
 	enum pending pend;
 	int	net_kind;	/* the network table asked for */
+	int	net_fib;
+	unsigned int net_gen;
 	unsigned int pkg_gen;
 	bool	more;		/* rows to add to those there are */
 	int	op_family;	/* and its family */
@@ -3399,6 +3401,52 @@ pkg_upgrade(struct server *s, const char *names, bool dry_run, bool anyos)
 #define	RTFAM	"data.statistics.route-information.route-table.rt-family"
 
 static api_cb	 network_cb;
+static unsigned int net_gen;
+
+static void
+network_error(const char *err)
+{
+
+	snprintf(app.net.error, sizeof(app.net.error), "%s", err);
+	app.net.error_kind = (int)app.net.kind;
+	app.net.error_family = app.net.family;
+	app.net.error_fib = app.net.fib;
+}
+
+/* Keep a completed table for when its selection is opened again. */
+static void
+network_cache(int family, bool streamed)
+{
+	size_t	kind;
+
+	kind = (size_t)app.net.data_kind;
+	if (kind >= nitems(app.net.cache))
+		return;
+	if (app.net.cache[kind].data != NULL)
+		ucl_object_unref(app.net.cache[kind].data);
+	app.net.cache[kind].data = ucl_object_ref(app.net.data);
+	app.net.cache[kind].family = family;
+	app.net.cache[kind].fib = app.net.data_fib;
+	app.net.cache[kind].fetched = app.net.fetched;
+	app.net.cache[kind].streamed = streamed;
+}
+
+/* Full streamed tables are kept only while changing FIBs in Routes. */
+void
+network_prune_route_cache(void)
+{
+	const struct server	*s;
+
+	if (app.screen == SCREEN_CONSOLE && app.node == NODE_HOST &&
+	    app.tab == TAB_NETWORK && app.net.kind == NET_ROUTES &&
+	    (s = cur_server()) != NULL && strcmp(app.net.sid, s->id) == 0 &&
+	    strcmp(app.net.jail, net_scope()) == 0)
+		return;
+	if (app.net.cache[NET_ROUTES].data != NULL)
+		ucl_object_unref(app.net.cache[NET_ROUTES].data);
+	app.net.cache[NET_ROUTES].data = NULL;
+	app.net.cache[NET_ROUTES].streamed = false;
+}
 
 /* How many routes the table shown holds. */
 int
@@ -3460,10 +3508,13 @@ network_more(struct server *s)
 	struct netq	 q;
 
 	if (!app.online || app.net.loading || app.net.data == NULL ||
-	    app.net.kind != NET_ROUTES)
+	    app.net.kind != NET_ROUTES || app.net.data_kind != NET_ROUTES ||
+	    app.net.data_fib != app.net.fib)
 		return;
 	app.net.loading = true;
 	c = ctx_new();
+	c->net_gen = ++net_gen;
+	c->net_fib = app.net.fib;
 	snprintf(c->sid, sizeof(c->sid), "%s", s->id);
 	c->net_kind = (int)app.net.kind;
 	c->op_family = app.net.family;
@@ -3472,7 +3523,7 @@ network_more(struct server *s)
 	memset(&q, 0, sizeof(q));
 	q.kind = "routes";
 	q.family = app.net.family;
-	q.fib = app.net.fib;
+	q.fib = c->net_fib;
 	q.offset = routes_held();
 	q.jail = app.net.jail;
 	q.filter = app.net.host_filter;
@@ -3492,10 +3543,11 @@ network_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 	if (status == 200 && !ok)
 		err = jstr(o, "error");
 	op_done(op, ok, o, err);
-	/* Still the table that was asked for? */
-	if (strcmp(app.net.sid, c->sid) == 0 && (int)app.net.kind == c->net_kind &&
-	    app.net.family == c->op_family && strcmp(app.net.jail, c->jail) ==
-	    0) {
+	/* An older read can finish after the table selection changes. */
+	if (c->net_gen == net_gen && strcmp(app.net.sid, c->sid) == 0 &&
+	    (int)app.net.kind == c->net_kind && app.net.family == c->op_family &&
+	    strcmp(app.net.jail, c->jail) == 0 && (!NET_HAS_FIB(app.net.kind) ||
+	    c->net_fib == app.net.fib)) {
 		app.net.loading = false;
 		if (ok && c->more && app.net.data != NULL) {
 			routes_more(o);
@@ -3506,22 +3558,12 @@ network_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 				ucl_object_unref(app.net.data);
 			app.net.data = ucl_object_ref((ucl_object_t *)(uintptr_t)o);
 			app.net.data_kind = c->net_kind;
+			app.net.data_fib = c->net_fib;
 			app.net.fetched = arc_now();
 			app.net.error[0] = '\0';
-			if ((size_t)c->net_kind < nitems(app.net.cache)) {
-				if (app.net.cache[c->net_kind].data != NULL)
-					ucl_object_unref(
-					    app.net.cache[c->net_kind].data);
-				app.net.cache[c->net_kind].data =
-				    ucl_object_ref(app.net.data);
-				app.net.cache[c->net_kind].family =
-				    c->op_family;
-				app.net.cache[c->net_kind].fetched =
-				    app.net.fetched;
-			}
+			network_cache(c->op_family, false);
 		} else
-			snprintf(app.net.error, sizeof(app.net.error), "%s",
-			    err != NULL ? err : "no answer from the console");
+			network_error(err != NULL ? err : "no answer from the console");
 	}
 	free(c);
 }
@@ -3545,6 +3587,7 @@ static struct {
 	char		 sid[9];
 	int		 kind;
 	int		 family;
+	int		 fib;
 	char		 jail[256];
 } ns = { .id = NS_BASE };
 
@@ -3553,7 +3596,8 @@ ns_stop(void)
 {
 	char	msg[64];
 
-	if (ns.on) {
+	if (ns.on && app.online) {
+		ns.on = false;
 		snprintf(msg, sizeof(msg), "{\"id\":%d,\"stop\":true}", ns.id);
 		arc_stream_send(msg);
 	}
@@ -3628,23 +3672,26 @@ ns_start(struct server *s)
 	ns.on = true;
 	ns.kind = (int)app.net.kind;
 	ns.family = app.net.family;
+	ns.fib = ns.kind == NET_ROUTES ? app.net.fib : 0;
 	snprintf(ns.sid, sizeof(ns.sid), "%s", s->id);
 	snprintf(ns.jail, sizeof(ns.jail), "%s", app.net.jail);
 	ns.target = ns_shape(ns.kind, &ns.arr);
 	/* Shown as it fills when there is nothing of its own to show yet. */
-	ns.swap = app.net.data != NULL && app.net.data_kind == ns.kind;
+	ns.swap = app.net.data != NULL && app.net.data_kind == ns.kind &&
+	    (ns.kind != NET_ROUTES || app.net.data_fib == ns.fib);
 	if (!ns.swap) {
 		if (app.net.data != NULL)
 			ucl_object_unref(app.net.data);
 		app.net.data = ucl_object_ref(ns.target);
 		app.net.data_kind = ns.kind;
+		app.net.data_fib = ns.fib;
 	}
 	snprintf(msg, sizeof(msg), "{\"id\":%d,\"server\":\"%s\",\"what\":"
 	    "\"%s\",\"family\":\"%s\",\"fib\":%d,\"jail\":\"%s\","
 	    "\"filter\":\"%s\"}", ns.id, s->id, ns.kind == NET_ROUTES ?
 	    "routes" : ns.kind == NET_SOCKETS ? "sockets" : "connections",
 	    app.net.family == 4 ? "inet" : app.net.family == 6 ? "inet6" :
-	    "all", ns.kind == NET_ROUTES ? app.net.fib : 0, app.net.jail,
+	    "all", ns.fib, app.net.jail,
 	    ns.kind == NET_ROUTES ? app.net.host_filter : "");
 	arc_stream_send(msg);
 	return (true);
@@ -3677,7 +3724,7 @@ network_stream(const ucl_object_t *o)
 		    "Internet") : ns.arr, ucl_object_ref(r));
 	mine = strcmp(app.net.sid, ns.sid) == 0 && (int)app.net.kind ==
 	    ns.kind && app.net.family == ns.family && strcmp(app.net.jail,
-	    ns.jail) == 0;
+	    ns.jail) == 0 && (ns.kind != NET_ROUTES || ns.fib == app.net.fib);
 	if (mine && !ns.swap)
 		app.net.fetched = arc_now();
 	if (!jbool(o, "done") && jstr(o, "error") == NULL)
@@ -3685,8 +3732,7 @@ network_stream(const ucl_object_t *o)
 	if (mine) {
 		app.net.loading = false;
 		if (jstr(o, "error") != NULL)
-			snprintf(app.net.error, sizeof(app.net.error), "%s",
-			    jstr(o, "error"));
+			network_error(jstr(o, "error"));
 		else {
 			app.net.error[0] = '\0';
 			app.net.fetched = arc_now();
@@ -3695,7 +3741,10 @@ network_stream(const ucl_object_t *o)
 					ucl_object_unref(app.net.data);
 				app.net.data = ucl_object_ref(ns.target);
 				app.net.data_kind = ns.kind;
+				app.net.data_fib = ns.fib;
 			}
+			if (ns.kind == NET_ROUTES)
+				network_cache(ns.family, true);
 		}
 	}
 	ns.on = false;
@@ -3718,14 +3767,14 @@ refresh_network(struct server *s, bool user)
 	struct netq	 q;
 	char		 title[160];
 
-	if (!app.online)
-		return;
+	net_gen++;
 	/*
 	 * A plugin's view, of a host or jail known not to have the plugin:
 	 * nothing to ask, and the tab says how to install it.
 	 */
-	if (s->list != NULL && kind_plugin(app.net.kind) != NULL &&
-	    !has_plugin(s, kind_plugin(app.net.kind))) {
+	if (!app.online || (s->list != NULL && kind_plugin(app.net.kind) != NULL &&
+	    !has_plugin(s, kind_plugin(app.net.kind)))) {
+		ns_stop();
 		app.net.loading = false;
 		return;
 	}
@@ -3744,16 +3793,21 @@ refresh_network(struct server *s, bool user)
 			if (app.net.cache[k].data != NULL)
 				ucl_object_unref(app.net.cache[k].data);
 			app.net.cache[k].data = NULL;
+			app.net.cache[k].streamed = false;
 		}
-	} else if (app.net.data_kind != (int)app.net.kind &&
+	} else if ((app.net.data_kind != (int)app.net.kind ||
+	    (NET_HAS_FIB(app.net.kind) && app.net.data_fib != app.net.fib)) &&
 	    app.net.kind < nitems(app.net.cache) &&
 	    app.net.cache[app.net.kind].data != NULL &&
-	    app.net.cache[app.net.kind].family == app.net.family) {
+	    app.net.cache[app.net.kind].family == app.net.family &&
+	    (!NET_HAS_FIB(app.net.kind) || app.net.cache[app.net.kind].fib ==
+	    app.net.fib)) {
 		/* Another kind again: the last of it, while it is read. */
 		if (app.net.data != NULL)
 			ucl_object_unref(app.net.data);
 		app.net.data = ucl_object_ref(app.net.cache[app.net.kind].data);
 		app.net.data_kind = (int)app.net.kind;
+		app.net.data_fib = app.net.cache[app.net.kind].fib;
 		app.net.fetched = app.net.cache[app.net.kind].fetched;
 		app.net.error[0] = '\0';
 	}
@@ -3767,6 +3821,8 @@ refresh_network(struct server *s, bool user)
 		return;
 	ns_stop();
 	c = ctx_new();
+	c->net_gen = net_gen;
+	c->net_fib = app.net.fib;
 	snprintf(c->sid, sizeof(c->sid), "%s", s->id);
 	c->net_kind = (int)app.net.kind;
 	c->op_family = app.net.family;
@@ -3783,8 +3839,8 @@ refresh_network(struct server *s, bool user)
 	memset(&q, 0, sizeof(q));
 	q.kind = kinds[app.net.kind];
 	q.family = app.net.family;
-	if (app.net.kind == NET_ROUTES || app.net.kind == NET_NEXTHOPS)
-		q.fib = app.net.fib;
+	if (NET_HAS_FIB(app.net.kind))
+		q.fib = c->net_fib;
 	q.jail = app.net.jail;
 	if (app.net.kind == NET_ROUTES)
 		q.filter = app.net.host_filter;

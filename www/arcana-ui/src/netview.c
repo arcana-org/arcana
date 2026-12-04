@@ -828,7 +828,8 @@ view_network(struct html *h, struct server *s)
 	/* What was read for this view: another's is not drawn as it. */
 	mine = app.net.data != NULL && strcmp(app.net.sid, s->id) == 0 &&
 	    strcmp(app.net.jail, net_scope()) == 0 && app.net.data_kind ==
-	    (int)app.net.kind;
+	    (int)app.net.kind && (!NET_HAS_FIB(app.net.kind) ||
+	    app.net.data_fib == app.net.fib);
 	/*
 	 * A plugin's view stands by itself: it is a section of its own,
 	 * and what the base system has is not offered beside it; so are
@@ -887,7 +888,7 @@ view_network(struct html *h, struct server *s)
 		    "if-vnet-give\" title=\"Give the jail an interface of "
 		    "its host, or one end of a new epair\">+ from host"
 		    "</button>");
-	if (app.net.kind == NET_ROUTES || app.net.kind == NET_NEXTHOPS) {
+	if (NET_HAS_FIB(app.net.kind)) {
 		h_raw(h, "<label class=\"fib\" title=\"The routing table "
 		    "(FIB) shown and changed\">fib<input data-input=\""
 		    "net-fib\" inputmode=\"numeric\" size=\"2\"");
@@ -937,7 +938,10 @@ view_network(struct html *h, struct server *s)
 		h_raw(h, "</span>");
 	}
 	h_raw(h, "</div>");
-	if (app.net.error[0] != '\0' && strcmp(app.net.sid, s->id) == 0) {
+	if (app.net.error[0] != '\0' && strcmp(app.net.sid, s->id) == 0 &&
+	    strcmp(app.net.jail, net_scope()) == 0 && app.net.error_kind ==
+	    (int)app.net.kind && app.net.error_family == app.net.family &&
+	    (!NET_HAS_FIB(app.net.kind) || app.net.error_fib == app.net.fib)) {
 		h_raw(h, "<div class=\"notice bad\">");
 		h_txt(h, app.net.error);
 		h_raw(h, "</div>");

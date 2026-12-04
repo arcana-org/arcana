@@ -93,6 +93,20 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.16
+
+- Switching routing tables in Routes or Each nexthop now shows rows
+  and errors for the selected FIB. A late reply from a previous read
+  cannot replace the current rows. When reading a new FIB, Routes
+  shows its first rows as they arrive.
+
+### Agent 0.352.28
+
+- A safe firewall job in a jail rechecks the jail before rollback or
+  finalising an Apply after confirmation. If the jail is gone or its
+  recorded identity has changed, the Agent reports the failure and
+  leaves the firewall and saved settings alone.
+
 ### Console 0.495.15
 
 - The fleet map reuses its links when an interface sample changes only
