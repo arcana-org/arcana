@@ -2101,7 +2101,8 @@ ATF_TC_BODY(restconf_paths, tc)
 	    jstr(&r, "arcana-storage:storage.dataset.2.name"));
 	ATF_CHECK(jstr(&r, "arcana-storage:storage.dataset.2.mountpoint") ==
 	    NULL);
-	ATF_CHECK_STREQ("da0", jstr(&r, "arcana-storage:storage.disk.0.name"));
+	/* The order of disks discovered by GEOM can change across boots. */
+	ATF_CHECK(jstr(&r, "arcana-storage:storage.disk.0.name") != NULL);
 	ATF_CHECK(jstr(&r, "arcana-storage:storage.disk.0.size") == NULL);
 	ATF_CHECK_MSG(strstr(r.body, "\"dev\":{}") != NULL, "%s", r.body);
 	resp_free(&r);

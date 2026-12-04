@@ -758,6 +758,7 @@ Written and tested with stand-ins only:
 - Safe `if-set` jobs roll back completed steps after a later command
   fails. `agent_test:safe_if_set_partial` checks live and saved MTU
   restoration after a description is refused, including in a vnet jail.
+  Rollback checks that the jail still owns its original ID.
   The interface form leaves the tunnel FIB blank when the agent omits
   it and keeps a reported 0 (`pwa_test:pwa_nettab_ifaces`).
 - Safe `sysctl` jobs restore the live value if saving it fails.
@@ -792,7 +793,8 @@ Written and tested with stand-ins only:
   default route. Ambiguous selectors and incomplete listings are refused.
 - Safe interface alias edits restore the live prefix and the original
   boot alias slots independently. The `safe_alias_*` cases cover a
-  failed save, a timed-out point-to-point removal and a boot-only save.
+  failed save, a timed-out point-to-point removal, jail replacement and
+  a boot-only save.
 - Safe shared-network jail address jobs restore the live address order
   and the edited jail.conf file independently. `agent_test:address_safe`
   checks included files, failed verification and later edits to either
@@ -824,7 +826,8 @@ Written and tested with stand-ins only:
   a successful state change that was canceled while unconfirmed.
 - The `safe_clone_*` cases check that clone creation restores the
   original boot settings after a failed save or cancellation. They
-  cover auto-assigned units and a refused live clone removal.
+  cover auto-assigned units, a refused live clone removal and jail
+  replacement during failed setup or before cancellation.
   `safe_epair_give_failed` checks the same boot settings when a new
   pair cannot be assigned to a jail.
 - Safe vnet moves restore the live assignment and the original saved

@@ -1194,19 +1194,6 @@ undo_sysfile_rc(struct qjob *j, struct work *w, const char **errp)
 }
 
 static int
-undo_jail_scope(struct work *w, const char *job, const char **errp)
-{
-	struct jinfo	ji;
-
-	if (w->jail != NULL && (jail_named(w, w->jail, &ji) < 0 ||
-	    ji.jid != w->jid || strcmp(ji.path, w->jroot) != 0)) {
-		*errp = wfmt(w, "jail %s changed during the %s", w->jail, job);
-		return (-1);
-	}
-	return (0);
-}
-
-static int
 undo_sysfile(struct qjob *j, struct work *w, const char **errp)
 {
 
@@ -1799,6 +1786,9 @@ undo_if_set(struct qjob *j, struct work *w, const char **errp)
 	ifname = j->spec.interface;
 	done = j->if_set_changes;
 	*errp = NULL;
+	if (done != 0 &&
+	    undo_jail_scope(w, "interface settings change", errp) != 0)
+		return (-1);
 	for (i = IF_SET_MTU; i <= IF_SET_DESCR; i <<= 1) {
 		struct if_change ch = { .fib = -1, .tunnelfib = -1 };
 
@@ -1851,6 +1841,9 @@ undo_if_alias(struct qjob *j, struct work *w, const char **errp)
 	int				 rc;
 
 	*errp = NULL;
+	if ((change->live || change->kept.nsaved != 0) &&
+	    undo_jail_scope(w, "interface address change", errp) != 0)
+		return (-1);
 	rc = 0;
 	if (change->live)
 		rc = if_alias_undo_live(w, j->spec.interface, change, errp);

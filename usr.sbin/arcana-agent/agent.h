@@ -24,7 +24,7 @@
 
 #include "textfit.h"
 
-#define	ARCANA_AGENT_VERSION	"0.352.9"
+#define	ARCANA_AGENT_VERSION	"0.352.10"
 
 /* The nice(1) value of a program a read runs. */
 #define	READ_NICE		10
@@ -1104,6 +1104,7 @@ void		 bird_conf_settle(void);
 int		 scope_enter(struct work *, const char *, const char **);
 int		 scope_enter_jail(struct work *, const char *, const char **,
 		    bool);
+int		 undo_jail_scope(struct work *, const char *, const char **);
 int		 do_bird_routes(struct work *, const char *,
 		    struct net_rsp *);
 int		 do_bird_ospf(struct work *, const char *,

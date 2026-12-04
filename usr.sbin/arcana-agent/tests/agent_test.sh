@@ -13735,7 +13735,7 @@ safe_alias_timeout_head()
 }
 safe_alias_timeout_body()
 {
-	local id
+	local id replacement
 
 	safe_alias_start
 	printf '198.51.100.50\n' > live-peer
@@ -13749,6 +13749,27 @@ safe_alias_timeout_body()
 	safe_alias_expect_unchanged
 	atf_check -o match:'^-j 4 edge0 inet 198\.51\.100\.10/26 198\.51\.100\.50 alias$' \
 	    cat if-address.calls
+
+	replacement=$(pwd)/replacement-jail
+	mkdir -p "$replacement/etc"
+	printf 'ifconfig_edge0_alias0="inet 192.0.2.90/24"\n' > other-boot
+	cp other-boot "$replacement/etc/rc.conf"
+	atf_check -o save:queued.out "$JGC" -q -s -p -W 30 -j edge -c "$SOCK" \
+	    interface edge0 remove 198.51.100.10
+	id=$(queued_id queued.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the address removal did not reach confirmation"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	printf 'edge 5 new %s/edge-root\nreplacement 4 new %s\n' \
+	    "$(pwd)" "$replacement" > jails
+	: > if-address.calls
+	: > sysrc.log
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: jail edge changed' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check -o empty cat if-address.calls
+	atf_check -o empty cat sysrc.log
+	atf_check cmp other-boot "$replacement/etc/rc.conf"
 }
 safe_alias_timeout_cleanup()
 {
@@ -13810,7 +13831,12 @@ case "$2" in
 		exit 1
 	fi
 	printf '%s\n' "$3" > "$live" ;;
-	description) echo 'description refused' >&2; exit 1 ;;
+	description)
+		if [ -f successor-jails ]; then
+			mv successor-jails jails
+		fi
+		echo 'description refused' >&2
+		exit 1 ;;
 esac
 EOF
 	submit="$(atf_get_srcdir)/ysubmit"
@@ -13877,6 +13903,20 @@ EOF
 	atf_check -o inline:'1500\n' cat live-jail-mtu
 	atf_check -o match:'^ifconfig_lo0="mtu 1492 up"$' cat edge/etc/rc.conf
 	atf_check -o match:'^ifconfig_lo0=""$' cat rc.conf
+
+	mkdir -p replacement-jail/etc
+	printf 'ifconfig_lo0="mtu 9000 up"\n' > other-boot
+	cp other-boot replacement-jail/etc/rc.conf
+	printf 'gw 8 new %s/edge\nreplacement 7 new %s/replacement-jail\n' \
+	    "$(pwd)" "$(pwd)" > successor-jails
+	: > ifconfig.log
+	atf_check -o save:job.id "$submit" "$SOCK" --if-set lo0 1380 refused gw
+	id=$(cat job.id)
+	atf_check -s exit:1 -o match:'could not be undone: jail gw changed' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check -o not-match:' mtu 1500$' cat ifconfig.log
+	atf_check -o inline:'1380\n' cat live-jail-mtu
+	atf_check cmp other-boot replacement-jail/etc/rc.conf
 }
 safe_if_set_partial_cleanup()
 {
@@ -13916,6 +13956,9 @@ EOF
 	cat > fake-sysrc <<'EOF'
 #!/bin/sh
 if [ -f refuse-save ] && [ "$*" = '-j 4 ifconfig_tap9=up' ]; then
+	if [ -f successor-jails ]; then
+		mv successor-jails jails
+	fi
 	echo 'refused interface save' >&2
 	exit 1
 fi
@@ -13943,6 +13986,18 @@ safe_clone_failed_save_body()
 	atf_check -s exit:1 -o match:'refused interface save' "$JGC" -s -p \
 	    -j edge -c "$SOCK" interface tap9 create
 	safe_clone_check
+
+	mkdir -p replacement-jail/etc
+	printf 'cloned_interfaces="tap9"\nifconfig_tap9_descr="Existing port"\n' \
+	    > other-boot
+	cp other-boot replacement-jail/etc/rc.conf
+	printf 'edge 5 new %s/edge-root\nreplacement 4 new %s/replacement-jail\n' \
+	    "$(pwd)" "$(pwd)" > successor-jails
+	atf_check -s exit:1 \
+	    -o match:'refused interface save.*Clone rollback failed: jail edge changed' \
+	    "$JGC" -s -p -j edge -c "$SOCK" interface tap9 create
+	atf_check test -f live-clone
+	atf_check cmp other-boot replacement-jail/etc/rc.conf
 }
 safe_clone_failed_save_cleanup()
 {
@@ -13956,7 +14011,7 @@ safe_clone_cancel_head()
 }
 safe_clone_cancel_body()
 {
-	local id
+	local id replacement
 
 	safe_clone_fixture
 	atf_check -o save:queued.out "$JGC" -q -s -W 60 -p -j edge -c "$SOCK" \
@@ -13973,6 +14028,27 @@ safe_clone_cancel_body()
 	atf_check -s exit:1 -o match:'cancelled.*undone' "$JGC" -c "$SOCK" \
 	    job -w "$id"
 	safe_clone_check
+
+	replacement=$(pwd)/replacement-jail
+	mkdir -p "$replacement/etc"
+	printf 'cloned_interfaces="tap9"\nifconfig_tap9_descr="Existing port"\n' \
+	    > other-boot
+	cp other-boot "$replacement/etc/rc.conf"
+	atf_check -o save:queued.out "$JGC" -q -s -W 30 -p -j edge -c "$SOCK" \
+	    interface tap9 create
+	id=$(queued_id queued.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the clone job did not reach confirmation"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	printf 'edge 5 new %s/edge-root\nreplacement 4 new %s\n' \
+	    "$(pwd)" "$replacement" > jails
+	: > sysrc.log
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: jail edge changed' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check test -f live-clone
+	atf_check -o empty cat sysrc.log
+	atf_check cmp other-boot "$replacement/etc/rc.conf"
 }
 safe_clone_cancel_cleanup()
 {

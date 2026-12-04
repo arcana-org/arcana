@@ -1430,6 +1430,9 @@ if_create_undo(struct work *w, const char *name,
 	int		 rc;
 
 	*errp = NULL;
+	if ((name != NULL || change->nsaved != 0) &&
+	    undo_jail_scope(w, "interface creation", errp) != 0)
+		return (-1);
 	rc = name != NULL ? do_if_destroy(w, name, false, errp) : 0;
 	if (rc_restore_vars(w, change->saved, change->nsaved, &e) != 0) {
 		if (rc == 0)

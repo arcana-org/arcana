@@ -93,6 +93,12 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.10
+
+- Rollback of interface address changes, interface settings and clone
+  creation checks the original jail before touching live or saved
+  settings.
+
 ### Agent 0.352.9
 
 - Safe interface up/down rollback checks that the original jail still

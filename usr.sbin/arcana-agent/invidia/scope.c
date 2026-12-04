@@ -110,6 +110,20 @@ scope_enter_jail(struct work *w, const char *jail, const char **errp,
 	return (0);
 }
 
+/* Check that a rollback still targets the jail it originally changed. */
+int
+undo_jail_scope(struct work *w, const char *job, const char **errp)
+{
+	struct jinfo	ji;
+
+	if (w->jail != NULL && (jail_named(w, w->jail, &ji) < 0 ||
+	    ji.jid != w->jid || strcmp(ji.path, w->jroot) != 0)) {
+		*errp = wfmt(w, "jail %s changed during the %s", w->jail, job);
+		return (-1);
+	}
+	return (0);
+}
+
 /*
  * argv as it is run for the jail w works in; argv itself when w works
  * on the host, or the program is none that has to do with a network.
