@@ -93,6 +93,21 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.18
+
+- Search host now sends all 128 supported characters even when the
+  selected VNET jail has a 255-character name. Longer searches show
+  the limit before sending a request.
+
+### Agent 0.352.30
+
+- A route search for a single hyphen now finds matching rows in paged
+  and streamed reads. A custom network helper needs the read-only
+  `route-filter` command to handle this search.
+- Safe service configuration and enable/disable jobs in jails check
+  the literal rc.conf assignment. If a later edit inserts a shell
+  expression with the same effective value, rollback preserves it.
+
 ### Console 0.495.17
 
 - Changing address family or searching the host's routing table now

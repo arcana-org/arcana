@@ -655,7 +655,7 @@ struct app {
 	int		 settab;	/* the Settings section's tab: SET_* */
 	bool		 settings_schema;
 	char		 ipsec_auth[8];	/* the connection form: how the peer is known */
-	char		 filter[64];
+	char		 filter[NET_FILTER_LEN + 1];
 	char		 case_filter[2][64]; /* the cases': mail's, Telegram's */
 	int		 devtab;	/* Devices: 0 the hosts, 1 templates */
 	enum node	 node;		/* what the tree has selected */

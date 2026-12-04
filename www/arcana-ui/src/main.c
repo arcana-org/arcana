@@ -1833,7 +1833,9 @@ dispatch(const char *act, const char *arg, const char *value)
 			    'z') || (*p >= 'A' && *p <= 'Z') || strchr(".:/_-",
 			    *p) != NULL))
 				break;
-		if (*p != '\0' || strlen(app.filter) > 128) {
+		if (strlen(app.filter) >= sizeof(app.net.host_filter)) {
+			toast(true, "Search host accepts at most 128 characters");
+		} else if (*p != '\0') {
 			toast(true, "The host is searched for letters, digits "
 			    "and . : / _ - only");
 		} else {
@@ -2485,7 +2487,10 @@ dispatch(const char *act, const char *arg, const char *value)
 			app.ntoasts--;
 		}
 	} else if (strcmp(act, "input:filter") == 0) {
-		snprintf(app.filter, sizeof(app.filter), "%s", value);
+		/* Keep one extra character to detect a too-long host search. */
+		snprintf(app.filter, app.node == NODE_HOST && app.tab ==
+		    TAB_NETWORK && app.net.kind == NET_ROUTES ? sizeof(app.filter) :
+		    64, "%s", value);
 	} else if (strcmp(act, "input:case-filter") == 0) {
 		/* A way's cases, Settings' Notifications: its own filter. */
 		snprintf(app.case_filter[strcmp(arg, "mail") == 0 ? 0 : 1],

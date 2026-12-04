@@ -12902,6 +12902,73 @@ ATF_TC_CLEANUP(pwa_routes_selection, tc)
 	browser_stop();
 }
 
+ATF_TC_WITH_CLEANUP(pwa_routes_long_search);
+ATF_TC_HEAD(pwa_routes_long_search, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "A maximum-length jail and route "
+	    "search travel together on the parts stream");
+}
+ATF_TC_BODY(pwa_routes_long_search, tc)
+{
+	char	 jail[256];
+	FILE	*fp;
+
+	prologue(tc, 1);
+	memset(jail, 'j', sizeof(jail) - 1);
+	jail[sizeof(jail) - 1] = '\0';
+	ATF_REQUIRE((fp = fopen("etc/jail.conf", "a")) != NULL);
+	ATF_REQUIRE(fprintf(fp, "\n%s {\n\tvnet;\n}\n", jail) > 0);
+	ATF_REQUIRE(fclose(fp) == 0);
+	ATF_REQUIRE((fp = fopen("jails", "a")) != NULL);
+	ATF_REQUIRE(fprintf(fp, "%s 42 new %s/jroot\n", jail, cwd) > 0);
+	ATF_REQUIRE(fclose(fp) == 0);
+	host_tabs();
+	host_tab("network");
+	run("window.longJail = 'j'.repeat(255); window.longFilter = "
+	    "'f'.repeat(128); window.routeFrames = []; "
+	    "const send = WebSocket.prototype.send; "
+	    "WebSocket.prototype.send = function(t) { "
+	    "if (typeof t !== 'string' || !t.includes('\"what\":\"routes\"')) "
+	    "return send.call(this, t); window.routeFrames.push(t); "
+	    "try { const q = JSON.parse(t); queueMicrotask(() => "
+	    "this.dispatchEvent(new MessageEvent('message', { data: "
+	    "JSON.stringify({ id: q.id, done: true }) }))); } catch (_) {} }; ");
+	wait_js("[...(document.querySelector('select[data-input=net-jail]')"
+	    "?.options || [])].some(o => o.value === window.longJail)", 20);
+	run("const p = document.querySelector('select[data-input=net-jail]'); "
+	    "p.value = window.longJail; p.dispatchEvent(new Event('input', "
+	    "{ bubbles: true }));");
+	click_when("button[data-act=net-kind][data-arg=routes]", 10);
+	wait_js("routeFrames.some(t => { const q = JSON.parse(t); "
+	    "return q.jail === window.longJail && q.filter === ''; })", 10);
+	run("const f = document.querySelector('input[data-input=filter]'); "
+	    "f.value = window.longFilter; f.dispatchEvent(new Event('input', "
+	    "{ bubbles: true })); document.querySelector("
+	    "'button[data-act=net-search]').click();");
+	wait_js("window.longFrame = routeFrames.find(t => t.includes("
+	    "'\"filter\":\"ffff'))", 10);
+	ATF_REQUIRE_MSG(js_true("(() => { const q = JSON.parse(window.longFrame); "
+	    "return q.what === 'routes' && q.jail === window.longJail && "
+	    "q.filter === window.longFilter && q.family === 'all' && q.fib === 0; "
+	    "})()"), "Long jail search did not reach the stream intact (%d bytes)",
+	    (int)js_num("window.longFrame.length"));
+	/* An overlong input is refused instead of being truncated and sent. */
+	run("window.beforeLong = routeFrames.length; const f = document."
+	    "querySelector('input[data-input=filter]'); f.value = 'f'.repeat(129); "
+	    "f.dispatchEvent(new Event('input', { bubbles: true })); "
+	    "document.querySelector('button[data-act=net-search]').click();");
+	wait_js("[...document.querySelectorAll('.toast')].some(t => "
+	    "t.textContent.includes('Search host accepts at most 128 characters'))",
+	    10);
+	ATF_CHECK(js_true("routeFrames.length === window.beforeLong"));
+}
+ATF_TC_CLEANUP(pwa_routes_long_search, tc)
+{
+
+	browser_stop();
+}
+
 ATF_TC_WITH_CLEANUP(pwa_nettab_ifaces);
 ATF_TC_HEAD(pwa_nettab_ifaces, tc)
 {
@@ -19106,6 +19173,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pwa_flows_builder);
 	ATF_TP_ADD_TC(tp, pwa_nettab_kinds);
 	ATF_TP_ADD_TC(tp, pwa_routes_selection);
+	ATF_TP_ADD_TC(tp, pwa_routes_long_search);
 	ATF_TP_ADD_TC(tp, pwa_storage_system);
 	ATF_TP_ADD_TC(tp, pwa_system_jail);
 	ATF_TP_ADD_TC(tp, pwa_cron_jail);

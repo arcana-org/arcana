@@ -3713,7 +3713,7 @@ ns_family(ucl_object_t *fams, const char *name)
 static bool
 ns_start(struct server *s)
 {
-	char	msg[400];
+	struct html	msg = { 0 };
 
 	if (ns.nostream || (app.net.kind != NET_ROUTES && app.net.kind !=
 	    NET_CONNECTIONS && app.net.kind != NET_SOCKETS))
@@ -3731,14 +3731,18 @@ ns_start(struct server *s)
 	ns.swap = network_data_current();
 	if (!ns.swap)
 		network_set_data(ns.target);
-	snprintf(msg, sizeof(msg), "{\"id\":%d,\"server\":\"%s\",\"what\":"
-	    "\"%s\",\"family\":\"%s\",\"fib\":%d,\"jail\":\"%s\","
-	    "\"filter\":\"%s\"}", ns.id, s->id, ns.kind == NET_ROUTES ?
-	    "routes" : ns.kind == NET_SOCKETS ? "sockets" : "connections",
-	    app.net.family == 4 ? "inet" : app.net.family == 6 ? "inet6" :
-	    "all", ns.fib, app.net.jail,
-	    ns.kind == NET_ROUTES ? app.net.host_filter : "");
-	arc_stream_send(msg);
+	h_strf(&msg, "{\"id\":%d,\"server\":", ns.id);
+	h_json(&msg, ns.sid);
+	h_strf(&msg, ",\"what\":\"%s\",\"family\":\"%s\",\"fib\":%d,\"jail\":",
+	    ns.kind == NET_ROUTES ? "routes" : ns.kind == NET_SOCKETS ?
+	    "sockets" : "connections", ns.family == 4 ? "inet" :
+	    ns.family == 6 ? "inet6" : "all", ns.fib);
+	h_json(&msg, ns.jail);
+	h_raw(&msg, ",\"filter\":");
+	h_json(&msg, ns.kind == NET_ROUTES ? app.net.host_filter : "");
+	h_raw(&msg, "}");
+	arc_stream_send(msg.s);
+	free(msg.s);
 	return (true);
 }
 
