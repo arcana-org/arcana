@@ -2723,7 +2723,10 @@ modal(struct html *h)
 	if (app.modal == MODAL_NONE)
 		return;
 	h_raw(h, "<div class=\"scrim\" data-act=\"close\"></div>"
-	    "<div class=\"modal\" role=\"dialog\" aria-modal=\"true\">");
+	    "<div class=\"modal\" role=\"dialog\" aria-modal=\"true\"");
+	if (app.modal == MODAL_ENROL)
+		h_attr(h, "aria-labelledby", "enrol-host-title");
+	h_raw(h, ">");
 	switch (app.modal) {
 	case MODAL_CONFIRM:
 		c = &app.confirm;
@@ -2765,7 +2768,8 @@ modal(struct html *h)
 		    "issues one.</p>");
 		break;
 	case MODAL_ENROL:
-		h_raw(h, "<form data-form=\"enrol-host\"><h2>Enrol a host</h2>"
+		h_raw(h, "<form data-form=\"enrol-host\">"
+		    "<h2 id=\"enrol-host-title\">Enrol a host</h2>"
 		    "<p>The console makes a one-time token; "
 		    "<code>arcana-enrol(8)</code> on the host turns it into a "
 		    "certificate from the console's CA, starts "

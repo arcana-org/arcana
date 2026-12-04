@@ -12068,7 +12068,9 @@ ATF_TC_CLEANUP(pwa_if_forms, tc)
 static void
 part_console_forms(void)
 {
-	char	script[1024];
+	const char	*id;
+	ucl_object_t	*v;
+	char		 path[256], script[1024];
 
 	run("document.querySelector('button[data-act=add-server]').click()");
 	wait_js("document.querySelector('form[data-form=add-server] a[data-act="
@@ -12076,6 +12078,18 @@ part_console_forms(void)
 	run("document.querySelector('form[data-form=add-server] a[data-act="
 	    "enrol]').click()");
 	wait_js("document.querySelector('form[data-form=enrol-host]')", 5);
+	v = wd("POST", "/session/element", "{\"using\":\"css selector\","
+	    "\"value\":\".modal:has(form[data-form=enrol-host])\"}");
+	ATF_REQUIRE(v != NULL);
+	id = ucl_object_tostring(ucl_object_lookup(v,
+	    "element-6066-11e4-a52e-4f735466cecf"));
+	ATF_REQUIRE(id != NULL);
+	snprintf(path, sizeof(path), "/session/element/%s/computedlabel", id);
+	ucl_object_unref(v);
+	v = wd("GET", path, NULL);
+	ATF_REQUIRE(v != NULL && ucl_object_type(v) == UCL_STRING);
+	ATF_CHECK_STREQ("Enrol a host", ucl_object_tostring(v));
+	ucl_object_unref(v);
 	run("const f = document.querySelector('form[data-form=enrol-host]'); "
 	    "f.name.value = 'edge9'; f.host.value = 'edge9.example.invalid'; "
 	    "f.requestSubmit();");
