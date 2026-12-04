@@ -135,7 +135,11 @@ fi
 put()
 {
 	grep -v "^\$1=" "\$conf" > "\$conf.new"
-	[ -n "\$2" ] && printf '%s="%s"\n' "\$1" "\$2" >> "\$conf.new"
+	# sysrc keeps an empty routing list as an explicit assignment.
+	if [ -n "\$2" ] || [ "\$1" = static_routes ] ||
+	    [ "\$1" = ipv6_static_routes ]; then
+		printf '%s="%s"\n' "\$1" "\$2" >> "\$conf.new"
+	fi
 	mv "\$conf.new" "\$conf"
 }
 case "\$1" in
@@ -11744,8 +11748,26 @@ static_routes+=trial|'-j 4 static_routes+=trial')
 		exit 1
 	fi ;;
 esac
-if [ -f refuse-unset ] && [ "$*" = '-i -x route_manual' ]; then
+if [ "$*" = 'static_routes+=trial' ] && [ -f write-fail-list ]; then
+	"${0%/*}/fake-sysrc.original" "$@" || exit 1
+	if [ -f later-list ]; then
+		"${0%/*}/fake-sysrc.original" 'static_routes=unrelated manual recovery' ||
+		    exit 1
+	fi
+	echo 'could not finish the route list write' >&2
 	exit 1
+fi
+if [ "$*" = 'static_routes-=manual' ] && [ -f refuse-rename ]; then
+	echo 'refused to remove the previous name from the route list' >&2
+	exit 1
+fi
+if [ "$*" = '-i -x route_manual' ]; then
+	if [ -f write-fail-unset ]; then
+		"${0%/*}/fake-sysrc.original" "$@" || exit 1
+		echo 'could not finish unsetting the route' >&2
+		exit 1
+	fi
+	[ ! -f refuse-unset ] || exit 1
 fi
 exec "${0%/*}/fake-sysrc.original" "$@"
 EOF
@@ -11849,6 +11871,48 @@ EOF
 	atf_check cmp replacement.live route.4.live
 	atf_check cmp replacement.rc "$replacement/etc/rc.conf"
 	atf_check cmp original.rc "$r/etc/rc.conf"
+
+	# sysrc wrote the list before it reported failure. Remove the new
+	# live route and both boot changes, keeping the previous route.
+	rm route.live refuse-unset
+	touch write-fail-list
+	atf_check -s exit:1 -o match:'could not finish the route list write.*: undone' \
+	    "$JGC" -s -p -c "$SOCK" route add 192.0.2.0/24 198.51.100.1 name trial
+	atf_check -s exit:1 test -f route.live
+	sort rc.conf > rc.after
+	atf_check -o empty diff -u rc.before rc.after
+
+	# The list was written once already when the rename's second list
+	# write fails before touching it. The intermediate list is ours too.
+	rm write-fail-list
+	touch refuse-rename
+	atf_check -s exit:1 \
+	    -o match:'refused to remove the previous name.*: undone' \
+	    "$JGC" -s -p -c "$SOCK" route add 192.0.2.0/24 198.51.100.1 name trial
+	atf_check -s exit:1 test -f route.live
+	sort rc.conf > rc.after
+	atf_check -o empty diff -u rc.before rc.after
+	rm refuse-rename
+
+	# The route entry itself can also go before sysrc reports an error.
+	cp route.before route.live
+	touch write-fail-unset
+	atf_check -s exit:1 -o match:'could not unset route_manual: undone' \
+	    "$JGC" -s -p -c "$SOCK" route delete 192.0.2.0/24
+	atf_check cmp route.before route.live
+	sort rc.conf > rc.after
+	atf_check -o empty diff -u rc.before rc.after
+	rm route.live write-fail-unset
+
+	# The list was since changed independently. Roll back the live route
+	# and the setting we still own, and report the list we could not undo.
+	touch write-fail-list later-list
+	atf_check -s exit:1 \
+	    -o match:'could not be undone: static_routes changed since the route boot edit' \
+	    "$JGC" -s -p -c "$SOCK" route add 192.0.2.0/24 198.51.100.1 name trial
+	atf_check -s exit:1 test -f route.live
+	atf_check -o match:'^static_routes="unrelated manual recovery"$' \
+	    -o not-match:'^route_trial=' cat rc.conf
 }
 safe_route_persist_cleanup()
 {

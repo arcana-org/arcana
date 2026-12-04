@@ -1868,7 +1868,7 @@ undo_route(struct qjob *j, struct work *w, const char **errp)
 	int				 rc;
 
 	*errp = NULL;
-	if ((change->live || change->nsaved != 0) &&
+	if ((change->live || change->attempted != 0) &&
 	    undo_jail_scope(w, "route change", errp) != 0)
 		return (-1);
 	rc = 0;
@@ -1883,7 +1883,7 @@ undo_route(struct qjob *j, struct work *w, const char **errp)
 			rc = do_route(w, sp->destination, sp->gateway, true,
 			    fib, &more, false, errp);
 	}
-	if (rc_restore_vars(w, change->saved, change->nsaved, &e) != 0) {
+	if (route_undo_boot(w, change, &e) != 0) {
 		if (rc == 0)
 			*errp = e;
 		rc = -1;
@@ -2663,7 +2663,7 @@ run(struct qjob *j, bool lane)
 	    j->sysctl_change.live || j->wg_change.flags != 0 ||
 	    j->wg_change.attempted != 0 ||
 	    j->if_destroy_change.flags != 0 ||
-	    j->route_change.live || j->route_change.nsaved != 0 ||
+	    j->route_change.live || j->route_change.attempted != 0 ||
 	    j->alias_change.live || j->alias_change.kept.nsaved != 0 ||
 	    jail_address_changed(j->jail_address) || l2_changed(&j->l2_change) ||
 	    j->sysfile_change.attempted != 0 ||

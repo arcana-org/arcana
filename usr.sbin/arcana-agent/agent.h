@@ -983,10 +983,15 @@ struct route_more {
 	bool		 rc_only;	/* rc.conf alone, the kernel as it is */
 };
 struct route_multipath;
+struct route_boot_setting {
+	struct arc_variable	 saved;
+	const char		*assigned;
+	const char		*previous;	/* before a failed second write */
+};
 struct route_change {
 	/* The route list, the saved entry, and a previous name if renamed. */
-	struct arc_variable	 saved[3];
-	size_t			 nsaved;
+	struct route_boot_setting boot[3];
+	size_t			 attempted;
 	struct route_multipath	*multipath;
 	const char		*deleted_destination;
 	const char		*deleted_gateway;
@@ -999,6 +1004,8 @@ int		 do_route_tracked(struct work *, const char *, const char *, bool,
 		    uint32_t, const struct route_more *, bool, struct route_change *,
 		    const char **);
 int		 route_undo_multipath(struct work *, const struct route_multipath *,
+		    const char **);
+int		 route_undo_boot(struct work *, const struct route_change *,
 		    const char **);
 int		 do_kept_routes(struct work *, struct net_rsp *);
 

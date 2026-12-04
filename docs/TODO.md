@@ -792,7 +792,9 @@ Written and tested with stand-ins only:
 - Safe route jobs track live changes and boot writes independently.
   `agent_test:safe_route_persist` checks failed list updates on the host
   and in a vnet jail, a failed deletion, and an unconfirmed rename of a
-  route already in the kernel.
+  route already in the kernel. It also checks list writes and unsets that
+  take effect before sysrc reports failure, a rename interrupted on its
+  second list edit, and preservation of a later independent assignment.
   `agent_test:safe_route_ecmp` checks timeout rollback of weighted IPv4
   paths and an IPv6 default route in a vnet jail. It covers unreadable
   route lists and overlapping paths at submission and at cancellation.

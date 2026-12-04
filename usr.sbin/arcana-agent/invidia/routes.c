@@ -289,44 +289,135 @@ ifname_cloneable(const char *s)
 	return (true);
 }
 
-/* Save a variable before its first successful write by this job. */
+static bool	listed_in(struct work *, const char *, const char *);
+
+/* The value sysrc writes for a literal list and one name. */
+static const char *
+route_list_after(struct work *w, const char *list, const char *op,
+    const char *name)
+{
+	char	*copy, *it, *word, *result, *p;
+	size_t	 n;
+
+	if (list == NULL)
+		list = "";
+	if (op[0] == '+') {
+		if (*list == '\0')
+			return (name);
+		if (listed_in(w, list, name))
+			return (list + (*list == ' '));
+		return (wfmt(w, "%s %s", list + (*list == ' '), name));
+	}
+	copy = wstrdup(w, list);
+	result = wcalloc(w, strlen(list) + 1, 1);
+	p = result;
+	for (it = copy; (word = strsep(&it, " ")) != NULL; ) {
+		if (*word == '\0' || strcmp(word, name) == 0)
+			continue;
+		if (p != result)
+			*p++ = ' ';
+		n = strlen(word);
+		memcpy(p, word, n);
+		p += n;
+	}
+	return (result);
+}
+
+/* Save the intended assignment before sysrc can write it and fail. */
 static int
 route_rc_write(struct work *w, struct route_change *change, const char *name,
     const char *op, const char *value, const char **errp)
 {
-	const char	*before = NULL;
-	bool		 save = false;
+	struct route_boot_setting *boot = NULL;
+	const char	*assigned, *before, *effective, *list;
 	size_t		 i;
+	int		 rc;
 
+	assigned = value;
 	if (change != NULL) {
-		for (i = 0; i < change->nsaved; i++)
-			if (strcmp(change->saved[i].key, name) == 0)
+		for (i = 0; i < change->attempted; i++)
+			if (strcmp(change->boot[i].saved.key, name) == 0)
 				break;
-		save = i == change->nsaved;
-		if (save && i == nitems(change->saved)) {
+		if (i == nitems(change->boot)) {
 			*errp = "the route would change too many boot variables";
 			return (-1);
 		}
-		if (save && rc_read(w, name, &before, errp) != 0)
+		if (rc_read_raw_override(w, name, &effective, &before, errp) != 0)
 			return (-1);
-		if (save && !rc_value_ok(before)) {
+		if (i < change->attempted &&
+		    !rc_same(before, change->boot[i].assigned)) {
+			*errp = wfmt(w, "%s changed during the route boot edit", name);
+			return (-1);
+		}
+		if (op != NULL && op[0] != '=') {
+			list = before;
+			if (before == NULL && effective != NULL &&
+			    rc_read_raw(w, name, &list, errp) != 0)
+				return (-1);
+			if (!rc_value_ok(list)) {
+				*errp = wfmt(w, "%s cannot be put back through sysrc",
+				    name);
+				return (-1);
+			}
+			assigned = route_list_after(w, list, op, value);
+		}
+		if (!rc_value_ok(before) || !rc_value_ok(assigned)) {
 			*errp = wfmt(w, "%s cannot be put back through sysrc", name);
 			return (-1);
 		}
+		if (!w->dry) {
+			boot = &change->boot[i];
+			if (i == change->attempted) {
+				boot->saved.key = name;
+				boot->saved.value = before;
+				change->attempted++;
+			}
+			boot->previous = boot->assigned;
+			boot->assigned = assigned;
+		}
 	}
-	if (op != NULL) {
-		if (rc_set(w, name, op, value, errp) != 0)
-			return (-1);
-	} else if (rc_unset(w, name) != 0) {
+	if (op != NULL)
+		rc = rc_set(w, name, op, value, errp);
+	else if ((rc = rc_unset(w, name)) != 0)
 		*errp = wfmt(w, "could not unset %s", name);
-		return (-1);
+	if (rc == 0 && boot != NULL)
+		boot->previous = NULL;
+	return (rc);
+}
+
+/* Restore only the assignments still owned by the job. */
+int
+route_undo_boot(struct work *w, const struct route_change *change,
+    const char **errp)
+{
+	const struct route_boot_setting *boot;
+	const char	*current, *effective, *e;
+	size_t		 i;
+	int		 rc;
+
+	*errp = NULL;
+	for (i = change->attempted; i > 0; i--) {
+		boot = &change->boot[i - 1];
+		exec_set_secret(true);
+		rc = rc_read_raw_override(w, boot->saved.key, &effective, &current,
+		    &e);
+		if (rc == 0 && !rc_same(current, boot->saved.value)) {
+			if (rc_same(current, boot->assigned) ||
+			    (boot->previous != NULL &&
+			    rc_same(current, boot->previous)))
+				rc = rc_restore_value(w, boot->saved.key,
+				    boot->saved.value, &e);
+			else {
+				e = wfmt(w, "%s changed since the route boot edit",
+				    boot->saved.key);
+				rc = -1;
+			}
+		}
+		exec_set_secret(false);
+		if (rc != 0 && *errp == NULL)
+			*errp = e;
 	}
-	if (save && !w->dry) {
-		change->saved[change->nsaved].key = (char *)(uintptr_t)name;
-		change->saved[change->nsaved].value = (char *)(uintptr_t)before;
-		change->nsaved++;
-	}
-	return (0);
+	return (*errp == NULL ? 0 : -1);
 }
 
 /* Remove a named route from the boot list and unset its variable. */

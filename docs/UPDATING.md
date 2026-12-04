@@ -93,6 +93,13 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.17
+
+- Safe static-route jobs restore boot settings when sysrc changes a route
+  entry or list and then reports failure. If an operator edits the list
+  before rollback, the Agent preserves that edit, identifies the conflict
+  and continues restoring the other settings it changed.
+
 ### Console 0.495.8
 
 - On narrow screens, Tab skips the closed navigation drawer. Opening it
