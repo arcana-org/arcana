@@ -625,6 +625,9 @@ view_devices(struct html *h)
 			    "behind", 0, false);
 			behind++;
 		}
+		if (agent_can_downgrade(s))
+			ucl_object_insert_key(o, ucl_object_frombool(true),
+			    "downgrade", 0, false);
 		if (s->list != NULL && jstr(s->list, "host.version") != NULL)
 			ucl_object_insert_key(o, ucl_object_fromstring(jstr(
 			    s->list, "host.version")), "version", 0, false);
@@ -710,6 +713,11 @@ view_devices(struct html *h)
 			    "console's arcana-agent\"");
 			h_attr(h, "data-arg", jstr(r, "id"));
 			h_raw(h, ">Update</button>");
+		} else if (jbool(r, "downgrade")) {
+			h_raw(h, " <button class=\"small ghost\" data-act=\""
+			    "agent-downgrade\"");
+			h_attr(h, "data-arg", jstr(r, "id"));
+			h_raw(h, ">Downgrade</button>");
 		}
 		h_raw(h, "</td><td>");
 		h_txt(h, jstr(r, "release") != NULL ? jstr(r, "release") : "—");

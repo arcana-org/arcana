@@ -1306,8 +1306,32 @@ submit_form(const char *form, const ucl_object_t *f)
 			s2 = &app.servers[i];
 			if (app.confirm.arg[0] != '\0' ? strcmp(s2->id,
 			    app.confirm.arg) == 0 : agent_outdated(s2))
-				agent_update(s2, jbool(f, "restart"));
+				agent_update(s2, jbool(f, "restart"), false);
 		}
+	} else if (strcmp(form, "agent-downgrade") == 0) {
+		const struct agent_downgrade *d = &app.downgrade;
+
+		if (app.modal != MODAL_AGENT_DOWNGRADE)
+			return;
+		s2 = server_by_id(d->sid);
+		if (s2 == NULL || !agent_can_downgrade(s2) ||
+		    strcmp(s2->uri, d->uri) != 0 ||
+		    strcmp(s2->peer, d->peer) != 0 ||
+		    strcmp(jstr(s2->list, "host.version"), d->from) != 0 ||
+		    strcmp(app.agent_version, d->to) != 0 ||
+		    strcmp(app.agent_build, d->build) != 0) {
+			snprintf(app.modal_error, sizeof(app.modal_error),
+			    "The host, access or agent versions changed. "
+			    "Open the downgrade again.");
+			return;
+		}
+		if (!jbool(f, "downgrade")) {
+			snprintf(app.modal_error, sizeof(app.modal_error),
+			    "Confirm that this host can run the older agent.");
+			return;
+		}
+		app.modal = MODAL_NONE;
+		agent_update(s2, jbool(f, "restart"), true);
 	} else if (strcmp(form, "confirm") == 0) {
 		if (app.confirm.typed[0] != '\0' && (jstr(f, "typed") == NULL ||
 		    strcmp(jstr(f, "typed"), app.confirm.typed) != 0)) {
@@ -2338,6 +2362,22 @@ dispatch(const char *act, const char *arg, const char *value)
 		    JAIL_SORT_RUNNING;
 		app.jail_sort_desc = app.jail_sort == i && !app.jail_sort_desc;
 		app.jail_sort = i;
+	} else if (strcmp(act, "agent-downgrade") == 0) {
+		struct agent_downgrade *d = &app.downgrade;
+
+		s = server_by_id(arg);
+		if (s == NULL || !agent_can_downgrade(s))
+			return;
+		snprintf(d->sid, sizeof(d->sid), "%s", s->id);
+		snprintf(d->name, sizeof(d->name), "%s", s->name);
+		snprintf(d->uri, sizeof(d->uri), "%s", s->uri);
+		snprintf(d->peer, sizeof(d->peer), "%s", s->peer);
+		snprintf(d->from, sizeof(d->from), "%s",
+		    jstr(s->list, "host.version"));
+		snprintf(d->to, sizeof(d->to), "%s", app.agent_version);
+		snprintf(d->build, sizeof(d->build), "%s", app.agent_build);
+		app.modal_error[0] = '\0';
+		app.modal = MODAL_AGENT_DOWNGRADE;
 	} else if (strcmp(act, "agent-update") == 0) {
 		/* arg: a host, or none for every host that is behind. */
 		snprintf(app.confirm.arg, sizeof(app.confirm.arg), "%s", arg);

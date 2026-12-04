@@ -2440,7 +2440,8 @@ static void
 set_update(struct html *h)
 {
 	struct server	*s, *self = NULL;
-	int		 i, behind = 0, down = 0;
+	int		 i, behind = 0, down = 0, older = 0, equal = 0,
+			 newer = 0, unknown = 0;
 
 	for (i = 0; i < app.nservers; i++) {
 		s = &app.servers[i];
@@ -2450,8 +2451,24 @@ set_update(struct html *h)
 			self = s;
 		if (agent_outdated(s))
 			behind++;
-		if (s->failed)
+		if (s->failed) {
 			down++;
+			continue;
+		}
+		switch (agent_age(s)) {
+		case AGENT_AGE_OLDER:
+			older++;
+			break;
+		case AGENT_AGE_EQUAL:
+			equal++;
+			break;
+		case AGENT_AGE_NEWER:
+			newer++;
+			break;
+		case AGENT_AGE_UNKNOWN:
+			unknown++;
+			break;
+		}
 	}
 
 	h_raw(h, "<div class=\"upd\"><h3>Console</h3><p>Arcana console <b>");
@@ -2488,19 +2505,21 @@ set_update(struct html *h)
 		notes_block(h, true);
 	}
 	h_raw(h, "</div><div class=\"upd\"><h3>Agents</h3><p>");
-	if (app.agent_version[0] != '\0') {
+	if (app.agent_build[0] == '\0')
+		h_raw(h, "The console has no arcana-agent of its own to send: "
+		    "build one first. ");
+	else if (app.agent_version[0] == '\0')
+		h_raw(h, "The version of the console's agent is unknown. ");
+	else {
 		h_raw(h, "The console sends arcana-agent <b>");
 		h_txt(h, app.agent_version);
 		h_raw(h, "</b>. ");
-	} else
-		h_raw(h, "The console has no arcana-agent of its own to send: "
-		    "build one first. ");
-	if (behind > 0)
-		h_fmt(h, "%d of %d host%s run%s another version.", behind,
-		    app.nservers, app.nservers == 1 ? "" : "s",
-		    behind == 1 ? "s" : "");
-	else
-		h_fmt(h, "Every host that answers runs it.");
+		if (equal > 0 && older == 0 && newer == 0 && unknown == 0)
+			h_raw(h, "Every host that answers runs it.");
+		else if (older + equal + newer + unknown > 0)
+			h_fmt(h, "%d older, %d on this version, %d newer, "
+			    "%d unknown.", older, equal, newer, unknown);
+	}
 	if (down > 0)
 		h_fmt(h, " %d do%s not answer.", down, down == 1 ? "es" : "");
 	h_raw(h, "</p><div class=\"actions\">");
@@ -2726,6 +2745,8 @@ modal(struct html *h)
 	    "<div class=\"modal\" role=\"dialog\" aria-modal=\"true\"");
 	if (app.modal == MODAL_ENROL)
 		h_attr(h, "aria-labelledby", "enrol-host-title");
+	else if (app.modal == MODAL_AGENT_DOWNGRADE)
+		h_attr(h, "aria-labelledby", "agent-downgrade-title");
 	h_raw(h, ">");
 	switch (app.modal) {
 	case MODAL_CONFIRM:
@@ -3189,6 +3210,23 @@ modal(struct html *h)
 			h_raw(h, "</pre>");
 		}
 		break;
+	case MODAL_AGENT_DOWNGRADE:
+		h_raw(h, "<form data-form=\"agent-downgrade\"><h2 id=\""
+		    "agent-downgrade-title\">Downgrade arcana-agent</h2><p>");
+		h_raw(h, "Downgrade ");
+		h_txt(h, app.downgrade.name);
+		h_raw(h, " from ");
+		h_txt(h, app.downgrade.from);
+		h_raw(h, " to ");
+		h_txt(h, app.downgrade.to);
+		h_raw(h, ".</p><fieldset class=\"toggles\"><label class=\"toggle\">"
+		    "<input type=\"checkbox\" name=\"downgrade\" required>"
+		    "<span>Allow this agent downgrade</span></label>"
+		    "<label class=\"toggle\"><input type=\"checkbox\" "
+		    "name=\"restart\" checked><span>Restart the agent now "
+		    "<em>a restart drops the jobs still queued on the host"
+		    "</em></span></label></fieldset>");
+		break;
 	case MODAL_AGENT_UPDATE:
 		h_raw(h, "<form data-form=\"agent-update\"><h2>Update "
 		    "arcana-agent</h2><p>The console sends its arcana-agent");
@@ -3284,6 +3322,9 @@ modal(struct html *h)
 			    app.modal_busy ? " disabled" : "",
 			    app.enrol_cmd[0] != '\0' ? "New token" :
 			    "Make a token");
+			break;
+		case MODAL_AGENT_DOWNGRADE:
+			h_raw(h, "<button class=\"danger\">Downgrade</button>");
 			break;
 		case MODAL_AGENT_UPDATE:
 			h_raw(h, "<button class=\"primary\">Update</button>");

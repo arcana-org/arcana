@@ -507,6 +507,7 @@ enum modal {
 	MODAL_KEYS,
 	MODAL_ADDRESS,
 	MODAL_AGENT_UPDATE,
+	MODAL_AGENT_DOWNGRADE,
 	MODAL_SETTINGS,
 	MODAL_HOST_KEY,
 	MODAL_IF_ADDRESS,
@@ -592,6 +593,18 @@ struct confirm {
 	bool		 pkgnet;	/* asks how pkg reaches the repository */
 	int		 fib;		/* if-set: the interface's tables now, */
 	int		 tunnelfib;	/* or -1 unknown */
+};
+
+enum agent_age {
+	AGENT_AGE_UNKNOWN,
+	AGENT_AGE_OLDER,
+	AGENT_AGE_EQUAL,
+	AGENT_AGE_NEWER,
+};
+
+struct agent_downgrade {
+	char		 sid[9], name[65], uri[256], peer[65];
+	char		 from[32], to[32], build[65];
 };
 
 struct toast {
@@ -726,6 +739,7 @@ struct app {
 
 	enum modal	 modal;
 	struct confirm	 confirm;
+	struct agent_downgrade downgrade;
 	int		 raw_op;
 	ucl_object_t	*keys;
 	char		 modal_error[256];
@@ -746,6 +760,7 @@ void		 loc_pending(void);
 void		 toast(bool, const char *, ...)
 		    __attribute__((format(printf, 2, 3)));
 struct server	*cur_server(void);
+struct server	*server_by_id(const char *);
 struct jailui	*jailui(struct server *, const char *);
 const ucl_object_t *find_jail(const struct server *, const char *);
 struct op	*op_find(int);
@@ -854,8 +869,10 @@ bool		 has_plugin(const struct server *, const char *);
 void		 refresh_stats(struct server *);
 void		 stats_take(struct server *, const ucl_object_t *);
 void		 jobs_changed(const char *);
+enum agent_age	 agent_age(const struct server *);
 bool		 agent_outdated(const struct server *);
-void		 agent_update(struct server *, bool);
+bool		 agent_can_downgrade(const struct server *);
+void		 agent_update(struct server *, bool, bool);
 bool		 version_older(const char *, const char *);
 void		 fmt_bytes(char *, size_t, int64_t);
 void		 notes_load(const char *, const char *, const char *, bool);

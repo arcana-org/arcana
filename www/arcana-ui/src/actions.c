@@ -51,7 +51,6 @@ static void	 who_set(const ucl_object_t *);
 static void	 kput(ucl_object_t *, const char *, ucl_object_t *);
 static struct ctx *ctx_new(void);
 static struct op *op_new(const char *, const char *);
-static struct server *server_by_id(const char *);
 static void	merge_jail(struct server *, const ucl_object_t *);
 static void	jails_read(struct server *, bool, bool);
 static char	*emit(const ucl_object_t *);
@@ -272,7 +271,7 @@ emit(const ucl_object_t *o)
 	return ((char *)ucl_object_emit(o, UCL_EMIT_JSON_COMPACT));
 }
 
-static struct server *
+struct server *
 server_by_id(const char *id)
 {
 	int	i;
@@ -4872,6 +4871,44 @@ version_cmp(const char *a, const char *b)
 	}
 }
 
+enum agent_age
+agent_age(const struct server *s)
+{
+	const char	*v;
+	int		 cmp;
+
+	if (app.agent_build[0] == '\0' || app.agent_version[0] == '\0' ||
+	    s->list == NULL || s->failed ||
+	    (v = jstr(s->list, "host.version")) == NULL || v[0] == '\0')
+		return (AGENT_AGE_UNKNOWN);
+	cmp = version_cmp(v, app.agent_version);
+	return (cmp < 0 ? AGENT_AGE_OLDER : cmp > 0 ? AGENT_AGE_NEWER :
+	    AGENT_AGE_EQUAL);
+}
+
+bool
+agent_can_downgrade(const struct server *s)
+{
+	const ucl_object_t	*f;
+	ucl_object_iter_t	 it = NULL;
+	const char		*role, *name;
+	bool			 signed_update = false, gzip_update = false;
+
+	if (agent_age(s) != AGENT_AGE_NEWER ||
+	    (role = jstr(host_entry(s->id), "role")) == NULL ||
+	    strcmp(role, "admin") != 0)
+		return (false);
+	while ((f = ucl_object_iterate(jget(s->list, "host.features"), &it,
+	    true)) != NULL) {
+		name = ucl_object_tostring(f);
+		if (name != NULL && strcmp(name, "signed-update") == 0)
+			signed_update = true;
+		if (name != NULL && strcmp(name, "gzip-update") == 0)
+			gzip_update = true;
+	}
+	return (signed_update && gzip_update);
+}
+
 /*
  * The host runs an older arcana-agent than the one the console would
  * send.  By version: every change of the agent has its own, so a
@@ -4989,22 +5026,26 @@ agent_restarts(double now)
 
 /* Send s the console's arcana-agent; restart its service with restart. */
 void
-agent_update(struct server *s, bool restart)
+agent_update(struct server *s, bool restart, bool downgrade)
 {
 	struct ctx	*c;
 	struct op	*op;
+	const char	*input;
 	char		 url[200];
 
 	c = ctx_new();
 	snprintf(c->sid, sizeof(c->sid), "%s", s->id);
 	snprintf(c->name, sizeof(c->name), "%s", s->name);
-	op = op_new(restart ? "update agent and restart" : "update agent",
-	    s->name);
+	op = op_new(downgrade ? "downgrade agent" :
+	    restart ? "update agent and restart" : "update agent", s->name);
 	c->op = op->id;
 	app.trace_op = op->id;
 	rc_c(url, sizeof(url), "hosts/host=%s/agent-update", rc_key(s->id));
-	rc_verb(url, restart ? "{\"restart\":true}" : NULL, NULL,
-	    agent_update_cb, c);
+	input = restart ? "{\"restart\":true}" : NULL;
+	if (downgrade)
+		input = restart ? "{\"restart\":true,\"downgrade\":true}" :
+		    "{\"downgrade\":true}";
+	rc_verb(url, input, NULL, agent_update_cb, c);
 }
 
 static void

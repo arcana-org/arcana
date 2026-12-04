@@ -10107,6 +10107,125 @@ ATF_TC_CLEANUP(pwa_hosts, tc)
 	browser_stop();
 }
 
+ATF_TC_WITH_CLEANUP(pwa_agent_downgrade);
+ATF_TC_HEAD(pwa_agent_downgrade, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "Agent versions and explicit per-host downgrade");
+	atf_tc_set_md_var(tc, "timeout", "90");
+}
+ATF_TC_BODY(pwa_agent_downgrade, tc)
+{
+	char summary[512];
+
+	prologue(tc, 0);
+	/*
+	 * Keep real navigation and confirmation. Replace just the version
+	 * reads and catch every update request before it can reach an agent.
+	 */
+	run("window.agents = { offer: '2.0.0', posts: [], hosts: ["
+	    "['Ahead', '3.0.0', 'admin', true], ['Equal', '2.0.0', 'admin', true], "
+	    "['Behind', '1.0.0', 'admin', true], ['Unknown', null, 'admin', true], "
+	    "['Legacy', '3.0.0', 'admin', false], ['Viewer', '3.0.0', 'viewer', true]"
+	    "].map(([name, version, role, signed], i) => ({name, version, role, "
+	    "signed, id: 'abcd000' + i})) }; const fetchReal = window.fetch; "
+	    "const answer = data => Promise.resolve(new Response(JSON.stringify(data), "
+	    "{ headers: {'Content-Type': 'application/yang-data+json'} })); "
+	    "window.fetch = (u, o) => { const path = new URL(u, location.href).pathname; "
+	    "const a = window.agents; if (path === '/api/health') "
+	    "return fetchReal(u, o).then(r => r.json()).then(j => answer({...j, "
+	    "agent_version: a.offer, agent_build: 'offered-build'})); "
+	    "if (path === '/restconf/data/arcana-console:hosts') "
+	    "return answer({'arcana-console:hosts': { host: a.hosts.map(h => "
+	    "({id: h.id, name: h.name, role: h.role, uri: 'unix:/' + h.name})) }}); "
+	    "const match = path.match(/host=(abcd000[0-5])\\/([^/]+)$/); "
+	    "if (match) { const h = a.hosts.find(e => e.id === match[1]); "
+	    "if (match[2] === 'arcana-jails:jails') "
+	    "return answer({'arcana-jails:jails': {jail: []}}); "
+	    "if (match[2] === 'arcana-host:host') "
+	    "return answer({'arcana-host:host': {hostname: h.name, agent: "
+	    "{version: h.version || undefined, build: 'host-' + h.id, "
+	    "feature: h.signed ? ['gzip-update', 'signed-update'] : ['gzip-update']}}}); } "
+	    "if (path.endsWith('/agent-update')) { "
+	    "a.posts.push({path, input: JSON.parse(o.body)['arcana-console:input']}); "
+	    "return answer({'arcana-console:output': {result: {ok: true}}}); } "
+	    "return fetchReal(u, o); }; window.dispatchEvent(new Event('online')); "
+	    "const refresh = document.createElement('button'); "
+	    "refresh.dataset.act = 'servers-again'; document.body.append(refresh); "
+	    "refresh.click(); refresh.remove();");
+	click_when(".tree .titem.devnode", 10);
+	wait_js("document.querySelectorAll('table.devices tbody tr').length === 6 && "
+	    "[...document.querySelectorAll('table.devices tbody tr')].every("
+	    "r => r.querySelector('.st-up')) && "
+	    "document.querySelector('.hostbar').textContent.includes('2.0.0')", 10);
+	click_when(".rail-foot button[data-act=settings]", 10);
+	click_when("button[data-act=set-tab][data-arg=update]", 5);
+	js_str(summary, sizeof(summary), "[...document.querySelectorAll('.upd')]"
+	    ".find(e => e.querySelector('h3')?.textContent === 'Agents').textContent");
+	printf("Agents summary: %s\n", summary);
+	ATF_REQUIRE_MSG(strstr(summary, "1 older, 1 on this version, 3 newer, "
+	    "1 unknown") != NULL, "Agents summary: %s", summary);
+	click_when("button[data-act=select-devices]", 5);
+	wait_js("document.querySelectorAll('table.devices tbody tr').length === 6", 10);
+	ATF_CHECK(js_true("Array.from(document.querySelectorAll('table.devices "
+	    "button[data-act=agent-downgrade]'), b => b.dataset.arg).join() "
+	    "=== 'abcd0000'"));
+
+	click_when("button[data-act=agent-downgrade][data-arg=abcd0000]", 5);
+	wait_js("document.querySelector('form[data-form=agent-downgrade]')", 5);
+	ATF_CHECK(js_true("document.querySelector('form[data-form=agent-downgrade]')"
+	    ".textContent.includes('Ahead from 3.0.0 to 2.0.0')"));
+	ATF_CHECK(js_true("!document.querySelector('input[name=downgrade]').checked"));
+	run("document.querySelector('form[data-form=agent-downgrade]').requestSubmit()");
+	ATF_CHECK(js_true("window.agents.posts.length === 0"));
+	click_when("form[data-form=agent-downgrade] button[data-act=close]", 5);
+	ATF_CHECK(js_true("window.agents.posts.length === 0"));
+
+	click_when("button[data-act=agent-downgrade][data-arg=abcd0000]", 5);
+	run("window.agents.offer = '2.1.0'; "
+	    "window.dispatchEvent(new Event('online'));");
+	wait_js("document.querySelector('.hostbar').textContent.includes('2.1.0')", 10);
+	run("const f = document.querySelector('form[data-form=agent-downgrade]'); "
+	    "f.downgrade.checked = true; f.requestSubmit();");
+	wait_js("document.querySelector('form[data-form=agent-downgrade] .err')"
+	    "?.textContent.includes('changed')", 5);
+	ATF_CHECK(js_true("window.agents.posts.length === 0"));
+	click_when("form[data-form=agent-downgrade] button[data-act=close]", 5);
+
+	click_when("button[data-act=agent-downgrade][data-arg=abcd0000]", 5);
+	wait_js("document.querySelector('form[data-form=agent-downgrade]')"
+	    ".textContent.includes('Ahead from 3.0.0 to 2.1.0')", 5);
+	/* A redraw or a different background host cannot retarget consent. */
+	run("document.querySelector('table.devices tr[data-arg=abcd0001]').click(); "
+	    "window.dispatchEvent(new Event('resize')); const f = "
+	    "document.querySelector('form[data-form=agent-downgrade]'); "
+	    "f.restart.checked = false; f.downgrade.checked = true; f.requestSubmit();");
+	wait_js("window.agents.posts.length === 1", 5);
+	ATF_CHECK(js_true("window.agents.posts[0].path.endsWith('host=abcd0000/agent-update') "
+	    "&& window.agents.posts[0].input.downgrade === true "
+	    "&& !window.agents.posts[0].input.restart"));
+
+	run("window.agents.offer = '2.0.0'; "
+	    "window.dispatchEvent(new Event('online'));");
+	click_when(".tree .titem.devnode", 5);
+	wait_js("document.querySelector('.hostbar').textContent.includes('2.0.0')", 10);
+	click_when(".pane-actions button[data-act=agent-update]:not([data-arg])", 5);
+	run("document.querySelector('form[data-form=agent-update]').requestSubmit()");
+	wait_js("window.agents.posts.length === 3", 5);
+	ATF_CHECK(js_true("window.agents.posts.slice(1).every(p => "
+	    "p.input.restart === true && !('downgrade' in p.input)) && "
+	    "window.agents.posts.slice(1).map(p => p.path.split('host=')[1])"
+	    ".sort().join() === 'abcd0002/agent-update,abcd0003/agent-update'"));
+	js_str(summary, sizeof(summary), "JSON.stringify(window.agents.posts)");
+	printf("Intercepted agent updates: %s\n", summary);
+	ATF_CHECK(access("installed-agent", F_OK) == -1);
+}
+ATF_TC_CLEANUP(pwa_agent_downgrade, tc)
+{
+
+	browser_stop();
+}
+
 ATF_TC_WITH_CLEANUP(pwa_transport_switch);
 ATF_TC_HEAD(pwa_transport_switch, tc)
 {
@@ -19140,6 +19259,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pwa_storage_relay);
 	ATF_TP_ADD_TC(tp, pwa_plugins_netmap);
 	ATF_TP_ADD_TC(tp, pwa_hosts);
+	ATF_TP_ADD_TC(tp, pwa_agent_downgrade);
 	ATF_TP_ADD_TC(tp, pwa_transport_switch);
 	ATF_TP_ADD_TC(tp, pwa_notify_cases);
 	ATF_TP_ADD_TC(tp, pwa_hostile);

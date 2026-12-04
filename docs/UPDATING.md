@@ -93,6 +93,21 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.19
+
+- Settings shows which hosts run an older, equal, newer or unknown
+  Agent version. A host administrator can choose to downgrade a single
+  compatible Agent. The confirmation shows the installed and offered
+  versions. Bulk updates keep their previous behavior.
+
+### Agent 0.352.31
+
+- Safe jail service jobs restore each boot assignment in its original
+  rc.conf file. Cancelling an unset restores the affected layers and
+  preserves later operator edits. The Agent checks before writing that
+  it can restore the assignments, including their effect on other
+  settings that read them.
+
 ### Console 0.495.18
 
 - Search host now sends all 128 supported characters even when the
