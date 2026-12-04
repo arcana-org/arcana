@@ -93,6 +93,13 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.14
+
+- When a host joins while Network is open, the fleet map can start
+  reading its interfaces on the next tick. Discovery uses up to two
+  slots in the existing background queue after scheduled inventory
+  work, so links can appear before the next five-second poll.
+
 ### Agent 0.352.25
 
 - Services on the host or in a jail can now report a start as soon

@@ -13389,6 +13389,78 @@ ATF_TC_CLEANUP(pwa_map_inventory_burst, tc)
 }
 
 /*
+ * A host joining a map already on screen gets its first interfaces
+ * before the next sweep of known hosts.  The allowance can reach a
+ * third host when the first two have no link to each other.
+ */
+ATF_TC_WITH_CLEANUP(pwa_map_discovery);
+ATF_TC_HEAD(pwa_map_discovery, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "New hosts appear on the open network map");
+	atf_tc_set_md_var(tc, "timeout", "120");
+}
+ATF_TC_BODY(pwa_map_discovery, tc)
+{
+
+	prologue(tc, 2);
+	run("const oldFetch = window.fetch, d = window.discovery = { "
+	    "hosts: ['dl0'], sent: [], loaded: false }; "
+	    "const peers = { dl0: [1, 2], dl1: [2, 1], dl2: [5, 6], "
+	    "dl4: [6, 5] }; window.fetch = (u, o) => { const url = String(u), "
+	    "m = /host=(dl[0-4])\\/(.*)$/.exec(url); "
+	    "if (m) { let result = {}; if (m[2] === "
+	    "'arcana-network:network/interfaces') { d.sent.push(m[1]); "
+	    "const p = peers[m[1]], addr = n => '10.240.0.' + n; "
+	    "const interfaces = p ? [{ name: 'point', up: true, addresses: [{ "
+	    "address: addr(p[0]), prefixlen: 30, destination: addr(p[1]) }] "
+	    "}] : []; result = { 'arcana-network:output': { interfaces, "
+	    "time: String(Date.now()) } }; } "
+	    "return Promise.resolve(new Response(JSON.stringify(result))); } "
+	    "if (/\\/restconf\\/data\\/arcana-console:hosts$/.test(url)) "
+	    "return oldFetch(u, o).then(async r => { const j = await r.json(); "
+	    "for (const id of d.hosts) j['arcana-console:hosts'].host.push({ "
+	    "id, name: id, uri: 'tcp://' + id + '.example:4310' }); "
+	    "const reply = new Response(null, { status: r.status, headers: "
+	    "r.headers }); reply.text = () => { queueMicrotask(() => "
+	    "queueMicrotask(() => { d.loaded = true; })); "
+	    "return Promise.resolve(JSON.stringify(j)); }; return reply; }); "
+	    "return oldFetch(u, o); }; "
+	    "d.reload = () => { const b = document.createElement('button'); "
+	    "b.dataset.act = 'servers-again'; document.body.appendChild(b); "
+	    "b.click(); b.remove(); }; d.reload();");
+	wait_js("discovery.loaded", 10);
+	map_open();
+	wait_js("document.querySelector('svg.topo .tnode.up[data-arg=dl0]')",
+	    10);
+	run("discovery.sent.length = 0; discovery.hosts.push('dl1'); "
+	    "discovery.reload();");
+	wait_js("document.querySelector("
+	    "\"svg.topo .tlink .hit[data-arg*='|10.240.0.1|10.240.0.2']\")",
+	    15);
+	ATF_CHECK_MSG(js_true("discovery.sent[0] === 'dl1'"),
+	    "a new peer should be read before the next old-host sweep");
+
+	run("discovery.sent.length = 0;");
+	map_open();
+	wait_js("discovery.sent.includes('dl0') && discovery.sent.includes('dl1')",
+	    5);
+	run("discovery.sent.length = 0; discovery.hosts.push('dl2', 'dl3', "
+	    "'dl4'); discovery.reload();");
+	wait_js("document.querySelector("
+	    "\"svg.topo .tlink .hit[data-arg*='|10.240.0.5|10.240.0.6']\")",
+	    15);
+	ATF_CHECK_MSG(js_true("discovery.sent.slice(0, 3).join(',') === "
+	    "'dl2,dl3,dl4'"),
+	    "discovery should reach a third host before the old-host sweep");
+}
+ATF_TC_CLEANUP(pwa_map_discovery, tc)
+{
+
+	browser_stop();
+}
+
+/*
  * What a pointer move costs the page, measured in the browser: the
  * time spent in arc_on_action (the action and the drawing after it)
  * for forty moves of a host, forty of the map, and forty turns of the
@@ -18494,6 +18566,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pwa_map_fleet);
 	ATF_TP_ADD_TC(tp, pwa_map_poll_burst);
 	ATF_TP_ADD_TC(tp, pwa_map_inventory_burst);
+	ATF_TP_ADD_TC(tp, pwa_map_discovery);
 	ATF_TP_ADD_TC(tp, pwa_flows_security);
 	ATF_TP_ADD_TC(tp, pwa_security_jail);
 	ATF_TP_ADD_TC(tp, pwa_security_rules_jail);

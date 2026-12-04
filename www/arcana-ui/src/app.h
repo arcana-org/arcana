@@ -967,6 +967,8 @@ void		 view_netgraph(struct html *, struct server *,
 		    const ucl_object_t *);
 void		 view_lookup(struct html *, const struct server *);
 void		 topo_open(void);
+void		 topo_hosts_added(void);
+void		 topo_discovery_tick(double);
 void		 topo_tick(double);
 bool		 topo_held(void);
 void		 topo_poll(struct server *);

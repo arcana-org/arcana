@@ -681,6 +681,8 @@ tick(void *arg)
 			if (i != app.sel && sse_due(&app.servers[i], SD_JAILS,
 			    now, OTHERS_EVERY * REFRESH_MS, false))
 				refresh_jails(&app.servers[i], false);
+		/* First map reads wait behind the other background work. */
+		topo_discovery_tick(now);
 	}
 	app.polling = false;
 	if (changed || draw_owed || now - last_tick_render >= AGE_STEP_MS) {

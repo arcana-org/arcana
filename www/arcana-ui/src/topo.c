@@ -39,6 +39,7 @@
 #include "app.h"
 
 #define	TOPO_POLL_MS	5000
+#define	TOPO_FIRST_MAX	2	/* half the four low HTTP slots */
 #define	HELD_MS		3000	/* a hand still this long holds nothing */
 #define	MAX_NODES	(MAX_SERVERS + 32)
 #define	TOPO_IFS	64
@@ -73,6 +74,8 @@ struct thost {
 	char		 sid[80];	/* the node: a server, or server/jail */
 	ucl_object_t	*ifs;		/* its interfaces, as last read */
 	double		 fetched;
+	double		 first_poll;	/* when discovery asked for the interfaces */
+	bool		 first_loading;	/* an early request still in flight */
 	double		 time;		/* the host's clock at that reading */
 	bool		 loading;
 	bool		 failed;
@@ -268,6 +271,7 @@ static struct {
 	char	kb_from[80];
 	int	kb_at;
 	double	last_poll;
+	bool	hosts_added;
 } tp = { .zoom = 1.0, .fib = -1, .kb_at = -1 };
 
 /*
@@ -330,7 +334,7 @@ static bool		 addr_bytes(const char *, int *, unsigned char *);
 static bool		 addr_same(const char *, const char *);
 static bool		 labels_quiet(int);
 static int		 owner(const char *, char *, size_t);
-static void		 node_poll(int);
+static void		 node_poll(int, double);
 static void		 bird_poll(int);
 static void		 node_open(int, int);
 static const char	*primary_addr(struct thost *, int);
@@ -1859,7 +1863,7 @@ topo_poll_all(void)
 
 	nodes_build();
 	for (i = 0; i < ntn; i++)
-		node_poll(i);
+		node_poll(i, 0);
 }
 
 static struct ifrate *
@@ -2017,7 +2021,7 @@ poll_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 	free(sid);
 	if (t == NULL)
 		return;
-	t->loading = false;
+	t->loading = t->first_loading = false;
 	if (status != 200 || !jbool(o, "ok") || (data = jget(o, "data")) ==
 	    NULL) {
 		t->failed = true;
@@ -2059,16 +2063,27 @@ poll_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 	(void)err;
 }
 
-/* Read a host's interfaces, quietly: no entry in the activity list. */
 static void
-node_poll(int i)
+node_interfaces(int i, struct thost *t)
+{
+
+	t->loading = true;
+	node_kind(i, "interfaces", poll_cb, strdup(tn[i].key));
+}
+
+/* Read a host quietly.  A regular sweep need not repeat a first read. */
+static void
+node_poll(int i, double now)
 {
 	struct thost	*t;
 
-	if (!app.online || (t = thost(tn[i].key, true)) == NULL || t->loading)
+	if (!app.online || (t = thost(tn[i].key, true)) == NULL)
 		return;
-	t->loading = true;
-	node_kind(i, "interfaces", poll_cb, strdup(tn[i].key));
+	if (t->loading && (now == 0 || !t->first_loading))
+		return;
+	if (!t->loading && (now == 0 || t->first_poll == 0 || t->failed ||
+	    now - t->first_poll >= TOPO_POLL_MS))
+		node_interfaces(i, t);
 	/* Its bridges change less often than its counters. */
 	if (!t->br_loading && arc_now() - t->br_fetched > 15000) {
 		t->br_loading = true;
@@ -2106,7 +2121,7 @@ topo_poll_host(struct server *s)
 
 	nodes_build();
 	if ((i = node_index(s->id)) != -1)
-		node_poll(i);
+		node_poll(i, 0);
 }
 
 /* The same for a server, or the jail shown, asked for from its page. */
@@ -2117,7 +2132,7 @@ topo_poll(struct server *s)
 
 	nodes_build();
 	if ((i = node_index(page_key(s))) != -1)
-		node_poll(i);
+		node_poll(i, 0);
 }
 
 /* The interface of a host with this public key, or NULL. */
@@ -2274,6 +2289,51 @@ topo_held(void)
 	    tp.panning) && arc_now() - tp.held_at < HELD_MS);
 }
 
+/* A new roster can arrive while the map is open.  Start on its next tick. */
+void
+topo_hosts_added(void)
+{
+
+	if (app.node == NODE_NETWORK)
+		tp.hosts_added = true;
+}
+
+/*
+ * Run after the tick has queued inventory and other background reads.
+ * Two first reads may be outstanding at once, leaving the other low
+ * slots available even when the newly discovered hosts are slow.
+ */
+void
+topo_discovery_tick(double now)
+{
+	struct thost	*t;
+	int		 i, slots;
+
+	if (!tp.hosts_added)
+		return;
+	tp.hosts_added = false;
+	if (app.node != NODE_NETWORK)
+		return;
+	slots = TOPO_FIRST_MAX;
+	for (i = 0; i < nhosts; i++)
+		slots -= hosts[i].first_loading;
+	nodes_build();
+	for (i = 0; i < ntn; i++) {
+		if (tn[i].jail[0] != '\0' ||
+		    (t = thost(tn[i].key, true)) == NULL || t->loading ||
+		    t->failed || t->ifs != NULL)
+			continue;
+		if (slots == 0) {
+			tp.hosts_added = true;
+			break;
+		}
+		slots--;
+		t->first_poll = now;
+		t->first_loading = true;
+		node_interfaces(i, t);
+	}
+}
+
 /* From the tick: the map watches every host, a host's tab its own. */
 void
 topo_tick(double now)
@@ -2284,6 +2344,7 @@ topo_tick(double now)
 
 	if (now - tp.last_poll < TOPO_POLL_MS)
 		return;
+	tp.hosts_added = false;
 	if (app.node == NODE_NETWORK) {
 		tp.last_poll = now;
 		/* WireGuard changes seldom: read less often, unless a
@@ -2291,7 +2352,7 @@ topo_tick(double now)
 		wg_turn = wg_pending() ? 0 : (wg_turn + 1) % 6;
 		nodes_build();
 		for (i = 0; i < ntn; i++) {
-			node_poll(i);
+			node_poll(i, now);
 			if (wg_turn == 0)
 				wg_poll(i);
 			/* The routing tabs show BIRD itself: read each time. */
@@ -8623,9 +8684,10 @@ topo_open(void)
 	app.rail_open = false;
 	places_fill();
 	tp.last_poll = arc_now();
+	tp.hosts_added = false;
 	nodes_build();
 	for (i = 0; i < ntn; i++) {
-		node_poll(i);
+		node_poll(i, 0);
 		wg_poll(i);
 		bird_poll(i);
 	}

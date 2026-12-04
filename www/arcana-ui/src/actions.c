@@ -1598,6 +1598,7 @@ servers_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 	ucl_object_iter_t	 it;
 	char			 selid[9];
 	int			 nold, i;
+	bool			 joined = false;
 
 	if (status != 200) {
 		if (status == 0)
@@ -1634,6 +1635,8 @@ servers_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 				break;
 			}
 		}
+		if (i == nold)
+			joined = true;
 		snprintf(s->name, sizeof(s->name), "%s", jstr(e, "name"));
 		snprintf(s->uri, sizeof(s->uri), "%s", jstr(e, "uri"));
 		snprintf(s->peer, sizeof(s->peer), "%s", jstr(e, "peer-name") !=
@@ -1689,6 +1692,8 @@ servers_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 		    app.servers[i].stats == NULL)
 			refresh_stats(&app.servers[i]);
 	}
+	if (joined)
+		topo_hosts_added();
 	/* What the page's address named, now that its host can be found. */
 	loc_pending();
 	plugins_servers();
