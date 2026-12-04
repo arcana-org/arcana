@@ -93,6 +93,17 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.24 and Agent 0.352.34
+
+- Workflow subscriptions can distinguish a restarted Agent even when
+  its event counter has caught up to the previous one. The Console
+  checks the Agent's advertised support once per new connection and
+  requests the identifier for its current event history. When that
+  history changes, the Console resumes at its new head and skips
+  retained events. Reconnecting to the same history still catches up
+  on missed events. With an older Agent, or when feature discovery is
+  unavailable, the Console still detects a lower counter.
+
 ### Console 0.495.23
 
 - Settings requests each visible Agent's alarm inventory when you open

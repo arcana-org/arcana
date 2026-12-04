@@ -191,10 +191,12 @@ module: arcana-events
      |           +--ro jail?      string
      +---x read
         +---w input
-        |  +---w after?   uint64
+        |  +---w after?                uint64
+        |  +---w include-history-id?   boolean {history-id}?
         +--ro output
-           +--ro last?    uint64
-           +--ro first?   uint64
+           +--ro history-id?   binary {history-id}?
+           +--ro last?         uint64
+           +--ro first?        uint64
            +--ro event* [number]
            |  +--ro number    uint64
            |  +--ro time?     yang:date-and-time
@@ -381,7 +383,7 @@ module: arcana-events
            |           +--ro state?     enumeration
            |           +--ro pid?       uint32
            |           +--ro jail?      string
-           +--ro kept?    uint16
+           +--ro kept?         uint16
 
   notifications:
     +---n event

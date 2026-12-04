@@ -2443,6 +2443,7 @@ struct watched {
 	char		 sid[9];
 	/* The subscription's, its thread's alone. */
 	uint64_t	 last;		/* the newest event seen */
+	struct ygula_events_meta history;
 	bool		 known;		/* last is what it says */
 	bool		 down;
 	/* Between the two. */
@@ -2593,35 +2594,45 @@ sub_event(struct watched *x, const ucl_object_t *e)
 
 /*
  * Read on the subscription itself, so a reply and queued notifications
- * are from the same Agent. With no history identifier, only a lower
- * last tells that its counter restarted. Treat it like the first look.
+ * are from the same Agent. A new history begins at its current head.
+ * Without an identifier, a lower last still detects a restart.
  */
 static bool
-sub_catch_up(struct watched *x, cbl_conn *conn, const struct hostref *h)
+sub_catch_up(struct watched *x, cbl_conn *conn, const struct hostref *h,
+    enum hosts_event_history *support)
 {
 	ucl_object_t		*data;
 	const ucl_object_t	*e;
 	ucl_object_iter_t	 it;
 	uint64_t		 n;
-	bool			 has_last;
+	struct ygula_events_meta meta;
+	bool			 changed;
 
-	if (hosts_events_on(conn, h->uri, x->known ? x->last : 0, &data,
-	    &has_last) != 0 || data == NULL) {
+	if (hosts_events_on(conn, h->uri, x->known ? x->last : 0, support,
+	    &data, &meta) != 0 || data == NULL) {
 		if (data != NULL)
 			ucl_object_unref(data);
 		return (false);
 	}
 	n = (uint64_t)ucl_object_toint(ucl_object_lookup(data, "last"));
-	if (x->known && has_last && n < x->last)
+	changed = x->history.has_history_id && meta.has_history_id &&
+	    memcmp(x->history.history_id, meta.history_id,
+	    sizeof(meta.history_id)) != 0;
+	if (changed && !meta.has_last) {
+		ucl_object_unref(data);
+		return (false);
+	}
+	if (changed || (x->known && meta.has_last && n < x->last))
 		x->last = n;
 	else {
 		it = NULL;
 		while ((e = ucl_object_iterate(ucl_object_lookup(data, "events"),
 		    &it, true)) != NULL)
 			sub_event(x, e);
-		if (has_last && n > x->last)
+		if (meta.has_last && n > x->last)
 			x->last = n;
 	}
+	x->history = meta;
 	x->known = true;
 	ucl_object_unref(data);
 	return (true);
@@ -2714,6 +2725,7 @@ sub_run(void *arg)
 	cbl_conn		*conn;
 	cbl_tls			*tls;
 	cbl_sub			*sub;
+	enum hosts_event_history support;
 	int			 ev, ms;
 
 	/* The console itself: a host's events heard for what they begin,
@@ -2738,7 +2750,8 @@ sub_run(void *arg)
 			continue;
 		}
 		/* Subscribed first, read after: nothing falls between. */
-		if (!sub_catch_up(x, conn, &h)) {
+		support = HOSTS_EVENTS_DISCOVER;
+		if (!sub_catch_up(x, conn, &h, &support)) {
 			hosts_release(h.uri, h.peer, conn, tls, false);
 			(void)sub_drain(x, false);
 			sub_state(x, false);
@@ -2747,7 +2760,8 @@ sub_run(void *arg)
 		}
 		sub_state(x, true);
 		while (!atomic_load(&x->stop)) {
-			if (sub_drain(x, true) && !sub_catch_up(x, conn, &h))
+			if (sub_drain(x, true) &&
+			    !sub_catch_up(x, conn, &h, &support))
 				break;
 			ev = 0;
 			ms = -1;

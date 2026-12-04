@@ -601,8 +601,15 @@ char		*hosts_read(const char *, const char *, const char *,
 ucl_object_t	*sdwan_ready(const ucl_object_t *, ucl_object_t *);
 char		*hosts_events(const char *, const char *, const char *,
 		    uint64_t, int *);
+enum hosts_event_history {
+	HOSTS_EVENTS_DISCOVER,
+	HOSTS_EVENTS_LEGACY,
+	HOSTS_EVENTS_HISTORY,
+};
+struct ygula_events_meta;
 int		 hosts_events_on(cbl_conn *, const char *, uint64_t,
-		    ucl_object_t **, bool *);
+		    enum hosts_event_history *, ucl_object_t **,
+		    struct ygula_events_meta *);
 char		*hosts_net(const char *, const char *, const char *,
 		    const char *, int *);
 char		*hosts_sysctl(const char *, const char *, const char *,

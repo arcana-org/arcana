@@ -8789,9 +8789,8 @@ workflow_sensor_event(const char *sid, const char *text)
 	atf_tc_fail("the Agent never recorded '%s'", text);
 }
 
-CONSOLE_TC(workflows_event_restart, "A workflow resumes sensor observations "
-    "after an agent restart and does not replay older runs on reconnect")
-ATF_TC_BODY(workflows_event_restart, tc)
+static void
+workflow_sensor_restart(const atf_tc_t *tc, bool overlap)
 {
 	struct workflow_sensor sensors[] = {
 		{ "went down", "host-down", NULL, "" },
@@ -8802,9 +8801,9 @@ ATF_TC_BODY(workflows_event_restart, tc)
 		{ "new after restart", "kmsg", "lab sensor live", "" },
 	};
 	struct authn	 a;
-	char		 sid[16], direct[16];
+	char		 sid[16], direct[16], text[80];
 	uint64_t	 old, retained, live;
-	int		 relay;
+	int		 i, relay;
 
 	start(tc, 0, NULL);
 	enrol(&a);
@@ -8825,10 +8824,11 @@ ATF_TC_BODY(workflows_event_restart, tc)
 	ATF_REQUIRE(write(relay, "-", 1) == 1);
 	workflow_sensor_wait("went down", 2);
 	workflow_sensor_lines("lab sensor ordinary", 18);
-	old = workflow_sensor_event(direct, "lab sensor ordinary\"");
+	(void)workflow_sensor_event(direct, "lab sensor ordinary\"");
 	ATF_REQUIRE(write(relay, "+", 1) == 1);
 	workflow_sensor_wait("came back", 2);
 	workflow_sensor_wait("ordinary catch-up", 1);
+	old = workflow_sensor_event(direct, "lab sensor ordinary\"");
 	ATF_CHECK_EQ(1, workflow_sensor_runs("first sensor", false));
 
 	/* Hold off the reconnect until the restarted Agent has retained
@@ -8836,20 +8836,90 @@ ATF_TC_BODY(workflows_event_restart, tc)
 	ATF_REQUIRE(write(relay, "-", 1) == 1);
 	workflow_sensor_wait("went down", 3);
 	agent_restart();
+	/* The message buffer turns at most 20 lines into events per read. */
+	if (overlap)
+		for (i = 0; i < 6; i++) {
+			snprintf(text, sizeof(text), "lab sensor overlap %d", i);
+			workflow_sensor_lines(text, 16);
+			strlcat(text, "\"", sizeof(text));
+			(void)workflow_sensor_event(direct, text);
+		}
 	workflow_sensor_lines("lab sensor retained", 1);
 	retained = workflow_sensor_event(direct, "lab sensor retained\"");
-	ATF_REQUIRE_MSG(retained < old, "the Agent counter did not regress");
+	ATF_REQUIRE_MSG(overlap ? retained > old : retained < old,
+	    "unexpected old and restarted heads: %ju, %ju", (uintmax_t)old,
+	    (uintmax_t)retained);
 	ATF_REQUIRE(write(relay, "+", 1) == 1);
 	workflow_sensor_wait("came back", 3);
 	ATF_CHECK_EQ(0, workflow_sensor_runs("retained after restart", false));
 
 	workflow_sensor_lines("lab sensor live", 1);
 	live = workflow_sensor_event(direct, "lab sensor live\"");
-	ATF_REQUIRE_MSG(live < old, "the live sensor did not reuse an old number");
+	ATF_REQUIRE_MSG(overlap ? live > retained : live < old,
+	    "unexpected live event head: %ju", (uintmax_t)live);
 	workflow_sensor_wait("new after restart", 1);
 	ATF_CHECK_EQ(0, workflow_sensor_runs("retained after restart", false));
 	ATF_CHECK_EQ(1, workflow_sensor_runs("new after restart", false));
 	close(relay);
+}
+
+CONSOLE_TC(workflows_event_restart, "A workflow resumes sensor observations "
+    "after an agent restart and does not replay older runs on reconnect")
+ATF_TC_BODY(workflows_event_restart, tc)
+{
+
+	workflow_sensor_restart(tc, false);
+}
+
+CONSOLE_TC(workflows_event_history, "A workflow detects a restarted Agent "
+    "whose event numbers have passed the previous history's head")
+ATF_TC_BODY(workflows_event_history, tc)
+{
+
+	workflow_sensor_restart(tc, true);
+}
+
+CONSOLE_TC(event_history_metadata, "The Agent only returns its event history "
+    "identifier on request and changes it on restart")
+ATF_TC_BODY(event_history_metadata, tc)
+{
+	struct authn	 a;
+	struct resp	 r;
+	const char	*id;
+	char		 sid[16], path[128], history[25];
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	cc_host("sensor", "jgd.sock", sid, sizeof(sid));
+	snprintf(path, sizeof(path), FLEET "%s/arcana-events:events/read", sid);
+	rc_act(path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK(jstr(&r, "history-id") == NULL);
+	resp_free(&r);
+	rc_act(path, "\"include-history-id\":false", &r);
+	EXPECT(&r, 200);
+	ATF_CHECK(jstr(&r, "history-id") == NULL);
+	resp_free(&r);
+	rc_act(path, "\"include-history-id\":true", &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE((id = jstr(&r, "history-id")) != NULL);
+	ATF_REQUIRE_EQ(sizeof(history) - 1, strlcpy(history, id,
+	    sizeof(history)));
+	resp_free(&r);
+	rc_act(path, "\"include-history-id\":true", &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE((id = jstr(&r, "history-id")) != NULL);
+	ATF_CHECK_STREQ(history, id);
+	resp_free(&r);
+
+	agent_restart();
+	workflow_sensor_lines("lab sensor history", 1);
+	(void)workflow_sensor_event(sid, "lab sensor history\"");
+	rc_act(path, "\"include-history-id\":true", &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE((id = jstr(&r, "history-id")) != NULL);
+	ATF_CHECK(strcmp(history, id) != 0);
+	resp_free(&r);
 }
 
 /* Wait for a step of a run's first host to reach a state; the run's
@@ -36547,6 +36617,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, fleet_stream_rejoin);
 	ATF_TP_ADD_TC(tp, workflows_events);
 	ATF_TP_ADD_TC(tp, workflows_event_restart);
+	ATF_TP_ADD_TC(tp, workflows_event_history);
+	ATF_TP_ADD_TC(tp, event_history_metadata);
 	ATF_TP_ADD_TC(tp, notify_cooldown_sessions);
 	ATF_TP_ADD_TC(tp, notify_cases_ways);
 	ATF_TP_ADD_TC(tp, notify_cases_cooldown);

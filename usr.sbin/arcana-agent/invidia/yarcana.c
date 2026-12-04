@@ -1537,6 +1537,8 @@ arcana_events_events_read_action(cbl_req *req, const struct cbl_bytes *target,
 	out->first = o.first;
 	out->has_kept = o.has_kept;
 	out->kept = o.kept;
+	if (in->include_history_id)
+		out->history_id.p = events_history_id(&out->history_id.len);
 	out->event.n = o.event.n;
 	out->event.v = o.event.v;
 	return (0);

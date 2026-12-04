@@ -92,7 +92,7 @@ ARC_YFEATS=	-F ietf-interfaces:if-mib,arbitrary-names -F arcana-interfaces: \
 		-F arcana-processes: -F arcana-log: \
 		-F ietf-syslog:console-action,file-action,file-limit-size,file-limit-duration,remote-action,select-adv-compare \
 		-F arcana-firewall: -F arcana-troubleshoot: -F arcana-history: \
-		-F arcana-events: -F arcana-bird: -F arcana-wireguard: \
+		-F arcana-events:history-id -F arcana-bird: -F arcana-wireguard: \
 		-F arcana-netgraph: -F arcana-host: -F arcana-agent: \
 		-F arcana-jail-files: -F arcana-probe: -F arcana-sdwan: \
 		-F arcana-sshd: -F arcana-builder: -F arcana-notify: \

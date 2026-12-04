@@ -2387,13 +2387,14 @@ call_access(struct call *c)
 /* Read the host's event data and keep RESTCONF entity-tags in step. */
 static int
 events_read(cbl_conn *conn, const char *uri, bool has_after, uint64_t after,
-    ucl_object_t **data, bool *has_last, char *err, size_t errlen)
+    bool history_id, ucl_object_t **data, struct ygula_events_meta *meta,
+    char *err, size_t errlen)
 {
 	unsigned char	*json;
 	int		 rc;
 
-	rc = ygula_events_with_last(conn, has_after, after, data, has_last, err,
-	    errlen);
+	rc = ygula_events_with_meta(conn, has_after, after, history_id, data,
+	    meta, err, errlen);
 	if (*data != NULL && (json = ucl_object_emit(*data,
 	    UCL_EMIT_JSON_COMPACT)) != NULL) {
 		restconf_events(uri, (const char *)json);
@@ -3265,8 +3266,8 @@ connected:
 		break;
 	case OP_EVENTS:
 		ysteps_begin(conn, c, &ys);
-		ok = events_read(conn, c->uri, c->has_pos, c->pos, &e, NULL,
-		    ywhy, sizeof(ywhy)) == 0;
+		ok = events_read(conn, c->uri, c->has_pos, c->pos, false, &e,
+		    NULL, ywhy, sizeof(ywhy)) == 0;
 		ysteps_end(conn, &ys, &steps, &nsteps);
 		if (!ok)
 			put_str(top, "error", ywhy);
@@ -5681,10 +5682,55 @@ hosts_sysctl_in(const char *uri, const char *peer, const char *name,
 	return (self_call(c, uri, peer, name, "sysctl", status));
 }
 
+/*
+ * Ask for only the event history feature on this subscription's Agent.
+ * A missing or unreadable catalogue leaves the ordinary read available.
+ */
+static bool
+events_have_history(cbl_conn *conn)
+{
+	static const char filter[] = "/ietf-yang-library:yang-library/"
+	    "module-set/module[name='arcana-events']/feature[.='history-id']";
+	struct ietf_yang_library		 data = { 0 };
+	const struct ietf_yang_library_yang_library *lib;
+	const struct ietf_yang_library_yang_library_module_set *set;
+	const struct ietf_yang_library_yang_library_module_set_module *mod;
+	const struct cbl_ynode			*n;
+	cbl_msg					*rep;
+	cbl_yarena				*a;
+	char					 why[128];
+	size_t					 i, j, k;
+	bool					 have = false;
+
+	if ((n = yq_top("ietf-yang-library", "yang-library")) == NULL ||
+	    ytrans_get_msg(conn, &n->sid, 1, filter, -1, false, &rep, why,
+	    sizeof(why), NULL) != 0)
+		return (false);
+	if ((a = cbl_yarena_new()) != NULL &&
+	    cbl_msg_ydecode_member(rep, n, &data, a, 0, NULL, 0) == 0 &&
+	    (lib = data.yang_library) != NULL)
+		for (i = 0; !have && i < lib->module_set.n; i++) {
+			set = &lib->module_set.v[i];
+			for (j = 0; !have && j < set->module.n; j++) {
+				mod = &set->module.v[j];
+				if (mod->name == NULL ||
+				    strcmp(mod->name, "arcana-events") != 0)
+					continue;
+				for (k = 0; !have && k < mod->feature.n; k++)
+					have = strcmp(mod->feature.v[k],
+					    "history-id") == 0;
+			}
+		}
+	cbl_yarena_free(a);
+	cbl_msg_free(rep);
+	return (have);
+}
+
 /* Read on the workflow's own subscription and as the same reader. */
 int
 hosts_events_on(cbl_conn *conn, const char *uri, uint64_t after,
-    ucl_object_t **data, bool *has_last)
+    enum hosts_event_history *history, ucl_object_t **data,
+    struct ygula_events_meta *meta)
 {
 	char	 why[512];
 
@@ -5692,8 +5738,11 @@ hosts_events_on(cbl_conn *conn, const char *uri, uint64_t after,
 	if (hosts_may(uri, ROLE_VIEWER) != NULL)
 		return (EACCES);
 	hosts_count(false);
-	return (events_read(conn, uri, true, after, data, has_last, why,
-	    sizeof(why)));
+	if (*history == HOSTS_EVENTS_DISCOVER)
+		*history = events_have_history(conn) ? HOSTS_EVENTS_HISTORY :
+		    HOSTS_EVENTS_LEGACY;
+	return (events_read(conn, uri, true, after,
+	    *history == HOSTS_EVENTS_HISTORY, data, meta, why, sizeof(why)));
 }
 
 /* The host's events after the number after, for a workflow's trigger. */

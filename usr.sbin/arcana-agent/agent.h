@@ -2274,6 +2274,7 @@ void		 event_add(const char *, const char *, ...) __printflike(2, 3);
  * puts a string of the outside in with. */
 const char	*json_quote(const char *, char *, size_t);
 void		 events_told(bool);
+const uint8_t	*events_history_id(size_t *);
 void		 events_replay(time_t, void (*)(const char *, time_t, void *),
 		    void (*)(void *), void *, time_t *, time_t *, bool *);
 /* invidia/yserve.c: an event's JSON told as arcana-events' notification

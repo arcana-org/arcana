@@ -44,6 +44,11 @@ module arcana-events {
       "Initial revision.";
   }
 
+  feature history-id {
+    description
+      "A read can include the identity of the event history.";
+  }
+
   identity event-kind {
     description
       "A kind of event.";
@@ -1140,8 +1145,25 @@ module arcana-events {
           description
             "Only events of a greater number.";
         }
+        leaf include-history-id {
+          if-feature history-id;
+          type boolean;
+          description
+            "If true, include the event history identifier in the reply.";
+        }
       }
       output {
+        leaf history-id {
+          if-feature history-id;
+          type binary {
+            length "16";
+          }
+          description
+            "An opaque identifier for the history containing last and
+             the returned events.  It stays the same while that history
+             exists and changes when event numbering starts over.
+             Returned only when requested.";
+        }
         leaf last {
           type uint64;
           description

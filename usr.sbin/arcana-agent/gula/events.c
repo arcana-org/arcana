@@ -49,6 +49,25 @@ static size_t		ring_first, ring_n;
 static uint64_t		ev_last;
 static time_t		ev_since;	/* the first event's, or the start */
 static bool		 ev_told;	/* up: the events are told */
+static pthread_once_t	 ev_history_once = PTHREAD_ONCE_INIT;
+static uint8_t		 ev_history_id[16];
+
+static void
+events_history_init(void)
+{
+
+	arc4random_buf(ev_history_id, sizeof(ev_history_id));
+}
+
+/* Identity of this in-memory history, even when it is still empty. */
+const uint8_t *
+events_history_id(size_t *len)
+{
+
+	(void)pthread_once(&ev_history_once, events_history_init);
+	*len = sizeof(ev_history_id);
+	return (ev_history_id);
+}
 
 /*
  * The agent up: the events are told to those who subscribed, as

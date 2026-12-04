@@ -649,8 +649,9 @@ ygula_history_set(cbl_conn *conn, uint32_t step, uint32_t keep, int hold,
 }
 
 int
-ygula_events_with_last(cbl_conn *conn, bool has_after, uint64_t after,
-    ucl_object_t **data, bool *has_last, char *err, size_t errlen)
+ygula_events_with_meta(cbl_conn *conn, bool has_after, uint64_t after,
+    bool history_id, ucl_object_t **data, struct ygula_events_meta *meta,
+    char *err, size_t errlen)
 {
 	struct arcana_events_events_read_input	 in;
 	struct arcana_events_events_read_output	 out;
@@ -659,8 +660,8 @@ ygula_events_with_last(cbl_conn *conn, bool has_after, uint64_t after,
 	int					 error;
 
 	*data = NULL;
-	if (has_last != NULL)
-		*has_last = false;
+	if (meta != NULL)
+		memset(meta, 0, sizeof(*meta));
 	err[0] = '\0';
 	if ((n = yq_top("arcana-events", "events")) == NULL ||
 	    (act = yq_child(n, "read")) == NULL) {
@@ -670,13 +671,21 @@ ygula_events_with_last(cbl_conn *conn, bool has_after, uint64_t after,
 	memset(&in, 0, sizeof(in));
 	in.has_after = has_after;
 	in.after = after;
+	in.has_include_history_id = history_id;
+	in.include_history_id = history_id;
 	if ((a = cbl_yarena_new()) == NULL)
 		return (ENOMEM);
 	memset(&out, 0, sizeof(out));
 	if ((error = yq_call(conn, n, NULL, act, &in, &out, a, err,
 	    errlen)) == 0) {
-		if (has_last != NULL)
-			*has_last = out.has_last;
+		if (meta != NULL) {
+			meta->has_last = out.has_last;
+			meta->has_history_id = out.history_id.p != NULL &&
+			    out.history_id.len == sizeof(meta->history_id);
+			if (meta->has_history_id)
+				memcpy(meta->history_id, out.history_id.p,
+				    sizeof(meta->history_id));
+		}
 		*data = yev_list_json(out.has_last, out.last, out.has_first,
 		    out.first, out.has_kept, out.kept, out.event.v,
 		    out.event.n);
@@ -690,8 +699,8 @@ ygula_events(cbl_conn *conn, bool has_after, uint64_t after,
     ucl_object_t **data, char *err, size_t errlen)
 {
 
-	return (ygula_events_with_last(conn, has_after, after, data, NULL, err,
-	    errlen));
+	return (ygula_events_with_meta(conn, has_after, after, false, data, NULL,
+	    err, errlen));
 }
 
 const struct cbl_ynode *
