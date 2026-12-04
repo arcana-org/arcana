@@ -63,8 +63,16 @@ EMLDFLAGS=	-sENVIRONMENT=web \
 # emdawnwebgpu port, webgpu.h and the JavaScript behind it, from the
 # port file EMDAWN names (share/mk/arcana.mk: what "make depends"
 # unpacked; the port's is its distfile's).
+_WEBGPU_CONFIG=	${.OBJDIR}/.webgpu-config
+_WEBGPU_MODE=	${MK_WEBGPU}
 .if ${MK_WEBGPU} != "no"
-EMCFLAGS+=	-DARC_WEBGPU --use-port=${EMDAWN}
+_WEBGPU_MODE+=	${EMDAWN}
+# EMDAWN can also name an Emscripten port by name, without a local file.
+.if exists(${EMDAWN})
+_WEBGPU_PORT_SHA!= sha256 -q ${EMDAWN:Q}
+_WEBGPU_MODE+=	${_WEBGPU_PORT_SHA}
+.endif
+_WEBGPU_CFLAGS.glmap.c= -DARC_WEBGPU --use-port=${EMDAWN}
 EMLDFLAGS+=	--use-port=${EMDAWN}
 .endif
 
@@ -87,7 +95,8 @@ OBJS=
 .for _s in ${APP_SRCS}
 OBJS+=		${.OBJDIR}/${_s:R}.wo
 ${.OBJDIR}/${_s:R}.wo: ${.CURDIR}/src/${_s} ${.CURDIR}/src/app.h
-	${EMCC} ${EMCFLAGS} ${_EMDEP} -c ${.CURDIR}/src/${_s} -o ${.TARGET}
+	${EMCC} ${EMCFLAGS} ${_WEBGPU_CFLAGS.${_s}} ${_EMDEP} \
+	    -c ${.CURDIR}/src/${_s} -o ${.TARGET}
 .endfor
 .for _s in ${UCL_SRCS}
 OBJS+=		${.OBJDIR}/${_s:R}.wo
@@ -118,6 +127,16 @@ ${.OBJDIR}/qrcodegen.wo: ${.CURDIR}/vendor/qrcodegen/qrcodegen.c
 .endfor
 
 all: ${DIST}/sw.js
+
+# WebGPU settings may change without a source timestamp change. Clear
+# the record before changing any output, so retrying or reverting a
+# partial build rebuilds the renderer and shell.
+_WEBGPU_PREV!=	cat ${_WEBGPU_CONFIG:Q} 2>/dev/null || true
+.if "${_WEBGPU_PREV}" != "${_WEBGPU_MODE}"
+${.OBJDIR}/glmap.wo ${DIST}/arcana.js ${DIST}/sw.js: _webgpu_changed .PHONY
+_webgpu_changed: .PHONY
+	@rm -f "${_WEBGPU_CONFIG}"
+.endif
 
 # emcc writes the JS loader and its WASM module together.
 .PRECIOUS: ${DIST}/arcana.js
@@ -253,7 +272,10 @@ ${DIST}/sw.js: ${.CURDIR}/web/sw.js ${SHELL_FILES}
 	    do printf ',"%s"' $$f; done`]" && \
 	sed -e "s/__BUILD__/$$id/" -e "s|__FILES__|$$files|" \
 	    ${.CURDIR}/web/sw.js > "$$stage/sw.js" && \
-	mv "$$stage/sw.js" "${.TARGET}"
+	mv "$$stage/sw.js" "${.TARGET}" && \
+	printf '%s\n' ${_WEBGPU_MODE:Q} > "$$stage/webgpu-config" && \
+	{ cmp -s "$$stage/webgpu-config" "${_WEBGPU_CONFIG}" || \
+	    mv "$$stage/webgpu-config" "${_WEBGPU_CONFIG}"; }
 
 install: .PHONY
 	${INSTALL} -d ${DESTDIR}${WWWDIR}/icons ${DESTDIR}${WWWDIR}/fonts
@@ -261,6 +283,6 @@ install: .PHONY
 	    sw.js; do ${INSTALL} -m 0444 $$f ${DESTDIR}${WWWDIR}/$$f; done
 
 clean: .PHONY
-	rm -rf ${OBJS} ${MKICON} ${DIST} ${.OBJDIR}/arcana.md
+	rm -rf ${OBJS} ${MKICON} ${DIST} ${.OBJDIR}/arcana.md ${_WEBGPU_CONFIG}
 
 .include <bsd.obj.mk>
