@@ -119,6 +119,13 @@ ${.OBJDIR}/qrcodegen.wo: ${.CURDIR}/vendor/qrcodegen/qrcodegen.c
 
 all: ${DIST}/sw.js
 
+# emcc writes the JS loader and its WASM module together.
+.if !exists(${DIST}/arcana.wasm)
+${DIST}/arcana.js: .PHONY
+.endif
+${DIST}/arcana.wasm: ${DIST}/arcana.js
+	@test -s ${.TARGET}
+
 ${DIST}/arcana.js: ${OBJS} ${.CURDIR}/js/bridge.js
 	mkdir -p ${DIST}
 	${EMCC} ${EMLDOPT} ${EMLDFLAGS} ${OBJS} -o ${.TARGET}
@@ -187,37 +194,42 @@ check-yang: .PHONY
 SHELL_FILES=	${STATIC:S,^,${DIST}/,} ${DIST}/arcana.js \
 		${DIST}/yang.json ${DIST}/jobs.json \
 		${DIST}/morphdom-umd.min.js ${FONTS:S,^,${DIST}/fonts/,} \
-		${ICONS:S,^,${DIST}/icons/,} ${XTERM:S,^,${DIST}/,}
+		${ICONS:S,^,${DIST}/icons/,} ${XTERM:S,^,${DIST}/,} ${DIST}/arcana.wasm
 
-${STATIC:S,^,${DIST}/,}: ${STATIC:S,^,${.CURDIR}/web/,}
+.for _f in ${STATIC}
+${DIST}/${_f}: ${.CURDIR}/web/${_f}
 	mkdir -p ${DIST}
-	cp ${.CURDIR}/web/${.TARGET:T} ${.TARGET}
+	cp ${.ALLSRC} ${.TARGET}
+.endfor
 ${DIST}/morphdom-umd.min.js: ${.CURDIR}/vendor/morphdom/morphdom-umd.min.js
+	mkdir -p ${DIST}
 	cp ${.ALLSRC} ${.TARGET}
 .for _x in ${XTERM}
 ${DIST}/${_x}: ${.CURDIR}/vendor/xterm/${_x}
 	mkdir -p ${DIST}
 	cp ${.ALLSRC} ${.TARGET}
 .endfor
-${FONTS:S,^,${DIST}/fonts/,}:
+.for _f in ${FONTS}
+${DIST}/fonts/${_f}: ${.CURDIR}/vendor/fonts/${_f}
 	mkdir -p ${DIST}/fonts
-	cp ${.CURDIR}/vendor/fonts/${.TARGET:T} ${.TARGET}
+	cp ${.ALLSRC} ${.TARGET}
+.endfor
 ${DIST}/icons/icon.svg: ${.CURDIR}/web/icon.svg
 	mkdir -p ${DIST}/icons
 	cp ${.ALLSRC} ${.TARGET}
 
 # The service worker caches the shell under a name that changes with it.
 ${DIST}/sw.js: ${.CURDIR}/web/sw.js ${SHELL_FILES}
-	cd ${DIST} && id=`cat ${SHELL_FILES:S,^${DIST}/,,} arcana.wasm | \
+	cd ${DIST} && id=`cat ${SHELL_FILES:S,^${DIST}/,,} | \
 	    cksum | cut -d' ' -f1` && \
-	files="[\"./\"`for f in ${SHELL_FILES:S,^${DIST}/,,} arcana.wasm; \
+	files="[\"./\"`for f in ${SHELL_FILES:S,^${DIST}/,,}; \
 	    do printf ',"%s"' $$f; done`]" && \
 	sed -e "s/__BUILD__/$$id/" -e "s|__FILES__|$$files|" \
 	    ${.CURDIR}/web/sw.js > ${.TARGET}
 
 install: .PHONY
 	${INSTALL} -d ${DESTDIR}${WWWDIR}/icons ${DESTDIR}${WWWDIR}/fonts
-	cd ${DIST} && for f in ${SHELL_FILES:S,^${DIST}/,,} arcana.wasm \
+	cd ${DIST} && for f in ${SHELL_FILES:S,^${DIST}/,,} \
 	    sw.js; do ${INSTALL} -m 0444 $$f ${DESTDIR}${WWWDIR}/$$f; done
 
 clean: .PHONY
