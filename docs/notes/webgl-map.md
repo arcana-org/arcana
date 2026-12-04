@@ -119,9 +119,11 @@ part to take out again: WebGL 2 alone does the whole of stage 4.
 
 ## Next
 
-The cost left is not the pointer's: at a few hundred links each poll's
-answer (every host, every five seconds) rebuilds the links and the
-whole map's HTML.  Drawing again only when what a host said changed,
-and the links and nodes themselves on the canvas with the SVG holding
-only what is picked, labelled or focused, is what would take the map
-to a thousand links.
+The fleet map polls each host every five seconds. Since Console
+0.495.10, background replies can share a redraw scheduled 32 ms after
+the first reply. The browser case `pwa_map_poll_burst` verifies that a
+single draw displays both hosts' updated interface counts. Each full
+draw still rebuilds the links and the map's HTML. Further work for a
+thousand-link map includes skipping draws when host data is unchanged
+and drawing links and nodes on the canvas, with SVG for selection,
+labels and keyboard focus.

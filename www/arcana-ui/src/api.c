@@ -27,6 +27,7 @@ struct inflight {
 	int		 node, tab;
 	int		 op;		/* the task it is, or 0 */
 	bool		 awaited;	/* op: the task that awaited it; else a quiet poll */
+	bool		 background;	/* a read asked for by the page */
 	/* A read of the host shown, for a callback with no context of its
 	 * own: the shown host's generation then (api_gen()), its id. */
 	unsigned int	 gen;
@@ -204,6 +205,7 @@ api_hdr(const char *method, const char *url, const char *body,
 		/* The page's own poll: a task too, shown apart from what
 		 * was asked for, so that every exchange can be seen. */
 		p->op = op_quiet_begin(method, url);
+	p->background = rd && !p->awaited && (app.quiet || app.polling);
 	/* A change: the control that asked for it busy until answered. */
 	if (!rd)
 		arc_busy(id);
@@ -223,6 +225,14 @@ api_etag(void)
 	return (cur_etag);
 }
 
+static bool
+fleet_map(void)
+{
+
+	return (app.screen == SCREEN_CONSOLE && app.node == NODE_NETWORK &&
+	    app.netsect == NETSECT_MAP);
+}
+
 EMSCRIPTEN_KEEPALIVE void
 arc_on_http(int id, int status, char *text, char *etag)
 {
@@ -230,6 +240,7 @@ arc_on_http(int id, int status, char *text, char *etag)
 	ucl_object_t	*o;
 	const char	*err;
 	char		 why[320], rcwhy[600];
+	bool		 map_poll;
 
 	if ((pp = lookup(id)) == NULL) {
 		free(text);
@@ -237,6 +248,7 @@ arc_on_http(int id, int status, char *text, char *etag)
 		return;
 	}
 	p = *pp;
+	map_poll = p.background && fleet_map();
 	memset(pp, 0, sizeof(*pp));
 	o = status != 0 && text[0] != '\0' ? json_parse(text) : NULL;
 	/* The console's reason: error.message, RESTCONF's (rc.c), or an
@@ -290,7 +302,10 @@ arc_on_http(int id, int status, char *text, char *etag)
 		ucl_object_unref(o);
 	free(text);
 	free(etag);
-	render();
+	if (map_poll && fleet_map())
+		render_poll();
+	else
+		render();
 }
 
 void

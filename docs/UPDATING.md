@@ -93,6 +93,13 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.10
+
+- The fleet network map combines background replies received within
+  32 milliseconds into a single redraw. Each host's data is still
+  processed as it arrives, and navigation and user actions draw
+  immediately.
+
 ### Agent 0.352.22
 
 - Safe removal of a saved interface address checks what netif will read

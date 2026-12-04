@@ -13223,6 +13223,76 @@ map_open(void)
 }
 
 /*
+ * Hold one scheduled interface read per host and resolve both in the
+ * same turn.  Count completed page draws by the title render sets,
+ * through the draw that shows both hosts' new interface counts.
+ */
+ATF_TC_WITH_CLEANUP(pwa_map_poll_burst);
+ATF_TC_HEAD(pwa_map_poll_burst, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "A burst of fleet map poll replies draws once");
+	atf_tc_set_md_var(tc, "timeout", "120");
+}
+ATF_TC_BODY(pwa_map_poll_burst, tc)
+{
+	double	 ms;
+	int	 immediate, draws;
+
+	prologue(tc, 2);
+	map_open();
+	run("const fetch0 = window.fetch; const b = window.mapBurst = "
+	    "{ pending: new Map(), draws: 0, immediate: -1, seen: 0 }; "
+	    "window.fetch = function (u, o) { "
+	    "const m = /\\/host=([^/]+)\\/arcana-network:network"
+	    "\\/interfaces$/.exec(String(u)); "
+	    "if (!m || !o || o.method !== 'POST' || "
+	    "JSON.parse(o.body)['arcana-network:input']?.jail "
+	    "|| b.pending.has(m[1])) return fetch0.apply(this, arguments); "
+	    "return new Promise(resolve => b.pending.set(m[1], resolve)); };");
+	wait_js("window.mapBurst.pending.size === 2", 30);
+	run("window.dispatchEvent(new Event('offline')); "
+	    "const b = window.mapBurst, counts = new Map(); "
+	    "const title = Object.getOwnPropertyDescriptor(Document.prototype, "
+	    "'title'); "
+	    "Object.defineProperty(document, 'title', { configurable: true, "
+	    "get: () => title.get.call(document), set(v) { "
+	    "title.set.call(document, v); b.draws++; "
+	    "const nodes = [...document.querySelectorAll('svg.topo .tnode')]; "
+	    "const both = [...counts].every(([id, n]) => nodes.find(e => "
+	    "e.dataset.arg === id)?.querySelector('text.sub').textContent"
+	    ".startsWith(n + ' if')); "
+	    "if (!b.seen && counts.size === 2 && both) { b.seen = b.draws; "
+	    "b.ms = performance.now() - b.started; } } }); "
+	    "b.started = performance.now(); "
+	    "for (const [id, done] of b.pending) { const n = 11 + counts.size; "
+	    "counts.set(id, n); const interfaces = Array.from({ length: n }, "
+	    "(_, i) => ({ name: 'burst' + i, up: true })); "
+	    "const r = new Response(); r.text = () => Promise.resolve("
+	    "JSON.stringify({ 'arcana-network:output': { time: String(Date.now()), "
+	    "interfaces } })); done(r); } "
+	    "queueMicrotask(() => queueMicrotask(() => { b.immediate = b.draws; "
+	    "}));");
+	wait_js("window.mapBurst.immediate >= 0 && window.mapBurst.seen > 0", 20);
+	immediate = (int)js_num("window.mapBurst.immediate");
+	draws = (int)js_num("window.mapBurst.seen");
+	ms = js_num("window.mapBurst.ms");
+	fprintf(stderr, "2 fleet replies: %d immediate draws, %d draws "
+	    "for both updates, %.1f ms\n", immediate, draws, ms);
+	ATF_CHECK(immediate == 0);
+	ATF_CHECK(draws == 1);
+	run("delete document.title;");
+	ATF_CHECK(js_true("(() => { document.querySelector('button[data-act="
+	    "select-fleet]').click(); return location.hash === '#/' && "
+	    "!document.querySelector('svg.topo'); })()"));
+}
+ATF_TC_CLEANUP(pwa_map_poll_burst, tc)
+{
+
+	browser_stop();
+}
+
+/*
  * What a pointer move costs the page, measured in the browser: the
  * time spent in arc_on_action (the action and the drawing after it)
  * for forty moves of a host, forty of the map, and forty turns of the
@@ -18328,6 +18398,7 @@ ATF_TP_ADD_TCS(tp)
 {
 
 	ATF_TP_ADD_TC(tp, pwa_map_fleet);
+	ATF_TP_ADD_TC(tp, pwa_map_poll_burst);
 	ATF_TP_ADD_TC(tp, pwa_flows_security);
 	ATF_TP_ADD_TC(tp, pwa_security_jail);
 	ATF_TP_ADD_TC(tp, pwa_security_rules_jail);

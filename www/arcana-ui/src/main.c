@@ -33,11 +33,13 @@ struct app app = {
 static double	last_health, last_tick_render, last_update;
 static bool	in_action;	/* arc_on_action() is running */
 static bool	draw_owed;	/* a draw waited for the hand to let go */
+static long	poll_draw;	/* timer for a batch of fleet map replies */
 static char	loc_shown[600];	/* the page's address names this */
 static char	loc_wanted[600];	/* to go to once the hosts are known */
 
 #define	OTHERS_EVERY	3	/* the hosts not selected: every third refresh,
 				 * without the fleet's stream */
+#define	POLL_DRAW_MS	32
 
 static void	tick(void *);
 static void	close_service(void);
@@ -46,6 +48,24 @@ static void	submit_form(const char *, const ucl_object_t *);
 static void	loc_of(char *, size_t);
 static void	loc_go(const char *);
 static void	loc_show(void);
+
+static void
+poll_draw_cb(void *arg)
+{
+
+	poll_draw = 0;
+	render();
+}
+
+/* More replies share the redraw scheduled by the first one. */
+void
+render_poll(void)
+{
+
+	if (poll_draw == 0)
+		poll_draw = emscripten_set_timeout(poll_draw_cb, POLL_DRAW_MS,
+		    NULL);
+}
 
 /*
  * Rebuild the page.  On the console, each region is rebuilt in C (cheap)
@@ -62,6 +82,11 @@ render(void)
 	char			 title[128];
 	int			 r;
 
+	/* A draw already asked for also includes all replies so far. */
+	if (poll_draw != 0) {
+		emscripten_clear_timeout(poll_draw);
+		poll_draw = 0;
+	}
 	/*
 	 * While the hand moves what the map draws by itself (a host, a
 	 * line, the whole drawing), a draw from anywhere else (an answer,

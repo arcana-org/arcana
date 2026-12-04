@@ -728,6 +728,7 @@ extern struct app app;
 
 /* main.c */
 void		 render(void);
+void		 render_poll(void);
 void		 loc_pending(void);
 void		 toast(bool, const char *, ...)
 		    __attribute__((format(printf, 2, 3)));
