@@ -93,6 +93,12 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.13
+
+- The fleet map groups redraws as jail and host details arrive for
+  newly discovered hosts. The host list appears immediately, and
+  errors and user actions still update the page immediately.
+
 ### Console 0.495.12
 
 - A UI build now fails if it cannot checksum the application shell or

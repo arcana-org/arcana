@@ -13293,6 +13293,100 @@ ATF_TC_CLEANUP(pwa_map_poll_burst, tc)
 }
 
 /*
+ * The host list arrives before its inventory.  Bursts of jail/host
+ * replies fill in vnet nodes, while an error, removal and navigation
+ * remain visible at their usual entry points.
+ */
+ATF_TC_WITH_CLEANUP(pwa_map_inventory_burst);
+ATF_TC_HEAD(pwa_map_inventory_burst, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "The first fleet inventory batches map draws");
+	atf_tc_set_md_var(tc, "timeout", "120");
+}
+ATF_TC_BODY(pwa_map_inventory_burst, tc)
+{
+
+	prologue(tc, 2);
+	map_open();
+	click_at("button[data-act=topo-vnet]");
+	wait_js("document.querySelector('button[data-act=topo-vnet]')."
+	    "textContent.includes('all')", 5);
+	run("const fetch0 = window.fetch, title = Object.getOwnPropertyDescriptor("
+	    "Document.prototype, 'title'), b = window.inventoryBurst = { "
+	    "hosts: ['pf1', 'pf2', 'pf3', 'pf4'], jail: new Map(), "
+	    "host: new Map(), draws: 0, immediate: null, roster: null }; "
+	    "Object.defineProperty(document, 'title', { configurable: true, "
+	    "get: () => title.get.call(document), set(v) { "
+	    "title.set.call(document, v); b.draws++; } }); "
+	    "window.fetch = (u, o) => { const url = String(u), "
+	    "m = /host=(pf[1-4])\\/arcana-(jails:jails|host:host)$/.exec(url); "
+	    "if (m) return new Promise(resolve => "
+	    "b[m[2] === 'jails:jails' ? 'jail' : 'host'].set(m[1], resolve)); "
+	    "if (/host=pf[1-4]\\//.test(url)) return Promise.resolve("
+	    "new Response('{}')); "
+	    "if (/\\/restconf\\/data\\/arcana-console:hosts$/.test(url)) "
+	    "return fetch0(u, o).then(async r => { const j = await r.json(); "
+	    "for (const id of b.hosts) j['arcana-console:hosts'].host.push({ "
+	    "id, name: id, uri: 'tcp://' + id + '.example:4310' }); "
+	    "const reply = new Response(null, { status: r.status, headers: "
+	    "r.headers }); reply.text = () => { queueMicrotask(() => "
+	    "queueMicrotask(() => { b.roster = document.querySelectorAll("
+	    "'svg.topo .tnode[data-arg^=pf]').length; })); "
+	    "return Promise.resolve(JSON.stringify(j)); }; return reply; }); "
+	    "return fetch0(u, o); }; "
+	    "b.reload = () => { const el = document.createElement('button'); "
+	    "el.dataset.act = 'servers-again'; document.body.appendChild(el); "
+	    "el.click(); el.remove(); }; "
+	    "b.release = (kind, ids, data, status = 200) => { const n = b.draws; "
+	    "b.immediate = null; for (const id of ids) { const r = new Response("
+	    "null, { status }); r.text = () => Promise.resolve(JSON.stringify("
+	    "data)); b[kind].get(id)(r); } queueMicrotask(() => queueMicrotask("
+	    "() => { b.immediate = b.draws - n; })); }; b.reload();");
+	wait_js("inventoryBurst.jail.size === 4 && document.querySelectorAll("
+	    "'svg.topo .tnode[data-arg^=pf]').length === 4", 10);
+	ATF_CHECK_EQ((int)js_num("inventoryBurst.roster"), 4);
+	/* Keep other timer/stream draws out of the two controlled bursts. */
+	run("window.dispatchEvent(new Event('offline'));");
+	wait_js("!Object.values(window.arcanaStreams || {}).includes('fleet')",
+	    10);
+	run("inventoryBurst.release('jail', ['pf1', 'pf2'], "
+	    "{ 'arcana-jails:jails': { jail: [{ name: 'room', vnet: true, "
+	    "state: 'running' }] } });");
+	wait_js("inventoryBurst.immediate !== null && "
+	    "inventoryBurst.host.size === 2", 10);
+	ATF_CHECK_EQ((int)js_num("inventoryBurst.immediate"), 0);
+	run("inventoryBurst.release('host', ['pf1', 'pf2'], "
+	    "{ 'arcana-host:host': {} });");
+	wait_js("inventoryBurst.immediate !== null && "
+	    "document.querySelectorAll('svg.topo .tnode.vjail[data-arg^=pf]')"
+	    ".length === 2", 10);
+	ATF_CHECK_EQ((int)js_num("inventoryBurst.immediate"), 0);
+	run("inventoryBurst.release('jail', ['pf3'], { error: 'unavailable' },"
+	    "404);");
+	wait_js("inventoryBurst.immediate !== null && document.querySelector("
+	    "'svg.topo .tnode.down[data-arg=pf3]')", 10);
+	ATF_CHECK_EQ((int)js_num("inventoryBurst.immediate"), 1);
+	ATF_CHECK(js_true("!inventoryBurst.host.has('pf3')"));
+	run("inventoryBurst.hosts.pop(); inventoryBurst.reload();");
+	wait_js("!document.querySelector('svg.topo .tnode[data-arg=pf4]')", 10);
+	ATF_CHECK(js_true("(() => { document.querySelector('button[data-act="
+	    "select-fleet]').click(); return location.hash === '#/' && "
+	    "!document.querySelector('svg.topo'); })()"));
+	run("inventoryBurst.release('jail', ['pf4'], { 'arcana-jails:jails': "
+	    "{ jail: [{ name: 'old', vnet: true, state: 'running' }] } });");
+	wait_js("inventoryBurst.immediate !== null", 10);
+	ATF_CHECK(js_true("!inventoryBurst.host.has('pf4') && "
+	    "location.hash === '#/' && !document.querySelector('svg.topo')"));
+	run("delete document.title;");
+}
+ATF_TC_CLEANUP(pwa_map_inventory_burst, tc)
+{
+
+	browser_stop();
+}
+
+/*
  * What a pointer move costs the page, measured in the browser: the
  * time spent in arc_on_action (the action and the drawing after it)
  * for forty moves of a host, forty of the map, and forty turns of the
@@ -18399,6 +18493,7 @@ ATF_TP_ADD_TCS(tp)
 
 	ATF_TP_ADD_TC(tp, pwa_map_fleet);
 	ATF_TP_ADD_TC(tp, pwa_map_poll_burst);
+	ATF_TP_ADD_TC(tp, pwa_map_inventory_burst);
 	ATF_TP_ADD_TC(tp, pwa_flows_security);
 	ATF_TP_ADD_TC(tp, pwa_security_jail);
 	ATF_TP_ADD_TC(tp, pwa_security_rules_jail);

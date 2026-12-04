@@ -176,6 +176,7 @@ int		 api_hdr(const char *, const char *, const char *,
 		    const char *, api_cb *, void *);
 const char	*api_etag(void);
 void		 api_reads(void);
+void		 api_prefetch(void);
 void		 api_keep(void);
 unsigned int	 api_gen(void);
 bool		 api_stale(unsigned int, const char *);

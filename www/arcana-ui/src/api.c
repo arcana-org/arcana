@@ -28,6 +28,7 @@ struct inflight {
 	int		 op;		/* the task it is, or 0 */
 	bool		 awaited;	/* op: the task that awaited it; else a quiet poll */
 	bool		 background;	/* a read asked for by the page */
+	bool		 prefetch;	/* batch successful replies only */
 	/* A read of the host shown, for a callback with no context of its
 	 * own: the shown host's generation then (api_gen()), its id. */
 	unsigned int	 gen;
@@ -39,6 +40,7 @@ struct inflight {
 static struct inflight	pend[MAX_PENDING];
 static int		lastid;
 static bool		reads;		/* the next request only reads */
+static bool		prefetch;	/* the next read fills in the host list */
 static bool		keep;		/* ... is answered whatever is shown */
 static unsigned int	gen;		/* of the host shown */
 static char		gen_sid[9];
@@ -142,17 +144,27 @@ api_reads(void)
 	reads = true;
 }
 
+/* The next read is part of the initial host inventory. */
+void
+api_prefetch(void)
+{
+
+	prefetch = true;
+}
+
 /* The same with headers of the caller's own, "Name: value" a line. */
 int
 api_hdr(const char *method, const char *url, const char *body,
     const char *hdrs, api_cb *cb, void *arg)
 {
 	struct inflight	*p;
-	bool		 rd, k;
+	bool		 rd, k, pre;
 	int		 id;
 
 	rd = reads || strcmp(method, "GET") == 0;
 	reads = false;
+	pre = prefetch;
+	prefetch = false;
 	k = keep;
 	keep = false;
 
@@ -206,6 +218,7 @@ api_hdr(const char *method, const char *url, const char *body,
 		 * was asked for, so that every exchange can be seen. */
 		p->op = op_quiet_begin(method, url);
 	p->background = rd && !p->awaited && (app.quiet || app.polling);
+	p->prefetch = rd && !p->awaited && pre;
 	/* A change: the control that asked for it busy until answered. */
 	if (!rd)
 		arc_busy(id);
@@ -248,7 +261,6 @@ arc_on_http(int id, int status, char *text, char *etag)
 		return;
 	}
 	p = *pp;
-	map_poll = p.background && fleet_map();
 	memset(pp, 0, sizeof(*pp));
 	o = status != 0 && text[0] != '\0' ? json_parse(text) : NULL;
 	/* The console's reason: error.message, RESTCONF's (rc.c), or an
@@ -262,6 +274,8 @@ arc_on_http(int id, int status, char *text, char *etag)
 	/* None: a change's 204, RESTCONF's. */
 	if (status >= 200 && status < 300 && o == NULL && status != 204)
 		err = "the console sent something that is not JSON";
+	map_poll = fleet_map() && (p.background ||
+	    (p.prefetch && status == 200 && err == NULL));
 	/*
 	 * Every answer means the console is up; a 401 means log in: the
 	 * page loads itself again, nothing of the session kept in it, its

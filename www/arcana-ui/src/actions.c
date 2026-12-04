@@ -33,6 +33,7 @@ struct ctx {
 	char	name[128];
 	int	op;
 	bool	user;
+	bool	prefetch;	/* initial jail and host reads after discovery */
 	bool	dry_run;
 	bool	read;		/* packages: the pending read, not an upgrade */
 	enum pending pend;
@@ -50,6 +51,7 @@ static struct ctx *ctx_new(void);
 static struct op *op_new(const char *, const char *);
 static struct server *server_by_id(const char *);
 static void	merge_jail(struct server *, const ucl_object_t *);
+static void	jails_read(struct server *, bool, bool);
 static char	*emit(const ucl_object_t *);
 static api_cb	 key_added_cb;
 
@@ -1680,7 +1682,7 @@ servers_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 	 * nobody asked for it, whatever page is shown. */
 	for (i = 0; i < app.nservers; i++) {
 		if (app.servers[i].list == NULL)
-			refresh_jails(&app.servers[i], false);
+			jails_read(&app.servers[i], false, true);
 		/* The fleet's cards and Devices show each host's use: read
 		 * now, not at the next tick, ten seconds on. */
 		if ((app.node == NODE_FLEET || app.node == NODE_DEVICES) &&
@@ -1935,7 +1937,10 @@ jails_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 		ucl_array_append(errs, ucl_object_copy(e));
 	kput(l, "conf_errors", errs);
 	c->held = l;
-	host_yread(s, "arcana-host:host", NULL, NULL, false, jails_host_cb, c);
+	if (c->prefetch)
+		api_prefetch();
+	host_yread(s, "arcana-host:host", NULL, NULL, false,
+	    jails_host_cb, c);
 }
 
 static void
@@ -1993,8 +1998,8 @@ jails_host_cb(int status, const ucl_object_t *o, const char *err, void *arg)
  * host or its Jails tab, Refresh) is a task with its trace, even with a
  * periodic one on its way; the periodic ones are not.
  */
-void
-refresh_jails(struct server *s, bool user)
+static void
+jails_read(struct server *s, bool user, bool prefetch)
 {
 	struct ctx	*c;
 	struct op	*op;
@@ -2007,12 +2012,22 @@ refresh_jails(struct server *s, bool user)
 	c = ctx_new();
 	snprintf(c->sid, sizeof(c->sid), "%s", s->id);
 	c->user = user = user && !app.quiet;
+	c->prefetch = prefetch;
 	/* Asked for: a task, its steps drawn as the host takes them. */
 	if (user) {
 		op = op_new("list jails", s->name);
 		c->op = op->id;
 	}
+	if (c->prefetch)
+		api_prefetch();
 	host_yread(s, "arcana-jails:jails", NULL, NULL, user, jails_cb, c);
+}
+
+void
+refresh_jails(struct server *s, bool user)
+{
+
+	jails_read(s, user, false);
 }
 
 struct hrc {
