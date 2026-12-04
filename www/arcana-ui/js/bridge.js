@@ -3914,24 +3914,40 @@ addToLibrary({
 
 	/*
 	 * What is folded on the page, per browser: the boxes shut by their
-	 * heads (view.c's box_shut()).
+	 * heads (view.c's box_shut()).  Read the preference once if a drawing
+	 * needs it, then read it afresh for the next drawing or a toggle.
 	 */
-	$arcOpen: function () {
-		try {
-			var v = JSON.parse(localStorage.getItem("arc_open"));
+	$arcOpen: {
+		drawing: false,
+		folded: null,
+		read: function () {
+			try {
+				var v = JSON.parse(localStorage.getItem("arc_open"));
 
-			return (Array.isArray(v) ? v : []);
-		} catch (e) {
-			return ([]);
-		}
+				return (Array.isArray(v) ? v : []);
+			} catch (e) {
+				return ([]);
+			}
+		},
+	},
+	arc_open_draw__deps: ["$arcOpen"],
+	arc_open_draw: function (on) {
+		arcOpen.drawing = on !== 0;
+		arcOpen.folded = null;
 	},
 	arc_open_get__deps: ["$arcOpen", "$UTF8ToString"],
 	arc_open_get: function (idp) {
-		return (arcOpen().indexOf(UTF8ToString(idp)) !== -1 ? 1 : 0);
+		var id = UTF8ToString(idp);
+
+		if (!arcOpen.drawing)
+			return (arcOpen.read().indexOf(id) !== -1 ? 1 : 0);
+		if (arcOpen.folded === null)
+			arcOpen.folded = new Set(arcOpen.read());
+		return (arcOpen.folded.has(id) ? 1 : 0);
 	},
 	arc_open_set__deps: ["$arcOpen", "$UTF8ToString"],
 	arc_open_set: function (idp, on) {
-		var id = UTF8ToString(idp), v = arcOpen().filter(function (x) {
+		var id = UTF8ToString(idp), v = arcOpen.read().filter(function (x) {
 			return (x !== id);
 		});
 

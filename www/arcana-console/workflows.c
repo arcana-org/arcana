@@ -4136,35 +4136,81 @@ run_yang(const ucl_object_t *r)
 	return (o);
 }
 
-/* arcana-console:runs's value: the last runs the request may read; run
- * one (unless 0) with its traces. */
-ucl_object_t *
-runs_yang(struct http_request *req, uint32_t one)
+struct run_read {
+	struct task		 task;
+	ucl_object_t		*top, *full;
+	const ucl_object_t	*entry;
+	uint32_t		 one;
+	bool			 tenant_user;
+};
+
+static int
+runs_read_run(struct task *task)
 {
-	ucl_object_t		*top, *o, *l, *full;
+	struct run_read	*w = (struct run_read *)task;
+
+	w->top = runs_load();
+	if (w->top != NULL && w->one != 0 &&
+	    (w->entry = run_entry(w->top, w->one)) != NULL &&
+	    run_readable(&task->who, w->entry, ROLE_VIEWER, w->tenant_user))
+		w->full = run_full(w->entry, w->one);
+	return (WEB_OK);
+}
+
+bool
+runs_read(struct http_request *req, uint32_t one)
+{
+	struct run_read	*w = req->run_read;
+
+	if (w != NULL && task_finished(&w->task))
+		return (true);
+	http_request_sleep(req);
+	if (w == NULL) {
+		w = xcalloc(1, sizeof(*w));
+		req->run_read = w;
+		w->one = one;
+		task_create(&w->task, runs_read_run);
+		task_bind_request(&w->task, req);
+		w->tenant_user = w->task.who.kind == P_USER &&
+		    user_tenant(w->task.who.name)[0] != '\0';
+		task_run(&w->task);
+	}
+	return (false);
+}
+
+void
+runs_read_free(struct http_request *req)
+{
+	struct run_read	*w = req->run_read;
+
+	if (w == NULL || !task_finished(&w->task))
+		return;
+	task_destroy(&w->task);
+	ucl_object_unref(w->top);
+	ucl_object_unref(w->full);
+	free(w);
+	req->run_read = NULL;
+}
+
+/* Filter the saved index using the caller's current access. */
+ucl_object_t *
+runs_yang(struct http_request *req)
+{
+	struct run_read		*w = req->run_read;
+	ucl_object_t		*o, *l;
 	const ucl_object_t	*r;
-	ucl_object_iter_t	 it;
+	ucl_object_iter_t	 it = NULL;
 	struct principal	 p;
 	bool			 tenant_user;
 
 	req_principal(req, &p);
 	tenant_user = p.kind == P_USER && user_tenant(p.name)[0] != '\0';
-	top = runs_load();
 	l = ucl_object_typed_new(UCL_ARRAY);
-	it = NULL;
-	while (top != NULL && (r = ucl_object_iterate(ucl_object_lookup(top,
-	    "runs"), &it, true)) != NULL) {
-		if (!run_readable(&p, r, ROLE_VIEWER, tenant_user))
-			continue;
-		if (one != 0 && (uint32_t)ucl_object_toint(ucl_object_lookup(r,
-		    "id")) == one && (full = run_full(r, one)) != NULL) {
-			ucl_array_append(l, run_yang(full));
-			ucl_object_unref(full);
-		} else
-			ucl_array_append(l, run_yang(r));
-	}
-	if (top != NULL)
-		ucl_object_unref(top);
+	while (w->top != NULL && (r = ucl_object_iterate(ucl_object_lookup(
+	    w->top, "runs"), &it, true)) != NULL)
+		if (run_readable(&p, r, ROLE_VIEWER, tenant_user))
+			ucl_array_append(l, run_yang(r == w->entry &&
+			    w->full != NULL ? w->full : r));
 	o = ucl_object_typed_new(UCL_OBJECT);
 	put(o, "run", l);
 	return (o);

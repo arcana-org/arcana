@@ -93,6 +93,16 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.11, Console 0.495.3
+
+- The source updater builds in parallel according to the host's CPU
+  count and free memory. Installation remains serial.
+- Native builds compile the generated YANG schema and codec adapters
+  without optimization. The codec library keeps its usual flags.
+- The Console reads workflow run indexes and traces in worker tasks so
+  other requests can proceed during storage reads.
+- The browser reads panel fold preferences once per render.
+
 ### Agent 0.352.10
 
 - Rollback of interface address changes, interface settings and clone

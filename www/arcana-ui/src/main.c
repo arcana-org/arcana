@@ -89,6 +89,7 @@ render(void)
 				last[r] = NULL;
 			}
 		}
+		arc_open_draw(1);
 		for (r = 0; r < VIEW_REGIONS; r++) {
 			h_reset(&h);
 			view_region(&h, r);
@@ -98,6 +99,7 @@ render(void)
 			free(last[r]);
 			last[r] = strdup(h.s);
 		}
+		arc_open_draw(0);
 		arc_set_class("body", "with-drawer", view_with_drawer());
 	}
 	s = cur_server();

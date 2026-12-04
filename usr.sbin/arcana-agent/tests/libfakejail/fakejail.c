@@ -1699,18 +1699,19 @@ file_is(int fd, const char *name, bool prefix)
 	    strcmp(base, name) == 0);
 }
 
-static void
+static bool
 pause_once(const char *hold, const char *started, const char *release)
 {
 	int	marker;
 
 	if (unlink(hold) == -1)
-		return;
+		return (false);
 	marker = open(started, O_WRONLY | O_CREAT, 0600);
 	if (marker != -1)
 		close(marker);
 	for (int i = 0; i < 600 && access(release, F_OK) == -1; i++)
 		usleep(20000);
+	return (true);
 }
 
 /* A plugin writer reads its state after checking the owner's accounts. */
@@ -1733,6 +1734,19 @@ stat(const char *path, struct stat *sb)
 	    strcmp(base + 1, "sdwan-state.json") == 0)
 		pause_once("state-read.hold", "state-read.started",
 		    "state-read.release");
+	if (getenv("FAKE_RUN_READ") != NULL &&
+	    (base = strrchr(path, '/')) != NULL &&
+	    (strcmp(base + 1, "runs.json") == 0 ||
+	    strcmp(base + 1, "77.json") == 0) &&
+	    pause_once(strcmp(base + 1, "runs.json") == 0 ?
+		    "run-index.hold" : "run-trace.hold", "run-read.started",
+		    "run-read.release")) {
+		int fd;
+
+		fd = open("run-read.finished", O_WRONLY | O_CREAT, 0600);
+		if (fd != -1)
+			close(fd);
+	}
 	return (getstat(path, sb));
 }
 

@@ -1240,6 +1240,26 @@ tree_unchanged(struct work *w, const char *src, const char *commit,
 	return (why);
 }
 
+/* Leave room for linkers and other services on the build host. */
+static unsigned int
+console_build_jobs(void)
+{
+	uint64_t	 free_mib;
+	size_t		 len;
+	long		 cpus;
+	unsigned int	 free_pages;
+
+	cpus = sysconf(_SC_NPROCESSORS_ONLN);
+	len = sizeof(free_pages);
+	if (cpus < 2 || sysctlbyname("vm.stats.vm.v_free_count", &free_pages,
+	    &len, NULL, 0) != 0)
+		return (1);
+	free_mib = (uint64_t)free_pages * getpagesize() / (1024 * 1024);
+	if (free_mib <= 2048)
+		return (1);
+	return (MAX(1, MIN((uint64_t)cpus, (free_mib - 2048) / 768)));
+}
+
 /*
  * The whole tree built and installed on this host from the repository,
  * for the console to update itself where it runs: make as the build
@@ -1277,7 +1297,8 @@ console_update(struct work *w, const char *source, const char *ref,
 	argv[n++] = "-C";
 	argv[n++] = src;
 	argv[n++] = "MK_TESTS=no";
-	argv[n] = NULL;
+	argv[n] = wfmt(w, "-j%u", console_build_jobs());
+	argv[n + 1] = NULL;
 	if (run_as(w, unpriv, argv, &res) != 0) {
 		rsp->error = wtext(w, exec_error(w, &res, "make"));
 		return (0);

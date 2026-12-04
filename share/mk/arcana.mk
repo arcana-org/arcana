@@ -62,6 +62,10 @@ TESTSBASE?=	${PREFIX}/tests
 CSTD?=		c17
 WARNS?=		6
 
+# The generated schema contains tables and codec adapters. The
+# implementation of the codec is compiled with the usual flags.
+CFLAGS.ymodel_schema.c+=	-O0
+
 # cblink: the transport between arcana-agent and its clients.  It comes
 # with the tree as the submodule cblink/ (git submodule update --init):
 # the top-level make builds it first, in its own object directory, and

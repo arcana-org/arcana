@@ -81,6 +81,7 @@ void		 arc_loc_set(const char *, int);
 char		*arc_hostname(void);
 char		*arc_origin(void);
 int		 arc_fx_get(void);
+void		 arc_open_draw(int);
 int		 arc_open_get(const char *);
 void		 arc_open_set(const char *, int);
 int		 arc_queue_get(void);

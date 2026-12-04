@@ -1999,6 +1999,7 @@ start(const atf_tc_t *tc, int port, const char *webroot)
 	if (getenv("FAKE_HOST_DNS") != NULL ||
 	    getenv("FAKE_SDWAN_STATE_SAVE") != NULL ||
 	    getenv("FAKE_SDWAN_STATE_READ") != NULL ||
+	    getenv("FAKE_RUN_READ") != NULL ||
 	    getenv("FAKE_SDWAN_LEASE") != NULL || getenv("FAKE_FEED_SAVE") != NULL ||
 	    getenv("FAKE_CLUSTER_SETUP_SAVE") != NULL ||
 	    getenv("FAKE_CLUSTER_ACCOUNT_SAVE") != NULL ||

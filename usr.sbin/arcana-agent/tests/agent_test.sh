@@ -23635,7 +23635,7 @@ EOS
 	atf_check -o match:'^Console: +installed, restarting' \
 	    -o match:'fake-make -C .*/build/src MK_TESTS=no install' \
 	    "$JGC" -t -c "$SOCK" console-update https://example.org/arcana.git
-	atf_check -o match:'build/src MK_TESTS=no$' \
+	atf_check -o match:'build/src MK_TESTS=no -j[1-9][0-9]*$' \
 	    -o match:'build/src MK_TESTS=no install$' cat made
 	# A build's programs have a home: emcc will not run without one.
 	atf_check -o match:"^HOME=$(pwd)/build\$" cat made

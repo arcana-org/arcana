@@ -682,6 +682,7 @@ api_restconf_data_free(struct http_request *req)
 {
 
 	if (data_root(req->path) || vn_path(req->path)) {
+		runs_read_free(req);
 		servers_dns_free(req);
 		api_vn_free(req);
 	} else

@@ -559,10 +559,9 @@ may(struct http_request *req, const char *path, bool mutate)
 	return (req_may_path(req, path, mutate, NULL, why, sizeof(why)) == 0);
 }
 
-/* Part p's value as its store has it, as the request may see it; run one
- * with its traces. */
+/* Part p's value as its store has it, as the request may see it. */
 static ucl_object_t *
-value_of(struct http_request *req, const struct part *p, uint32_t one)
+value_of(struct http_request *req, const struct part *p)
 {
 	ucl_object_t	*o;
 
@@ -579,7 +578,7 @@ value_of(struct http_request *req, const struct part *p, uint32_t one)
 	if (strcmp(p->name, "workflows") == 0)
 		return (workflows_yang(req));
 	if (strcmp(p->name, "runs") == 0)
-		return (runs_yang(req, one));
+		return (runs_yang(req));
 	if (strcmp(p->name, "templates") == 0)
 		return (templates_yang(req));
 	if (strcmp(p->name, "labels") == 0)
@@ -622,13 +621,15 @@ cyang_into(struct http_request *req, ucl_object_t *top)
 
 	if (may(req, CYANG_DATA "hosts", false) && !servers_local(req))
 		return (false);
+	if (may(req, CYANG_DATA "runs", false) && !runs_read(req, 0))
+		return (false);
 	for (size_t i = 0; i < nitems(parts); i++) {
 		snprintf(path, sizeof(path), CYANG_DATA "%s", parts[i].name);
 		if (!may(req, path, false))
 			continue;
 		refresh_view(&parts[i]);
 		snprintf(key, sizeof(key), MODULE ":%s", parts[i].name);
-		put(top, key, value_of(req, &parts[i], 0));
+		put(top, key, value_of(req, &parts[i]));
 	}
 	return (true);
 }
@@ -655,8 +656,8 @@ top_named(const char *name)
  * NULL and why: a store's view not of the module.
  */
 static cbl_dtree *
-tree_of(struct http_request *req, const struct part *p, uint32_t one,
-    ucl_object_t **doc, cbl_yarena *a, char *why, size_t len)
+tree_of(struct http_request *req, const struct part *p, ucl_object_t **doc,
+    cbl_yarena *a, char *why, size_t len)
 {
 	const struct cbl_ynode	*n;
 	const ucl_object_t	*v;
@@ -666,8 +667,7 @@ tree_of(struct http_request *req, const struct part *p, uint32_t one,
 	*doc = ucl_object_typed_new(UCL_OBJECT);
 	for (size_t i = 0; i < nitems(parts); i++)
 		if (&parts[i] == p || (p->trio && parts[i].trio))
-			put(*doc, parts[i].name, value_of(req, &parts[i],
-			    one));
+			put(*doc, parts[i].name, value_of(req, &parts[i]));
 	if ((t = cbl_dtree_new(&ymodel_schema)) == NULL) {
 		snprintf(why, len, "out of memory");
 		return (NULL);
@@ -1023,17 +1023,23 @@ serve_data(struct http_request *req, const struct part *p,
 		restconf_free(r);
 		return (WEB_OK);
 	}
-	/* A run named: its traces. */
-	if (strcmp(p->name, "runs") == 0 && strncmp(req->path, CYANG_DATA
-	    "runs/run=", sizeof(CYANG_DATA) + 8) == 0) {
-		e = req->path + sizeof(CYANG_DATA) + 8;
-		one = (uint32_t)strtoul(e, NULL, 10);
+	if (p->writes == &run_writes) {
+		/* A run named: its traces. */
+		if (strncmp(req->path, CYANG_DATA "runs/run=",
+		    sizeof(CYANG_DATA) + 8) == 0) {
+			e = req->path + sizeof(CYANG_DATA) + 8;
+			one = (uint32_t)strtoul(e, NULL, 10);
+		}
+		if (!runs_read(req, one)) {
+			restconf_free(r);
+			return (WEB_RETRY);
+		}
 	}
 	if ((a = cbl_yarena_new()) == NULL) {
 		restconf_free(r);
 		return (restconf_error(req, 500, "out of memory"));
 	}
-	if ((t = tree_of(req, p, one, &doc, a, err, sizeof(err))) == NULL) {
+	if ((t = tree_of(req, p, &doc, a, err, sizeof(err))) == NULL) {
 		log_msg(LOG_ERR, "%s:%s: %s", MODULE, p->name, err);
 		ucl_object_unref(doc);
 		cbl_yarena_free(a);
@@ -1152,6 +1158,7 @@ api_cyang_free(struct http_request *req)
 {
 	struct cyang_write	*w = req->hdlr_extra;
 
+	runs_read_free(req);
 	if (w == NULL) {
 		servers_dns_free(req);
 		return;

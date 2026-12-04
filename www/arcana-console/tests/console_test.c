@@ -30612,6 +30612,140 @@ ATF_TC_BODY(workflow_store_order, tc)
 	resp_free(&r);
 }
 
+CONSOLE_TC(run_reads_responsive, "The Console answers health while a "
+    "workflow run read waits for disk")
+ATF_TC_BODY(run_reads_responsive, tc)
+{
+	static const struct {
+		const char	*hold, *path, *field, *value;
+	} reads[] = {
+		{ "run-index.hold", CC "runs",
+		    "arcana-console:runs.run.0.name", "summary" },
+		{ "run-trace.hold", CC "runs/run=77",
+		    "arcana-console:run.0.name", "trace" },
+		{ "run-index.hold", "/restconf/data",
+		    "arcana-console:runs.run.0.name", "summary" },
+	};
+	struct authn	 a;
+	struct resp	 r;
+	pid_t		 reader, health;
+	int		 status;
+	bool		 responsive;
+
+	ATF_REQUIRE(setenv("FAKE_RUN_READ", "1", 1) == 0);
+	start(tc, 0, NULL);
+	enrol(&a);
+	put("data/runs.json", "{\"runs\":[{\"id\":77,\"name\":\"summary\","
+	    "\"state\":\"done\"}]}");
+	put("data/runs/77.json", "{\"id\":77,\"name\":\"trace\","
+	    "\"state\":\"running\"}");
+	for (size_t i = 0; i < nitems(reads); i++) {
+		put(reads[i].hold, "");
+		ATF_REQUIRE((reader = fork()) != -1);
+		if (reader == 0) {
+			const char *value;
+
+			http("GET", reads[i].path, NULL, &r);
+			value = jstr(&r, reads[i].field);
+			put("run-read.replied", "");
+			_exit(r.status == 200 && value != NULL &&
+			    strcmp(value, reads[i].value) == 0 ? 0 : 1);
+		}
+		wait_for("run-read.started");
+		ATF_REQUIRE((health = fork()) != -1);
+		if (health == 0) {
+			http("GET", "/api/health", NULL, &r);
+			if (r.status != 200)
+				_exit(1);
+			put("run-read.checked", "");
+			_exit(0);
+		}
+		for (int j = 0; j < 150 &&
+		    access("run-read.checked", F_OK) == -1; j++)
+			usleep(20000);
+		responsive = access("run-read.checked", F_OK) == 0;
+		ATF_CHECK(access("run-read.replied", F_OK) == -1);
+		put("run-read.release", "");
+		ATF_REQUIRE(waitpid(health, &status, 0) == health);
+		ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+		ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+		ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		    "%s did not return the saved value", reads[i].path);
+		ATF_CHECK_MSG(responsive, "health waited for %s", reads[i].path);
+		ATF_REQUIRE(unlink("run-read.started") == 0);
+		ATF_REQUIRE(unlink("run-read.checked") == 0);
+		ATF_REQUIRE(unlink("run-read.replied") == 0);
+		ATF_REQUIRE(unlink("run-read.finished") == 0);
+		ATF_REQUIRE(unlink("run-read.release") == 0);
+
+		put(reads[i].hold, "");
+		ATF_REQUIRE((reader = fork()) != -1);
+		if (reader == 0) {
+			http("GET", reads[i].path, NULL, &r);
+			_exit(1);
+		}
+		wait_for("run-read.started");
+		ATF_REQUIRE(kill(reader, SIGTERM) == 0);
+		ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+		ATF_REQUIRE(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
+		put("run-read.release", "");
+		http("GET", reads[i].path, NULL, &r);
+		EXPECT(&r, 200);
+		ATF_CHECK_STREQ(reads[i].value, jstr(&r, reads[i].field));
+		resp_free(&r);
+		wait_for("run-read.finished");
+		ATF_REQUIRE(unlink("run-read.started") == 0);
+		ATF_REQUIRE(unlink("run-read.finished") == 0);
+		ATF_REQUIRE(unlink("run-read.release") == 0);
+	}
+}
+
+CONSOLE_TC(run_reads_revoked, "A waiting workflow trace read observes a "
+    "change to the caller's host access")
+ATF_TC_BODY(run_reads_revoked, tc)
+{
+	static const char path[] = CC "runs/run=77";
+	struct authn	 admin, viewer;
+	struct resp	 r;
+	char		 sid[16], roles[96], body[256];
+	pid_t		 reader;
+	int		 status;
+
+	ATF_REQUIRE(setenv("FAKE_RUN_READ", "1", 1) == 0);
+	wf_start(tc, &admin, sid, sizeof(sid));
+	snprintf(roles, sizeof(roles),
+	    "{\"id\":\"%s\",\"role\":\"viewer\"}", sid);
+	cc_role("run-viewer", "operator", roles);
+	cc_role("no-hosts", "operator", "");
+	snprintf(body, sizeof(body), "{\"runs\":[{\"id\":77,\"name\":"
+	    "\"summary\",\"state\":\"done\",\"hosts\":[{\"id\":\"%s\"}]}]}", sid);
+	put("data/runs.json", body);
+	put("data/runs/77.json", "{\"id\":77,\"name\":\"trace\","
+	    "\"state\":\"done\"}");
+	cc_user(&viewer, "run-reader", "\"role\":[\"run-viewer\"]", -7);
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE_STREQ("trace", jstr(&r, "arcana-console:run.0.name"));
+	resp_free(&r);
+
+	put("run-trace.hold", "");
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		http("GET", path, NULL, &r);
+		_exit(r.status == 404 ? 0 : 1);
+	}
+	wait_for("run-read.started");
+	cookie[0] = '\0';
+	do_login(&admin, 1, ORIGIN, RP_ID, NULL, false, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	r1_roles("run-reader", "no-hosts");
+	put("run-read.release", "");
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "the waiting read still returned a run after role reassignment");
+}
+
 CONSOLE_TC(run_store_order, "Run actions wait off the loop and keep traces "
     "when clearing the history fails")
 ATF_TC_BODY(run_store_order, tc)
@@ -35870,6 +36004,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, cyang_enrolment);
 	ATF_TP_ADD_TC(tp, cyang_workflows);
 	ATF_TP_ADD_TC(tp, workflow_store_order);
+	ATF_TP_ADD_TC(tp, run_reads_responsive);
+	ATF_TP_ADD_TC(tp, run_reads_revoked);
 	ATF_TP_ADD_TC(tp, run_store_order);
 	ATF_TP_ADD_TC(tp, cyang_templates);
 	ATF_TP_ADD_TC(tp, cyang_template_batch);

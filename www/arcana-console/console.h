@@ -49,7 +49,7 @@
 /* The longest an agent update (the program sent, put in place) is
  * waited for. */
 #define	AGENT_UPDATE_WAIT_MS	(5 * 60 * 1000)
-#define	ARCW_VERSION		"0.495.2"
+#define	ARCW_VERSION		"0.495.3"
 #define	ARCW_LOCAL_AGENT	"unix:/var/run/arcana-agent.sock"
 #define	ARCW_RELEASES		"https://api.github.com/repos/arcana-org/arcana/releases/latest"
 #define	ARCW_AGENT_BINARY	"/usr/local/sbin/arcana-agent"
@@ -851,7 +851,9 @@ int		 workflows_run_changes(struct http_request *, const char *,
 		    const ucl_object_t *, ucl_object_t **, char *, size_t);
 int		 workflows_run_save(const ucl_object_t *, ucl_object_t **,
 		    char *, size_t);
-ucl_object_t	*runs_yang(struct http_request *, uint32_t);
+bool		 runs_read(struct http_request *, uint32_t);
+void		 runs_read_free(struct http_request *);
+ucl_object_t	*runs_yang(struct http_request *);
 int		 runs_save(const ucl_object_t *, ucl_object_t **, char *, size_t);
 int		 cyang_output(struct http_request *, ucl_object_t *);
 const ucl_object_t *cyang_entry(const ucl_object_t *, const char *,
