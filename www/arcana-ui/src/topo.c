@@ -189,6 +189,9 @@ static struct thost	hosts[MAX_NODES];
 static int		nhosts;
 static struct tlink	links[TOPO_LINKS];
 static int		nlinks;
+static struct tnode	link_nodes[MAX_NODES];
+static int		nlink_nodes;
+static bool		links_dirty = true;
 static struct seg	segs[TOPO_SEGS];
 static bool	seg_same(const struct seg *, const struct seg *);
 static bool	node_lone(int);
@@ -1983,6 +1986,27 @@ node_routes(const struct thost *t, bool jail)
 	return (!jail);
 }
 
+/* Only these interface leaves affect which graph links connect and how. */
+static bool
+link_if_same(const ucl_object_t *a, const ucl_object_t *b)
+{
+	static const char *const fields[] = { "name", "up", "addresses",
+	    "tunnel.local", "tunnel.remote" };
+	const ucl_object_t	*v, *w;
+	size_t			 i;
+
+	if (b == NULL)
+		return (false);
+	for (i = 0; i < nitems(fields); i++) {
+		v = jget(a, fields[i]);
+		w = jget(b, fields[i]);
+		if (v != w && (v == NULL || w == NULL ||
+		    ucl_object_compare(v, w) != 0))
+			return (false);
+	}
+	return (true);
+}
+
 /* A node's bridges, for the map to draw beside it. */
 static void
 bridges_cb(int status, const ucl_object_t *o, const char *err, void *arg)
@@ -2009,8 +2033,8 @@ bridges_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 static void
 poll_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 {
-	const ucl_object_t	*data, *e;
-	ucl_object_iter_t	 it;
+	const ucl_object_t	*data, *e, *ifs, *prev;
+	ucl_object_iter_t	 it, old;
 	struct thost		*t;
 	struct ifrate		*r;
 	char			*sid;
@@ -2030,9 +2054,17 @@ poll_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 	t->failed = false;
 	now = jnum(data, "time", 0);
 	dt = t->ifs != NULL && now > t->time ? (now - t->time) / 1000.0 : 0;
-	it = NULL;
-	while ((e = ucl_object_iterate(jget(data, "interfaces"), &it, true)) !=
-	    NULL) {
+	ifs = jget(data, "interfaces");
+	prev = jget(t->ifs, "interfaces");
+	if (prev == NULL || ifs == NULL || ucl_object_type(prev) != UCL_ARRAY ||
+	    ucl_object_type(ifs) != UCL_ARRAY || ucl_array_size(prev) !=
+	    ucl_array_size(ifs))
+		links_dirty = true;
+	it = old = NULL;
+	while ((e = ucl_object_iterate(ifs, &it, true)) != NULL) {
+		if (!links_dirty && !link_if_same(e, ucl_object_iterate(prev,
+		    &old, true)))
+			links_dirty = true;
 		if (jstr(e, "name") == NULL || (r = rate_of(t, jstr(e, "name"),
 		    true)) == NULL)
 			continue;
@@ -2055,6 +2087,8 @@ poll_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 		r->ib = ib;
 		r->ob = ob;
 	}
+	if (!links_dirty && ucl_object_iterate(prev, &old, true) != NULL)
+		links_dirty = true;
 	if (t->ifs != NULL)
 		ucl_object_unref(t->ifs);
 	t->ifs = ucl_object_ref((ucl_object_t *)(uintptr_t)data);
@@ -2225,14 +2259,16 @@ wg_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 	if (t->wg != NULL)
 		ucl_object_unref(t->wg);
 	t->wg = ucl_object_ref((ucl_object_t *)(uintptr_t)jget(o, "data"));
+	links_dirty = true;
 	wg_pairs_step();
 }
 
 static void
 bird_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 {
-	struct thost	*t;
-	char		*sid;
+	const ucl_object_t	*data;
+	struct thost		*t;
+	char			*sid;
 
 	(void)err;
 	sid = arg;
@@ -2241,10 +2277,14 @@ bird_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 	if (t == NULL)
 		return;
 	t->bird_loading = false;
+	data = status == 200 && jbool(o, "ok") ? jget(o, "data") : NULL;
+	if (t->bird == NULL && data == NULL)
+		return;
 	if (t->bird != NULL)
 		ucl_object_unref(t->bird);
-	t->bird = status == 200 && jbool(o, "ok") && jget(o, "data") != NULL ?
-	    ucl_object_ref((ucl_object_t *)(uintptr_t)jget(o, "data")) : NULL;
+	t->bird = data != NULL ? ucl_object_ref((ucl_object_t *)
+	    (uintptr_t)data) : NULL;
+	links_dirty = true;
 }
 
 /* Read what a host's BIRD says, quietly; a host without one says no. */
@@ -2806,16 +2846,11 @@ links_build(void)
 					}
 				continue;
 			}
-			sg->x = sg->y = 0;
-			for (m = 0; m < sg->n; m++) {
-				t = thost(tn[sg->member[m]].key, false);
-				sg->x += t != NULL ? t->x / sg->n : 0;
-				sg->y += t != NULL ? t->y / sg->n : 0;
+			for (m = 0; m < sg->n; m++)
 				if ((l = link_add(sg->member[m], -k - 1, LK_LAN,
 				    sg->ifn[m], "", sg->net, tn[
 				    sg->member[m]].key)) != NULL)
 					l->up = true;
-			}
 		}
 	}
 	/*
@@ -2852,9 +2887,41 @@ links_build(void)
 		}
 	}
 	ospf_carriers();
+}
+
+/* Reuse connectivity across rate samples and redraws of the same roster. */
+static void
+links_update(void)
+{
+	struct thost	*t;
+	struct tlink	*l;
+	struct seg	*sg;
+	size_t		 bytes;
+	int		 i, m;
+
+	bytes = (size_t)ntn * sizeof(tn[0]);
+	if (links_dirty || ntn != nlink_nodes ||
+	    memcmp(link_nodes, tn, bytes) != 0) {
+		links_build();
+		memcpy(link_nodes, tn, bytes);
+		nlink_nodes = ntn;
+		links_dirty = false;
+	}
+	/* Rates and the positions of shared networks follow the live view. */
 	for (i = 0; i < nlinks; i++) {
 		l = &links[i];
 		l->rate = rate_now(thost(tn[l->a].key, false), l->ifa);
+	}
+	for (i = 0; i < nsegs; i++) {
+		sg = &segs[i];
+		if (sg->n <= 2 || sg->same != 0)
+			continue;
+		sg->x = sg->y = 0;
+		for (m = 0; m < sg->n; m++) {
+			t = thost(tn[sg->member[m]].key, false);
+			sg->x += t != NULL ? t->x / sg->n : 0;
+			sg->y += t != NULL ? t->y / sg->n : 0;
+		}
 	}
 }
 
@@ -5540,7 +5607,7 @@ view_overlay(struct html *h)
 	int			 i, n, total, reading;
 
 	nodes_build();
-	links_build();
+	links_update();
 	if (overlay_quality(h))
 		return;
 	for (reading = 0, i = 0; i < ntn; i++)
@@ -6472,7 +6539,7 @@ view_netmap(struct html *h)
 		tp.fit_h = VIEW_H;
 		fit();
 	}
-	links_build();
+	links_update();
 	layout_follow();
 	/* The first neighbours outside to show need room: once. */
 	if (nexts > 0 && !tp.refitted) {

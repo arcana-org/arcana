@@ -13475,6 +13475,260 @@ ATF_TC_CLEANUP(pwa_map_discovery, tc)
 }
 
 /*
+ * Observe the map's real charts and draw count from periodic interface
+ * replies.  Fill complete flat histories first, then keep the same
+ * two-ended /30 while traffic, counters, and availability change.
+ */
+static void
+map_steady_sample(const char *label, int counter, int status)
+{
+	char	script[128], out[512];
+
+	wait_js("steady.pending.size === 2", 20);
+	snprintf(script, sizeof(script), "steady.measure(%d, %d);", counter,
+	    status);
+	run(script);
+	wait_js("steady.result !== null", 10);
+	js_str(out, sizeof(out), "JSON.stringify(steady.result)");
+	fprintf(stderr, "steady map %s: %s\n", label, out);
+}
+
+ATF_TC_WITH_CLEANUP(pwa_map_steady);
+ATF_TC_HEAD(pwa_map_steady, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "Steady fleet map samples and traffic history");
+	atf_tc_set_md_var(tc, "timeout", "120");
+}
+ATF_TC_BODY(pwa_map_steady, tc)
+{
+	double	x, y;
+
+	prologue(tc, 2);
+	run("const fetch0 = window.fetch, d = window.steady = { "
+	    "loaded: false, mode: 'warm', pending: new Map(), draws: 0, "
+	    "time: Date.now(), samples: null, result: null, hosts: ['ss1','ss2'], "
+	    "shape: 'pair', linkUp: true, tunnelLocal: '10.241.0.1', "
+	    "tunnelRemote: '10.241.0.2' }; "
+	    "d.reply = (id, counter, status, round) => { const n = Number("
+	    "id.slice(2)), offset = d.shape === 'moved' ? 4 : 0, "
+	    "addr = x => '10.241.0.' + (offset + x), r = new Response("
+	    "null, { status }); const link = { name: 'steady', up: d.linkUp, "
+	    "ibytes: n === 1 ? counter : 10000, obytes: 10000, addresses: "
+	    "[d.shape === 'lan' ? { address: addr(n), prefixlen: 24 } : "
+	    "{ address: addr(n), prefixlen: 30, destination: addr(3-n) }] }; "
+	    "if (n === 3 && d.shape === 'lan') link.name = 'third'; "
+	    "if (d.shape === 'tunnel' && n === 1) link.tunnel = "
+	    "{ local: d.tunnelLocal, remote: d.tunnelRemote }; "
+	    "const output = { time: String(d.time), interfaces: "
+	    "((n === 3 && d.shape !== 'lan') || (n === 2 && "
+	    "d.shape === 'missing')) ? [] : [link] }; "
+	    "r.text = () => { if (round) queueMicrotask(() => "
+	    "queueMicrotask(() => { if (++round.n === 2) round.done(); })); "
+	    "return Promise.resolve(JSON.stringify({ 'arcana-network:output': "
+	    "output })); }; return r; }; "
+	    "window.fetch = (u, o) => { const url = String(u), "
+	    "m = /host=(ss[123])\\/(.*)$/.exec(url); "
+	    "if (d.failHealth && url === '/api/health') return Promise.resolve("
+	    "new Response(JSON.stringify({ error: 'Fixture unavailable' }), "
+	    "{ status: 503 })); if (m && m[1] === 'ss3') { "
+	    "if (m[2] === 'arcana-host:host') { const r = new Response(); "
+	    "r.text = () => { queueMicrotask(() => queueMicrotask(() => "
+	    "{ d.birdKnown = true; })); return Promise.resolve(JSON.stringify("
+	    "{ 'arcana-host:host': { plugin: ['bird'] } })); }; "
+	    "return Promise.resolve(r); } "
+	    "if (m[2] === 'arcana-bird:bird/read') return Promise.resolve(new "
+	    "Response(JSON.stringify({ 'arcana-bird:output': { protocol: [{ "
+	    "name: 'peer', type: 'BGP', state: 'up', bgp: { neighbor: "
+	    "'10.241.0.2', 'local-as': 65003, 'neighbor-as': 65002 } }] } }), "
+	    "{ status: d.birdFailure ? 404 : 200 })); } if (m) { if (m[2] === "
+	    "'arcana-network:network/interfaces' && "
+	    "!JSON.parse(o.body)['arcana-network:input']?.jail) { "
+	    "if (d.mode === 'held') return new Promise(r => d.pending.set(m[1], r)); "
+	    "return Promise.resolve(d.reply(m[1], 10000, 200, d.samples)); } "
+	    "return Promise.resolve(new Response('{}', { status: m[2] === "
+	    "'arcana-wireguard:wireguard/read' ? 404 : 200 })); } "
+	    "if (/\\/restconf\\/data\\/arcana-console:hosts$/.test(url)) "
+	    "return fetch0(u, o).then(async r => { const j = await r.json(); "
+	    "for (const id of d.hosts) j['arcana-console:hosts'].host."
+	    "push({ id, name: id, uri: 'tcp://' + id + '.example:4310' }); "
+	    "const res = new Response(null, { status: r.status, headers: "
+	    "r.headers }); res.text = () => { queueMicrotask(() => "
+	    "queueMicrotask(() => { d.loaded = true; })); return Promise."
+	    "resolve(JSON.stringify(j)); }; return res; }); return fetch0(u, o); }; "
+	    "d.reload = () => { const b = document.createElement('button'); "
+	    "b.dataset.act = 'servers-again'; document.body.appendChild(b); "
+	    "d.loaded = false; b.click(); b.remove(); }; "
+	    "d.reopen = () => document.querySelector("
+	    "'button[data-act=select-network]').click(); d.reload();");
+	wait_js("steady.loaded", 10);
+	map_open();
+	wait_js("document.querySelector('svg.topo .tlink .hit[data-arg*="
+	    "\"|10.241.0.1|10.241.0.2\"]')", 10);
+	run("const d = window.steady; (async () => { for (let i = 0; i < 50; "
+	    "i++) { d.time += 5000; const round = new Promise(done => { "
+	    "d.samples = { n: 0, done }; }); document.querySelector("
+	    "'button[data-act=select-network]').click(); await round; } "
+	    "d.samples = null; d.mode = 'held'; })();");
+	wait_js("steady.mode === 'held'", 30);
+	wait_js("((p) => p && (p.getAttribute('d').match(/ L/g) || [])."
+	    "length === 49)(document.querySelector('.map-panel svg.bw path.in'))",
+	    5);
+	run("const d = window.steady, title = Object.getOwnPropertyDescriptor("
+	    "Document.prototype, 'title'), later = window.setTimeout, "
+	    "eventSource = window.EventSource; "
+	    "window.arcanaStream?.close(); window.EventSource = new Proxy("
+	    "eventSource, { construct(c, args) { const e = Reflect."
+	    "construct(c, args); e.close(); return e; } }); "
+	    "Object.defineProperty(document, 'title', { configurable: true, "
+	    "get: () => title.get.call(document), set(v) { "
+	    "title.set.call(document, v); d.draws++; } }); "
+	    "window.setTimeout = (f, ms, ...args) => { "
+	    "if (d.measuring && ms === 32) d.timers++; "
+	    "return later(f, ms, ...args); }; "
+	    "d.restore = () => { delete document.title; window.setTimeout = later; "
+	    "window.EventSource = eventSource; }; "
+	    "d.led = name => [...document.querySelectorAll('.topbar .links .link')]"
+	    ".find(e => e.textContent === name)?.className; "
+	    "d.quiet = () => [...document.querySelectorAll('.dock.open .o-quiet')]"
+	    ".filter(e => e.querySelector('.t').textContent.endsWith("
+	    "'/interfaces') && /^ss[12]$/.test(e.querySelector('.s').textContent))"
+	    ".slice(0, 2).map(e => e.className); "
+	    "d.view = () => { const p = document.querySelector('.map-panel'), "
+	    "n = document.querySelector('svg.topo .tnode[data-arg=ss1]'); "
+	    "return { chart: p.querySelector('svg.bw path.in')?.getAttribute('d'), "
+	    "rate: p.querySelector('.io-now .in, .iflist .sel .io')?.textContent, "
+	    "link: document.querySelector('svg.topo .tlink .wire')?.getAttribute('d'), "
+	    "up: n.classList.contains('up'), selected: n.classList.contains('sel'), "
+	    "api: d.led('API'), net: d.led('NET'), quiet: d.quiet() }; }; "
+	    "d.measure = async (counter, status) => { "
+	    "const prior = d.view(), start = d.draws; d.result = null; "
+	    "d.timers = 0; d.measuring = true; d.failHealth = false; "
+	    "d.time += 5000; const held = [...d.pending]; d.pending.clear(); "
+	    "for (const [id, done] of held) done(d.reply(id, counter, "
+	    "id === 'ss1' ? status : 200, null)); "
+	    "await new Promise(r => later(r, 140)); const after = d.view(); "
+	    "d.measuring = false; d.result = { draws: d.draws - start, "
+	    "timers: d.timers, sameChart: prior.chart === after.chart, "
+	    "sameLink: prior.link === after.link, rate: after.rate, "
+	    "up: after.up, selected: after.selected, api: [prior.api, after.api], "
+	    "net: [prior.net, after.net], quiet: [prior.quiet, after.quiet] }; };");
+
+	map_steady_sample("flat overview", 10000, 200);
+	ATF_CHECK(js_true("steady.result.sameChart && steady.result.sameLink"
+	    " && steady.result.rate.includes('0 b/s') && steady.result.api."
+	    "every(c => c === 'link up') && steady.result.net.every("
+	    "c => c === 'link up')"));
+	wait_js("steady.pending.size === 2", 20);
+	run("steady.failHealth = true; window.dispatchEvent(new Event('online')); "
+	    "window.dispatchEvent(new Event('online'));");
+	wait_js("steady.led('API') === 'link down' && steady.led('NET') === "
+	    "'link up'", 5);
+	map_steady_sample("flat with API recovery", 10000, 200);
+	ATF_CHECK(js_true("steady.result.sameChart && steady.result.api[0] "
+	    "=== 'link down' && steady.result.api[1] === 'link up'"));
+	run("document.querySelector('.dock > header').click(); "
+	    "document.querySelector('.dock [data-act=quiet-toggle]').click();");
+	map_steady_sample("flat with Activity open", 10000, 200);
+	ATF_CHECK(js_true("steady.result.sameChart && steady.result.quiet[0]."
+	    "length === 2 && steady.result.quiet[0].every(c => "
+	    "c.includes('o-running')) && steady.result.quiet[1].length === 2 "
+	    "&& steady.result.quiet[1].every(c => c.includes('o-ok'))"));
+	run("document.querySelector('.dock > header').click();");
+	map_steady_sample("traffic", 12500, 200);
+	ATF_CHECK(js_true("!steady.result.sameChart && steady.result.sameLink"
+	    " && steady.result.rate.includes('4.0 kb/s')"));
+
+	click_at("svg.topo .tnode[data-arg=ss1] .box");
+	wait_js("document.querySelector('.map-panel .iflist "
+	    "[data-act=topo-sel-if][data-arg=steady]')", 5);
+	run("document.querySelector('.map-panel "
+	    "[data-act=topo-sel-if][data-arg=steady]').click();");
+	wait_js("document.querySelector('.map-panel .iflist .sel svg.bw')", 5);
+	map_steady_sample("selected idle", 12500, 200);
+	ATF_CHECK(js_true("steady.result.selected && !steady.result.sameChart "
+	    "&& steady.result.rate.includes('0 b/s')"));
+	map_steady_sample("counter reset", 100, 200);
+	ATF_CHECK(js_true("steady.result.selected && steady.result.sameChart "
+	    "&& steady.result.rate.includes('0 b/s')"));
+	map_steady_sample("counter recovery", 1350, 200);
+	ATF_CHECK(js_true("steady.result.selected && !steady.result.sameChart "
+	    "&& steady.result.rate.includes('2.0 kb/s')"));
+	map_steady_sample("missing reply", 1350, 404);
+	ATF_CHECK(js_true("steady.result.selected && !steady.result.up "
+	    "&& steady.result.sameChart"));
+	map_steady_sample("recovered reply", 1350, 200);
+	ATF_CHECK(js_true("steady.result.selected && steady.result.up "
+	    "&& steady.result.rate.includes('0 b/s')"));
+	run("steady.restore(); steady.mode = 'warm'; steady.time += 5000; "
+	    "steady.linkUp = false; steady.reopen();");
+	wait_js("document.querySelector('svg.topo .tlink.p2p.down') && "
+	    "document.querySelector('svg.topo .tnode.up.sel[data-arg=ss1]')", 10);
+	run("steady.linkUp = true; steady.shape = 'moved'; steady.reopen();");
+	wait_js("document.querySelector(\"svg.topo .tlink.p2p.up .hit"
+	    "[data-arg*='|10.241.0.5|10.241.0.6']\") && "
+	    "!document.querySelector(\"svg.topo .hit[data-arg*='|10.241.0.1|"
+	    "10.241.0.2']\")", 10);
+	run("steady.shape = 'tunnel'; steady.reopen();");
+	wait_js("document.querySelector(\"svg.topo .tlink.tunnel .hit"
+	    "[data-arg*='|10.241.0.1|10.241.0.2']\")", 10);
+	run("steady.tunnelLocal = '10.241.1.1'; steady.reopen();");
+	wait_js("document.querySelector(\"svg.topo .tlink.tunnel .hit"
+	    "[data-arg*='|10.241.0.2|10.241.1.1']\")", 10);
+	run("steady.tunnelRemote = '10.241.9.1'; steady.reopen();");
+	wait_js("!document.querySelector('svg.topo .tlink.tunnel') && "
+	    "document.querySelector('svg.topo .tlink.p2p')", 10);
+	run("steady.shape = 'missing'; steady.reopen();");
+	wait_js("!document.querySelector('svg.topo .tlink') && "
+	    "document.querySelector('svg.topo .tnode.up[data-arg=ss2]')", 10);
+	run("steady.shape = 'pair'; steady.hosts.push('ss3'); steady.reload();");
+	wait_js("steady.loaded && steady.birdKnown && document.querySelector("
+	    "'svg.topo .tnode[data-arg=ss3]')", 10);
+	run("steady.reopen();");
+	wait_js("document.querySelector('svg.topo .tlink.p2p') && document."
+	    "querySelector('svg.topo .tnode.up[data-arg=ss3]') && "
+	    "document.querySelector('svg.topo .tlink.bgp.up')", 10);
+	run("steady.birdFailure = true; steady.reopen();");
+	wait_js("!document.querySelector('svg.topo .tlink.bgp') && "
+	    "document.querySelector('svg.topo .tlink.p2p')", 10);
+	run("steady.hosts = ['ss2','ss3','ss1']; steady.reload();");
+	wait_js("steady.loaded && [...document.querySelectorAll('svg.topo "
+	    ".tnode[data-arg^=ss]')].map(n => n.dataset.arg).join(',') === "
+	    "'ss2,ss3,ss1'", 10);
+	ATF_CHECK(js_true("(() => { const p = document.querySelector("
+	    "'svg.topo .tlink.p2p .hit'), a = p.getPointAtLength(0), "
+	    "b = p.getPointAtLength(p.getTotalLength()); return ['ss1','ss2']."
+	    "every(id => { const m = document.querySelector(\"svg.topo "
+	    ".tnode[data-arg=\" + id + \"]\").transform.baseVal.consolidate().matrix; "
+	    "return [a,b].some(e => Math.hypot(e.x-m.e,e.y-m.f) < 0.3); }); })()"));
+
+	run("steady.shape = 'lan'; steady.reopen();");
+	wait_js("document.querySelector('svg.topo .tseg') && document."
+	    "querySelectorAll('svg.topo .tlink.lan').length === 3", 10);
+	run("window.steady.segment = document.querySelector('svg.topo .tseg')"
+	    ".getAttribute('transform');");
+	x = js_num("(r => r.x + r.width / 2)(document.querySelector("
+	    "'svg.topo .tnode[data-arg=ss1] .box').getBoundingClientRect())");
+	y = js_num("(r => r.y + r.height / 2)(document.querySelector("
+	    "'svg.topo .tnode[data-arg=ss1] .box').getBoundingClientRect())");
+	mouse("pointerMove", x, y);
+	mouse("pointerDown", 0, 0);
+	mouse("pointerMove", x + 40, y + 30);
+	mouse("pointerUp", 0, 0);
+	wait_js("document.querySelector('svg.topo .tseg').getAttribute("
+	    "'transform') !== steady.segment", 5);
+	run("steady.hosts = ['ss2','ss3']; steady.reload();");
+	wait_js("steady.loaded && !document.querySelector('svg.topo "
+	    ".tnode[data-arg=ss1]') && !document.querySelector('svg.topo "
+	    ".tseg') && document.querySelector('svg.topo .tlink.lan')", 10);
+}
+ATF_TC_CLEANUP(pwa_map_steady, tc)
+{
+
+	browser_stop();
+}
+
+/*
  * What a pointer move costs the page, measured in the browser: the
  * time spent in arc_on_action (the action and the drawing after it)
  * for forty moves of a host, forty of the map, and forty turns of the
@@ -18579,6 +18833,7 @@ ATF_TP_ADD_TCS(tp)
 
 	ATF_TP_ADD_TC(tp, pwa_map_fleet);
 	ATF_TP_ADD_TC(tp, pwa_map_poll_burst);
+	ATF_TP_ADD_TC(tp, pwa_map_steady);
 	ATF_TP_ADD_TC(tp, pwa_map_inventory_burst);
 	ATF_TP_ADD_TC(tp, pwa_map_discovery);
 	ATF_TP_ADD_TC(tp, pwa_flows_security);

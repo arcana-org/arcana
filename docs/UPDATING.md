@@ -93,6 +93,22 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.15
+
+- The fleet map reuses its links when an interface sample changes only
+  traffic counters. Rates, charts and node positions still update.
+  Zooming a large fleet no longer rebuilds its topology on every draw.
+- Screen readers announce the Enrol a host dialog using its visible
+  heading.
+
+### Agent 0.352.27
+
+- A safe firewall switch records which boot file holds each setting.
+  If sysrc writes a value and then reports failure, the Agent checks
+  that file during rollback. Settings in other files and later edits
+  to a different value are preserved. If the boot file cannot be
+  identified, the Agent refuses the job before changing the firewall.
+
 ### Agent 0.352.26
 
 - When a service status command could not start, viewers used to see
