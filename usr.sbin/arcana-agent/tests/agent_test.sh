@@ -27972,7 +27972,7 @@ firewall_apply_head()
 }
 firewall_apply_body()
 {
-	local d id jailroot
+	local action d id jailroot
 
 	d=$(pwd)
 	jailroot=$d/edge
@@ -28065,6 +28065,10 @@ EOF
 	cat > fake-jexec <<EOS
 #!/bin/sh
 [ "\$1" = 4 ] || exit 1
+if [ ! -s "$d/jails" ]; then
+	echo "fake jail inventory is unavailable" >> "$d/unavailable-exec"
+	exit 1
+fi
 shift
 case "\$3" in
 *.arcana-load) set -- "\$1" "\$2" "$jailroot\$3" ;;
@@ -28244,6 +28248,34 @@ EOS
 	    -o not-match:'set swap 0 1' cat "$jailroot/ipfw.log"
 	atf_check -o inline:'host file\n' cat fw/ipfw.rules.arcana-load
 	atf_check test ! -e "$jailroot$d/fw/ipfw.rules.arcana-load"
+
+	# A delayed decision requires the original jail to remain visible.
+	# Accept the old fake rules left staged by the first refusal.
+	rm "$jailroot/refuse-load"
+	for action in confirm cancel; do
+		atf_check -o save:q.out "$JGC" -q -s -W 30 -j edge -c "$SOCK" \
+		    ipfw apply -a ipfw-set1
+		id=$(queued_id q.out)
+		wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+		    atf_fail "the jail apply did not reach confirmation"
+		atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+		cp "$jailroot/ipfw.log" before-settle
+		: > jails
+		if [ "$action" = confirm ]; then
+			atf_check -s exit:1 -o match:'jail edge changed during the firewall change' \
+			    "$JGC" -c "$SOCK" job -w "$id"
+		else
+			atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+			wait_match "^ *$id failed" "$JGC" -c "$SOCK" jobs ||
+			    atf_fail "the cancelled jail apply did not finish"
+			atf_check -s exit:1 -o match:'Firewall rollback incomplete' \
+			    -o match:'jail edge changed during the firewall change' \
+			    "$JGC" -c "$SOCK" job "$id"
+		fi
+		atf_check cmp before-settle "$jailroot/ipfw.log"
+		atf_check test ! -e unavailable-exec
+		printf 'edge 4 new %s\n' "$jailroot" > jails
+	done
 
 	# A table of another set (SD-WAN's) read in its own set.
 	atf_check -o match:'"table":\[\{"count":1,"entry":\[\{"key":"10.1.0.0/24","value":"0"\}\],"name":"sw1_known","type":"addr","set":30\}\]' \

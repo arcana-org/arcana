@@ -2147,6 +2147,9 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 		rc = ssh_undo(w, &j->ssh_change, &e);
 		break;
 	case ARC_JOB_KIND_IPFW:
+		/* Both live commands and saved settings use this jail scope. */
+		if ((rc = undo_jail_scope(w, "firewall change", &e)) != 0)
+			break;
 		/*
 		 * The rules that were there are swapped back in; a rule
 		 * added is deleted. A switch restores the prior settings.
@@ -2737,8 +2740,9 @@ run(struct qjob *j, bool lane)
 	}
 	undo_forget(j);
 	/* The firewall's old rules waited for that: now they go. */
-	if (ok && held && (error = ipfw_settle(&j->w, true)) != NULL)
-		ok = false;
+	if (ok && held)
+		ok = undo_jail_scope(&j->w, "firewall change", &error) == 0 &&
+		    (error = ipfw_settle(&j->w, true)) == NULL;
 	if (!lane) {
 		(void)change_note(NULL);
 		pthread_mutex_unlock(&change_lock);
