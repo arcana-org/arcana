@@ -13509,17 +13509,27 @@ EOF
 	cat > fake-sysrc <<'EOF'
 #!/bin/sh
 sysrc=${0%/*}/fake-sysrc.original
+if [ "$*" = '-i -n cloned_interfaces' ] &&
+    [ "$("$sysrc" -i -rn cloned_interfaces)" = '$clone_source' ]; then
+	exec "$sysrc" -i -n clone_source
+fi
 if [ "$*" = 'cloned_interfaces-=lo0' ]; then
 	if [ ! -f refuse-before ]; then
 		if [ -f last-clone ]; then
 			# sysrc leaves an explicit empty assignment.
 			"$sysrc" cloned_interfaces= || exit 1
+		elif [ -f inherited-clones ]; then
+			# sysrc subtracts from the inherited raw list.
+			"$sysrc" cloned_interfaces=tap9 || exit 1
 		else
 			"$sysrc" "$@" || exit 1
 		fi
 	fi
 	if [ -f late-boot-edit ]; then
 		"$sysrc" cloned_interfaces=lo9 || exit 1
+	fi
+	if [ -f late-boot-expression ]; then
+		"$sysrc" 'cloned_interfaces=$clone_source' || exit 1
 	fi
 	echo 'clone list removal refused' >&2
 	exit 1
@@ -13554,6 +13564,68 @@ EOF
 	    "$JGC" -s -p -c "$SOCK" interface lo0 destroy
 	atf_check -o match:'^cloned_interfaces="lo0"$' cat rc.conf
 	atf_check test -f lo0.live
+
+	# An explicit empty override is distinct from the inherited list.
+	printf 'cloned_interfaces="lo0 tap9"\n' > rc.defaults
+	cp rc.defaults defaults.before
+	./fake-sysrc cloned_interfaces=
+	atf_check -s exit:1 -o match:'clone list removal refused.*undone' \
+	    "$JGC" -s -p -c "$SOCK" interface lo0 destroy
+	atf_check -o match:'^cloned_interfaces=""$' cat rc.conf
+	atf_check cmp defaults.before rc.defaults
+	rm last-clone
+
+	# An override written over defaults is removed to reveal them again.
+	./fake-sysrc -i -x cloned_interfaces
+	touch inherited-clones
+	atf_check -s exit:1 -o match:'clone list removal refused.*undone' \
+	    "$JGC" -s -p -c "$SOCK" interface lo0 destroy
+	atf_check -o not-match:'^cloned_interfaces=' cat rc.conf
+	atf_check cmp defaults.before rc.defaults
+	rm inherited-clones rc.defaults
+
+	# A preflight read distinguishes a literal assignment from its
+	# expansion before either the live clone or its boot list is touched.
+	./fake-sysrc clone_source='lo0 tap9'
+	./fake-sysrc 'cloned_interfaces=$clone_source'
+	cp rc.conf expression.before
+	: > ifconfig.log
+	: > sysrc.log
+	atf_check -s exit:1 -o match:'not changed: cloned_interfaces cannot be put back' \
+	    "$JGC" -s -p -c "$SOCK" interface lo0 destroy
+	atf_check -o empty cat ifconfig.log
+	atf_check -o not-match:'^cloned_interfaces.*=' cat sysrc.log
+	atf_check cmp expression.before rc.conf
+	atf_check test -f lo0.live
+
+	# An inherited expression still supplies the words to sysrc -=.
+	./fake-sysrc -i -x cloned_interfaces
+	grep '^cloned_interfaces=' expression.before > rc.defaults
+	cp rc.conf inherited.before
+	cp rc.defaults defaults.before
+	: > sysrc.log
+	atf_check -s exit:1 -o match:'not changed: cloned_interfaces cannot be put back' \
+	    "$JGC" -s -p -c "$SOCK" interface lo0 destroy
+	atf_check -o empty cat ifconfig.log
+	atf_check -o not-match:'^cloned_interfaces.*=' cat sysrc.log
+	atf_check cmp inherited.before rc.conf
+	atf_check cmp defaults.before rc.defaults
+	rm rc.defaults
+
+	# A later expression can expand to the job's expected value.
+	# Keep its literal assignment while recreating the live clone.
+	./fake-sysrc cloned_interfaces='lo0 tap9'
+	./fake-sysrc clone_source=tap9
+	touch late-boot-expression
+	: > ifconfig.log
+	atf_check -s exit:1 -o match:'could not be undone: cloned_interfaces changed' \
+	    "$JGC" -s -p -c "$SOCK" interface lo0 destroy
+	atf_check -o inline:'$clone_source\n' ./fake-sysrc -i -rn cloned_interfaces
+	atf_check -o inline:'tap9\n' ./fake-sysrc -i -n cloned_interfaces
+	atf_check -o match:'^lo0 destroy$' -o match:'^lo0 create$' cat ifconfig.log
+	atf_check test -f lo0.live
+	rm late-boot-expression
+	cp rc.before rc.conf
 
 	# A failed live destroy can have removed the clone already.
 	cat > inventory.json <<'EOF'
@@ -13643,6 +13715,64 @@ EOF
 	atf_check test -f lo0.live
 }
 safe_if_destroy_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_if_destroy_rc_expression cleanup
+safe_if_destroy_rc_expression_head()
+{
+	atf_set "descr" "Safe clone deletion preserves a per-interface rc.conf expression"
+}
+safe_if_destroy_rc_expression_body()
+{
+	cat > fake-ifconfig <<'EOF'
+#!/bin/sh
+echo "$*" >> ifconfig.log
+case "$*" in
+'lo0 destroy') rm -f lo0.live ;;
+'lo0 create') touch lo0.live ;;
+esac
+EOF
+	chmod +x fake-ifconfig
+	start_daemon
+	touch lo0.live
+	cat >> rc.conf <<'EOF'
+cloned_interfaces="lo0 tap9"
+clone_descr="the saved loopback"
+ifconfig_lo0_descr="$clone_descr"
+EOF
+	cp rc.conf rc.before
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+sysrc=${0%/*}/fake-sysrc.original
+case "$*" in
+'-i -n ifconfig_lo0_descr')
+	if [ "$("$sysrc" -i -rn ifconfig_lo0_descr)" = '$clone_descr' ]; then
+		exec "$sysrc" -i -n clone_descr
+	fi ;;
+'-i -x ifconfig_lo0_descr')
+	# An unset that took effect before sysrc reported a failure.
+	"$sysrc" "$@" || exit 1
+	exit 1 ;;
+esac
+exec "$sysrc" "$@"
+EOF
+	chmod +x fake-sysrc
+	: > ifconfig.log
+	: > sysrc.log
+	atf_check -s exit:1 -o save:job.out \
+	    "$JGC" -s -p -c "$SOCK" interface lo0 destroy
+	atf_check -o match:'^ifconfig_lo0_descr="\$clone_descr"$' cat rc.conf
+	atf_check cmp rc.before rc.conf
+	atf_check -o match:'not changed: ifconfig_lo0_descr cannot be put back' \
+	    cat job.out
+	atf_check -o empty cat ifconfig.log
+	atf_check -o not-match:'^(-i -x |[^ ]*=)' cat sysrc.log
+	atf_check test -f lo0.live
+}
+safe_if_destroy_rc_expression_cleanup()
 {
 	stop_daemon
 }
@@ -32958,6 +33088,7 @@ atf_init_test_cases()
 	atf_add_test_case sysfile_unavailable_backup
 	atf_add_test_case safe_sysfile_conflict
 	atf_add_test_case safe_if_destroy
+	atf_add_test_case safe_if_destroy_rc_expression
 	atf_add_test_case safe_l2
 	atf_add_test_case bridge_recovery_up
 	atf_add_test_case bridge_recovery_save

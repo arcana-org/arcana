@@ -93,6 +93,13 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.18
+
+- Safe interface removal checks the literal boot settings before deleting
+  a clone. If rollback would replace a shell expression with its expanded
+  value, the Agent leaves the interface in place. It also preserves an
+  expression an operator adds while removal is waiting for confirmation.
+
 ### Agent 0.352.17
 
 - Safe static-route jobs restore boot settings when sysrc changes a route

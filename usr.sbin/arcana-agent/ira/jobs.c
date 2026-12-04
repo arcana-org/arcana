@@ -1006,8 +1006,7 @@ do_reboot(struct work *w, const char **errp)
 }
 
 static const char *
-undo_clone_vars(struct qjob *j, const char *const *boot, size_t nboot,
-    bool overrides)
+undo_destroy_rc_prepare_vars(struct qjob *j)
 {
 	struct work	*w = &j->w;
 	const char	*ifname = j->spec.interface;
@@ -1019,12 +1018,11 @@ undo_clone_vars(struct qjob *j, const char *const *boot, size_t nboot,
 	if ((names = rc_if_names(w, ifname, &n, &e)) == NULL)
 		return (wfmt(w, "not changed: clone settings could not be "
 		    "read: %s", e));
-	j->undo_vars = wcalloc(w, n + nboot, sizeof(*j->undo_vars));
-	for (i = 0; i < n + nboot; i++) {
-		name = i < nboot ? boot[i] : names[i - nboot];
+	j->undo_vars = wcalloc(w, n, sizeof(*j->undo_vars));
+	for (i = 0; i < n; i++) {
+		name = names[i];
 		exec_set_secret(true);
-		error = overrides ? rc_read_override(w, name, &effective, &value,
-		    &e) : rc_read(w, name, &value, &e);
+		error = rc_read_raw_override(w, name, &effective, &value, &e);
 		exec_set_secret(false);
 		if (error != 0)
 			return (wfmt(w, "not changed: %s could not be read: %s",
@@ -1042,29 +1040,65 @@ undo_clone_vars(struct qjob *j, const char *const *boot, size_t nboot,
 static const char *
 undo_destroy_rc_prepare(struct qjob *j)
 {
-	struct work *w = &j->w;
-	const char *e, *base, *value, *override;
-	char *after;
-	int error;
+	struct work	*w = &j->w;
+	const char	*e, *base, *value, *override, *raw;
+	char		*after;
+	int		 error;
 
-	if ((e = undo_clone_vars(j, NULL, 0, true)) != NULL)
+	if ((e = undo_destroy_rc_prepare_vars(j)) != NULL)
 		return (e);
 	j->if_destroy_change.saved = j->undo_vars;
 	j->if_destroy_change.nsaved = j->undo_nvars;
 	exec_set_secret(true);
-	error = rc_read_override(w, "cloned_interfaces", &value, &override, &e);
+	error = rc_read_raw_override(w, "cloned_interfaces", &value, &override,
+	    &e);
+	raw = override;
+	if (error == 0 && override == NULL && value != NULL)
+		error = rc_read_raw(w, "cloned_interfaces", &raw, &e);
 	exec_set_secret(false);
 	if (error != 0)
 		return (wfmt(w, "not changed: cloned_interfaces could not be "
 		    "read for rollback: %s", e));
+	/* sysrc -= works on the raw list, even when it is inherited. */
+	if (!rc_same(raw, value) || !rc_value_ok(override))
+		return ("not changed: cloned_interfaces cannot be put back "
+		    "through sysrc");
 	(void)if_clonable(w, j->spec.interface, &base);
-	if ((after = cf_minus(value != NULL ? value : "", base)) == NULL)
+	if ((after = cf_minus(raw != NULL ? raw : "", base)) == NULL)
 		return ("not changed: could not prepare the clone list rollback");
+	if (!rc_value_ok(after)) {
+		free(after);
+		return ("not changed: cloned_interfaces cannot be changed "
+		    "through sysrc");
+	}
 	j->if_destroy_list_after = wadopt(w, after);
 	j->undo_rc[0] = (struct arc_variable){ .key = "cloned_interfaces",
 	    .value = override };
 	j->undo_nrc = 1;
 	return (NULL);
+}
+
+/* Compare the override itself: a later expression may expand to it. */
+static int
+undo_destroy_rc_override(struct work *w, const struct arc_variable *saved,
+    const char *assigned, const char **errp)
+{
+	const char	*value, *current;
+	int		 error;
+
+	exec_set_secret(true);
+	error = rc_read_raw_override(w, saved->key, &value, &current, errp);
+	if (error == 0 && !rc_same(current, saved->value)) {
+		if (rc_same(current, assigned))
+			error = rc_restore_value(w, saved->key, saved->value, errp);
+		else {
+			*errp = wfmt(w, "%s changed since the interface removal",
+			    saved->key);
+			error = -1;
+		}
+	}
+	exec_set_secret(false);
+	return (error);
 }
 
 static const char *
@@ -1119,8 +1153,8 @@ undo_destroy_rc_vars(struct work *w, const struct if_destroy_change *change,
 
 	*errp = NULL;
 	for (i = 0; i < change->attempted; i++) {
-		if (rc_restore_override(w, &change->saved[i], NULL, NULL,
-		    "interface removal", &e) != 0 && *errp == NULL)
+		if (undo_destroy_rc_override(w, &change->saved[i], NULL,
+		    &e) != 0 && *errp == NULL)
 			*errp = e;
 	}
 	return (*errp == NULL ? 0 : -1);
@@ -1971,8 +2005,8 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 			break;
 		rc = undo_if_destroy_live(j, w, &e);
 		if ((j->if_destroy_change.flags & IF_DESTROY_CLONE_LIST) != 0 &&
-		    rc_restore_override(w, &j->undo_rc[0], j->if_destroy_list_after,
-		    NULL, "interface removal", &ce) != 0) {
+		    undo_destroy_rc_override(w, &j->undo_rc[0],
+		    j->if_destroy_list_after, &ce) != 0) {
 			if (rc == 0)
 				e = ce;
 			rc = -1;

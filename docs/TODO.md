@@ -789,6 +789,9 @@ Written and tested with stand-ins only:
   Clone boot rollback preserves edits to individual interface settings
   made while deletion is waiting for confirmation.
   After a failed unset, it restores only the settings cleanup reached.
+  The `safe_if_destroy` and `safe_if_destroy_rc_expression` cases
+  check shell expressions in the clone list and interface settings,
+  including later edits with the same expanded value.
 - Safe route jobs track live changes and boot writes independently.
   `agent_test:safe_route_persist` checks failed list updates on the host
   and in a vnet jail, a failed deletion, and an unconfirmed rename of a
