@@ -93,6 +93,13 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.26
+
+- When a service status command could not start, viewers used to see
+  a blank state until the next five-minute collection. The watcher
+  now retries on its one-minute check for unknown states, on the host
+  and in jails.
+
 ### Console 0.495.14
 
 - When a host joins while Network is open, the fleet map can start

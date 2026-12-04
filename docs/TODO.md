@@ -470,10 +470,12 @@
   workflow's trigger (a service starts, stops).  Left: a service that
   says no pid while it runs and has no pidfile, or has no pidfile
   while stopped, is seen within a minute (its status run every 60 s).
+  The same check retries a status command that could not run on its
+  previous attempt (agent_test:services_status_retry).
   Known pidfiles on missing or unwatchable paths and those beyond the
   descriptor budget keep the 15 s polling fallback. Covered by
   agent_test:services_pidfile_late, services_pidfile_reused_root,
-  services_pidfile_fallback, services_pidfile_timer_fallback and
+  services_pidfile_fallback, services_pidfile_timer_fallback,
   services_pidfile_fd_limit, services_pidfile_effective_ceiling and
   services_pidfile_host_after_jail.
 - The kernel message buffer's end found by its contents

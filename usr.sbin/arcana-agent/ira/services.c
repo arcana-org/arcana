@@ -2406,9 +2406,9 @@ svc_pass(int kq, const pid_t *gone, size_t ngone, bool pidfiles,
 		    (l->rp_state == RP_READ && l->rp.jid != w.jid));
 		refresh = l->rp_state == RP_UNREAD || now - l->rp_at >=
 		    COLLECT_S || moved;
-		if (full || !l->has_running)
-			;
-		else if (!l->running) {
+		if (!l->has_running)
+			full = full || unknown;
+		else if (!full && !l->running) {
 			/* A notification from an old root must not use its metadata
 			 * on the jail that replaced it. A poll refreshes it.
 			 */
@@ -2428,7 +2428,7 @@ svc_pass(int kq, const pid_t *gone, size_t ngone, bool pidfiles,
 			}
 			if (w.jail != NULL && unknown)
 				full = true;
-		} else {
+		} else if (!full) {
 			pid = l->has_pid ? (pid_t)l->pid : 0;
 			if (pid == 0 && refresh)
 				pass_rp(&w, pass_script(&w, scripts, l->name), l, &root);

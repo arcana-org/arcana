@@ -17317,6 +17317,58 @@ services_pidfile_hot()
 	    atf_fail 'the three immediate pidfile checks did not finish'
 }
 
+atf_test_case services_status_retry cleanup
+services_status_retry_head()
+{
+	atf_set descr "An unreadable host or jail service status is retried on the unknown-state timer"
+}
+services_status_retry_body()
+{
+	local start
+
+	mkdir -p root/etc/defaults
+	cp /etc/defaults/rc.conf root/etc/defaults/
+	printf 'hostd_enable="YES"\n' > root/etc/rc.conf
+	DAEMON_ARGS="--root $(pwd)/root"
+	start=$(date +%s)
+	export FAKETIME_FIXED="$(pwd)/clock"
+	echo "$start" > clock
+	services_pidfile_fixture
+	printf '#!/bin/sh\nname=hostd\n' > rc.d/hostd
+	chmod +x rc.d/hostd
+
+	# A failed spawn supplies no status, including for a stopped daemon.
+	mv fake-service fake-service.saved
+	atf_check -o match:'^hostd +enabled' \
+	    -o not-match:'^hostd +enabled +(running|stopped)' \
+	    "$JGC" -c "$SOCK" services
+	atf_check -o match:'^standd +enabled' \
+	    -o not-match:'^standd +enabled +(running|stopped)' \
+	    "$JGC" -c "$SOCK" services -j lab
+	mv fake-service.saved fake-service
+	: > service.log
+	services_pidfile_hot
+	atf_check -s exit:1 -o empty grep -E '^(hostd|standd) status$' service.log
+
+	# Only the unknown-state check is due. The collector sleeps for 300 s.
+	echo "$$" > running.hostd
+	echo "$((start + 65))" > next-clock
+	mv next-clock clock
+	rm -f svc-watch.rechecked
+	wait_match '^settled$' cat svc-watch.rechecked ||
+	    atf_fail 'no periodic recheck'
+	atf_check -o match:"^hostd +enabled +running +$$" \
+	    "$JGC" -c "$SOCK" -u viewer services
+	atf_check -o match:'^standd +enabled +stopped' \
+	    "$JGC" -c "$SOCK" -u viewer services -j lab
+	atf_check -o inline:'1\n' grep -c '^hostd status$' service.log
+	atf_check -o inline:'1\n' grep -c '^standd status$' service.log
+}
+services_status_retry_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case services_pidfile_late cleanup
 services_pidfile_late_head()
 {
@@ -34641,6 +34693,7 @@ atf_init_test_cases()
 	atf_add_test_case services_jail
 	atf_add_test_case services_jail_rollback
 	atf_add_test_case services_jail_watch
+	atf_add_test_case services_status_retry
 	atf_add_test_case services_pidfile_late
 	atf_add_test_case services_pidfile_reused_root
 	atf_add_test_case services_pidfile_host_after_jail
