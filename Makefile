@@ -216,14 +216,24 @@ kyuafile: .PHONY
 ARC_WIRE_REV=	2026-10-22
 _wire_dir=	${.CURDIR}/share/yang
 _wire_gen=	${CBLINK_GEN} -p ${_wire_dir} -p ${.CURDIR}/cblink/share/yang
+# Stage both modules before replacing any checked-in file.
 regen-wire: .PHONY
-	@for s in arcana cluster; do \
-	    m=$$s; [ $$s = cluster ] && m=arcana-cluster; \
+	@set -e; stage=$$(mktemp -d "${_wire_dir}/.regen-wire.XXXXXX"); \
+	trap 'rm -rf "$$stage"' EXIT; trap 'exit 1' HUP INT TERM; \
+	for m in arcana arcana-cluster; do \
+	    s=$${m#arcana-}; file=$$m@${ARC_WIRE_REV}; \
 	    awk -v out=yang -v rev=${ARC_WIRE_REV} -f ${.CURDIR}/share/arcana/wire.awk \
-	        ${.CURDIR}/share/arcana/$$s.yaml > ${_wire_dir}/$$m@${ARC_WIRE_REV}.yang.tmp && \
-	    mv ${_wire_dir}/$$m@${ARC_WIRE_REV}.yang.tmp ${_wire_dir}/$$m@${ARC_WIRE_REV}.yang && \
-	    ${_wire_gen} -n -a -s ${_wire_dir}/$$m@${ARC_WIRE_REV}.sid \
-	        ${_wire_dir}/$$m@${ARC_WIRE_REV}.yang > /dev/null || exit 1; \
+	        ${.CURDIR}/share/arcana/$$s.yaml > "$$stage/$$file.yang"; \
+	    cp -p "${_wire_dir}/$$file.sid" "$$stage/"; \
+	    ${_wire_gen} -n -a -s "$$stage/$$file.sid" \
+	        "$$stage/$$file.yang" > /dev/null; \
+	done; \
+	for m in arcana arcana-cluster; do \
+	    for ext in yang sid; do \
+	        file=$$m@${ARC_WIRE_REV}.$$ext; \
+	        cmp -s "$$stage/$$file" "${_wire_dir}/$$file" || \
+	            mv "$$stage/$$file" "${_wire_dir}/$$file"; \
+	    done; \
 	done
 check-wire: .PHONY
 	@t=$$(mktemp -d) && trap 'rm -rf "$$t"' EXIT && \

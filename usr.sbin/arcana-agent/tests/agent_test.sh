@@ -17304,6 +17304,12 @@ EOS
 	cp /bin/sleep standd
 	atf_check -o match:'^standd +enabled +stopped' \
 	    "$JGC" -c "$SOCK" services -j lab
+	[ "${1:-}" = defer-recheck ] || services_pidfile_recheck
+}
+
+services_pidfile_recheck()
+{
+
 	wait_match '^settled$' cat svc-watch.rechecked ||
 	    atf_fail 'the first service recheck did not finish'
 }
@@ -17437,13 +17443,24 @@ services_pidfile_reused_root_body()
 {
 	local sp
 
-	services_pidfile_fixture
+	# Only the collector can put this later jail's service in the cache.
+	mkdir -p other-root/etc/rc.d
+	printf '#!/bin/sh\n' > other-root/etc/rc.d/collectord
+	chmod +x other-root/etc/rc.d/collectord
+	printf 'collectord_enable="YES"\n' > other-root/etc/rc.conf
+	services_pidfile_fixture defer-recheck
 	cp -Rp jroot replacement
 	"$(pwd)/standd" 300 &
 	sp=$!
 	echo "$sp" > procs
 	echo "$sp 7" > pid-jails
 	services_pidfile_hot
+	# The first hot pass can drain while the collector and recheck run
+	# on the old root. Neither may read status during the vnode checks.
+	wait_match '^collectord +enabled +stopped' \
+	    "$JGC" -c "$SOCK" -u viewer services -j other ||
+	    atf_fail 'the collector did not finish looking at the old root'
+	services_pidfile_recheck
 
 	: > jail-service.log
 	printf 'lab 7 new %s/replacement\nother 8 new %s/other-root\n' \
