@@ -5680,6 +5680,8 @@ probe_reader_late_head()
 	    "interval meanwhile has its probes sent, and the engine says few" \
 	    "were late"
 	atf_set "timeout" "180"
+	# Only this fixture's readers should compete with its prober.
+	atf_set "is.exclusive" "true"
 }
 probe_reader_late_body()
 {
@@ -5721,37 +5723,35 @@ probe_reader_late_body()
 	sleep 1.5
 	atf_check -o save:read.json "$JGC" -c "$SOCK" sdwan
 	cat > late.py <<'EOF'
-import json, sys
-# The measured targets' eval intervals that ended while the readers
-# read (t, the end), the first and the last left out: their probes
-# sent, of a hundred.
+import json, re, sys
+# Complete eval windows in the interior of the reader workload. The
+# counts are replies and misses accounted for in the window.
 d = json.load(open(sys.argv[1]))
 t0, t1 = int(open("from").read()) + 1, int(open("to").read()) - 1
-worst, n = 100, 0
+rows = {}
 for t in d["targets"]:
-    if not t["id"].startswith("m"):
-        continue
-    for r in t["samples"]:
-        if t0 < r[0] <= t1:
-            worst = min(worst, r[6])
-            n += 1
+    if t["id"].startswith("m"):
+        rows[t["id"]] = [(r[0] - t0, r[6], r[7]) for r in t["samples"]
+                        if t0 < r[0] <= t1]
+n = sum(len(samples) for samples in rows.values())
+worst = min(100, min((r[1] for samples in rows.values() for r in samples),
+                     default=100))
 print("windows %d, the fewest sent %d" % (n, worst))
-sys.exit(0 if n >= 8 and worst >= 90 else 1)
-EOF
-	atf_check -o match:'^windows [0-9]+, the fewest sent (9[0-9]|1[0-9][0-9])$' \
-	    python3 -I late.py read.json
-	# The engine's own count, said when it grew: a few at most.
-	cat > count.py <<'EOF'
-import re, sys
-late, sent = 0, 1
-for l in open("daemon.out"):
-    m = re.search(r'probe: engine: (\d+) of (\d+) probes sent', l)
+# The engine logs cumulative counts when its late count grows.
+late, sent = 0, 0
+for line in open("daemon.out"):
+    m = re.search(r'probe: engine: (\d+) of (\d+) probes sent', line)
     if m:
         late, sent = int(m.group(1)), int(m.group(2))
 print("late %d of %d" % (late, sent))
-sys.exit(0 if late * 100 <= sent else 1)
+if n < 8 or worst < 90 or late * 100 > sent:
+    for name, samples in sorted(rows.items()):
+        print("%s windows (relative end, counted, replies): %s" %
+              (name, samples))
+    sys.exit(1)
 EOF
-	atf_check -o match:'^late [0-9]+ of [0-9]+$' python3 -I count.py
+	atf_check -o match:'^windows [0-9]+, the fewest sent (9[0-9]|1[0-9][0-9])$' \
+	    -o match:'^late [0-9]+ of [0-9]+$' python3 -I late.py read.json
 	atf_check -o empty "$JGC" -c "$SOCK" sdwan probes '[]'
 }
 probe_reader_late_cleanup()
