@@ -25383,6 +25383,79 @@ ATF_TC_BODY(cluster_snapshot_empty_hosts, tc)
 	ATF_CHECK(cl_until(cwd, 0, CC "hosts", "after-empty-snapshot"));
 }
 
+/* The late replica has its own rollover and local build records. */
+static void
+snapshot_local_prepare(void)
+{
+
+	ATF_REQUIRE(mkdir("data", 0700) == 0);
+	put("data/ca-state.json", "{\"phase\":\"local-ca-state\"}\n");
+	put("data/arcana-source.json", "{\"updated\":\"local-source\"}\n");
+	put("data/users.json", "{\"users\":[{\"name\":\"snapshot-stale-user\","
+	    "\"roles\":[\"viewer\"]}]}");
+}
+
+static void
+snapshot_local(const atf_tc_t *tc, bool seed_has_state)
+{
+	struct authn	 a;
+	struct resp	 r;
+	char		 cwd[MAXPATHLEN], sid[16], session[sizeof(cookie)];
+
+	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
+	cl_boot(tc, cwd, 2);
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	enrol(&a);
+	ATF_REQUIRE(access("data/users.json", F_OK) == -1 && errno == ENOENT);
+	if (seed_has_state) {
+		put("data/ca-state.json", "{\"phase\":\"seed-ca-state\"}\n");
+		put("data/arcana-source.json", "{\"updated\":\"seed-source\"}\n");
+	} else {
+		ATF_REQUIRE(access("data/ca-state.json", F_OK) == -1 &&
+		    errno == ENOENT);
+		ATF_REQUIRE(access("data/arcana-source.json", F_OK) == -1 &&
+		    errno == ENOENT);
+	}
+	host_new("\"name\":\"snapshot-shared-host\","
+	    "\"uri\":\"tcp://192.0.2.41:4310\"", sid, sizeof(sid));
+	strlcpy(session, cookie, sizeof(session));
+	ATF_REQUIRE(chdir(cwd) == 0);
+	cl_node_prepared(tc, cwd, 2, snapshot_local_prepare);
+	strlcpy(cookie, session, sizeof(cookie));
+	ATF_REQUIRE(cl_until(cwd, 2, CC "hosts", "snapshot-shared-host"));
+	ATF_REQUIRE(chdir(cl_nodes[2]) == 0);
+	ATF_REQUIRE_MSG(access("data/users.json", F_OK) == -1 && errno == ENOENT,
+	    "the installed snapshot did not prune the stale shared document");
+	http("GET", CC "ca", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_MSG(has(r.body, "local-ca-state"), "%s",
+	    has(r.body, "seed-ca-state") ?
+	    "the snapshot replaced the replica's local CA state" :
+	    "the snapshot pruned the replica's local CA state");
+	resp_free(&r);
+	ATF_CHECK_MSG(system("grep -qx '{\"updated\":\"local-source\"}' "
+	    "data/arcana-source.json 2>/dev/null") == 0, "%s", seed_has_state ?
+	    "the snapshot replaced the replica's local build record" :
+	    "the snapshot pruned the replica's local build record");
+	ATF_REQUIRE(chdir(cwd) == 0);
+}
+
+CLUSTER_TC(cluster_snapshot_local_copy, "A seed keeps its local documents "
+    "as its shared documents are copied to a replica")
+ATF_TC_BODY(cluster_snapshot_local_copy, tc)
+{
+
+	snapshot_local(tc, true);
+}
+
+CLUSTER_TC(cluster_snapshot_local_prune, "A replica keeps its local "
+    "documents as the snapshot prunes old shared documents")
+ATF_TC_BODY(cluster_snapshot_local_prune, tc)
+{
+
+	snapshot_local(tc, false);
+}
+
 /*
  * A follower's change the leader committed, which the follower has not
  * written in its time: accepted all the same, and until the follower has
@@ -36252,6 +36325,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, cluster_snapshot_io);
 	ATF_TP_ADD_TC(tp, cluster_snapshot_reload);
 	ATF_TP_ADD_TC(tp, cluster_snapshot_empty_hosts);
+	ATF_TP_ADD_TC(tp, cluster_snapshot_local_copy);
+	ATF_TP_ADD_TC(tp, cluster_snapshot_local_prune);
 	ATF_TP_ADD_TC(tp, cluster_behind);
 	ATF_TP_ADD_TC(tp, cluster_apply_lock);
 	ATF_TP_ADD_TC(tp, cluster_apply_blocking_lease);

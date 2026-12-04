@@ -334,7 +334,13 @@
   are left for a host with bpf(4).  Left: dnsmasq, Squid, c-icap and
   ClamAV real (none installed in the devenv).
 - Each a task of its own, in no order yet:
-  - Disaster recovery across console clusters.
+  - Disaster recovery across Console clusters. Within one configured
+    Raft membership, a lagging or empty member can recover from the
+    leader's snapshot. Console 0.495.21 preserves the receiving node's
+    CA rotation and source-update records. Recovery into a separate
+    cluster still needs a decision about whether it replaces the
+    original site or coexists with it, and how control of the Agents
+    transfers at cutover.
   - Agents in an HA pair on identical hardware and ports, the pair's
     state shared; ipfw has no pfsync, which is pf's: how the state is
     shared is the user's to decide.

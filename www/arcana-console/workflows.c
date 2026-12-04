@@ -91,6 +91,7 @@
 #include <unistd.h>
 
 #include "console.h"
+#include "snapshot_local.h"
 #include "ygula.h"
 #include "jobs_table.h"
 
@@ -1736,8 +1737,6 @@ run_read(struct hostrun *hr, int k, const ucl_object_t *step)
  *
  * What was built and updated to is kept in arcana-source.json.
  */
-#define	SOURCE_FILE	"arcana-source.json"
-
 static pthread_mutex_t	source_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static ucl_object_t *
@@ -1747,7 +1746,8 @@ source_state(void)
 	ucl_object_t		*o;
 	char			 path[MAXPATHLEN];
 
-	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, SOURCE_FILE);
+	snprintf(path, sizeof(path), "%s/%s", cfg.datadir,
+	    WORKFLOW_SOURCE_FILE);
 	p = ucl_parser_new(UCL_PARSER_NO_IMPLICIT_ARRAYS);
 	o = ucl_parser_add_file(p, path) ? ucl_parser_get_object(p) : NULL;
 	ucl_parser_free(p);
@@ -1769,7 +1769,8 @@ source_note(const char *key, const char *commit)
 	put(o, key, ucl_object_fromstring(commit));
 	json = ucl_object_emit(o, UCL_EMIT_JSON);
 	ucl_object_unref(o);
-	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, SOURCE_FILE);
+	snprintf(path, sizeof(path), "%s/%s", cfg.datadir,
+	    WORKFLOW_SOURCE_FILE);
 	snprintf(tmp, sizeof(tmp), "%s.new", path);
 	if (json != NULL && (fp = fopen(tmp, "we")) != NULL) {
 		fputs((char *)json, fp);

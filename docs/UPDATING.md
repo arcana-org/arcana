@@ -93,6 +93,13 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.21
+
+- Installing a cluster snapshot preserves the receiving Console's CA
+  rotation record and its source-update workflow history. A replica
+  gains this protection as soon as it runs the updated Console, even
+  while its leader runs an older version.
+
 ### Console 0.495.20
 
 - The SD-WAN manager retries a failed read of a peer's STAMP public

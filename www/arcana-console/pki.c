@@ -50,6 +50,7 @@
 #include <unistd.h>
 
 #include "console.h"
+#include "snapshot_local.h"
 #include "yhostjson.h"
 
 #define	CA_DAYS		3650
@@ -1434,7 +1435,6 @@ out:
  */
 
 #define	NEXT_DIR	"ca-next"
-#define	CA_STATE	"ca-state.json"
 
 static void		rm_next(void);
 static pthread_mutex_t	ca_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1567,7 +1567,7 @@ state_read(void)
 	ucl_object_t		*o;
 	char			 path[MAXPATHLEN];
 
-	dpath(path, sizeof(path), CA_STATE);
+	dpath(path, sizeof(path), CA_STATE_FILE);
 	o = NULL;
 	if (access(path, F_OK) == 0) {
 		p = ucl_parser_new(UCL_PARSER_NO_IMPLICIT_ARRAYS |
@@ -1584,7 +1584,7 @@ state_write(const ucl_object_t *o)
 {
 	char	path[MAXPATHLEN], *json;
 
-	dpath(path, sizeof(path), CA_STATE);
+	dpath(path, sizeof(path), CA_STATE_FILE);
 	if ((json = (char *)ucl_object_emit(o, UCL_EMIT_JSON_COMPACT)) != NULL)
 		(void)write_text(path, json, 0600);
 	free(json);
@@ -2304,7 +2304,7 @@ ca_task_run(struct task *task)
 			e = "a change is under way: finish it";
 		else {
 			rm_next();
-			dpath(path, sizeof(path), CA_STATE);
+			dpath(path, sizeof(path), CA_STATE_FILE);
 			(void)unlink(path);
 		}
 	} else if (strcmp(act, "rollout") == 0 || strcmp(act, "finish") == 0) {

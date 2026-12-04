@@ -50,6 +50,7 @@
 #include <unistd.h>
 
 #include "console.h"
+#include "snapshot_local.h"
 #include "craft.h"
 #include "cluster.h"
 
@@ -2100,6 +2101,14 @@ docs_of(const struct craft_msg *m, struct acl_doc *d)
 	}
 }
 
+static bool
+snapshot_local_name(const char *name)
+{
+
+	return (strcmp(name, CA_STATE_FILE) == 0 ||
+	    strcmp(name, WORKFLOW_SOURCE_FILE) == 0);
+}
+
 static const char *const snap_subs[] = { "", "runs", SESSIONS_DIR,
     "plugin-store" };
 
@@ -2124,7 +2133,7 @@ snap_walk(const char *root, const char *sub,
 			break;
 		if (snprintf(name, sizeof(name), "%s%s%s", sub,
 		    sub[0] != '\0' ? "/" : "", e->d_name) >= (int)sizeof(name) ||
-		    !replicated(name))
+		    !replicated(name) || snapshot_local_name(name))
 			continue;
 		if (!visit(dirfd(d), e->d_name, name, arg))
 			break;
@@ -2819,6 +2828,9 @@ acl_snapshot_doit(cbl_req *req, const struct acl_snapshot_req *rq,
 			cl.staging = -1;
 			return (snap_reply(req, false, "invalid document name"));
 		}
+		/* Older leaders can still include these local documents. */
+		if (snapshot_local_name(rq->doc.v[i].name))
+			continue;
 		snprintf(path, sizeof(path), "%s/%s", stage, rq->doc.v[i].name);
 		if (mkdirs_for(path) == -1 || write_file(path,
 		    rq->doc.v[i].body.p, rq->doc.v[i].body.len, 0600) == -1) {
