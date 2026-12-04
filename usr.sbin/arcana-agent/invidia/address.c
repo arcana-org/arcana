@@ -16,6 +16,7 @@
 #include <sys/socket.h>
 #include <sys/sockio.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 
 #include <net/if.h>
 #include <netinet/in.h>
@@ -36,8 +37,11 @@
 #include "jailconf.h"
 #include "agent.h"
 
+#define	ADDRESS_PARAMS	5
+
 struct jail_address_change {
 	const char		*jail;
+	const char		*jroot;
 	const char		*key;
 	const char		*before_list;
 	const char		*after_list;
@@ -74,9 +78,53 @@ jail_address_forget(struct jail_address_change *change)
 		explicit_bzero(change->after_file, change->after_len);
 }
 
+/* A missing jail is distinct from an error reading its root. */
+static int
+address_identity(struct work *w, const char *name, const char **root,
+    const char **errp)
+{
+	char		 key[MAXHOSTNAMELEN], path[MAXPATHLEN] = "";
+	char		 msg[JAIL_ERRMSGLEN] = "";
+	int		 jid, error, step;
+	struct iovec	 iov[] = {
+		{ __DECONST(char *, "name"), sizeof("name") },
+		{ key, sizeof(key) },
+		{ __DECONST(char *, "path"), sizeof("path") },
+		{ path, sizeof(path) },
+		{ __DECONST(char *, "errmsg"), sizeof("errmsg") },
+		{ msg, sizeof(msg) },
+	};
+
+	*errp = NULL;
+	if (strlcpy(key, name, sizeof(key)) >= sizeof(key)) {
+		*errp = "jail name is too long";
+		return (-1);
+	}
+	step = step_begin(w, STEP_SYSCALL, "jail_get(2)", "%s: root", name);
+	jid = jail_get(iov, nitems(iov), 0);
+	if (jid < 0) {
+		error = errno;
+		if (error != ENOENT)
+			*errp = wfmt(w, "cannot check jail '%s': %s", name,
+			    msg[0] != '\0' ? msg : strerror(error));
+		step_end(w, step, error == ENOENT, "%s",
+		    msg[0] != '\0' ? msg : strerror(error));
+		return (-1);
+	}
+	if (path[0] != '/') {
+		*errp = wfmt(w, "cannot check jail '%s': invalid root", name);
+		step_end(w, step, false, "%s", *errp);
+		return (-1);
+	}
+	*root = wstrdup(w, path);
+	step_end(w, step, true, "jid %d, root %s", jid, path);
+	return (jid);
+}
+
 static int
 address_live_read(struct work *w, int *jid, const char *key,
-    struct jailparam jp[3], const char **list, bool *vnet, const char **errp)
+    struct jailparam jp[ADDRESS_PARAMS], const struct jail_address_change *c,
+    const char **list, bool *vnet, const char **errp)
 {
 	char	*s;
 	int	 step;
@@ -87,8 +135,18 @@ address_live_read(struct work *w, int *jid, const char *key,
 	    jailparam_init(&jp[1], key) == -1 ||
 	    jailparam_init(&jp[2], "vnet") == -1 ||
 	    jailparam_import_raw(&jp[0], jid, sizeof(*jid)) == -1 ||
-	    jailparam_get(jp, 3, 0) == -1) {
+	    (c != NULL && (jailparam_init(&jp[3], "name") == -1 ||
+	    jailparam_init(&jp[4], "path") == -1)) ||
+	    jailparam_get(jp, c != NULL ? ADDRESS_PARAMS : 3, 0) == -1) {
 		*errp = wfmt(w, "%s", jail_errmsg);
+		step_end(w, step, false, "%s", *errp);
+		return (-1);
+	}
+	/* The jail can change between the identity lookup and this read. */
+	if (c != NULL && (*jid != c->jid || jp[3].jp_value == NULL ||
+	    jp[4].jp_value == NULL || strcmp(jp[3].jp_value, c->jail) != 0 ||
+	    strcmp(jp[4].jp_value, c->jroot) != 0)) {
+		*errp = wfmt(w, "jail '%s' was replaced", c->jail);
 		step_end(w, step, false, "%s", *errp);
 		return (-1);
 	}
@@ -207,23 +265,26 @@ static int
 address_live_back(struct work *w, const struct jail_address_change *c,
     const char **errp)
 {
-	struct jailparam	 jp[3] = { 0 };
-	const char		*current;
+	struct jailparam	 jp[ADDRESS_PARAMS] = { 0 };
+	const char		*current, *root;
 	int			 jid, rc;
 	bool			 vnet, reset;
 
 	rc = -1;
 	reset = c->updated;
-	if (c->updated && !w->dry) {
-		jid = jail_lookup(w, c->jail);
-		if (jid >= 0 && jid != c->jid) {
+	if (c->updated || c->alias.live) {
+		jid = address_identity(w, c->jail, &root, errp);
+		if (jid < 0 && *errp != NULL)
+			goto out;
+		if (jid >= 0 && (jid != c->jid ||
+		    strcmp(root, c->jroot) != 0)) {
 			*errp = wfmt(w, "jail '%s' was replaced", c->jail);
 			goto out;
 		}
-		reset = jid >= 0;
-		if (reset) {
-			if (address_live_read(w, &jid, c->key, jp, &current, &vnet,
-			    errp) != 0)
+		reset = c->updated && jid >= 0;
+		if (reset && !w->dry) {
+			if (address_live_read(w, &jid, c->key, jp, c, &current,
+			    &vnet, errp) != 0)
 				goto out;
 			reset = strcmp(current, c->before_list) != 0;
 			if (vnet || (reset && strcmp(current, c->after_list) != 0)) {
@@ -413,7 +474,7 @@ int
 do_address_tracked(struct work *w, const struct address_req *rq,
     struct address_rsp *rsp, struct jail_address_change **undop)
 {
-	struct jailparam	 jp[3];
+	struct jailparam	 jp[ADDRESS_PARAMS];
 	struct jail_address_change *change;
 	struct jc_conf		 jc;
 	struct cconf		 conf;
@@ -554,7 +615,13 @@ do_address_tracked(struct work *w, const struct address_req *rq,
 		}
 	}
 
-	jid = jail_lookup(w, name);
+	if (rq->live && change != NULL) {
+		jid = address_identity(w, name, &change->jroot, &rsp->error);
+		if (jid < 0 && rsp->error != NULL)
+			goto out;
+		change->jid = jid;
+	} else
+		jid = jail_lookup(w, name);
 	running = jid >= 0;
 	if (rq->live && !running && !rq->persist) {
 		rsp->error = wfmt(w, "jail '%s' is not running", name);
@@ -562,7 +629,7 @@ do_address_tracked(struct work *w, const struct address_req *rq,
 	}
 	if (rq->live && running) {
 		have_jp = true;
-		if (address_live_read(w, &jid, key, jp, &cur, &vnet,
+		if (address_live_read(w, &jid, key, jp, change, &cur, &vnet,
 		    &rsp->error) != 0)
 			goto out;
 		if (vnet) {
@@ -578,7 +645,6 @@ do_address_tracked(struct work *w, const struct address_req *rq,
 		}
 		nlist = list_edit(w, key, cur, bare, add);
 		if (change != NULL) {
-			change->jid = jid;
 			change->key = key;
 			change->before_list = cur;
 			change->after_list = nlist;
@@ -614,11 +680,11 @@ do_address_tracked(struct work *w, const struct address_req *rq,
 			}
 			live_done = true;
 			if (change != NULL) {
-				struct jailparam after[3] = { 0 };
+				struct jailparam after[ADDRESS_PARAMS] = { 0 };
 				int rc;
 
 				change->updated = true;
-				rc = address_live_read(w, &jid, key, after,
+				rc = address_live_read(w, &jid, key, after, change,
 				    &change->after_list, &vnet, &rsp->error);
 				jailparam_free(after, nitems(after));
 				if (rc != 0)
@@ -716,7 +782,7 @@ undo:
 out:
 	rsp->result = jail_current(w, name, &conf);
 	if (have_jp)
-		jailparam_free(jp, 3);
+		jailparam_free(jp, nitems(jp));
 	jc_free(&jc);
 	return (0);
 }

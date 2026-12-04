@@ -171,6 +171,27 @@ rc_read_override(struct work *w, const char *name, const char **value,
 	return (0);
 }
 
+/*
+ * Keep the effective value for callers that need it. Return the literal
+ * assignment for an override, or NULL for an inherited or missing setting.
+ */
+int
+rc_read_raw_override(struct work *w, const char *name, const char **value,
+    const char **override, const char **errp)
+{
+
+	if (rc_read_override(w, name, value, override, errp) != 0)
+		return (-1);
+	if (*override == NULL)
+		return (0);
+	if (rc_read_raw(w, name, override, errp) != 0)
+		return (-1);
+	if (*override != NULL)
+		return (0);
+	*errp = wfmt(w, "%s changed while reading its override", name);
+	return (-1);
+}
+
 /* For ordinary reads, an empty or unavailable value is left out. */
 const char *
 rc_get(struct work *w, const char *name)

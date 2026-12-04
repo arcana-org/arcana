@@ -312,10 +312,211 @@ conf_path(struct work *w, const char *ifname)
 	return (wfmt(w, "%s/%s.conf", opts.wg_dir, ifname));
 }
 
+struct wg_boot_setting {
+	struct arc_variable	 saved;
+	const char		*effective;
+	const char		*assigned;
+	bool			 write;
+	bool			 inherited_list;
+};
+
+/* Keep a list unchanged when its membership is already as requested. */
+static const char *
+wg_boot_list(struct work *w, const char *list, const char *ifname, bool add)
+{
+	const char	*p;
+	char		*out, *end;
+	size_t		 len, n;
+	bool		 found;
+
+	if (list == NULL || *list == '\0')
+		return (add ? ifname : list);
+	out = add ? NULL : wcalloc(w, strlen(list) + 1, 1);
+	end = out;
+	len = strlen(ifname);
+	found = false;
+	for (p = list + strspn(list, " \t"); *p != '\0';
+	    p += n + strspn(p + n, " \t")) {
+		n = strcspn(p, " \t");
+		if (n == len && memcmp(p, ifname, n) == 0) {
+			if (add)
+				return (list);
+			found = true;
+			continue;
+		}
+		if (!add) {
+			if (end != out)
+				*end++ = ' ';
+			memcpy(end, p, n);
+			end += n;
+		}
+	}
+	if (add) {
+		out = wfmt(w, "%s %s", list + (*list == ' '), ifname);
+		/* sysrc accepts a literal space separator for each tab. */
+		for (end = out; *end != '\0'; end++)
+			if (*end == '\t')
+				*end = ' ';
+		return (out);
+	}
+	return (found ? out : list);
+}
+
+/* An absolute list assignment must not freeze an inherited expression. */
+static int
+wg_boot_inherited(struct work *w, const char *name, const char *effective,
+    const char **errp)
+{
+	const char	*raw;
+
+	if (rc_read_raw(w, name, &raw, errp) != 0)
+		return (-1);
+	if (rc_same(raw, effective))
+		return (0);
+	*errp = wfmt(w, "%s cannot be changed through sysrc", name);
+	return (-1);
+}
+
+/* Record writes and the settings already as requested, to check both. */
+static int
+wg_boot_plan(struct work *w, struct wg_change *change, const char *name,
+    const char *ifname, const char *assigned, const char **errp)
+{
+	const char	*before, *effective;
+	int		 rc;
+	bool		 write, inherited_list;
+
+	exec_set_secret(true);
+	rc = rc_read_raw_override(w, name, &effective, &before, errp);
+	exec_set_secret(false);
+	if (rc != 0)
+		return (-1);
+	if (ifname != NULL)
+		assigned = wg_boot_list(w, effective, ifname,
+		    strcmp(name, "wireguard_interfaces") == 0);
+	write = !rc_same(assigned, ifname != NULL ? effective : before);
+	if (write && (!rc_value_ok(before) || (before != NULL &&
+	    !rc_same(before, effective)))) {
+		*errp = wfmt(w, "%s cannot be restored through sysrc", name);
+		return (-1);
+	}
+	if (write && !rc_value_ok(assigned)) {
+		*errp = wfmt(w, "%s cannot be changed through sysrc", name);
+		return (-1);
+	}
+	inherited_list = write && ifname != NULL && before == NULL &&
+	    effective != NULL;
+	if (inherited_list) {
+		exec_set_secret(true);
+		rc = wg_boot_inherited(w, name, effective, errp);
+		exec_set_secret(false);
+		if (rc != 0)
+			return (-1);
+	}
+	change->boot[change->nboot++] = (struct wg_boot_setting) {
+		.saved = { .key = name, .value = before },
+		.effective = effective,
+		.assigned = assigned,
+		.write = write,
+		.inherited_list = inherited_list,
+	};
+	return (0);
+}
+
+int
+wg_boot_prepare(struct work *w, const char *ifname, struct wg_change *change,
+    const char **errp)
+{
+	const char	**names;
+	size_t		 i, n;
+
+	if ((names = rc_if_names(w, ifname, &n, errp)) == NULL)
+		return (-1);
+	change->boot = wcalloc(w, n + 3, sizeof(*change->boot));
+	if (wg_boot_plan(w, change, "cloned_interfaces", ifname, NULL, errp) != 0)
+		return (-1);
+	for (i = 0; i < n; i++)
+		if (wg_boot_plan(w, change, names[i], NULL, NULL, errp) != 0)
+			return (-1);
+	if (wg_boot_plan(w, change, "wireguard_interfaces", ifname, NULL,
+	    errp) != 0 || wg_boot_plan(w, change, "wireguard_enable", NULL, "YES",
+	    errp) != 0)
+		return (-1);
+	if (w->oom) {
+		*errp = "out of memory preparing WireGuard boot settings";
+		return (-1);
+	}
+	return (0);
+}
+
+/* Refuse to overwrite a change made since the boot settings were read. */
+static int
+wg_boot_apply(struct work *w, struct wg_change *change, const char **errp)
+{
+	const struct wg_boot_setting	*s;
+	const char			*current, *effective;
+	size_t				 i;
+	int				 rc;
+
+	for (i = 0; i < change->nboot; i++) {
+		s = &change->boot[i];
+		exec_set_secret(true);
+		rc = rc_read_raw_override(w, s->saved.key, &effective, &current,
+		    errp);
+		if (rc == 0 && (!rc_same(current, s->saved.value) ||
+		    !rc_same(effective, s->effective))) {
+			*errp = wfmt(w, "%s changed before the WireGuard boot edit",
+			    s->saved.key);
+			rc = -1;
+		}
+		if (rc == 0 && s->inherited_list)
+			rc = wg_boot_inherited(w, s->saved.key, effective, errp);
+		if (rc == 0 && s->write) {
+			change->attempted = i + 1;
+			rc = rc_restore_value(w, s->saved.key, s->assigned, errp);
+		}
+		exec_set_secret(false);
+		if (rc != 0)
+			return (-1);
+	}
+	return (0);
+}
+
+int
+wg_boot_undo(struct work *w, const struct wg_change *change, const char **errp)
+{
+	const struct wg_boot_setting	*s;
+	const char			*current, *effective, *e;
+	size_t				 i;
+	int				 rc;
+
+	*errp = NULL;
+	for (i = change->attempted; i > 0; i--) {
+		s = &change->boot[i - 1];
+		if (!s->write)
+			continue;
+		exec_set_secret(true);
+		rc = rc_read_raw_override(w, s->saved.key, &effective, &current,
+		    &e);
+		if (rc == 0 && !rc_same(current, s->saved.value)) {
+			if (rc_same(current, s->assigned))
+				rc = rc_restore_value(w, s->saved.key, s->saved.value, &e);
+			else {
+				e = wfmt(w, "%s changed since the WireGuard boot edit",
+				    s->saved.key);
+				rc = -1;
+			}
+		}
+		exec_set_secret(false);
+		if (rc != 0 && *errp == NULL)
+			*errp = e;
+	}
+	return (*errp == NULL ? 0 : -1);
+}
+
 /* wg-quick creates the interface and configures its addresses at boot. */
 static int
-wg_keep_rc(struct work *w, const char *ifname, bool safe,
-    unsigned int *changed, const char **errp)
+wg_keep_rc(struct work *w, const char *ifname, bool safe, const char **errp)
 {
 	const char	*e;
 
@@ -323,8 +524,6 @@ wg_keep_rc(struct work *w, const char *ifname, bool safe,
 		*errp = e;
 		return (-1);
 	}
-	if (!w->dry)
-		*changed |= WG_RC;
 	if (rc_forget_if(w, ifname, safe ? errp : NULL) != 0 ||
 	    rc_set(w, "wireguard_interfaces", "+=", ifname, errp) != 0 ||
 	    rc_set(w, "wireguard_enable", "=", "YES", errp) != 0)
@@ -338,7 +537,7 @@ wg_keep_rc(struct work *w, const char *ifname, bool safe,
  * which wg(8) knows nothing of.  rc.conf is told to bring it up.
  */
 static int
-wg_save(struct work *w, const char *ifname, bool safe, unsigned int *changed,
+wg_save(struct work *w, const char *ifname, bool safe, struct wg_change *change,
     const char **errp)
 {
 	struct execres		 res;
@@ -359,7 +558,7 @@ wg_save(struct work *w, const char *ifname, bool safe, unsigned int *changed,
 		(void)work_dry(w, step_begin(w, STEP_FILE, "write", "%s, "
 		    "for wg-quick(8), mode 0600: wg showconf %s with its "
 		    "addresses and MTU", conf_path(w, ifname), ifname));
-		return (wg_keep_rc(w, ifname, safe, changed, errp));
+		return (wg_keep_rc(w, ifname, safe, errp));
 	}
 	argv[0] = (char *)(uintptr_t)opts.wg_bin;
 	argv[1] = (char *)(uintptr_t)"showconf";
@@ -421,9 +620,11 @@ wg_save(struct work *w, const char *ifname, bool safe, unsigned int *changed,
 		*errp = wfmt(w, "%s: %s", path, strerror(errno));
 		return (-1);
 	}
-	*changed |= WG_CONF;
+	change->flags |= WG_CONF;
 	step_end(w, step, true, "for wg-quick(8), mode 0600");
-	return (wg_keep_rc(w, ifname, safe, changed, errp));
+	if (safe)
+		return (wg_boot_apply(w, change, errp));
+	return (wg_keep_rc(w, ifname, false, errp));
 }
 
 /* The interface is gone: so is what would bring it up at boot. */
@@ -444,14 +645,14 @@ wg_forget(struct work *w, const char *ifname)
 }
 
 int
-do_wg(struct work *w, const struct arc_job_spec *sp, unsigned int *changed,
+do_wg(struct work *w, const struct arc_job_spec *sp, struct wg_change *change,
     const char **errp)
 {
 	struct execres	 res;
 	char		*argv[16], *psk;
 	int		 n, k, rc;
 
-	*changed = 0;
+	change->flags = 0;
 	psk = NULL;
 	if ((*errp = wg_check(w, sp)) != NULL)
 		return (-1);
@@ -469,7 +670,7 @@ do_wg(struct work *w, const struct arc_job_spec *sp, unsigned int *changed,
 			if (new_key(w, sp->interface, errp) != 0)
 				return (-1);
 			if (!w->dry)
-				*changed |= WG_LIVE;
+				change->flags |= WG_LIVE;
 		}
 		if (sp->has_listen_port) {
 			argv[n++] = (char *)(uintptr_t)"listen-port";
@@ -526,9 +727,9 @@ do_wg(struct work *w, const struct arc_job_spec *sp, unsigned int *changed,
 		return (-1);
 	}
 	if (n > 3 && !w->dry)
-		*changed |= WG_LIVE;
+		change->flags |= WG_LIVE;
 	if (sp->persist)
-		return (wg_save(w, sp->interface, sp->safe, changed, errp));
+		return (wg_save(w, sp->interface, sp->safe, change, errp));
 	return (0);
 }
 

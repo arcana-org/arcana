@@ -24,7 +24,7 @@
 
 #include "textfit.h"
 
-#define	ARCANA_AGENT_VERSION	"0.352.14"
+#define	ARCANA_AGENT_VERSION	"0.352.15"
 
 /* The nice(1) value of a program a read runs. */
 #define	READ_NICE		10
@@ -1015,6 +1015,8 @@ int		 rc_read_raw(struct work *, const char *, const char **,
 		    const char **);
 int		 rc_read_override(struct work *, const char *, const char **,
 		    const char **, const char **);
+int		 rc_read_raw_override(struct work *, const char *, const char **,
+		    const char **, const char **);
 int		 rc_set(struct work *, const char *, const char *, const char *,
 		    const char **);
 int		 rc_unset(struct work *, const char *);
@@ -1042,12 +1044,20 @@ int		 rc_forget_if(struct work *, const char *, const char **);
 enum wg_changes {
 	WG_LIVE = 1 << 0,
 	WG_CONF = 1 << 1,
-	WG_RC = 1 << 2,
+};
+struct wg_change {
+	struct wg_boot_setting	*boot;
+	size_t			 nboot;
+	size_t			 attempted;
+	unsigned int		 flags;
 };
 int		 do_wireguard(struct work *, struct net_rsp *);
 const char	*wg_check(struct work *, const struct arc_job_spec *);
 int		 do_wg(struct work *, const struct arc_job_spec *,
-		    unsigned int *, const char **);
+		    struct wg_change *, const char **);
+int		 wg_boot_prepare(struct work *, const char *, struct wg_change *,
+		    const char **);
+int		 wg_boot_undo(struct work *, const struct wg_change *, const char **);
 void		 wg_forget(struct work *, const char *);
 char		*wg_conf_path(struct work *, const char *);
 int		 wg_showconf(struct work *, const char *, char **, const char **);

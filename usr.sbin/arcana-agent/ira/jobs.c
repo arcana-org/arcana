@@ -74,7 +74,7 @@ struct qjob {
 	struct service_config_progress service_config_progress;
 	bool			 service_action_attempted;
 	bool			 service_was_running;
-	unsigned int		 wg_changes;
+	struct wg_change	 wg_change;
 	struct rca		*undo_rca;	/* a service's rc.conf: the files
 						 * as they were (rcarcana.c) */
 	const char		*undo_value;	/* sysctl: the kernel's before */
@@ -1070,9 +1070,6 @@ undo_destroy_rc_prepare(struct qjob *j)
 static const char *
 undo_wg_prepare(struct qjob *j)
 {
-	static const char *const boot[] = {
-		"wireguard_interfaces", "wireguard_enable", "cloned_interfaces",
-	};
 	struct work	*w = &j->w;
 	const char	*ifname = j->spec.interface, *path, *e;
 
@@ -1086,7 +1083,9 @@ undo_wg_prepare(struct qjob *j)
 	if (!undo_snap_file(j, path))
 		return (wfmt(w, "not changed: %s could not be read, so it "
 		    "could not be put back: %s", path, strerror(errno)));
-	return (undo_clone_vars(j, boot, nitems(boot), false));
+	if (wg_boot_prepare(w, ifname, &j->wg_change, &e) != 0)
+		return (wfmt(w, "not changed: %s", e));
+	return (NULL);
 }
 
 /* Keep the original values in assignment order for partial rollback. */
@@ -1830,24 +1829,24 @@ undo_if_alias(struct qjob *j, struct work *w, const char **errp)
 static int
 undo_wg(struct qjob *j, struct work *w, const char **errp)
 {
-	const char	*e;
-	int		 rc;
+	const struct wg_change	*change = &j->wg_change;
+	const char			*e;
+	int				 rc;
 
 	rc = 0;
 	*errp = NULL;
-	if (j->wg_changes != 0 &&
+	if ((change->flags != 0 || change->attempted != 0) &&
 	    undo_jail_scope(w, "WireGuard change", errp) != 0)
 		return (-1);
-	if ((j->wg_changes & WG_LIVE) != 0 && wg_syncconf(w,
+	if ((change->flags & WG_LIVE) != 0 && wg_syncconf(w,
 	    j->spec.interface, j->undo_secret, errp) != 0)
 		rc = -1;
-	if ((j->wg_changes & WG_CONF) != 0 && undo_files_back(j, w, &e) != 0) {
+	if ((change->flags & WG_CONF) != 0 && undo_files_back(j, w, &e) != 0) {
 		if (rc == 0)
 			*errp = e;
 		rc = -1;
 	}
-	if ((j->wg_changes & WG_RC) != 0 && rc_restore_vars(w, j->undo_vars,
-	    j->undo_nvars, &e) != 0) {
+	if (wg_boot_undo(w, change, &e) != 0) {
 		if (rc == 0)
 			*errp = e;
 		rc = -1;
@@ -2067,7 +2066,8 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 	case ARC_JOB_KIND_CARP: {
 		const char	*ce;
 
-		rc = 0;
+		if ((rc = undo_jail_scope(w, "CARP change", &e)) != 0)
+			break;
 		if (j->undo_carp_added)
 			rc = do_if_address(w, sp->interface, sp->address, true,
 			    false, &e);
@@ -2306,7 +2306,7 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 		break;
 	case ARC_JOB_KIND_WIREGUARD:
 		error = NULL;
-		ok = do_wg(w, sp, &j->wg_changes, &error) == 0;
+		ok = do_wg(w, sp, &j->wg_change, &error) == 0;
 		break;
 	case ARC_JOB_KIND_JAIL_CONF:
 		error = NULL;
@@ -2660,7 +2660,8 @@ run(struct qjob *j, bool lane)
 		go = false;
 	} else if (!ok && go && sp->safe && (j->if_set_changes != 0 ||
 	    j->if_state_failed ||
-	    j->sysctl_change.live || j->wg_changes != 0 ||
+	    j->sysctl_change.live || j->wg_change.flags != 0 ||
+	    j->wg_change.attempted != 0 ||
 	    j->if_destroy_change.flags != 0 ||
 	    j->route_change.live || j->route_change.nsaved != 0 ||
 	    j->alias_change.live || j->alias_change.kept.nsaved != 0 ||

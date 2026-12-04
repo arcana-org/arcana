@@ -4847,7 +4847,7 @@ history_slots_body()
 	rx=$(sed -n 's/^rx \([0-9]*\).*/\1/p' wide)
 	placed=$(sed -n 's/^placed rx \([0-9]*\)$/\1/p' wide)
 	[ "$placed" -gt 0 ] && [ $((rx * 5)) -gt $((placed * 6)) ] ||
-	    atf_fail "total RX $rx, placed interfaces' RX $placed"
+	    atf_fail "the totals $rx, the placed ones' $placed: $(cat wide)"
 }
 
 atf_test_case archive_week
@@ -7026,7 +7026,7 @@ address_safe_head()
 }
 address_safe_body()
 {
-	local id root
+	local failure id long_root root want
 
 	start_daemon
 	cat > inc/mail.inc <<'EOF'
@@ -7085,6 +7085,11 @@ EOF
 	atf_check cmp live.before jails
 	atf_check cmp before inc/mail.inc
 
+	# Jail selectors are validated names, including for safe live edits.
+	atf_check -s exit:1 -o empty -e match:'invalid jail name' \
+	    "$JGC" -s -c "$SOCK" address remove -l 4 198.51.100.7
+	atf_check cmp live.before jails
+
 	# A configuration verification failure restores both stages.
 	mv fake-jail fake-jail.original
 	cat > fake-jail <<'EOF'
@@ -7134,6 +7139,60 @@ EOF
 	    "$JGC" -c "$SOCK" job -w "$id"
 	atf_check cmp live.edited jails
 	atf_check cmp before inc/mail.inc
+	# A replacement can have the same name, JID and pending address list.
+	cp live.before jails
+	mkdir replacement-root
+	atf_check -o save:queued.out "$JGC" -q -s -W 60 -c "$SOCK" \
+	    address remove -lp mail 198.51.100.7
+	id=$(queued_id queued.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the address deletion did not reach confirmation"
+	printf 'mail 4 inherit %s/replacement-root 16.0-CURRENT ip4.addr=198.51.100.8\n' \
+	    "$(pwd)" > successor
+	cp successor jails
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:"jail 'mail' was replaced" \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check cmp successor jails
+	atf_check cmp before inc/mail.inc
+	# Failure reading the details of a running jail must stop the apply.
+	sed 's/^mail 4 inherit /mail 4 unreadable /' live.before > jails
+	cp jails unreadable
+	atf_check -s exit:1 -o match:'vnet: no room for its value' \
+	    "$JGC" -s -c "$SOCK" address remove -lp mail 198.51.100.7
+	atf_check cmp unreadable jails
+	atf_check cmp before inc/mail.inc
+
+	# A read error leaves live state alone. A gone jail needs no live undo.
+	# Both cases still restore the separate configuration file.
+	long_root=/$(jot -b x -s '' 1100)
+	for failure in path vnet gone; do
+		cp live.before jails
+		atf_check -o save:queued.out "$JGC" -q -s -W 60 -c "$SOCK" \
+		    address remove -lp mail 198.51.100.7
+		id=$(queued_id queued.out)
+		wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+		    atf_fail "the address deletion did not reach confirmation"
+		case "$failure" in
+		path)
+			# The fake kernel finds the jail but cannot return its path.
+			printf 'mail 4 inherit %s 16.0-CURRENT ip4.addr=198.51.100.8\n' \
+			    "$long_root" > jails
+			want="cannot check jail 'mail': path: no room" ;;
+		vnet)
+			sed -i '' 's/^mail 4 inherit /mail 4 unreadable /' jails
+			want='could not be undone: vnet: no room for its value' ;;
+		gone)
+			: > jails
+			want='cancelled by the client while it waited: undone$' ;;
+		esac
+		cp jails observed
+		atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+		atf_check -s exit:1 -o match:"$want" \
+		    "$JGC" -c "$SOCK" job -w "$id"
+		atf_check cmp observed jails
+		atf_check cmp before inc/mail.inc
+	done
 }
 address_safe_cleanup()
 {
@@ -12124,7 +12183,11 @@ case "\$1 \$2 \$3" in
 	fi
 	printf '[Interface]\nListenPort = 51820\nPrivateKey = SECRETKEY\n'
 	cat \$d/peers ;;
-"set wg0 peer") printf '\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.9.9.2/32\n' "\$4" >> \$d/peers ;;
+"set wg0 peer")
+	printf '\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.9.9.2/32\n' "\$4" >> \$d/peers
+	if [ -f \$d/disable-during-wg ]; then
+		"\$d/fake-sysrc.original" wireguard_enable=NO >/dev/null || exit 1
+	fi ;;
 "syncconf wg0 "*) cp "\$3" \$d/sync.got; ls -la "\$3" | cut -c1-10 > \$d/sync.mode; grep -v 'PrivateKey\|ListenPort\|Interface' "\$3" > \$d/peers ;;
 "showconf wg9 ") echo "Unable to access interface: No such device" >&2; exit 1 ;;
 esac
@@ -12219,11 +12282,33 @@ EOF
 	mv fake-sysrc fake-sysrc.original
 	cat > fake-sysrc <<'EOF'
 #!/bin/sh
-if [ "$*" = wireguard_enable=YES ]; then
+original="${0%/*}/fake-sysrc.original"
+case "$*" in
+'cloned_interfaces-=wg0'|cloned_interfaces=epair0)
+	if [ -f fail-first-boot ]; then
+		"$original" "$@" || exit 1
+		"$original" wireguard_enable=ON || exit 1
+		echo 'clone list change failed after writing' >&2
+		exit 1
+	fi ;;
+wireguard_enable=YES)
+	if [ -f edit-during-failure ]; then
+		"$original" 'ifconfig_wg0=$later_boot' || exit 1
+	fi
 	echo 'refused to enable WireGuard at boot' >&2
-	exit 1
-fi
-exec "${0%/*}/fake-sysrc.original" "$@"
+	exit 1 ;;
+'-i -n ifconfig_wg0')
+	if grep -Fqx 'ifconfig_wg0="$later_boot"' rc.conf; then
+		printf 'boot override\n'
+		exit 0
+	fi ;;
+'-i -n cloned_interfaces')
+	if grep -Fqx 'cloned_interfaces="$shared_clones"' rc.conf; then
+		printf 'wg0 epair0\n'
+		exit 0
+	fi ;;
+esac
+exec "$original" "$@"
 EOF
 	chmod +x fake-sysrc
 	atf_check -s exit:1 -o match:'refused to enable WireGuard at boot.*: undone' \
@@ -12232,6 +12317,87 @@ EOF
 	atf_check cmp wg0.before wg/wg0.conf
 	sort rc.conf > rc.after
 	atf_check cmp rc.before rc.after
+
+
+	# The first write can change the clone list before sysrc fails.
+	# The enable override belongs to an intervening write.
+	: > fail-first-boot
+	: > sysrc.log
+	atf_check -s exit:1 -o match:'clone list change failed after writing.*: undone' \
+	    "$JGC" -s -p -c "$SOCK" wg wg0 peer $PEER
+	atf_check -o match:'^cloned_interfaces="wg0 epair0"$' \
+	    -o match:'^wireguard_enable="ON"$' cat rc.conf
+	atf_check -o not-match:'^wireguard_enable=NO$|^-i -x ifconfig_wg0' \
+	    cat sysrc.log
+	atf_check -o empty cat peers
+	atf_check cmp wg0.before wg/wg0.conf
+	rm fail-first-boot
+	cp rc.before rc.conf
+
+	# The old clone override was removed by the job. A later replacement
+	# can be a shell expression, which still belongs to its author.
+	: > edit-during-failure
+	atf_check -s exit:1 -o match:'ifconfig_wg0 changed since the WireGuard' \
+	    "$JGC" -s -p -c "$SOCK" wg wg0 peer $PEER
+	atf_check -o match:'^ifconfig_wg0="\$later_boot"$' \
+	    -o match:'^ifconfig_wg0_ipv6="inet6 2001:db8::1/64"$' \
+	    -o match:'^cloned_interfaces="wg0 epair0"$' \
+	    -o match:'^wireguard_interfaces="wg1"$' cat rc.conf
+	atf_check -o empty cat peers
+	atf_check cmp wg0.before wg/wg0.conf
+	rm edit-during-failure
+	cp rc.before rc.conf
+
+	# The original expression cannot be restored by assigning its value.
+	sed -i '' 's/^cloned_interfaces=.*/cloned_interfaces="$shared_clones"/' rc.conf
+	cp rc.conf rc.expression
+	: > wg.log
+	atf_check -s exit:1 -o match:'cloned_interfaces cannot be restored' \
+	    "$JGC" -s -p -c "$SOCK" wg wg0 peer $PEER
+	atf_check -o not-match:'^set wg0 ' cat wg.log
+	atf_check cmp rc.expression rc.conf
+	atf_check cmp wg0.before wg/wg0.conf
+	cp rc.before rc.conf
+
+
+	# No boot write is needed when the clone is already absent and
+	# WireGuard already lists it. Keep unrelated words and blanks.
+	cat > rc.noop <<'EOF'
+cloned_interfaces="  epair0  epair0 "
+wireguard_interfaces="  wg0  wg1  wg1 "
+wireguard_enable="YES"
+EOF
+	cp rc.noop rc.conf
+	: > sysrc.log
+	atf_check -o match:'confirmed: it stays' \
+	    "$JGC" -s -p -c "$SOCK" wg wg0 peer $PEER
+	atf_check cmp rc.noop rc.conf
+	atf_check -o not-match:'^(cloned_interfaces|wireguard_interfaces|wireguard_enable)=' \
+	    cat sysrc.log
+	: > peers
+	cp wg0.before wg/wg0.conf
+
+	# rc(8) lists also separate words with tabs in inherited defaults.
+	printf 'cloned_interfaces="epair0\twg0"\nwireguard_interfaces="wg1\twg0"\n' > rc.defaults
+	printf 'wireguard_enable="YES"\n' > rc.conf
+	atf_check -o match:'confirmed: it stays' \
+	    "$JGC" -s -p -c "$SOCK" wg wg0 peer $PEER
+	atf_check -o match:'^cloned_interfaces="epair0"$' cat rc.conf
+	atf_check -o not-match:'^wireguard_interfaces=' cat rc.conf
+	rm rc.defaults
+	: > peers
+	cp wg0.before wg/wg0.conf
+	cp rc.noop rc.conf
+
+	# A disabled service intervenes after the boot preflight.
+	: > disable-during-wg
+	atf_check -s exit:1 -o match:'wireguard_enable changed before the WireGuard boot edit.*: undone' \
+	    "$JGC" -s -p -c "$SOCK" wg wg0 peer $PEER
+	atf_check -o match:'^wireguard_enable="NO"$' cat rc.conf
+	atf_check -o empty cat peers
+	atf_check cmp wg0.before wg/wg0.conf
+	rm disable-during-wg
+	cp rc.before rc.conf
 
 	# The live rollback and its configuration file stay in the VNET
 	# jail. The stand-in jexec resolves the temporary file there.
@@ -24700,6 +24866,103 @@ safe_kmod_changed_list_cleanup()
 	stop_daemon
 }
 
+# A sysrc stand-in that writes the boot list once before reporting an error.
+fail_kld_save_after_write()
+{
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+if [ "$*" = '-i -n kld_list' ] && [ -f save-refused ] &&
+    [ -f effective ]; then
+	exec cat effective
+fi
+case "$1" in
+kld_list=*)
+	if [ ! -e save-refused ]; then
+		./fake-sysrc.original "$@" || exit
+		touch save-refused
+		if [ -f intervening ]; then
+			./fake-sysrc.original "kld_list=$(cat intervening)" || exit
+		fi
+		echo 'refused after writing the boot module list' >&2
+		exit 1
+	fi ;;
+esac
+exec ./fake-sysrc.original "$@"
+EOF
+	chmod +x fake-sysrc
+}
+
+atf_test_case safe_kmod_save_after_write cleanup
+safe_kmod_save_after_write_head()
+{
+	atf_set descr "A failed boot module assignment restores inherited and local lists"
+}
+safe_kmod_save_after_write_body()
+{
+	start_daemon
+	printf 'kld_list="if_epair.ko pf"\n' > rc.defaults
+	cp rc.defaults defaults.before
+	cp rc.conf before
+	fail_kld_save_after_write
+	atf_check -s exit:1 -o save:job.out "$JGC" -s -c "$SOCK" kmod keep if_lab
+	atf_check test -f save-refused
+	atf_check cmp before rc.conf
+	atf_check cmp defaults.before rc.defaults
+	atf_check -o match:'refused after writing the boot module list.*undone' \
+	    cat job.out
+
+	# Forgetting the last local module writes an empty override before undo.
+	./fake-sysrc.original 'kld_list=if_bridge.ko' > /dev/null
+	cp rc.conf before
+	rm save-refused
+	atf_check -s exit:1 -o save:job.out "$JGC" -s -c "$SOCK" kmod forget if_bridge
+	atf_check test -f save-refused
+	atf_check cmp before rc.conf
+	atf_check cmp defaults.before rc.defaults
+	atf_check -o match:'refused after writing the boot module list.*undone' \
+	    cat job.out
+}
+safe_kmod_save_after_write_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_kmod_failed_save_changed_list cleanup
+safe_kmod_failed_save_changed_list_head()
+{
+	atf_set descr "A failed boot module assignment preserves a later list"
+}
+safe_kmod_failed_save_changed_list_body()
+{
+	start_daemon
+	printf 'pf if_epair dummynet\n' > intervening
+	cp rc.conf edited
+	printf 'kld_list="%s"\n' "$(cat intervening)" >> edited
+	fail_kld_save_after_write
+	atf_check -s exit:1 -o save:job.out "$JGC" -s -c "$SOCK" kmod keep if_lab
+	atf_check test -f save-refused
+	atf_check cmp edited rc.conf
+	atf_check -o match:'kld_list changed after the job wrote it' cat job.out
+
+	# A later expression can expand to the job's literal assignment.
+	./fake-sysrc.original -i -x kld_list
+	rm save-refused
+	printf 'kld_list="pf"\n' > rc.defaults
+	printf '%s\n' 'pf ${lab_module}' > intervening
+	printf 'pf if_lab\n' > effective
+	cp rc.conf edited
+	printf 'kld_list="%s"\n' "$(cat intervening)" >> edited
+	atf_check -s exit:1 -o save:job.out "$JGC" -s -c "$SOCK" kmod keep if_lab
+	atf_check test -f save-refused
+	atf_check cmp edited rc.conf
+	atf_check -o match:'kld_list changed after the job wrote it' cat job.out
+}
+safe_kmod_failed_save_changed_list_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case safe_kmod_live_save_refused cleanup
 safe_kmod_live_save_refused_head()
 {
@@ -24747,8 +25010,86 @@ EOF
 	atf_check test -f unloaded
 	atf_check test -f loaded
 	atf_check cmp before rc.conf
+
+	mv fake-sysrc.original fake-sysrc
+	./fake-sysrc -i -x kld_list
+	printf 'kld_list="pf"\n' > rc.defaults
+	cp rc.conf before
+	rm loaded unloaded
+	fail_kld_save_after_write
+	atf_check -s exit:1 -o match:'refused after writing the boot module list.*undone' \
+	    "$JGC" -s -p -c "$SOCK" kmod load arcana_testmod
+	atf_check test -f save-refused
+	atf_check test -f unloaded
+	atf_check test ! -e loaded
+	atf_check cmp before rc.conf
 }
 safe_kmod_live_save_refused_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_kmod_live_list_changed cleanup
+safe_kmod_live_list_changed_head()
+{
+	atf_set descr "A safe module load preserves an intervening boot list edit"
+}
+safe_kmod_live_list_changed_body()
+{
+	local change
+
+	cat > fake-kldload <<'EOF'
+#!/bin/sh
+[ "$*" = '-n arcana_testmod' ] || exit 2
+cp rc.edited rc.conf && cp defaults.edited rc.defaults && touch loaded
+EOF
+	cat > fake-kldunload <<'EOF'
+#!/bin/sh
+[ "$*" = arcana_testmod ] || exit 2
+test -f loaded && rm loaded && touch unloaded
+EOF
+	chmod +x fake-kldload fake-kldunload
+	start_daemon
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+if [ "$*" = '-i -n kld_list' ] &&
+    grep -Fqx 'kld_list="pf ${lab_module}"' rc.conf; then
+	echo 'pf if_epair'
+	exit 0
+fi
+exec ./fake-sysrc.original "$@"
+EOF
+	chmod +x fake-sysrc
+	cp rc.conf rc.before
+
+	for change in literal inherited; do
+		cp rc.before rc.conf
+		cp rc.before rc.edited
+		if [ "$change" = literal ]; then
+			# The new expression expands to the original list.
+			printf 'kld_list="pf if_epair"\n' >> rc.conf
+			printf '%s\n' 'kld_list="pf ${lab_module}"' >> rc.edited
+			: > rc.defaults
+			: > defaults.edited
+		else
+			printf 'kld_list="pf"\n' > rc.defaults
+			printf 'kld_list="pf dummynet"\n' > defaults.edited
+		fi
+		: > sysrc.log
+		rm -f unloaded
+		atf_check -s exit:1 -o save:job.out "$JGC" -s -p -c "$SOCK" \
+		    kmod load arcana_testmod
+		atf_check cmp rc.edited rc.conf
+		atf_check cmp defaults.edited rc.defaults
+		atf_check -o not-match:'(^kld_list=|^-i -x kld_list$)' cat sysrc.log
+		atf_check test -f unloaded
+		atf_check test ! -e loaded
+		atf_check -o match:'kld_list changed before the job could write it.*undone' \
+		    cat job.out
+	done
+}
+safe_kmod_live_list_changed_cleanup()
 {
 	stop_daemon
 }
@@ -28928,6 +29269,67 @@ safe_carp_cleanup()
 	stop_daemon
 }
 
+atf_test_case safe_carp_jail_replaced cleanup
+safe_carp_jail_replaced_head()
+{
+	atf_set descr "A safe CARP undo avoids a jail reusing the original name and ID"
+}
+safe_carp_jail_replaced_body()
+{
+	local id
+
+	cat > fake-ifconfig <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> ifconfig.log
+EOF
+	chmod +x fake-ifconfig
+	start_daemon
+	mv fake-helper fake-helper.original
+	cat > fake-helper <<'EOF'
+#!/bin/sh
+if [ "$3 $4" = "exists lo0" ]; then
+	echo 1
+	exit 0
+fi
+exec "${0%/*}/fake-helper.original" "$@"
+EOF
+	chmod +x fake-helper
+	mkdir -p original/etc replacement/etc
+	printf 'gateway 4 new %s/original\n' "$(pwd)" > jails
+	printf 'version=2 advbase=1 advskew=20 prio=100 interval=100\n\n' \
+	    > carp.vh.lo0.3
+	printf '10.0.0.100/24\n' > carp.addr.lo0.3.10.0.0.100
+	printf 'ifconfig_lo0_alias0="inet vhid 3 advskew 20 10.0.0.100/24"\n' \
+	    > original/etc/rc.conf
+	printf 'ifconfig_lo0_alias0="inet vhid 3 advskew 90 10.0.0.200/24"\n' \
+	    > replacement/etc/rc.conf
+	cp replacement/etc/rc.conf replacement.before
+	atf_check -o save:q.out "$JGC" -q -s -p -W 30 -j gateway -c "$SOCK" \
+	    carp remove lo0 10.0.0.100 vhid=3
+	id=$(queued_id q.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the CARP removal did not reach confirmation"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	atf_check -o match:'^-j 4 lo0 inet 10[.]0[.]0[.]100 -alias$' cat ifconfig.log
+	atf_check -o not-match:'^ifconfig_lo0_alias0=' cat original/etc/rc.conf
+
+	# The successor has the same name and jid, with a different root.
+	printf 'gateway 4 new %s/replacement\n' "$(pwd)" > jails
+	: > helper.log
+	: > ifconfig.log
+	: > sysrc.log
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o save:job.out "$JGC" -c "$SOCK" job -w "$id"
+	atf_check -o empty cat helper.log ifconfig.log sysrc.log
+	atf_check cmp replacement.before replacement/etc/rc.conf
+	atf_check -o match:'could not be undone: jail gateway changed during the CARP change' \
+	    cat job.out
+}
+safe_carp_jail_replaced_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case safe_ipfw_table cleanup
 safe_ipfw_table_head()
 {
@@ -32432,6 +32834,7 @@ atf_init_test_cases()
 	atf_add_test_case jail_allow_restarted
 	atf_add_test_case carp
 	atf_add_test_case safe_carp
+	atf_add_test_case safe_carp_jail_replaced
 	atf_add_test_case safe_ipfw_table
 	atf_add_test_case safe_ipfw_switch
 	atf_add_test_case neighbours
@@ -32456,7 +32859,10 @@ atf_init_test_cases()
 	atf_add_test_case safe_kmod_forget_read_failure
 	atf_add_test_case safe_kmod_keep_timeout
 	atf_add_test_case safe_kmod_changed_list
+	atf_add_test_case safe_kmod_save_after_write
+	atf_add_test_case safe_kmod_failed_save_changed_list
 	atf_add_test_case safe_kmod_live_save_refused
+	atf_add_test_case safe_kmod_live_list_changed
 	atf_add_test_case safe_kmod_loaded_boot_timeout
 	atf_add_test_case l2
 	atf_add_test_case fw_trace

@@ -93,6 +93,17 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.15
+
+- Safe WireGuard edits preserve boot lists whose membership already
+  matches the request. Rollback restores only the assignments attempted
+  by the job and checks for later edits before writing.
+- Safe kernel module jobs recheck the boot list after the live command.
+  If saving the list fails after writing it, rollback restores the
+  previous override or resumes using the inherited setting.
+- CARP and shared-network address rollback check the original jail ID
+  and root. A replacement jail keeps its own addresses and settings.
+
 ### Agent 0.352.14, Console 0.495.6
 
 - A service's NetFlow v9 collector can use an IPv6 address. The

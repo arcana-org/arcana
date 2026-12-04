@@ -381,7 +381,7 @@ do_kmod_tracked(struct work *w, const char *verb, const char *name,
     bool persist, struct kmod_change *change, const char **errp)
 {
 	struct execres	 res;
-	const char	*before, *after;
+	const char	*before, *after, *current, *override;
 	char		*argv[4];
 	bool		 load, boot_only, edit, loaded;
 	int		 n;
@@ -407,7 +407,7 @@ do_kmod_tracked(struct work *w, const char *verb, const char *name,
 	before = after = NULL;
 	if (edit) {
 		if (change != NULL) {
-			if (rc_read_override(w, "kld_list", &before,
+			if (rc_read_raw_override(w, "kld_list", &before,
 			    &change->saved, errp) != 0)
 				return (-1);
 		} else if (rc_read(w, "kld_list", &before, errp) != 0)
@@ -418,9 +418,16 @@ do_kmod_tracked(struct work *w, const char *verb, const char *name,
 			*errp = "kld_list would be too long";
 			return (-1);
 		}
-		if (change != NULL && after != before && !rc_value_ok(after)) {
-			*errp = "kld_list cannot be written through sysrc";
-			return (-1);
+		if (change != NULL && after != before) {
+			if (!rc_value_ok(after)) {
+				*errp = "kld_list cannot be written through sysrc";
+				return (-1);
+			}
+			if (change->saved != NULL && !rc_same(change->saved,
+			    before)) {
+				*errp = "kld_list cannot be restored through sysrc";
+				return (-1);
+			}
 		}
 	}
 	if (!boot_only) {
@@ -446,10 +453,21 @@ do_kmod_tracked(struct work *w, const char *verb, const char *name,
 		 * the file sysrc edited so the old override can go back. */
 		if (change != NULL && after == NULL)
 			after = "";
+		if (change != NULL && !w->dry) {
+			/* The boot list can change while the live command runs. */
+			if (rc_read_raw_override(w, "kld_list", &current, &override,
+			    errp) != 0)
+				return (-1);
+			if (!rc_same(current, before) ||
+			    !rc_same(override, change->saved)) {
+				*errp = "kld_list changed before the job could write it";
+				return (-1);
+			}
+			/* sysrc can assign the value and still return an error. */
+			change->written = after;
+		}
 		if (rc_restore_value(w, "kld_list", after, errp) != 0)
 			return (-1);
-		if (change != NULL && !w->dry)
-			change->written = after;
 	} else if (!edit && persist)
 		return (rc_set(w, "kld_list", load ? "+=" : "-=", name, errp));
 	return (0);
@@ -471,9 +489,9 @@ kmod_undo(struct work *w, const char *name, const struct kmod_change *change,
 	const char	*value, *current, *boot_err, *live_err;
 
 	boot_err = live_err = NULL;
-	if (change->written != NULL && rc_read_override(w, "kld_list", &value,
-	    &current, &boot_err) == 0) {
-		if (current == NULL || strcmp(current, change->written) != 0)
+	if (change->written != NULL && rc_read_raw_override(w, "kld_list",
+	    &value, &current, &boot_err) == 0 && !rc_same(current, change->saved)) {
+		if (!rc_same(current, change->written))
 			boot_err = "kld_list changed after the job wrote it";
 		else
 			(void)rc_restore_value(w, "kld_list", change->saved,

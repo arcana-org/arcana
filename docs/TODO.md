@@ -764,7 +764,13 @@ Written and tested with stand-ins only:
 - Safe `sysctl` jobs restore the live value if saving it fails.
   `agent_test:safe_sysctl` checks a refused save on the host and in a
   vnet jail, and a refusal before the live change.
-- Safe WireGuard jobs roll back completed stages after a failure.
+- Safe kernel module tests cover a boot write that takes effect before
+  reporting failure and a boot list changed during the live command
+  (`safe_kmod_save_after_write`, `safe_kmod_live_list_changed`).
+- Shared-network address rollback checks jail identity and reports failed
+  lookups while independently restoring the managed file (`address_safe`).
+- Safe WireGuard jobs track individual boot assignments, preserve already
+  satisfied lists and detect boot settings changed before apply.
   `agent_test:safe_wireguard` checks a failed save on the host and in
   a vnet jail and a boot settings failure after the file was written.
   Cancellation checks that the same jail still owns its ID and root
@@ -869,7 +875,9 @@ Written and tested with stand-ins only:
   setting rolls back a kept-only addition. If the file was edited
   during confirmation, the live rule is still removed and Arcana
   reports that the saved file could not be restored.
-- Safe CARP jobs refuse a change when the saved aliases cannot be read.
+- Safe CARP jobs check the original jail before rollback
+  (`safe_carp_jail_replaced`) and refuse a change when the saved
+  aliases cannot be read.
   `agent_test:safe_carp` also checks that rollback restores the boot
   aliases and the prior `kld_list` override independently of a live
   failure, while keeping keys out of the job report.

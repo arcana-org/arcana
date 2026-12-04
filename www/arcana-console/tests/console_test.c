@@ -14126,11 +14126,15 @@ ATF_TC_BODY(agent_update_bridge, tc)
 	r3_read(id, "/arcana-sysctl:boot", &r);
 	ATF_CHECK_MSG(r.status == 404, "%d %s", r.status, r.body);
 	resp_free(&r);
-	/* A URL filter stopped: refused before the edit, by the host's
-	 * own schema. */
-	ATF_CHECK_EQ(400, r3_commit(id, "/arcana-sdwan:sdwan",
+	/* The old agent numbers proxy-instance differently. Reject the
+	 * edit before forwarding CBOR whose SIDs it would misinterpret. */
+	r3_commit(id, "/arcana-sdwan:sdwan",
 	    "{\"arcana-sdwan:sdwan\":{\"proxy-instance\":[{\"name\":"
-	    "\"sec-web\",\"stopped\":true}]}}", &r));
+	    "\"sec-web\",\"stopped\":true}]}}", &r);
+	EXPECT(&r, 501);
+	ATF_CHECK_STREQ("operation-not-supported", jstr(&r, ERROR_TAG));
+	ATF_CHECK_MSG(strstr(r.body, "/arcana-sdwan:sdwan/proxy-instance") !=
+	    NULL, "%s", r.body);
 	resp_free(&r);
 
 	/* Over the unix socket and over TCP: sent nothing. */
