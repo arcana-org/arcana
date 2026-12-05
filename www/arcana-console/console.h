@@ -876,7 +876,9 @@ ucl_object_t	*labels_yang(struct http_request *);
 int		 labels_yang_changes(struct http_request *, const ucl_object_t *,
 		    const ucl_object_t *, ucl_object_t **, char *, size_t);
 int		 labels_save(const ucl_object_t *, char *, size_t);
-ucl_object_t	*pfxlists_yang(void);
+bool		 pfxlists_read(struct http_request *);
+void		 pfxlists_read_free(struct http_request *);
+ucl_object_t	*pfxlists_yang(struct http_request *);
 ucl_object_t	*pfxlists_yang_changes(const ucl_object_t *,
 		    const ucl_object_t *);
 int		 pfxlists_save(const ucl_object_t *, char *, size_t);

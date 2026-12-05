@@ -1980,6 +1980,9 @@ stat(const char *path, struct stat *sb)
 	if (base != NULL && getenv("FAKE_TRANSFER_READ") != NULL &&
 	    strcmp(base + 1, "transfers.json") == 0)
 		hold = "transfer-read.hold";
+	if (base != NULL && getenv("FAKE_PREFIX_LIST_READ") != NULL &&
+	    strcmp(base + 1, "prefix-lists.json") == 0)
+		hold = "prefix-read.hold";
 	if ((plugin = getenv("FAKE_CPLUG_READ")) != NULL) {
 		if (strcmp(path, plugin) == 0)
 			hold = "plugin-read.hold";

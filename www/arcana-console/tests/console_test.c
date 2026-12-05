@@ -31291,27 +31291,15 @@ ATF_TC_BODY(workflow_store_order, tc)
 	resp_free(&r);
 }
 
-/* Hold the saved read, check health, then repeat with a lost client. */
-static void
-check_read_responsive(const char *hold, const char *path, const char *field,
-    const char *expected)
+/* Answer health independently before releasing a held document lookup. */
+static bool
+held_read_health(void)
 {
-	struct resp	 r;
-	pid_t		 reader, health;
-	int		 status;
-	bool		 responsive;
+	struct resp	r;
+	pid_t		health;
+	int		status;
+	bool		responsive;
 
-	put(hold, "");
-	ATF_REQUIRE((reader = fork()) != -1);
-	if (reader == 0) {
-		const char *value;
-
-		http("GET", path, NULL, &r);
-		value = jstr(&r, field);
-		put("read.replied", "");
-		_exit(r.status == 200 && value != NULL &&
-		    strcmp(value, expected) == 0 ? 0 : 1);
-	}
 	wait_for("read.started");
 	ATF_REQUIRE((health = fork()) != -1);
 	if (health == 0) {
@@ -31329,15 +31317,47 @@ check_read_responsive(const char *hold, const char *path, const char *field,
 	put("read.release", "");
 	ATF_REQUIRE(waitpid(health, &status, 0) == health);
 	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	return (responsive);
+}
+
+static void
+held_read_clear(void)
+{
+
+	ATF_REQUIRE(unlink("read.started") == 0);
+	ATF_REQUIRE(unlink("read.finished") == 0);
+	ATF_REQUIRE(unlink("read.release") == 0);
+	ATF_REQUIRE(unlink("read.checked") == 0 || errno == ENOENT);
+	ATF_REQUIRE(unlink("read.replied") == 0 || errno == ENOENT);
+}
+
+/* Hold the saved read, check health, then repeat with a lost client. */
+static void
+check_read_responsive(const char *hold, const char *path, const char *field,
+    const char *expected)
+{
+	struct resp	 r;
+	pid_t		 reader;
+	int		 status;
+	bool		 responsive;
+
+	put(hold, "");
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		const char *value;
+
+		http("GET", path, NULL, &r);
+		value = jstr(&r, field);
+		put("read.replied", "");
+		_exit(r.status == 200 && value != NULL &&
+		    strcmp(value, expected) == 0 ? 0 : 1);
+	}
+	responsive = held_read_health();
 	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
 	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
 	    "%s did not return the saved value", path);
 	ATF_CHECK_MSG(responsive, "health waited for %s", path);
-	ATF_REQUIRE(unlink("read.started") == 0);
-	ATF_REQUIRE(unlink("read.checked") == 0);
-	ATF_REQUIRE(unlink("read.replied") == 0);
-	ATF_REQUIRE(unlink("read.finished") == 0);
-	ATF_REQUIRE(unlink("read.release") == 0);
+	held_read_clear();
 
 	put(hold, "");
 	ATF_REQUIRE((reader = fork()) != -1);
@@ -31355,9 +31375,7 @@ check_read_responsive(const char *hold, const char *path, const char *field,
 	ATF_CHECK_STREQ(expected, jstr(&r, field));
 	resp_free(&r);
 	wait_for("read.finished");
-	ATF_REQUIRE(unlink("read.started") == 0);
-	ATF_REQUIRE(unlink("read.finished") == 0);
-	ATF_REQUIRE(unlink("read.release") == 0);
+	held_read_clear();
 }
 
 CONSOLE_TC(run_reads_responsive, "The Console answers health while a "
@@ -32132,6 +32150,118 @@ ATF_TC_BODY(cyang_pfxlists, tc)
 	ATF_CHECK(strstr(r.body, "\"hq\"") == NULL);
 	ATF_CHECK_STREQ("branches", jstr(&r,
 	    "arcana-console:prefix-lists.prefix-list.0.name"));
+	resp_free(&r);
+}
+
+static const char prefix_read_path[] = CC "prefix-lists/prefix-list=branches";
+static const char prefix_read_field[] = "arcana-console:prefix-list.0.prefix.0";
+static const char prefix_read_body[] = "{\"arcana-console:prefix-list\":["
+    "{\"name\":\"branches\",\"prefix\":[\"198.51.100.0/24\"]}]}";
+
+static void
+pfxlists_read_seed(void)
+{
+
+	put("data/prefix-lists.json", "{\"lists\":{\"branches\":{\"prefixes\":"
+	    "[\"192.0.2.0/24\"]}}}");
+}
+
+CONSOLE_TC(pfxlists_reads_responsive, "Prefix-list reads and write "
+    "preparation wait for disk off the HTTP loop")
+ATF_TC_BODY(pfxlists_reads_responsive, tc)
+{
+	struct authn	 a;
+	struct resp	 r;
+	char		 etag[64], next[64], hdr[96], *empty;
+	pid_t		 writer;
+	int		 status, empty_status;
+	bool		 responsive;
+
+	ATF_REQUIRE(setenv("FAKE_PREFIX_LIST_READ", "1", 1) == 0);
+	start(tc, 0, NULL);
+	enrol(&a);
+	http("GET", CC "prefix-lists", NULL, &r);
+	empty_status = r.status;
+	ATF_REQUIRE((empty = strdup(r.body)) != NULL);
+	resp_free(&r);
+	put("data/prefix-lists.json", "[]");
+	http("GET", CC "prefix-lists", NULL, &r);
+	ATF_CHECK_EQ(empty_status, r.status);
+	ATF_CHECK_STREQ(empty, r.body);
+	resp_free(&r);
+	free(empty);
+
+	pfxlists_read_seed();
+	check_read_responsive("prefix-read.hold", CC "prefix-lists",
+	    "arcana-console:prefix-lists.prefix-list.0.prefix.0", "192.0.2.0/24");
+	check_read_responsive("prefix-read.hold", prefix_read_path,
+	    prefix_read_field, "192.0.2.0/24");
+	check_read_responsive("prefix-read.hold", "/restconf/data",
+	    "arcana-console:prefix-lists.prefix-list.0.prefix.0", "192.0.2.0/24");
+
+	http("GET", prefix_read_path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE(resp_header(&r, "etag", etag, sizeof(etag)) != NULL);
+	resp_free(&r);
+	snprintf(hdr, sizeof(hdr), "If-Match: %s\r\n", etag);
+	put("prefix-read.hold", "");
+	ATF_REQUIRE((writer = fork()) != -1);
+	if (writer == 0) {
+		http_with("PUT", prefix_read_path, hdr, prefix_read_body, &r);
+		put("read.replied", "");
+		_exit(r.status == 204 ? 0 : 1);
+	}
+	responsive = held_read_health();
+	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_CHECK_MSG(responsive, "health waited for the prefix-list PUT");
+	held_read_clear();
+
+	http("GET", prefix_read_path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("198.51.100.0/24", jstr(&r, prefix_read_field));
+	ATF_REQUIRE(resp_header(&r, "etag", next, sizeof(next)) != NULL);
+	ATF_CHECK(strcmp(etag, next) != 0);
+	resp_free(&r);
+}
+
+CONSOLE_TC(pfxlists_read_revoked, "A prefix-list edit waiting for its "
+    "saved view rechecks the caller's current write access")
+ATF_TC_BODY(pfxlists_read_revoked, tc)
+{
+	struct authn	 admin, editor;
+	struct resp	 r;
+	char		 admin_cookie[sizeof(cookie)];
+	pid_t		 writer;
+	int		 status;
+
+	ATF_REQUIRE(setenv("FAKE_PREFIX_LIST_READ", "1", 1) == 0);
+	start(tc, 0, NULL);
+	enrol(&admin);
+	pfxlists_read_seed();
+	cc_role("pfx-editor", "operator", "");
+	cc_role("pfx-reader", "member", "");
+	strlcpy(admin_cookie, cookie, sizeof(admin_cookie));
+	cc_user(&editor, "prefix-editor", "\"role\":[\"pfx-editor\"]", -7);
+
+	put("prefix-read.hold", "");
+	ATF_REQUIRE((writer = fork()) != -1);
+	if (writer == 0) {
+		http("PUT", prefix_read_path, prefix_read_body, &r);
+		_exit(r.status == 403 ? 0 : 1);
+	}
+	wait_for("read.started");
+	strlcpy(cookie, admin_cookie, sizeof(cookie));
+	r1_roles("prefix-editor", "pfx-reader");
+	put("read.release", "");
+	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "the waiting write kept the editor's former access");
+	held_read_clear();
+
+	http("GET", prefix_read_path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("192.0.2.0/24", jstr(&r, prefix_read_field));
 	resp_free(&r);
 }
 
@@ -36789,6 +36919,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, cyang_template_batch);
 	ATF_TP_ADD_TC(tp, cyang_labels);
 	ATF_TP_ADD_TC(tp, cyang_pfxlists);
+	ATF_TP_ADD_TC(tp, pfxlists_reads_responsive);
+	ATF_TP_ADD_TC(tp, pfxlists_read_revoked);
 	ATF_TP_ADD_TC(tp, cyang_transfers);
 	ATF_TP_ADD_TC(tp, transfer_store_order);
 	ATF_TP_ADD_TC(tp, transfer_reads_responsive);
