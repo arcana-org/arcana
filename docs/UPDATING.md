@@ -93,6 +93,15 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.31
+
+- Reading a plugin’s personal or shared data now runs in a background
+  worker. Reads of the same file take turns. When the Console has more
+  than one worker, plugin data reads leave one available for other tasks.
+- After a Settings edit is saved, a worker reads the committed file. The
+  Console applies those settings before replying. Publication also
+  completes when the client disconnects during the read.
+
 ### Console 0.495.30
 
 - When Mail or Relay detects that its plugin moved to another jail, it
