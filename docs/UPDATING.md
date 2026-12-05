@@ -93,6 +93,18 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.36
+
+- A failed storage inventory now keeps existing fullness alarms open.
+  Pool and mount checks recover independently. A pool with unavailable
+  capacity keeps its alarm while healthy pools in the same list continue
+  to update. A complete inventory can still clear a resource that is gone.
+  After a restart, a low reading must remain below the clear threshold
+  for the configured hold before an existing alarm clears.
+- A safe securelevel edit now records which rc.conf file it writes.
+  Rollback restores that file and preserves a later override in another
+  file, including an override with the same value.
+
 ### Agent 0.352.35
 
 - Safe edits to securelevel boot settings now check the literal rc.conf

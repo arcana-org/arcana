@@ -559,6 +559,9 @@ Written and tested with stand-ins only:
   taken before and after the sample. Its 2% threshold raised one Major
   storage fault. Restoring the 100% threshold cleared the same fault once.
   The regular storage-fullness tests use a stand-in for `zpool list`.
+  The storage inventory tests cover unavailable pools, interrupted or
+  incomplete inventories, and the alarm hold after restart. Neither current
+  development host exposes an eligible writable local non-ZFS data mount.
 - The Security section (URL filters, Antivirus, IDS/IPS) without
   SD-WAN, with the real plugins; and in a real jail: Suricata in a vnet
   jail taking what its own ipfw diverts, by pcap in a jail of the
@@ -1041,6 +1044,8 @@ Written and tested with stand-ins only:
   a later override and restores inherited defaults independently.
   The safe_sysfile_rc_original_expression and safe_sysfile_rc_later_expression
   cases cover refusal before the first write and recovery after a partial write.
+  The safe_sysfile_rc_layers and safe_sysfile_rc_layer_failure cases check
+  that rollback restores only the rc.conf file the job changed.
 - Safe sysctl rollback checks the applied kernel value and the saved
   assignment independently. The safe_sysctl case covers normalized
   live values, later edits, unreadable files and failed saves in jails.
