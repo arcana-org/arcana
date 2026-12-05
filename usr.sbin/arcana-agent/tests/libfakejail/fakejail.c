@@ -1983,6 +1983,30 @@ stat(const char *path, struct stat *sb)
 	if (base != NULL && getenv("FAKE_PREFIX_LIST_READ") != NULL &&
 	    strcmp(base + 1, "prefix-lists.json") == 0)
 		hold = "prefix-read.hold";
+	if (base != NULL && getenv("FAKE_CONFIG_DOC_READ") != NULL &&
+	    strcmp(base + 1, "workflows.json") == 0) {
+		FILE *fp;
+		struct stat saved;
+		uintmax_t inode;
+		int fd;
+
+		hold = "workflow-read.hold";
+		if (access("workflow-read.count", F_OK) == 0) {
+			fd = open("workflow-read.count", O_WRONLY | O_APPEND |
+			    O_CLOEXEC);
+			if (fd != -1) {
+				(void)write(fd, "\n", 1);
+				close(fd);
+			}
+		}
+		if ((fp = fopen("workflow-publish.hold", "r")) != NULL) {
+			if (fscanf(fp, "%ju", &inode) == 1 &&
+			    getstat(path, &saved) == 0 &&
+			    (uintmax_t)saved.st_ino != inode)
+				hold = "workflow-publish.hold";
+			fclose(fp);
+		}
+	}
 	if (base != NULL && getenv("FAKE_CONFIG_DOC_READ") != NULL) {
 		if (strcmp(base + 1, "labels.json") == 0)
 			hold = "labels-read.hold";

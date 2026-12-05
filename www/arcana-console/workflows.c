@@ -124,13 +124,33 @@ static int		nrefs;
 
 static int		lockfd = -1;
 
-/* The loop's view, kept together with its RESTCONF revision. */
-static struct {
+struct workflow_view {
 	ucl_object_t	*doc;
 	struct stat	 sb;
 	int		 present;
-	bool		 seen;
-} wf_view;
+	bool		 checked;
+};
+
+struct workflow_observation {
+	struct task		 task;
+	struct workflow_view	 previous, view;
+	uint64_t		 batch;
+	atomic_bool		 started;
+};
+
+struct workflow_read {
+	TAILQ_ENTRY(workflow_read) link;
+	struct http_request	*req;
+	uint64_t		 batch;
+	bool			 ready;
+};
+
+static struct workflow_view wf_view;
+static struct workflow_observation *wf_active, *wf_pending_save;
+static uint64_t wf_batch;
+static TAILQ_HEAD(, workflow_read) wf_waiters =
+    TAILQ_HEAD_INITIALIZER(wf_waiters);
+static void wf_observe_done(struct task *);
 
 static void
 put(ucl_object_t *o, const char *key, ucl_object_t *v)
@@ -971,29 +991,140 @@ runs_load(void)
 	return (doc_read(RUNS_FILE, "runs", present, &sb));
 }
 
-/* Read the same saved definition for the ETag and the RESTCONF tree. */
-void
-workflows_refresh(void)
+static bool
+wf_same_file(const struct workflow_view *a, const struct workflow_view *b)
 {
-	struct stat	sb;
-	int		present;
 
-	present = doc_stat(WF_FILE, &sb);
-	if (present != 1)
-		memset(&sb, 0, sizeof(sb));
-	if (wf_view.seen && present == wf_view.present &&
-	    sb.st_dev == wf_view.sb.st_dev && sb.st_ino == wf_view.sb.st_ino &&
-	    sb.st_size == wf_view.sb.st_size &&
-	    sb.st_mtim.tv_sec == wf_view.sb.st_mtim.tv_sec &&
-	    sb.st_mtim.tv_nsec == wf_view.sb.st_mtim.tv_nsec)
+	return (a->present == b->present && a->sb.st_dev == b->sb.st_dev &&
+	    a->sb.st_ino == b->sb.st_ino && a->sb.st_size == b->sb.st_size &&
+	    a->sb.st_mtim.tv_sec == b->sb.st_mtim.tv_sec &&
+	    a->sb.st_mtim.tv_nsec == b->sb.st_mtim.tv_nsec);
+}
+
+/* The loop chooses one observation at a time, including after a save. */
+static int
+wf_observe_run(struct task *task)
+{
+	struct workflow_observation *o = (struct workflow_observation *)task;
+	struct workflow_view *v = &o->view;
+
+	atomic_store(&o->started, true);
+	v->present = doc_stat(WF_FILE, &v->sb);
+	if (v->present != 1)
+		memset(&v->sb, 0, sizeof(v->sb));
+	if (!o->previous.checked || !wf_same_file(v, &o->previous)) {
+		v->doc = doc_read(WF_FILE, "workflows", v->present, &v->sb);
+		v->checked = true;
+	}
+	return (WEB_OK);
+}
+
+static void
+wf_observe_start(void)
+{
+	struct workflow_observation *o;
+
+	if (wf_active != NULL)
 		return;
-	ucl_object_unref(wf_view.doc);
-	wf_view.doc = doc_read(WF_FILE, "workflows", present, &sb);
-	if (wf_view.seen)
-		cyang_changed("workflows");
-	wf_view.seen = true;
-	wf_view.present = present;
-	wf_view.sb = sb;
+	if ((o = wf_pending_save) != NULL)
+		wf_pending_save = NULL;
+	else {
+		if (TAILQ_EMPTY(&wf_waiters))
+			return;
+		o = xcalloc(1, sizeof(*o));
+		task_create(&o->task, wf_observe_run);
+		task_bind_callback(&o->task, wf_observe_done);
+	}
+	atomic_init(&o->started, false);
+	o->batch = ++wf_batch;
+	o->previous.sb = wf_view.sb;
+	o->previous.present = wf_view.present;
+	o->previous.checked = wf_view.checked;
+	wf_active = o;
+	task_run(&o->task);
+}
+
+static void
+wf_observe_done(struct task *task)
+{
+	struct workflow_observation *o = (struct workflow_observation *)task;
+	struct workflow_read *r;
+	uint64_t batch;
+
+	/* The next probe starts only after publication of the previous one. */
+	if (o->view.checked) {
+		if (wf_view.checked)
+			cyang_changed("workflows");
+		ucl_object_unref(wf_view.doc);
+		wf_view = o->view;
+	}
+	wf_active = NULL;
+	batch = o->batch;
+	task_destroy(task);
+	free(o);
+	while ((r = TAILQ_FIRST(&wf_waiters)) != NULL && r->batch <= batch) {
+		TAILQ_REMOVE(&wf_waiters, r, link);
+		r->ready = true;
+		http_request_wakeup(r->req);
+	}
+	wf_observe_start();
+}
+
+bool
+workflows_saved(struct http_request *req, struct workflow_observation **slot)
+{
+	struct workflow_observation *o = *slot;
+
+	if (o != NULL && task_finished(&o->task)) {
+		*slot = NULL;
+		wf_observe_done(&o->task);
+		return (true);
+	}
+	http_request_sleep(req);
+	if (o == NULL) {
+		o = xcalloc(1, sizeof(*o));
+		*slot = o;
+		task_create(&o->task, wf_observe_run);
+		/* Keep even a departed writer and its queue head until publication. */
+		task_bind_request(&o->task, req);
+		wf_pending_save = o;
+		wf_observe_start();
+	}
+	return (false);
+}
+
+bool
+workflows_read(struct http_request *req)
+{
+	struct workflow_read *r = req->workflow_read;
+
+	if (r != NULL && r->ready)
+		return (true);
+	http_request_sleep(req);
+	if (r == NULL) {
+		r = xcalloc(1, sizeof(*r));
+		req->workflow_read = r;
+		r->req = req;
+		/* A reader joining after observation started needs the next probe. */
+		r->batch = wf_active != NULL && !atomic_load(&wf_active->started) ?
+		    wf_active->batch : wf_batch + 1;
+		TAILQ_INSERT_TAIL(&wf_waiters, r, link);
+		wf_observe_start();
+	}
+	return (false);
+}
+
+void
+workflows_read_free(struct http_request *req)
+{
+	struct workflow_read *r = req->workflow_read;
+
+	if (r != NULL) {
+		if (!r->ready)
+			TAILQ_REMOVE(&wf_waiters, r, link);
+		req->workflow_read = NULL;
+		free(r);
+	}
 }
 
 /* The workflow of that id, a copy; NULL when none. */

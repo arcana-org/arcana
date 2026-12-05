@@ -32458,6 +32458,91 @@ check_held_document(const char *hold, const char *collection, const char *path,
 	resp_free(&r);
 }
 
+CONSOLE_TC(workflow_reads_responsive, "Saved Workflow definition reads and "
+    "client disconnects leave HTTP health responsive")
+ATF_TC_BODY(workflow_reads_responsive, tc)
+{
+	static const char collection[] = CC "workflows";
+	static const char entry[] = CC "workflows/workflow=000000a1";
+	static const char view[] = "arcana-console:workflows.workflow.0.name";
+	static const char field[] = "arcana-console:workflow.0.name";
+	static const char change[] = "{\"arcana-console:workflow\":[{\"id\":"
+	    "\"000000a1\",\"name\":\"renamed\"}]}";
+	struct authn	a;
+	struct resp	r;
+	struct stat	st;
+	char		marker[48], tag[48], saved[48], hdr[96];
+	int		fd;
+
+	/* The scheduler never runs in this definition-only fixture. */
+	ATF_REQUIRE(mkdir("data", 0700) == 0);
+	ATF_REQUIRE((fd = open("data/workflows.lock", O_RDWR | O_CREAT |
+	    O_CLOEXEC, 0600)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	ATF_REQUIRE(setenv("FAKE_CONFIG_DOC_READ", "1", 1) == 0);
+	start(tc, 0, NULL);
+	close(fd);
+	enrol(&a);
+	put("data/workflows.json", "{\"workflows\":[{\"id\":\"000000a1\","
+	    "\"name\":\"saved\",\"steps\":[{\"id\":\"hello\",\"read\":\"hello\"}]}]}");
+	check_read_responsive("workflow-read.hold", collection, view, "saved");
+	check_read_responsive("workflow-read.hold", entry, field, "saved");
+	check_read_responsive("workflow-read.hold", "/restconf/data/", view,
+	    "saved");
+
+	put("workflow-read.count", "");
+	http("GET", entry, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE(resp_header(&r, "etag", tag, sizeof(tag)) != NULL);
+	resp_free(&r);
+	ATF_CHECK_EQ(0, system("test \"$(wc -l < workflow-read.count)\" -eq 1"));
+	ATF_REQUIRE(unlink("workflow-read.count") == 0);
+
+	snprintf(hdr, sizeof(hdr), "If-Match: %s\r\n", tag);
+	check_held_request("workflow-read.hold", "PATCH", entry, hdr, change,
+	    204, NULL);
+	http_with("PATCH", entry, hdr, change, &r);
+	EXPECT(&r, 412);
+	resp_free(&r);
+	http("GET", entry, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("renamed", jstr(&r, field));
+	ATF_REQUIRE(resp_header(&r, "etag", tag, sizeof(tag)) != NULL);
+	resp_free(&r);
+
+	ATF_REQUIRE(stat("data/workflows.json", &st) == 0);
+	snprintf(marker, sizeof(marker), "%ju", (uintmax_t)st.st_ino);
+	put("workflow-publish.hold", marker);
+	snprintf(hdr, sizeof(hdr), "If-Match: %s\r\n", tag);
+	check_held_request("workflow-read-unused.hold", "PATCH", entry, hdr,
+	    "{\"arcana-console:workflow\":[{\"id\":\"000000a1\",\"name\":"
+	    "\"saved again\"}]}", 204, NULL);
+	ATF_REQUIRE(unlink("workflow-read-unused.hold") == 0);
+
+	http("PATCH", entry, change, &r);
+	EXPECT(&r, 204);
+	ATF_REQUIRE(resp_header(&r, "etag", saved, sizeof(saved)) != NULL);
+	resp_free(&r);
+	http("GET", entry, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("renamed", jstr(&r, field));
+	ATF_REQUIRE(resp_header(&r, "etag", tag, sizeof(tag)) != NULL);
+	ATF_CHECK_STREQ(saved, tag);
+	resp_free(&r);
+	put("data/workflows.new", "{\"workflows\":[{\"id\":\"000000a1\","
+	    "\"name\":\"peer replacement\",\"steps\":[{\"id\":\"hello\","
+	    "\"read\":\"hello\"}]}]}");
+	ATF_REQUIRE(rename("data/workflows.new", "data/workflows.json") == 0);
+	snprintf(hdr, sizeof(hdr), "If-Match: %s\r\n", saved);
+	http_with("PATCH", entry, hdr, change, &r);
+	EXPECT(&r, 412);
+	resp_free(&r);
+	http("GET", entry, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("peer replacement", jstr(&r, field));
+	resp_free(&r);
+}
+
 CONSOLE_TC(label_template_reads_responsive, "Label and template requests "
     "wait for saved documents off the HTTP loop")
 ATF_TC_BODY(label_template_reads_responsive, tc)
@@ -37311,6 +37396,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, cyang_templates);
 	ATF_TP_ADD_TC(tp, cyang_template_batch);
 	ATF_TP_ADD_TC(tp, cyang_labels);
+	ATF_TP_ADD_TC(tp, workflow_reads_responsive);
 	ATF_TP_ADD_TC(tp, label_template_reads_responsive);
 	ATF_TP_ADD_TC(tp, label_template_read_access);
 	ATF_TP_ADD_TC(tp, template_apply_read_responsive);

@@ -1202,6 +1202,9 @@ Written and tested with stand-ins only:
   changed while the request waited, and rechecks the caller before saving.
   A refused batch leaves the file untouched
   (console_test:workflow_store_order, cyang_workflows, authz_workflows).
+  Concurrent readers share a background check of the definitions file.
+  A successful save publishes its revision before the next queued edit,
+  including when the writer disconnects (console_test:workflow_reads_responsive).
 - Snapshot transfer starts and stops save in tasks. A start saves its
   record before contacting either host. Progress and stops share the
   store lock, and completed entries leave the history before running

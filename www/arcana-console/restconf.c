@@ -682,6 +682,7 @@ api_restconf_data_free(struct http_request *req)
 {
 
 	if (data_root(req->path) || vn_path(req->path)) {
+		workflows_read_free(req);
 		runs_read_free(req);
 		transfers_read_free(req);
 		cplugs_read_free(req);

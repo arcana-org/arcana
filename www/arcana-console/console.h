@@ -859,8 +859,12 @@ ucl_object_t	*workflows_yang(struct http_request *);
 int		 workflows_yang_changes(struct http_request *,
 		    const ucl_object_t *, const ucl_object_t *, ucl_object_t **,
 		    char *, size_t);
+struct workflow_observation;
 int		 workflows_save(const ucl_object_t *, char *, size_t);
-void		 workflows_refresh(void);
+bool		 workflows_saved(struct http_request *,
+		    struct workflow_observation **);
+bool		 workflows_read(struct http_request *);
+void		 workflows_read_free(struct http_request *);
 int		 workflows_run_changes(struct http_request *, const char *,
 		    const ucl_object_t *, ucl_object_t **, char *, size_t);
 int		 workflows_run_save(const ucl_object_t *, ucl_object_t **,

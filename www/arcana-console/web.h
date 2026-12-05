@@ -133,6 +133,7 @@ struct route;
 struct task;
 struct host_dns;
 struct run_read;
+struct workflow_read;
 struct transfer_read;
 struct store_snapshot;
 struct ucl_object_s;
@@ -144,6 +145,7 @@ struct http_request {
 	char			*query_string;	/* escaped, as a URL has it */
 	void			*hdlr_extra;	/* the handler's */
 	struct host_dns		*host_dns;	/* host registry validation */
+	struct workflow_read	*workflow_read;
 	struct run_read		*run_read;	/* workflow run snapshot */
 	struct transfer_read	*transfer_read;	/* transfer history */
 	struct store_snapshot	*pfxlist_read;

@@ -89,6 +89,7 @@ struct cyang_write {
 	struct cyang_writes	*queue;
 	struct http_request	*req;
 	struct rcreq		*rc;
+	struct workflow_observation *workflow;
 	ucl_object_t		*changes;
 	ucl_object_t		*output;
 	char			*json;
@@ -158,7 +159,7 @@ static struct cyang_writes plugin_writes = {
 };
 static struct cyang_writes workflow_writes = {
 	TAILQ_HEAD_INITIALIZER(workflow_writes.pending), workflows_yang_changes,
-	workflows_save, workflows_refresh, workflows_run_save
+	workflows_save, NULL, workflows_run_save
 };
 static struct cyang_writes run_writes = {
 	TAILQ_HEAD_INITIALIZER(run_writes.pending), NULL, NULL, NULL, runs_save
@@ -602,17 +603,6 @@ value_of(struct http_request *req, const struct part *p)
 	return (o);
 }
 
-/* Keep the cached view current before using it to make a response. */
-static void
-refresh_view(const struct part *p)
-{
-
-	if (p->writes == &plugin_writes)
-		cplugs_refresh();
-	else if (p->writes == &workflow_writes)
-		workflows_refresh();
-}
-
 /* /restconf/data's: each part the request may read, into top. */
 bool
 cyang_into(struct http_request *req, ucl_object_t *top)
@@ -620,6 +610,8 @@ cyang_into(struct http_request *req, ucl_object_t *top)
 	char	path[128], key[64];
 
 	if (may(req, CYANG_DATA "hosts", false) && !servers_local(req))
+		return (false);
+	if (may(req, CYANG_DATA "workflows", false) && !workflows_read(req))
 		return (false);
 	if (may(req, CYANG_DATA "runs", false) && !runs_read(req, 0))
 		return (false);
@@ -637,7 +629,8 @@ cyang_into(struct http_request *req, ucl_object_t *top)
 		snprintf(path, sizeof(path), CYANG_DATA "%s", parts[i].name);
 		if (!may(req, path, false))
 			continue;
-		refresh_view(&parts[i]);
+		if (parts[i].writes == &plugin_writes)
+			cplugs_refresh();
 		snprintf(key, sizeof(key), MODULE ":%s", parts[i].name);
 		put(top, key, value_of(req, &parts[i]));
 	}
@@ -1005,6 +998,8 @@ serve_data(struct http_request *req, const struct part *p,
 	bool			 changed;
 	int			 st, status;
 
+	if (p->writes == &workflow_writes && !workflows_read(req))
+		return (WEB_RETRY);
 	if (!p->config && req->method != HTTP_METHOD_GET) {
 		http_response_header(req, "allow", "GET, OPTIONS");
 		return (restconf_error(req, 405, "it is read, and changed by "
@@ -1117,12 +1112,15 @@ serve_data(struct http_request *req, const struct part *p,
 }
 
 /* A locally cached store takes effect even if its client went away. */
-static void
+static bool
 publish_write(struct cyang_write *w)
 {
 
 	if (w->published)
-		return;
+		return (true);
+	if (w->queue == &workflow_writes && !w->action &&
+	    w->task.result == 0 && !workflows_saved(w->req, &w->workflow))
+		return (false);
 	w->published = true;
 	if (w->queue == &users_writes)
 		users_saved(w->changes, w->task.result == 0);
@@ -1130,16 +1128,18 @@ publish_write(struct cyang_write *w)
 		servers_saved(w->req, w->changes);
 	else if (w->task.result == 0 && w->queue->publish != NULL)
 		w->queue->publish();
+	return (true);
 }
 
 /* Advance the document's queue after publishing the completed write. */
-static void
+static bool
 finish_write(struct cyang_write *w)
 {
 	struct cyang_write	*head;
 
 	if (w->req == NULL || w->rc != NULL || w->action) {
-		publish_write(w);
+		if (!publish_write(w))
+			return (false);
 		task_destroy(&w->task);
 	}
 	users_leave(&w->accounts);
@@ -1165,6 +1165,7 @@ finish_write(struct cyang_write *w)
 	ucl_object_unref(w->output);
 	free(w->json);
 	free(w);
+	return (true);
 }
 
 void
@@ -1172,6 +1173,7 @@ api_cyang_free(struct http_request *req)
 {
 	struct cyang_write	*w = req->hdlr_extra;
 
+	workflows_read_free(req);
 	runs_read_free(req);
 	transfers_read_free(req);
 	cplugs_read_free(req);
@@ -1184,8 +1186,8 @@ api_cyang_free(struct http_request *req)
 	}
 	if ((w->rc != NULL || w->action) && !task_finished(&w->task))
 		return;
-	finish_write(w);
-	req->hdlr_extra = NULL;
+	if (finish_write(w))
+		req->hdlr_extra = NULL;
 }
 
 static void
@@ -1280,7 +1282,8 @@ serve_ordered(struct http_request *req, const struct part *p)
 	if (w->queue == &users_writes && !users_enter(&w->accounts, req))
 		return (WEB_RETRY);
 	if (w->action) {
-		publish_write(w);
+		if (!publish_write(w))
+			return (WEB_RETRY);
 		if (w->task.result == 0) {
 			rc = cyang_output(req, w->output);
 			w->output = NULL;
@@ -1297,12 +1300,14 @@ serve_ordered(struct http_request *req, const struct part *p)
 		    (p->writes == &labels_writes && !labels_read(req)) ||
 		    (p->writes == &template_writes && !templates_read(req)))
 			return (WEB_RETRY);
-		refresh_view(p);
+		if (p->writes == &plugin_writes)
+			cplugs_refresh();
 		rc = req->method == HTTP_METHOD_POST ? action(req, w) : -1;
 		if (rc == -1)
 			rc = serve_data(req, p, w);
 	} else {
-		publish_write(w);
+		if (!publish_write(w))
+			return (WEB_RETRY);
 		snprintf(uri, sizeof(uri), "console:%s", p->name);
 		status = w->task.result != 0 ? w->task.result : w->status;
 		if (w->task.result != 0)
