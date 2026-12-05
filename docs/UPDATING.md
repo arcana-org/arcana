@@ -93,6 +93,11 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.32
+
+- Reading a host through RESTCONF now skips two Settings file lookups
+  for the rollback timer. Only job requests use that timer.
+
 ### Console 0.495.31
 
 - Reading a plugin’s personal or shared data now runs in a background

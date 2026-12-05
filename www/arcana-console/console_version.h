@@ -7,6 +7,6 @@
 #ifndef _CONSOLE_VERSION_H_
 #define _CONSOLE_VERSION_H_
 
-#define	ARCW_VERSION		"0.495.31"
+#define	ARCW_VERSION		"0.495.32"
 
 #endif /* !_CONSOLE_VERSION_H_ */
