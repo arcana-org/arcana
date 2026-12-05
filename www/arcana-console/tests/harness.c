@@ -2032,6 +2032,7 @@ start(const atf_tc_t *tc, int port, const char *webroot)
 	    getenv("FAKE_CLUSTER_LABEL_SAVE") != NULL ||
 	    getenv("FAKE_CLUSTER_SNAPSHOT_RELOAD") != NULL ||
 	    getenv("FAKE_SDWAN_NOTICE_READ") != NULL ||
+	    getenv("FAKE_HOST_NOTIF_READ") != NULL ||
 	    getenv("FAKETIME_FIXED") != NULL)
 		ATF_REQUIRE(setenv("LD_PRELOAD", fjl, 1) == 0);
 	pid = spawn_server(argv, "console.out");

@@ -72,6 +72,7 @@
 #define	CPLUG_FILES	256		/* files a plugin lists */
 #define	CPLUG_DIRS	32		/* directories looked at a plugin */
 #define	CPLUG_FILE_MAX	(8 * 1024 * 1024)
+#define	CPLUG_FILE_READERS	2
 #define	MANIFEST_MAX	(64 * 1024)
 #define	CHECK_MS	1000
 #define	ID_MAX		40
@@ -370,7 +371,7 @@ fail(struct cplug *p, const char *fmt, ...)
  * file, not larger than CPLUG_FILE_MAX.  NULL, or why not.
  */
 static const char *
-file_read(const struct cplug *p, const char *rel, struct stat *sb,
+file_read(const char *dir, const char *rel, struct stat *sb,
     char sri[72], uint8_t **bufp)
 {
 	uint8_t		 md[EVP_MAX_MD_SIZE], *buf;
@@ -382,11 +383,11 @@ file_read(const struct cplug *p, const char *rel, struct stat *sb,
 
 	if (bufp != NULL)
 		*bufp = NULL;
-	snprintf(full, sizeof(full), "%s/%s", p->dir, rel);
+	snprintf(full, sizeof(full), "%s/%s", dir, rel);
 	if (realpath(full, real) == NULL)
 		return ("missing");
-	dl = strlen(p->dir);
-	if (strncmp(real, p->dir, dl) != 0 || real[dl] != '/')
+	dl = strlen(dir);
+	if (strncmp(real, dir, dl) != 0 || real[dl] != '/')
 		return ("outside the plugin's directory");
 	if ((fd = open(real, O_RDONLY | O_NOFOLLOW | O_CLOEXEC |
 	    O_NONBLOCK)) == -1)
@@ -468,7 +469,7 @@ file_add(struct cplug *p, const char *rel, enum fkind kind)
 	    1));
 	f = &p->files[p->nfiles];
 	memset(f, 0, sizeof(*f));
-	if ((why = file_read(p, rel, &sb, f->sri, NULL)) != NULL)
+	if ((why = file_read(p->dir, rel, &sb, f->sri, NULL)) != NULL)
 		return (fail(p, "%s: %s", rel, why));
 	f->path = xstrdup(rel);
 	f->kind = kind;
@@ -838,7 +839,7 @@ data_read(struct cplug *p, const char *key, const ucl_object_t *v)
 		return (NULL);
 	f = file_find(p, rel);
 	f->data = true;
-	if ((why = file_read(p, rel, &sb, f->sri, &buf)) != NULL) {
+	if ((why = file_read(p->dir, rel, &sb, f->sri, &buf)) != NULL) {
 		fail(p, "%s: %s", rel, why);
 		return (NULL);
 	}
@@ -1349,7 +1350,7 @@ file_fresh(struct cplug *p, struct cfile *f)
 	if (sb.st_size == f->size && sb.st_ino == f->ino &&
 	    same_time(&sb.st_mtim, &f->mtim))
 		return (true);
-	if (f->data || file_read(p, f->path, &sb, f->sri, NULL) != NULL)
+	if (f->data || file_read(p->dir, f->path, &sb, f->sri, NULL) != NULL)
 		return (false);
 	f->size = sb.st_size;
 	f->ino = sb.st_ino;
@@ -1887,11 +1888,139 @@ cplugs_save(const ucl_object_t *changes, char *why, size_t len)
 	return (status);
 }
 
+struct cplug_file_read {
+	struct task			 task;
+	TAILQ_ENTRY(cplug_file_read)	 link;
+	struct http_request		*req;
+	char				*dir;
+	char				 path[PATH_MAX_REL + 1];
+	char				 before[72], sri[72];
+	struct stat			 sb;
+	uint8_t				*buf;
+	const char			*why;
+	enum { CFILE_WAITING, CFILE_RUNNING, CFILE_READY } state;
+};
+
+/* One read per file at a time. Keep a worker for other requests and
+ * keep the size limit across running reads and completed results. */
+static TAILQ_HEAD(, cplug_file_read) file_waiting =
+    TAILQ_HEAD_INITIALIZER(file_waiting), file_active =
+    TAILQ_HEAD_INITIALIZER(file_active);
+static int file_readers;
+static void file_reads_start(struct cplug_file_read *);
+
+static int
+file_read_run(struct task *task)
+{
+	struct cplug_file_read *r = (struct cplug_file_read *)task;
+
+	r->why = file_read(r->dir, r->path, &r->sb, r->sri, &r->buf);
+	return (WEB_OK);
+}
+
+static void
+file_read_release(struct cplug_file_read *r)
+{
+
+	if (r->state == CFILE_WAITING)
+		TAILQ_REMOVE(&file_waiting, r, link);
+	else {
+		TAILQ_REMOVE(&file_active, r, link);
+		file_readers--;
+	}
+	free(r->buf);
+	free(r->dir);
+	free(r);
+	file_reads_start(NULL);
+}
+
+static void
+file_read_done(struct task *task)
+{
+	struct cplug_file_read *r = (struct cplug_file_read *)task;
+
+	task_destroy(task);
+	r->state = CFILE_READY;
+	if (r->req != NULL)
+		http_request_wakeup(r->req);
+	else
+		file_read_release(r);
+}
+
+static void
+file_reads_start(struct cplug_file_read *r)
+{
+	struct cplug_file_read	*next, *active;
+	int			 limit;
+
+	limit = MIN(CPLUG_FILE_READERS, MAX(1, task_worker_count() - 1));
+	TAILQ_FOREACH_FROM_SAFE(r, &file_waiting, link, next) {
+		if (file_readers >= limit)
+			break;
+		TAILQ_FOREACH(active, &file_active, link)
+			if (strcmp(active->dir, r->dir) == 0 &&
+			    strcmp(active->path, r->path) == 0)
+				break;
+		if (active != NULL)
+			continue;
+		TAILQ_REMOVE(&file_waiting, r, link);
+		TAILQ_INSERT_TAIL(&file_active, r, link);
+		r->state = CFILE_RUNNING;
+		file_readers++;
+		task_create(&r->task, file_read_run);
+		task_bind_callback(&r->task, file_read_done);
+		task_run(&r->task);
+	}
+}
+
+static void
+file_read_free(struct http_request *req)
+{
+	struct cplug_file_read *r = req->hdlr_extra;
+
+	if (r == NULL)
+		return;
+	req->hdlr_extra = NULL;
+	if (r->state == CFILE_RUNNING)
+		r->req = NULL;
+	else
+		file_read_release(r);
+}
+
+void
+api_cplug_file_free(struct http_request *req)
+{
+
+	cplugs_read_free(req);
+	file_read_free(req);
+}
+
+static int
+file_read_start(struct http_request *req, const struct cplug *p,
+    const struct cfile *f)
+{
+	struct cplug_file_read *r;
+
+	/* Refresh enablement again before serving the observed bytes. */
+	enablement_read_free(req);
+	r = xcalloc(1, sizeof(*r));
+	r->req = req;
+	r->dir = xstrdup(p->dir);
+	strlcpy(r->path, f->path, sizeof(r->path));
+	strlcpy(r->before, f->sri, sizeof(r->before));
+	req->hdlr_extra = r;
+	TAILQ_INSERT_TAIL(&file_waiting, r, link);
+	http_request_sleep(req);
+	file_reads_start(r);
+	return (WEB_RETRY);
+}
+
 /* A 404 of the plugin files' own: plain, as the web root's. */
 static int
 not_found(struct http_request *req)
 {
 
+	file_read_free(req);
 	http_response_header(req, "content-type", "text/plain; charset=utf-8");
 	http_response(req, 404, "Not Found\n", 10);
 	return (WEB_OK);
@@ -1905,53 +2034,62 @@ not_found(struct http_request *req)
 int
 api_cplug_file(struct http_request *req)
 {
-	struct cplug	*p;
-	struct stat	 sb;
-	const char	*rel, *why, *v;
-	uint8_t		*buf;
-	char		 id[ID_MAX + 1], sri[72], etag[96];
-	int		 i, t;
+	struct cplug_file_read	*r = req->hdlr_extra;
+	struct cplug		*p;
+	struct cfile		*f;
+	const char		*rel, *v;
+	char			 id[ID_MAX + 1], etag[96];
+	int			 t;
 
-	if (!guard(req, false))
+	if (!guard(req, false)) {
+		file_read_free(req);
 		return (WEB_OK);
+	}
 	if (!capture(req, 2, id, sizeof(id)) || !id_ok(id))
 		return (not_found(req));
 	rel = req->path + strlen("/plugins/") + strlen(id) + 1;
 	if (!path_ok(rel, false))
 		return (not_found(req));
+	if (r != NULL && r->state != CFILE_READY) {
+		http_request_sleep(req);
+		return (WEB_RETRY);
+	}
 	if (!cplugs_read(req))
 		return (WEB_RETRY);
 	if ((p = plug_find(id)) == NULL || p->error != NULL || !enabled(id))
 		return (not_found(req));
-	for (i = 0; i < p->nfiles; i++)
-		if (strcmp(p->files[i].path, rel) == 0)
-			break;
-	if (i == p->nfiles || (t = type_of(rel)) == -1)
+	if ((f = file_find(p, rel)) == NULL || (t = type_of(rel)) == -1)
 		return (not_found(req));
-	/* Read and hashed as it is now: what is sent is what is tagged. */
-	if ((why = file_read(p, rel, &sb, sri, &buf)) != NULL) {
-		log_msg(LOG_WARNING, "console plugin %s: %s: %s", id, rel, why);
+	if (r != NULL && (strcmp(r->dir, p->dir) != 0 ||
+	    (strcmp(r->before, f->sri) != 0 && strcmp(r->sri, f->sri) != 0))) {
+		/* A concurrent catalogue scan may have seen a newer file. */
+		file_read_free(req);
+		r = NULL;
+	}
+	if (r == NULL)
+		return (file_read_start(req, p, f));
+	if (r->why != NULL) {
+		log_msg(LOG_WARNING, "console plugin %s: %s: %s", id, rel, r->why);
 		cp.scanned = false;
 		return (not_found(req));
 	}
 	/* Data not as it was checked: not served until checked again. */
-	if (strcmp(sri, p->files[i].sri) != 0 && p->files[i].data) {
-		free(buf);
+	if (strcmp(r->sri, f->sri) != 0 && f->data) {
 		cp.scanned = false;
 		return (not_found(req));
 	}
-	if (strcmp(sri, p->files[i].sri) != 0) {
-		snprintf(p->files[i].sri, sizeof(p->files[i].sri), "%s", sri);
-		p->files[i].size = sb.st_size;
-		p->files[i].ino = sb.st_ino;
-		p->files[i].mtim = sb.st_mtim;
+	if (strcmp(r->sri, f->sri) != 0) {
+		strlcpy(f->sri, r->sri, sizeof(f->sri));
+		f->size = r->sb.st_size;
+		f->ino = r->sb.st_ino;
+		f->mtim = r->sb.st_mtim;
 	}
-	snprintf(etag, sizeof(etag), "\"sha384-%s\"", sri);
+	snprintf(etag, sizeof(etag), "\"sha384-%s\"", r->sri);
 	http_response_header(req, "cache-control", "no-cache");
 	http_response_header(req, "etag", etag);
 	if (http_request_header(req, "if-none-match", &v) &&
 	    strcmp(v, etag) == 0) {
-		free(buf);
+		file_read_free(req);
 		http_response(req, 304, NULL, 0);
 		return (WEB_OK);
 	}
@@ -1967,8 +2105,8 @@ api_cplug_file(struct http_request *req)
 		    "img-src data:; sandbox");
 		http_response_header(req, "content-disposition", "attachment");
 	}
-	http_response(req, 200, buf, (size_t)sb.st_size);
-	free(buf);
+	http_response(req, 200, r->buf, (size_t)r->sb.st_size);
+	file_read_free(req);
 	return (WEB_OK);
 }
 

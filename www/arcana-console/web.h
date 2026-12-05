@@ -308,6 +308,7 @@ void		 audit_quiesce(void);
 bool		 audit_done(uint64_t);
 /* The program's: said as the worker stops; its writes let finish. */
 void		 hosts_tally_log(void);
+void		 notif_quiesce(void);
 void		 cplug_store_quiesce(void);
 void		 feeds_signins_quiesce(void);
 void		 auth_sessions_quiesce(void);

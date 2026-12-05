@@ -2565,6 +2565,7 @@ worker(void)
 	wakes_enabled = false;
 	pthread_mutex_unlock(&wake_lock);
 	lws_context_destroy(ctx);
+	notif_quiesce();
 	audit_quiesce();
 	cplug_store_quiesce();
 	feeds_signins_quiesce();

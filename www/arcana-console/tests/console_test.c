@@ -5952,6 +5952,131 @@ cdata_put(const char *id, const char *rest)
 	put(path, json);
 }
 
+static pid_t
+plugin_asset_get(const char *path, const char *body, int expected,
+    const char *marker)
+{
+	struct resp	r;
+	pid_t		pid;
+	bool		ok;
+
+	ATF_REQUIRE((pid = fork()) != -1);
+	if (pid != 0)
+		return (pid);
+	http("GET", path, NULL, &r);
+	ok = r.status == expected && (body == NULL || strcmp(r.body, body) == 0);
+	if (ok && marker != NULL)
+		put(marker, "");
+	if (!ok)
+		fprintf(stderr, "%s returned status %d, expected %d with the "
+		    "fixture's body\n", path, r.status, expected);
+	resp_free(&r);
+	_exit(ok ? 0 : 1);
+}
+
+CONSOLE_TC(cplug_asset_reads, "Reading static plugin files leaves workers "
+    "for other requests and checks current access before replying")
+ATF_TC_BODY(cplug_asset_reads, tc)
+{
+	static const char body[] = "body { color: purple; }\n";
+	static const char asset[] = "/plugins/good/look.css";
+	struct authn	a;
+	struct resp	r;
+	char		cwd[MAXPATHLEN], dir[MAXPATHLEN], val[128], tag[96];
+	char		sri[80], want[92], match[128], file[32];
+	const char	*other[] = { "/plugins/good/a.css", "/plugins/good/b.css" };
+	FILE		*files;
+	pid_t		clients[6], labels;
+	int		status;
+	bool		responsive;
+
+	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
+	ATF_REQUIRE(mkdir("plugins", 0755) == 0);
+	cdata_put("good", "\"trusted\":true,\"styles\":[\"look.css\",\"a.css\","
+	    "\"b.css\"]");
+	put("plugins/good/look.css", body);
+	put("plugins/good/a.css", body);
+	put("plugins/good/b.css", body);
+	snprintf(dir, sizeof(dir), "%s/plugins/good", cwd);
+	ATF_REQUIRE(setenv("FAKE_CPLUG_READ", dir, 1) == 0);
+	snprintf(harness_webconf, sizeof(harness_webconf), "plugins_dir = "
+	    "\"%s/plugins\";\n", cwd);
+	start(tc, 0, NULL);
+	enrol(&a);
+	r1_enable("good", "true", &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+
+	http("GET", asset, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ(body, r.body);
+	ATF_REQUIRE(resp_header(&r, "content-type", val, sizeof(val)) != NULL);
+	ATF_CHECK_STREQ("text/css; charset=utf-8", val);
+	ATF_REQUIRE(resp_header(&r, "etag", tag, sizeof(tag)) != NULL);
+	sri_of(body, sri, sizeof(sri));
+	snprintf(want, sizeof(want), "\"%s\"", sri);
+	ATF_CHECK_STREQ(want, tag);
+	resp_free(&r);
+	snprintf(match, sizeof(match), "If-None-Match: %s\r\n", tag);
+	http_with("GET", asset, match, NULL, &r);
+	EXPECT(&r, 304);
+	ATF_CHECK_STREQ("", r.body);
+	ATF_REQUIRE(resp_header(&r, "etag", val, sizeof(val)) != NULL);
+	ATF_CHECK_STREQ(tag, val);
+	ATF_REQUIRE(resp_header(&r, "cache-control", val, sizeof(val)) != NULL);
+	ATF_CHECK_STREQ("no-cache", val);
+	resp_free(&r);
+
+	put("asset-reads.hold", "");
+	clients[0] = plugin_asset_get(asset, body, 200, "asset.replied");
+	wait_for("read.started");
+	for (size_t i = 1; i < nitems(clients); i++)
+		clients[i] = plugin_asset_get(i <= nitems(other) ? other[i - 1] :
+		    asset, body, 200, "asset.replied");
+	labels = plugin_asset_get(CC "labels", NULL, 200, "labels.replied");
+	for (int i = 0; i < 150 && access("labels.replied", F_OK) == -1; i++)
+		usleep(20000);
+	responsive = access("labels.replied", F_OK) == 0;
+	/* Give the distinct paths an observed turn while all reads are held. */
+	for (int i = 0; responsive && i < 100 && system("grep -Eq '^[ab]\\.css$' "
+	    "asset-reads.paths") != 0; i++)
+		usleep(20000);
+	ATF_CHECK(access("asset.replied", F_OK) == -1);
+	ATF_REQUIRE((files = fopen("asset-reads.paths", "r")) != NULL);
+	ATF_REQUIRE(fgets(file, sizeof(file), files) != NULL);
+	ATF_CHECK_STREQ("look.css\n", file);
+	ATF_CHECK_MSG(fgets(file, sizeof(file), files) != NULL &&
+	    (strcmp(file, "a.css\n") == 0 || strcmp(file, "b.css\n") == 0),
+	    "a distinct file did not get a worker");
+	ATF_CHECK_MSG(fgets(file, sizeof(file), files) == NULL,
+	    "too many file reads ran");
+	fclose(files);
+	ATF_REQUIRE(unlink("asset-reads.hold") == 0);
+	put("read.release", "");
+	ATF_REQUIRE(waitpid(labels, &status, 0) == labels);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	for (size_t i = 0; i < nitems(clients); i++) {
+		ATF_REQUIRE(waitpid(clients[i], &status, 0) == clients[i]);
+		ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	}
+	ATF_CHECK_MSG(responsive, "Labels waited for the held static asset");
+	ATF_REQUIRE(unlink("read.started") == 0);
+	ATF_REQUIRE(unlink("read.release") == 0);
+	ATF_REQUIRE(unlink("asset-reads.paths") == 0);
+
+	put("asset-reads.hold", "");
+	clients[0] = plugin_asset_get(asset, NULL, 404, NULL);
+	wait_for("read.started");
+	r1_enable("good", "false", &r);
+	ATF_REQUIRE(unlink("asset-reads.hold") == 0);
+	put("read.release", "");
+	ATF_REQUIRE(waitpid(clients[0], &status, 0) == clients[0]);
+	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "a reply used access from before the plugin was disabled");
+	EXPECT(&r, 204);
+	resp_free(&r);
+}
+
 /* A theme plugin id whose duo.json's tokens are tokens. */
 static void
 cdata_theme(const char *id, const char *tokens)
@@ -27712,6 +27837,125 @@ ATF_TC_BODY(notif_token, tc)
 	resp_free(&r);
 }
 
+#define	NOTIF_FIXTURE_LEN	200000
+
+static void
+notif_fixture_record(char *out, unsigned id)
+{
+	static const char end[] = "\"}}}";
+	int		 head;
+
+	head = snprintf(out, NOTIF_FIXTURE_LEN + 1,
+	    "{\"ietf-restconf:notification\":{\"eventTime\":"
+	    "\"2026-10-28T10:00:00Z\",\"lab:record\":{\"id\":%u,\"pad\":\"", id);
+	ATF_REQUIRE(head > 0 && head < NOTIF_FIXTURE_LEN - (int)sizeof(end));
+	memset(out + head, 'x', NOTIF_FIXTURE_LEN - (sizeof(end) - 1) - head);
+	memcpy(out + NOTIF_FIXTURE_LEN - (sizeof(end) - 1), end, sizeof(end));
+}
+
+static void
+notif_fixture_range(const char *file, char *expected, unsigned first,
+    unsigned last, bool end_newline)
+{
+	FILE	*fp;
+	char	*line = NULL;
+	size_t	 cap = 0;
+	ssize_t	 len;
+
+	ATF_REQUIRE((fp = fopen(file, "r")) != NULL);
+	for (unsigned id = first; id <= last; id++) {
+		len = getline(&line, &cap, fp);
+		ATF_REQUIRE_MSG(len == NOTIF_FIXTURE_LEN +
+		    (id != last || end_newline), "record %u has %zd bytes",
+		    id, len);
+		notif_fixture_record(expected, id);
+		ATF_CHECK_MSG(memcmp(line, expected, NOTIF_FIXTURE_LEN) == 0,
+		    "retained record %u differs from its fixture bytes", id);
+		if (id != last || end_newline)
+			ATF_CHECK_EQ('\n', line[NOTIF_FIXTURE_LEN]);
+	}
+	ATF_CHECK_EQ(-1, getline(&line, &cap, fp));
+	ATF_CHECK(!ferror(fp));
+	free(line);
+	ATF_REQUIRE(fclose(fp) == 0);
+}
+
+CONSOLE_TC(notif_retention, "The local journal compacts to the newer records "
+    "and appends a replayed record once")
+ATF_TC_BODY(notif_retention, tc)
+{
+	struct authn	 a;
+	struct stat	 sb;
+	struct resp	 r;
+	FILE		*fp;
+	char		*body, id[16], relay[128], file[128], token[65];
+	const char	*v;
+
+	/*
+	 * Use the harness's Unix socket. The base supplies a local URL in
+	 * the token document, and no agent subscription is installed.
+	 */
+	snprintf(harness_webconf, sizeof(harness_webconf),
+	    "notif_auth = \"token\";\nnotif_base = \"https://127.0.0.1:9\";\n");
+	ATF_REQUIRE(setenv("FAKE_HOST_NOTIF_READ", "1", 1) == 0);
+	start(tc, 0, NULL);
+	enrol(&a);
+	cc_host("retention", "retention.sock", id, sizeof(id));
+	r4_sub_token(id, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE((v = jstr(&r, NOTIF_TOKEN_PATH)) != NULL);
+	ATF_REQUIRE_EQ(64, strlcpy(token, v, sizeof(token)));
+	resp_free(&r);
+	snprintf(relay, sizeof(relay), "/api/notif/%s/relay-notification", id);
+
+	/* Ten equal lines leave less than one record of room in 2 MiB. */
+	ATF_REQUIRE(mkdir("data/notif", 0700) == 0);
+	snprintf(file, sizeof(file), "data/notif/%s.jsonl", id);
+	ATF_REQUIRE((body = malloc(NOTIF_FIXTURE_LEN + 1)) != NULL);
+	ATF_REQUIRE((fp = fopen(file, "w")) != NULL);
+	for (unsigned i = 1; i <= 10; i++) {
+		notif_fixture_record(body, i);
+		ATF_REQUIRE(fputs(body, fp) >= 0);
+		if (i != 10)
+			ATF_REQUIRE(fputc('\n', fp) != EOF);
+	}
+	ATF_REQUIRE(fclose(fp) == 0);
+	ATF_REQUIRE(chmod(file, 0640) == 0);
+
+	/* The replacement is published only with the complete new row. */
+	put("notif-append.separator", "");
+	notif_fixture_record(body, 11);
+	http_bearer("POST", relay, token, body, &r);
+	EXPECT(&r, 500);
+	resp_free(&r);
+	ATF_REQUIRE(access("notif-append.separator", F_OK) == -1);
+	notif_fixture_range(file, body, 1, 10, false);
+
+	notif_fixture_record(body, 11);
+	http_bearer("POST", relay, token, body, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	notif_fixture_range(file, body, 6, 11, true);
+	ATF_REQUIRE(stat(file, &sb) == 0);
+	ATF_CHECK_EQ(0640, sb.st_mode & ACCESSPERMS);
+
+	/* The last checked body is record 11, as in the first POST. */
+	http_bearer("POST", relay, token, body, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	notif_fixture_range(file, body, 6, 11, true);
+	explicit_bzero(token, sizeof(token));
+	free(body);
+
+	r4_host_read(id, "notifications", &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("6", jstr(&r, "last"));
+	ATF_CHECK_EQ(6, ucl_array_size(ucl_object_lookup(r.json, "records")));
+	ATF_CHECK_STREQ("6", jstr(&r, "records.0.lab:record.id"));
+	ATF_CHECK_STREQ("11", jstr(&r, "records.5.lab:record.id"));
+	resp_free(&r);
+}
+
 #define	HELD	"held: the host's subscription pushed it"
 
 /*
@@ -32718,6 +32962,376 @@ ATF_TC_BODY(pfxlists_reads_responsive, tc)
 	ATF_REQUIRE(resp_header(&r, "etag", next, sizeof(next)) != NULL);
 	ATF_CHECK(strcmp(etag, next) != 0);
 	resp_free(&r);
+}
+
+#define	HOST_NOTIF_VIEW	"arcana-console:notifications."
+
+static void
+host_notif_path(const char *id, char *path, size_t size)
+{
+
+	snprintf(path, size, CC "hosts/host=%s/notifications", id);
+}
+
+static void
+host_notif_fixture(const atf_tc_t *tc, struct authn *owner, char *sid,
+    size_t len, char *file, size_t size)
+{
+
+	ATF_REQUIRE(setenv("FAKE_HOST_NOTIF_READ", "1", 1) == 0);
+	start(tc, 0, NULL);
+	enrol(owner);
+	cc_host("journal", "journal.sock", sid, len);
+	ATF_REQUIRE(mkdir("data/notif", 0700) == 0);
+	snprintf(file, size, "data/notif/%s.jsonl", sid);
+}
+
+CONSOLE_TC(host_notif_reads, "Saved host notification history keeps physical "
+    "line numbers and responds off the HTTP loop")
+ATF_TC_BODY(host_notif_reads, tc)
+{
+	struct authn	 owner;
+	struct resp	 r;
+	const ucl_object_t	*rec;
+	char		 sid[16], other[16], path[128], file[128], path2[128];
+	char		 after[192], etag[64];
+	FILE		*fp;
+	pid_t		 reader, probe, other_reader;
+	int		 status;
+	bool		 responsive;
+
+	host_notif_fixture(tc, &owner, sid, sizeof(sid), file, sizeof(file));
+	host_notif_path(sid, path, sizeof(path));
+	ATF_REQUIRE((fp = fopen(file, "w")) != NULL);
+	for (int i = 1; i <= 505; i++) {
+		if (i == 504)
+			ATF_REQUIRE(fputs("{\"broken\":\n", fp) >= 0);
+		else
+			ATF_REQUIRE(fprintf(fp, "{\"ietf-restconf:notification\":"
+			    "{\"label\":\"line-%d\"}}%s", i, i == 505 ? "" :
+			    "\n") > 0);
+	}
+	ATF_REQUIRE(fclose(fp) == 0);
+
+	check_read_responsive("host-notif-read.hold", path,
+	    HOST_NOTIF_VIEW "records.0.label", "line-6");
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_EQ(505, ucl_object_toint(ucl_object_lookup_path(r.json,
+	    HOST_NOTIF_VIEW "last")));
+	ATF_CHECK(resp_header(&r, "etag", etag, sizeof(etag)) == NULL);
+	rec = ucl_object_lookup_path(r.json, HOST_NOTIF_VIEW "records");
+	ATF_CHECK_EQ(499, ucl_array_size(rec));
+	ATF_CHECK_EQ(6, ucl_object_toint(ucl_object_lookup_path(r.json,
+	    HOST_NOTIF_VIEW "records.0.n")));
+	ATF_CHECK_EQ(505, ucl_object_toint(ucl_object_lookup_path(r.json,
+	    HOST_NOTIF_VIEW "records.498.n")));
+	resp_free(&r);
+
+	snprintf(after, sizeof(after), "%s?after=503", path);
+	http("GET", after, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_EQ(1, ucl_array_size(ucl_object_lookup_path(r.json,
+	    HOST_NOTIF_VIEW "records")));
+	ATF_CHECK_EQ(505, ucl_object_toint(ucl_object_lookup_path(r.json,
+	    HOST_NOTIF_VIEW "records.0.n")));
+	ATF_CHECK_EQ(505, ucl_object_toint(ucl_object_lookup_path(r.json,
+	    HOST_NOTIF_VIEW "last")));
+	resp_free(&r);
+	snprintf(after, sizeof(after), "%s?after=505", path);
+	http("GET", after, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_EQ(0, ucl_array_size(ucl_object_lookup_path(r.json,
+	    HOST_NOTIF_VIEW "records")));
+	ATF_CHECK_EQ(505, ucl_object_toint(ucl_object_lookup_path(r.json,
+	    HOST_NOTIF_VIEW "last")));
+	resp_free(&r);
+
+	cc_host("journal-other", "journal-other.sock", other, sizeof(other));
+	host_notif_path(other, path2, sizeof(path2));
+	http("GET", path2, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_EQ(0, ucl_object_toint(ucl_object_lookup_path(r.json,
+	    HOST_NOTIF_VIEW "last")));
+	resp_free(&r);
+	pfxlists_read_seed();
+	put("host-notif-read.hold", "");
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		http("GET", path, NULL, &r);
+		_exit(r.status == 200 ? 0 : 1);
+	}
+	wait_for("read.started");
+	snprintf(file, sizeof(file), "data/notif/%s.jsonl", other);
+	put(file, "{\"ietf-restconf:notification\":{\"label\":\"other\"}}\n");
+	ATF_REQUIRE((other_reader = fork()) != -1);
+	if (other_reader == 0) {
+		http("GET", path2, NULL, &r);
+		const char *label = jstr(&r, HOST_NOTIF_VIEW "records.0.label");
+
+		_exit(r.status == 200 && label != NULL &&
+		    strcmp(label, "other") == 0 ? 0 : 1);
+	}
+	ATF_REQUIRE((probe = fork()) != -1);
+	if (probe == 0) {
+		http("GET", prefix_read_path, NULL, &r);
+		if (r.status != 200 || jstr(&r, prefix_read_field) == NULL)
+			_exit(1);
+		put("probe.replied", "");
+		_exit(0);
+	}
+	pstore_wait("probe.replied", &responsive);
+	put("read.release", "");
+	ATF_CHECK_MSG(responsive, "a worker-backed read waited for the journal");
+	ATF_REQUIRE(waitpid(probe, &status, 0) == probe);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(other_reader, &status, 0) == other_reader);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+CONSOLE_TC(host_notif_read_revoked, "A held journal read rechecks host access")
+ATF_TC_BODY(host_notif_read_revoked, tc)
+{
+	struct authn	 owner, reader_key;
+	struct resp	 r;
+	char		 sid[16], path[128], file[128], hosts[96];
+	char		 author[sizeof(cookie)];
+	pid_t		 reader, change;
+	int		 status;
+	bool		 responsive;
+
+	host_notif_fixture(tc, &owner, sid, sizeof(sid), file, sizeof(file));
+	host_notif_path(sid, path, sizeof(path));
+	put(file, "{\"ietf-restconf:notification\":{\"label\":\"first\"}}\n");
+	snprintf(hosts, sizeof(hosts), "{\"id\":\"%s\",\"role\":\"viewer\"}", sid);
+	cc_role("journal-viewer", "member", hosts);
+	cc_role("journal-no-hosts", "member", "");
+	strlcpy(author, cookie, sizeof(author));
+	cc_user(&reader_key, "journal-reader", "\"role\":[\"journal-viewer\"]", -8);
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE_STREQ("first", jstr(&r, HOST_NOTIF_VIEW "records.0.label"));
+	resp_free(&r);
+
+	put("host-notif-read.hold", "");
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		http("GET", path, NULL, &r);
+		_exit(r.status == 404 &&
+		    jstr(&r, HOST_NOTIF_VIEW "records.0.label") == NULL ? 0 : 1);
+	}
+	wait_for("read.started");
+	strlcpy(cookie, author, sizeof(cookie));
+	ATF_REQUIRE((change = fork()) != -1);
+	if (change == 0) {
+		r1_roles("journal-reader", "journal-no-hosts");
+		put("roles.changed", "");
+		_exit(0);
+	}
+	pstore_wait("roles.changed", &responsive);
+	put("read.release", "");
+	ATF_CHECK_MSG(responsive, "the role edit waited for the journal");
+	ATF_REQUIRE(waitpid(change, &status, 0) == change);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "the reader received the journal after its host access was removed");
+}
+
+CONSOLE_TC(notif_append_recovery, "A failed or interrupted notification "
+    "append leaves complete records available for reads and retries")
+ATF_TC_BODY(notif_append_recovery, tc)
+{
+	static const char initial[] = "{\"ietf-restconf:notification\":"
+	    "{\"lab:append\":\"initial\"}}";
+	static const char next[] = "{\"ietf-restconf:notification\":"
+	    "{\"lab:append\":\"next\"}}";
+	static const char third[] = "{\"ietf-restconf:notification\":"
+	    "{\"lab:append\":\"third\"}}";
+	static const char orphan[] = "{\"broken\":";
+	static const char *const faults[] = {
+		"notif-append.short", "notif-append.separator",
+	};
+	struct authn	 a;
+	struct resp	 r;
+	char		 id[16], file[128], relay[128], token[65];
+	char		*before, *saved, *pending, *complete;
+	const char	*v;
+
+	snprintf(harness_webconf, sizeof(harness_webconf),
+	    "notif_auth = \"token\";\nnotif_base = \"https://127.0.0.1:9\";\n");
+	host_notif_fixture(tc, &a, id, sizeof(id), file, sizeof(file));
+	ATF_REQUIRE(asprintf(&before, "%s\n", initial) != -1);
+	put(file, before);
+	r4_sub_token(id, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE((v = jstr(&r, NOTIF_TOKEN_PATH)) != NULL);
+	ATF_REQUIRE_EQ(64, strlcpy(token, v, sizeof(token)));
+	resp_free(&r);
+	snprintf(relay, sizeof(relay), "/api/notif/%s/relay-notification", id);
+
+	for (size_t i = 0; i < nitems(faults); i++) {
+		put(faults[i], "");
+		http_bearer("POST", relay, token, next, &r);
+		EXPECT(&r, 500);
+		resp_free(&r);
+		ATF_REQUIRE(access(faults[i], F_OK) == -1);
+		saved = slurp_file(file);
+		ATF_CHECK_STREQ(before, saved);
+		free(saved);
+	}
+
+	/* A complete row without a newline stays readable. */
+	ATF_REQUIRE(asprintf(&pending, "%s%s", before, next) != -1);
+	put(file, pending);
+	r4_host_read(id, "notifications", &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("2", jstr(&r, "last"));
+	ATF_CHECK_EQ(2, ucl_array_size(ucl_object_lookup(r.json, "records")));
+	ATF_CHECK_STREQ("next", jstr(&r, "records.1.lab:append"));
+	resp_free(&r);
+
+	/* A retry repairs its separator, even when followed by a repeat. */
+	ATF_REQUIRE(asprintf(&complete, "%s\n", pending) != -1);
+	for (unsigned i = 0; i < 2; i++) {
+		http_bearer("POST", relay, token, next, &r);
+		EXPECT(&r, 204);
+		resp_free(&r);
+		saved = slurp_file(file);
+		ATF_CHECK_STREQ(complete, saved);
+		free(saved);
+	}
+	free(complete);
+
+	/* Receiving a different row preserves the existing one as well. */
+	put(file, pending);
+	http_bearer("POST", relay, token, third, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	ATF_REQUIRE(asprintf(&complete, "%s\n%s\n", pending, third) != -1);
+	saved = slurp_file(file);
+	ATF_CHECK_STREQ(complete, saved);
+	free(saved);
+	free(complete);
+	free(pending);
+
+	/* The incomplete bytes form their own line instead of eating next. */
+	ATF_REQUIRE(asprintf(&pending, "%s%s", before, orphan) != -1);
+	put(file, pending);
+	http_bearer("POST", relay, token, next, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	explicit_bzero(token, sizeof(token));
+	ATF_REQUIRE(asprintf(&complete, "%s\n%s\n", pending, next) != -1);
+	saved = slurp_file(file);
+	ATF_CHECK_STREQ(complete, saved);
+	free(saved);
+	free(complete);
+	free(pending);
+	free(before);
+
+	r4_host_read(id, "notifications", &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("3", jstr(&r, "last"));
+	ATF_CHECK_EQ(2, ucl_array_size(ucl_object_lookup(r.json, "records")));
+	ATF_CHECK_STREQ("next", jstr(&r, "records.1.lab:append"));
+	resp_free(&r);
+}
+
+CONSOLE_TC(host_notif_shutdown, "A disconnected relay write queued behind "
+    "a journal read survives clean Console shutdown")
+ATF_TC_BODY(host_notif_shutdown, tc)
+{
+	static const char before[] = "{\"ietf-restconf:notification\":"
+	    "{\"lab:shutdown\":\"initial\"}}\n";
+	static const char posted[] = "{\"ietf-restconf:notification\":"
+	    "{\"lab:shutdown\":\"queued\"}}";
+	struct authn	 owner;
+	struct resp	 r;
+	struct pollfd	 writer;
+	FILE		*fp;
+	const char	*v;
+	char		 sid[16], path[128], file[128], token[65], byte;
+	char		*request, *saved, *expected;
+	int		 reader, supervisor, status;
+	pid_t		 waited;
+
+	snprintf(harness_webconf, sizeof(harness_webconf),
+	    "notif_auth = \"token\";\nnotif_base = \"https://127.0.0.1:9\";\n");
+	host_notif_fixture(tc, &owner, sid, sizeof(sid), file, sizeof(file));
+	put(file, before);
+	r4_sub_token(sid, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE((v = jstr(&r, NOTIF_TOKEN_PATH)) != NULL);
+	ATF_REQUIRE_EQ(64, strlcpy(token, v, sizeof(token)));
+	resp_free(&r);
+
+	put("host-notif-read.hold", "");
+	host_notif_path(sid, path, sizeof(path));
+	reader = console_socket();
+	ATF_REQUIRE(asprintf(&request, "GET %s HTTP/1.1\r\nHost: localhost:"
+	    "8443\r\nCookie: %s\r\n\r\n", path, cookie) != -1);
+	ATF_REQUIRE_EQ((ssize_t)strlen(request), write(reader, request,
+	    strlen(request)));
+	free(request);
+	wait_for("read.started");
+
+	writer.fd = console_socket();
+	writer.events = POLLIN;
+	ATF_REQUIRE(asprintf(&request, "POST /api/notif/%s/relay-notification "
+	    "HTTP/1.1\r\nHost: localhost:8443\r\nAuthorization: Bearer %s\r\n"
+	    "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+	    sid, token, strlen(posted), posted) != -1);
+	ATF_REQUIRE_EQ((ssize_t)strlen(request), write(writer.fd, request,
+	    strlen(request)));
+	explicit_bzero(request, strlen(request));
+	free(request);
+	explicit_bzero(token, sizeof(token));
+
+	/* Serialization is inside the relay handler. A later response on
+	 * the same event loop confirms it had time to enqueue the write. */
+	wait_for("host-notif-relay.serialized");
+	http("GET", "/api/auth/status", NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	ATF_REQUIRE_EQ_MSG(0, poll(&writer, 1, 0),
+	    "the relay replied before the worker was released");
+	ATF_REQUIRE(shutdown(writer.fd, SHUT_WR) == 0);
+	ATF_REQUIRE_MSG(poll(&writer, 1, 3000) == 1 &&
+	    read(writer.fd, &byte, 1) == 0, "the relay client did not disconnect");
+	close(writer.fd);
+	saved = slurp_file(file);
+	ATF_REQUIRE_STREQ(before, saved);
+	free(saved);
+
+	ATF_REQUIRE((fp = fopen("console.pid", "r")) != NULL);
+	ATF_REQUIRE_EQ(1, fscanf(fp, "%d", &supervisor));
+	fclose(fp);
+	ATF_REQUIRE(supervisor > 0);
+	put("host-notif-shutdown.armed", "");
+	ATF_REQUIRE(kill((pid_t)supervisor, SIGTERM) == 0);
+	/* Once the context has closed, only shutdown draining can write. */
+	wait_for("host-notif-shutdown.closed");
+	ATF_REQUIRE(access("read.finished", F_OK) == -1);
+	close(reader);
+	put("read.release", "");
+	waited = 0;
+	for (int i = 0; i < 250 && waited == 0; i++) {
+		waited = waitpid((pid_t)supervisor, &status, WNOHANG);
+		if (waited == 0)
+			usleep(20000);
+	}
+	ATF_REQUIRE_EQ((pid_t)supervisor, waited);
+	ATF_REQUIRE(unlink("console.pid") == 0);
+	ATF_REQUIRE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_CHECK(access("read.finished", F_OK) == 0);
+	ATF_REQUIRE(asprintf(&expected, "%s%s\n", before, posted) != -1);
+	saved = slurp_file(file);
+	ATF_CHECK_STREQ(expected, saved);
+	free(saved);
+	free(expected);
 }
 
 CONSOLE_TC(pfxlists_read_revoked, "A prefix-list edit waiting for its "
@@ -38195,6 +38809,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, watch_nacm);
 	ATF_TP_ADD_TC(tp, notif_receiver);
 	ATF_TP_ADD_TC(tp, notif_token);
+	ATF_TP_ADD_TC(tp, notif_retention);
 	ATF_TP_ADD_TC(tp, watch_reconnect);
 	ATF_TP_ADD_TC(tp, watch_held);
 	ATF_TP_ADD_TC(tp, watch_events);
@@ -38219,6 +38834,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, console_plugins);
 	ATF_TP_ADD_TC(tp, console_plugins_data);
 	ATF_TP_ADD_TC(tp, cplug_reads_responsive);
+	ATF_TP_ADD_TC(tp, cplug_asset_reads);
 	ATF_TP_ADD_TC(tp, cplug_enable_order);
 	ATF_TP_ADD_TC(tp, jails);
 	ATF_TP_ADD_TC(tp, restconf);
@@ -38291,6 +38907,10 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, template_apply_read_access);
 	ATF_TP_ADD_TC(tp, cyang_pfxlists);
 	ATF_TP_ADD_TC(tp, pfxlists_reads_responsive);
+	ATF_TP_ADD_TC(tp, host_notif_reads);
+	ATF_TP_ADD_TC(tp, host_notif_read_revoked);
+	ATF_TP_ADD_TC(tp, notif_append_recovery);
+	ATF_TP_ADD_TC(tp, host_notif_shutdown);
 	ATF_TP_ADD_TC(tp, pfxlists_read_revoked);
 	ATF_TP_ADD_TC(tp, cyang_transfers);
 	ATF_TP_ADD_TC(tp, transfer_store_order);

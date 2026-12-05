@@ -93,6 +93,19 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.36
+
+- The Console reads and hashes plugin assets in a worker. While a file
+  loads, other requests can proceed. The Console checks access again
+  before serving the bytes.
+- A worker now reads and saves each host's notification history. A
+  queued notification survives a client disconnect or a normal Console
+  shutdown.
+- When a notification journal reaches its size limit, the Console keeps
+  its newer records and the new record together. A failed append keeps
+  the prior records. A retry can finish a missing newline without
+  duplicating the record.
+
 ### Console 0.495.35 and Agent 0.352.38
 
 - In Settings → Notifications, the Telegram editor keeps its draft and

@@ -118,6 +118,7 @@ int		 config_check_certs(void);
 
 /* cplug.c: console plugins, the page's extensions; not the hosts'. */
 int		 api_cplug_file(struct http_request *);
+void		 api_cplug_file_free(struct http_request *);
 int		 api_cplug_store(struct http_request *);
 void		 api_cplug_store_free(struct http_request *);
 void		 cplug_store_forget(const char *);
@@ -326,6 +327,7 @@ int		 feeds_get(const char *, size_t, int, char **, size_t *, char *,
 int		 api_notif_capabilities(struct http_request *);
 int		 api_notif_relay(struct http_request *);
 int		 api_notifications(struct http_request *);
+void		 api_notif_free(struct http_request *);
 int		 api_subscription(struct http_request *);
 int		 api_subscription_token(struct http_request *);
 const char	*label_of(const char *, const char *, char *, size_t);

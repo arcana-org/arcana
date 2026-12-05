@@ -47,7 +47,7 @@ const struct route routes[] = {
 	{ "^" CYANG_HOST "[0-9a-f]{1,16}/(keep|undo)-commit$",
 	    api_pending_commit, api_pending_commit_free, HTTP_METHOD_POST },
 	{ "^" CYANG_HOST "[0-9a-f]{1,16}/notifications$", api_notifications,
-	    NULL, HTTP_METHOD_GET },
+	    api_notif_free, HTTP_METHOD_GET },
 	{ "^" CYANG_HOST "[0-9a-f]{1,16}/subscription$", api_subscription,
 	    NULL, HTTP_METHOD_GET },
 	{ "^" CYANG_HOST "[0-9a-f]{1,16}/subscription-token$",
@@ -188,7 +188,7 @@ const struct route routes[] = {
 	{ "^/api/notif/[0-9a-f]{1,16}/capabilities$", api_notif_capabilities,
 	    NULL, HTTP_METHOD_GET },
 	{ "^/api/notif/[0-9a-f]{1,16}/relay-notification$", api_notif_relay,
-	    NULL, HTTP_METHOD_POST },
+	    api_notif_free, HTTP_METHOD_POST },
 	{ "^/api/servers/[0-9a-f]{1,16}/ids/pcap$", api_ids_pcap,
 	    api_ids_pcap_free, HTTP_METHOD_POST },
 	{ "^/api/servers/[0-9a-f]{1,16}/ids/pcap-log$", api_ids_pcap_log,
@@ -197,7 +197,7 @@ const struct route routes[] = {
 	    HTTP_METHOD_GET },
 	{ "/api/terminal", api_terminal, NULL,
 	    HTTP_METHOD_GET },
-	{ "^/plugins/[a-z0-9-]{1,40}/.+$", api_cplug_file, cplugs_read_free,
+	{ "^/plugins/[a-z0-9-]{1,40}/.+$", api_cplug_file, api_cplug_file_free,
 	    HTTP_METHOD_GET },
 };
 const size_t nroutes = nitems(routes);

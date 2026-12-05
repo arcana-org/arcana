@@ -111,6 +111,7 @@
 #include <pthread.h>
 #include <pthread_np.h>
 #include <pwd.h>
+#include <private/ucl/ucl.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdarg.h>
@@ -817,7 +818,44 @@ sw_mark(const char *path)
 	}
 }
 
-/* A STAMP public-half lookup can fail without changing the pair file. */
+static bool	pause_once(const char *, const char *, const char *);
+
+/* Witness the fixture POST after the relay has authenticated and parsed it. */
+unsigned char *
+ucl_object_emit(const ucl_object_t *obj, enum ucl_emitter type)
+{
+	unsigned char	*(*emit)(const ucl_object_t *, enum ucl_emitter);
+	unsigned char	*json;
+
+	emit = (unsigned char *(*)(const ucl_object_t *, enum ucl_emitter))
+	    real("ucl_object_emit");
+	if (emit == NULL)
+		return (NULL);
+	json = emit(obj, type);
+	if (json != NULL && getenv("FAKE_HOST_NOTIF_READ") != NULL &&
+	    strstr((const char *)json, "\"lab:shutdown\":\"queued\"") != NULL)
+		sw_mark("host-notif-relay.serialized");
+	return (json);
+}
+
+struct lws_context;
+void	lws_context_destroy(struct lws_context *);
+
+void
+lws_context_destroy(struct lws_context *context)
+{
+	void	(*destroy)(struct lws_context *);
+
+	destroy = (void (*)(struct lws_context *))real("lws_context_destroy");
+	if (destroy == NULL)
+		return;
+	destroy(context);
+	if (getenv("FAKE_HOST_NOTIF_READ") != NULL &&
+	    access("host-notif-shutdown.armed", F_OK) == 0)
+		sw_mark("host-notif-shutdown.closed");
+}
+
+/* Unavailable STAMP and slow saved notification files in the lab. */
 FILE *
 fopen(const char *path, const char *mode)
 {
@@ -831,6 +869,10 @@ fopen(const char *path, const char *mode)
 		errno = EIO;
 		return (NULL);
 	}
+	if (getenv("FAKE_HOST_NOTIF_READ") != NULL &&
+	    strstr(path, "/notif/") != NULL && strcmp(mode, "r") == 0 &&
+	    pause_once("host-notif-read.hold", "read.started", "read.release"))
+		sw_mark("read.finished");
 	fn = (FILE *(*)(const char *, const char *))real("fopen");
 	return (fn != NULL ? fn(path, mode) : NULL);
 }
@@ -1963,6 +2005,86 @@ pause_reads(void)
 	}
 	for (int i = 0; i < 600 && access("read.release", F_OK) == -1; i++)
 		usleep(20000);
+}
+
+/* Exercise the normal plugin file read after its inventory is warm. */
+char *
+realpath(const char *path, char *resolved)
+{
+	char		*(*resolve)(const char *, char *);
+	const char	*dir, *ext;
+	size_t		 len;
+	int		 fd;
+
+	resolve = (char *(*)(const char *, char *))real("realpath");
+	if (resolve == NULL)
+		return (NULL);
+	if ((dir = getenv("FAKE_CPLUG_READ")) != NULL &&
+	    (ext = strrchr(path, '.')) != NULL && strcmp(ext, ".css") == 0 &&
+	    (len = strlen(dir)) > 0 && strncmp(path, dir, len) == 0 &&
+	    path[len] == '/' && access("asset-reads.hold", F_OK) == 0) {
+		fd = open("asset-reads.paths", O_WRONLY | O_APPEND | O_CREAT, 0600);
+		if (fd != -1) {
+			(void)dprintf(fd, "%s\n", path + len + 1);
+			close(fd);
+		}
+		pause_reads();
+	}
+	return (resolve(path, resolved));
+}
+
+/* A one-shot short notification write, including in a compacted file. */
+static bool
+notif_append_fault(int fd, const char *marker)
+{
+	struct kinfo_file	 kf = { .kf_structsize = sizeof(kf) };
+
+	if (getenv("FAKE_HOST_NOTIF_READ") == NULL ||
+	    access(marker, F_OK) == -1 || fcntl(fd, F_KINFO, &kf) == -1 ||
+	    strstr(kf.kf_path, "/data/notif/") == NULL ||
+	    strstr(kf.kf_path, ".jsonl") == NULL)
+		return (false);
+	return (unlink(marker) == 0);
+}
+
+ssize_t
+write(int fd, const void *buf, size_t len)
+{
+	ssize_t	(*emit)(int, const void *, size_t);
+
+	emit = (ssize_t (*)(int, const void *, size_t))real("write");
+	if (emit == NULL)
+		return (-1);
+	if (len > 8 && notif_append_fault(fd, "notif-append.short"))
+		return (emit(fd, buf, 8));
+	if (len == 1 && *(const char *)buf == '\n' &&
+	    notif_append_fault(fd, "notif-append.separator")) {
+		errno = ENOSPC;
+		return (-1);
+	}
+	return (emit(fd, buf, len));
+}
+
+ssize_t
+writev(int fd, const struct iovec *iov, int niov)
+{
+	struct iovec	 short_iov;
+	ssize_t		(*emit)(int, const struct iovec *, int);
+
+	emit = (ssize_t (*)(int, const struct iovec *, int))real("writev");
+	if (emit == NULL)
+		return (-1);
+	if (niov > 0 && iov[0].iov_len > 8 &&
+	    notif_append_fault(fd, "notif-append.short")) {
+		short_iov = iov[0];
+		short_iov.iov_len = 8;
+		return (emit(fd, &short_iov, 1));
+	}
+	if (niov > 1 && iov[niov - 1].iov_len == 1 &&
+	    *(const char *)iov[niov - 1].iov_base == '\n' &&
+	    notif_append_fault(fd, "notif-append.separator"))
+		return (emit(fd, iov, niov - 1));
+	return (emit(fd, iov, niov));
 }
 
 static _Thread_local int plugin_save_lock = -1;

@@ -33,6 +33,8 @@
 
 #include <sys/param.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/uio.h>
 
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
@@ -55,8 +57,6 @@
 #define	CAPS	"{\"ietf-https-notif-transport:receiver-capabilities\":" \
 		"{\"receiver-capability\":[\"urn:ietf:capability:" \
 		"https-notif-receiver:encoding:json\"]}}"
-
-static pthread_mutex_t	notif_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* The host's id from /api/notif/<id>/...;
  * false: none there. */
@@ -191,72 +191,365 @@ api_notif_capabilities(struct http_request *req)
 	return (WEB_OK);
 }
 
+static int
+record_pread(int fd, char *buf, size_t len, off_t off)
+{
+	ssize_t	n;
+
+	do {
+		n = pread(fd, buf, len, off);
+	} while (n == -1 && errno == EINTR);
+	if (n == -1)
+		return (errno);
+	return ((size_t)n == len ? 0 : EIO);
+}
+
+static bool
+record_same(const struct stat *a, const struct stat *b)
+{
+
+	return (a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+	    a->st_size == b->st_size &&
+	    timespeccmp(&a->st_mtim, &b->st_mtim, ==) &&
+	    timespeccmp(&a->st_ctim, &b->st_ctim, ==));
+}
+
+static int
+record_append(int fd, const char *json, size_t len, bool separator, off_t end)
+{
+	struct stat	 sb;
+	struct iovec	 iov[3];
+	char		 nl = '\n';
+	ssize_t		 n;
+	int		 error, niov = 0;
+
+	if (separator)
+		iov[niov++] = (struct iovec){ .iov_base = &nl, .iov_len = 1 };
+	if (len != 0) {
+		iov[niov++] = (struct iovec){ .iov_base = __DECONST(void *, json),
+		    .iov_len = len };
+		iov[niov++] = (struct iovec){ .iov_base = &nl, .iov_len = 1 };
+	}
+	do {
+		n = writev(fd, iov, niov);
+	} while (n == -1 && errno == EINTR);
+	if (n == (ssize_t)len + (len != 0) + separator)
+		return (0);
+	error = n == -1 ? errno : EIO;
+	if (n > 0 && (fstat(fd, &sb) == -1 || sb.st_size != end + n ||
+	    ftruncate(fd, end) == -1))
+		thread_log(LOG_ERR, "could not trim a short notification append");
+	return (error);
+}
+
+/* Publish the newer lines and the new record together. */
+static int
+record_compact(const char *path, const struct stat *sb, const char *tail,
+    size_t kept, const char *json, size_t len, bool separator)
+{
+	struct stat	 now;
+	char		 tmp[MAXPATHLEN];
+	ssize_t		 n;
+	int		 fd, error;
+
+	if (snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path) >= (int)sizeof(tmp))
+		return (ENAMETOOLONG);
+	if ((fd = mkostemp(tmp, O_CLOEXEC)) == -1)
+		return (errno);
+	do {
+		n = write(fd, tail, kept);
+	} while (n == -1 && errno == EINTR);
+	if (n == -1)
+		error = errno;
+	else if ((size_t)n != kept)
+		error = EIO;
+	else if ((error = record_append(fd, json, len, separator, (off_t)kept)) ==
+	    0 &&
+	    (fchown(fd, sb->st_uid, sb->st_gid) == -1 ||
+	    fchmod(fd, sb->st_mode & ALLPERMS) == -1 || fsync(fd) == -1))
+		error = errno;
+	if (close(fd) == -1 && error == 0)
+		error = errno;
+	if (error == 0) {
+		if (lstat(path, &now) == -1)
+			error = errno;
+		else if (!record_same(sb, &now))
+			error = EAGAIN;
+		else if (rename(tmp, path) == -1)
+			error = errno;
+	}
+	if (error != 0)
+		(void)unlink(tmp);
+	return (error);
+}
+
 /*
- * The record appended to the host's file, a line; the file halved at
- * its oldest when it is NOTIF_MAX; the same record as the last one
- * (a replay's) kept once.  0, or an errno.
+ * Keep the record as a line, suppressing a repeat of the last one. An
+ * interrupted append may have left a record without its separator.
  */
 static int
 record_keep(const char *id, const char *json, size_t len)
 {
-	struct stat	 sb;
-	char		 path[MAXPATHLEN], dir[MAXPATHLEN], *buf, *nl;
-	ssize_t		 n;
+	struct stat	 sb, now;
+	char		 path[MAXPATHLEN], dir[MAXPATHLEN], *buf = NULL;
+	const char	*last, *nl;
+	off_t		 off;
+	size_t		 n, last_end, added;
+	bool		 separator = false;
 	int		 fd, error = 0;
 
 	snprintf(dir, sizeof(dir), "%s/" NOTIF_DIR, cfg.datadir);
 	notif_path(path, sizeof(path), id);
-	pthread_mutex_lock(&notif_lock);
 	(void)mkdir(dir, 0700);
 	if ((fd = open(path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0600)) ==
-	    -1) {
-		pthread_mutex_unlock(&notif_lock);
+	    -1)
 		return (errno);
+	if (fstat(fd, &sb) == -1) {
+		error = errno;
+		goto out;
 	}
-	if (fstat(fd, &sb) == 0 && sb.st_size > 0 && sb.st_size <= NOTIF_MAX &&
-	    (buf = malloc((size_t)sb.st_size + 1)) != NULL) {
-		if ((n = pread(fd, buf, (size_t)sb.st_size, 0)) == sb.st_size) {
-			buf[n] = '\0';
-			/* The last line against the record. */
-			if (n > 1 && buf[n - 1] == '\n') {
-				buf[n - 1] = '\0';
-				nl = strrchr(buf, '\n');
-				nl = nl != NULL ? nl + 1 : buf;
-				if (strlen(nl) == len && memcmp(nl, json, len) ==
-				    0) {
-					free(buf);
-					close(fd);
-					pthread_mutex_unlock(&notif_lock);
-					return (0);
-				}
-			}
-			/* Full: the newer half kept, whole lines. */
-			if ((size_t)n + len + 1 > NOTIF_MAX && (nl = strchr(buf +
-			    n / 2, '\n')) != NULL) {
-				nl++;
-				if (pwrite(fd, nl, (size_t)(buf + n - nl), 0) ==
-				    buf + n - nl)
-					(void)ftruncate(fd, buf + n - nl);
-			}
+	if (sb.st_size > 0) {
+		n = (size_t)MIN(sb.st_size, (off_t)NOTIF_MAX);
+		off = sb.st_size - (off_t)n;
+		if ((buf = malloc(n)) == NULL) {
+			error = ENOMEM;
+			goto out;
 		}
-		free(buf);
+		if ((error = record_pread(fd, buf, n, off)) != 0)
+			goto out;
+		separator = buf[n - 1] != '\n';
+		last_end = separator ? n : n - 1;
+		nl = memrchr(buf, '\n', last_end);
+		if (nl != NULL || off == 0) {
+			last = nl != NULL ? nl + 1 : buf;
+			if ((size_t)(buf + last_end - last) == len &&
+			    memcmp(last, json, len) == 0)
+				len = 0;
+		}
+		added = separator + len + (len != 0);
+		if (added == 0)
+			goto out;
+		if (sb.st_size > NOTIF_MAX - (off_t)added &&
+		    (nl = memchr(buf + n / 2, '\n', n - n / 2)) != NULL) {
+			nl++;
+			error = record_compact(path, &sb, nl,
+			    (size_t)(buf + n - nl), json, len, separator);
+			goto out;
+		}
 	}
-	if (write(fd, json, len) != (ssize_t)len || write(fd, "\n", 1) != 1)
-		error = errno != 0 ? errno : EIO;
+	if (fstat(fd, &now) == -1)
+		error = errno;
+	else if (!record_same(&sb, &now))
+		error = EAGAIN;
+	else
+		error = record_append(fd, json, len, separator, sb.st_size);
+out:
+	free(buf);
 	close(fd);
-	pthread_mutex_unlock(&notif_lock);
 	return (error);
+}
+
+/* Parse the saved records in the newest physical lines, in file order. */
+static ucl_object_t *
+records_read(const char *id, uint64_t after)
+{
+	struct ucl_parser	*p;
+	ucl_object_t		*top, *arr, *o, *record;
+	char			*recent[NOTIF_READ] = {0}, *line = NULL;
+	char			 path[MAXPATHLEN];
+	FILE			*fp;
+	size_t			 cap = 0, slot;
+	uint64_t		 total = 0, first;
+	ssize_t			 len;
+
+	notif_path(path, sizeof(path), id);
+	if ((fp = fopen(path, "r")) != NULL) {
+		while ((len = getline(&line, &cap, fp)) > 0) {
+			if (line[len - 1] == '\n')
+				line[len - 1] = '\0';
+			slot = total++ % nitems(recent);
+			free(recent[slot]);
+			recent[slot] = line;
+			line = NULL;
+			cap = 0;
+		}
+		fclose(fp);
+		free(line);
+	}
+
+	arr = ucl_object_typed_new(UCL_ARRAY);
+	first = total > nitems(recent) ? total - nitems(recent) : 0;
+	for (uint64_t n = MAX(first, after); n < total; n++) {
+		p = ucl_parser_new(UCL_PARSER_NO_IMPLICIT_ARRAYS |
+		    UCL_PARSER_DISABLE_MACRO | UCL_PARSER_NO_TIME);
+		o = ucl_parser_add_string(p, recent[n % nitems(recent)], 0) ?
+		    ucl_parser_get_object(p) : NULL;
+		ucl_parser_free(p);
+		if (o == NULL)
+			continue;
+		record = ucl_object_ref(ucl_object_lookup(o,
+		    "ietf-restconf:notification"));
+		if (record != NULL) {
+			ucl_object_insert_key(record, ucl_object_fromint(
+			    (int64_t)(n + 1)), "n", 0, false);
+			ucl_array_append(arr, record);
+		}
+		ucl_object_unref(o);
+	}
+	for (size_t i = 0; i < nitems(recent); i++)
+		free(recent[i]);
+	top = ucl_object_typed_new(UCL_OBJECT);
+	ucl_object_insert_key(top, arr, "records", 0, false);
+	ucl_object_insert_key(top, ucl_object_fromint((int64_t)total), "last",
+	    0, false);
+	return (top);
+}
+
+struct notif_work {
+	struct task		 task;
+	struct http_request	*req;
+	char			 id[17];
+	uint64_t		 after;
+	unsigned char		*json;
+	ucl_object_t		*view;
+	int			 error;
+	bool			 io_done, ready;
+	STAILQ_ENTRY(notif_work) link;
+};
+
+static STAILQ_HEAD(, notif_work) notif_queue =
+    STAILQ_HEAD_INITIALIZER(notif_queue);
+static pthread_mutex_t	notif_done_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t	notif_done_cond = PTHREAD_COND_INITIALIZER;
+
+static void	notif_start(struct notif_work *);
+
+static int
+notif_run(struct task *task)
+{
+	struct notif_work	*w = (struct notif_work *)task;
+
+	if (w->json != NULL) {
+		w->error = record_keep(w->id, (const char *)w->json,
+		    strlen((const char *)w->json));
+		if (w->error != 0)
+			thread_log(LOG_ERR, "notif/%s.jsonl: %s", w->id,
+			    strerror(w->error));
+	} else
+		w->view = records_read(w->id, w->after);
+
+	pthread_mutex_lock(&notif_done_lock);
+	w->io_done = true;
+	pthread_cond_signal(&notif_done_cond);
+	pthread_mutex_unlock(&notif_done_lock);
+	return (WEB_OK);
+}
+
+static void
+notif_free(struct notif_work *w)
+{
+
+	free(w->json);
+	ucl_object_unref(w->view);
+	free(w);
+}
+
+static void
+notif_done(struct task *task)
+{
+	struct notif_work	*w = (struct notif_work *)task;
+	struct notif_work	*next;
+
+	task_destroy(task);
+	STAILQ_REMOVE_HEAD(&notif_queue, link);
+	w->ready = true;
+	if (w->req != NULL)
+		http_request_wakeup(w->req);
+	else
+		notif_free(w);
+	if ((next = STAILQ_FIRST(&notif_queue)) != NULL)
+		notif_start(next);
+}
+
+static void
+notif_start(struct notif_work *w)
+{
+
+	task_create(&w->task, notif_run);
+	task_bind_callback(&w->task, notif_done);
+	task_run(&w->task);
+}
+
+/* The head owns the journal until its result can be sent. */
+static int
+notif_queue_request(struct http_request *req, struct notif_work *w,
+    const char *id)
+{
+
+	strlcpy(w->id, id, sizeof(w->id));
+	w->req = req;
+	req->hdlr_extra = w;
+	http_request_sleep(req);
+	STAILQ_INSERT_TAIL(&notif_queue, w, link);
+	if (STAILQ_FIRST(&notif_queue) == w)
+		notif_start(w);
+	return (WEB_RETRY);
+}
+
+void
+api_notif_free(struct http_request *req)
+{
+	struct notif_work	*w = req->hdlr_extra;
+
+	if (w == NULL)
+		return;
+	req->hdlr_extra = NULL;
+	w->req = NULL;
+	if (w->ready)
+		notif_free(w);
+	else if (w->json == NULL && STAILQ_FIRST(&notif_queue) != w) {
+		STAILQ_REMOVE(&notif_queue, w, notif_work, link);
+		notif_free(w);
+	}
+}
+
+/* Finish accepted writes once the HTTP loop has shut down. */
+void
+notif_quiesce(void)
+{
+	struct notif_work	*w;
+
+	while ((w = STAILQ_FIRST(&notif_queue)) != NULL) {
+		pthread_mutex_lock(&notif_done_lock);
+		while (!w->io_done)
+			pthread_cond_wait(&notif_done_cond, &notif_done_lock);
+		pthread_mutex_unlock(&notif_done_lock);
+		STAILQ_REMOVE_HEAD(&notif_queue, link);
+		if ((w = STAILQ_FIRST(&notif_queue)) != NULL)
+			notif_start(w);
+	}
 }
 
 /* POST /api/notif/<host>/relay-notification: a record kept. */
 int
 api_notif_relay(struct http_request *req)
 {
-	ucl_object_t	*body;
-	unsigned char	*json;
-	char		 id[17];
-	int		 error;
+	struct notif_work	*w = req->hdlr_extra;
+	ucl_object_t		*body;
+	unsigned char		*json;
+	char			 id[17];
 
+	if (w != NULL) {
+		if (!w->ready) {
+			http_request_sleep(req);
+			return (WEB_RETRY);
+		}
+		if (w->error != 0)
+			return (reply_error(req, 500, "store",
+			    "the record could not be kept"));
+		http_response(req, 204, NULL, 0);
+		return (WEB_OK);
+	}
 	if (!host_of(req->path, "/api/notif/", id, sizeof(id)) ||
 	    !agent_of(req, id))
 		return (WEB_OK);
@@ -275,15 +568,9 @@ api_notif_relay(struct http_request *req)
 		free(json);
 		return (reply_error(req, 413, "invalid", "too long a record"));
 	}
-	error = record_keep(id, (char *)json, strlen((char *)json));
-	free(json);
-	if (error != 0) {
-		log_msg(LOG_ERR, "notif/%s.jsonl: %s", id, strerror(error));
-		return (reply_error(req, 500, "store", "the record could not "
-		    "be kept"));
-	}
-	http_response(req, 204, NULL, 0);
-	return (WEB_OK);
+	w = xcalloc(1, sizeof(*w));
+	w->json = json;
+	return (notif_queue_request(req, w, id));
 }
 
 /*
@@ -295,65 +582,31 @@ api_notif_relay(struct http_request *req)
 int
 api_notifications(struct http_request *req)
 {
-	struct ucl_parser	*p;
-	ucl_object_t		*top, *arr, *o;
-	const ucl_object_t	*rec;
-	char			 id[17], path[MAXPATHLEN], *line = NULL;
+	struct notif_work	*w = req->hdlr_extra;
+	ucl_object_t		*view;
+	char			 id[17];
 	const char		*v;
-	size_t			 cap = 0, n = 0, skip = 0;
-	ssize_t			 len;
-	uint64_t		 after = 0, total = 0;
-	FILE			*fp;
 
 	if (!server_capture(req, id, sizeof(id)))
 		return (reply_error(req, 404, "not_found", "no such host"));
-	if (!guard(req, false) || !host_allowed(req, id, false, false))
+	if (!guard(req, false) || !host_allowed(req, id, false, false)) {
+		api_notif_free(req);
 		return (WEB_OK);
-	if (http_argument_get_string(req, "after", &v) == WEB_OK)
-		after = strtoull(v, NULL, 10);
-	notif_path(path, sizeof(path), id);
-	top = ucl_object_typed_new(UCL_OBJECT);
-	arr = ucl_object_typed_new(UCL_ARRAY);
-	pthread_mutex_lock(&notif_lock);
-	if ((fp = fopen(path, "r")) != NULL) {
-		/* The count first: the newest NOTIF_READ are given. */
-		while ((len = getline(&line, &cap, fp)) > 0)
-			total++;
-		if (total > after + NOTIF_READ)
-			skip = total - NOTIF_READ;
-		if (skip < after)
-			skip = after;
-		rewind(fp);
-		while ((len = getline(&line, &cap, fp)) > 0) {
-			if (++n <= skip)
-				continue;
-			if (line[len - 1] == '\n')
-				line[len - 1] = '\0';
-			p = ucl_parser_new(UCL_PARSER_NO_IMPLICIT_ARRAYS |
-			    UCL_PARSER_DISABLE_MACRO | UCL_PARSER_NO_TIME);
-			o = ucl_parser_add_string(p, line, 0) ?
-			    ucl_parser_get_object(p) : NULL;
-			ucl_parser_free(p);
-			if (o == NULL)
-				continue;
-			rec = ucl_object_lookup(o, "ietf-restconf:notification");
-			if (rec != NULL) {
-				ucl_object_t *e = ucl_object_ref(rec);
-
-				ucl_object_insert_key(e, ucl_object_fromint(
-				    (int64_t)n), "n", 0, false);
-				ucl_array_append(arr, e);
-			}
-			ucl_object_unref(o);
-		}
-		fclose(fp);
-		free(line);
 	}
-	pthread_mutex_unlock(&notif_lock);
-	ucl_object_insert_key(top, arr, "records", 0, false);
-	ucl_object_insert_key(top, ucl_object_fromint((int64_t)total), "last",
-	    0, false);
-	return (reply_json(req, 200, top));
+	if (w != NULL) {
+		if (!w->ready) {
+			http_request_sleep(req);
+			return (WEB_RETRY);
+		}
+		view = w->view;
+		w->view = NULL;
+		api_notif_free(req);
+		return (reply_json(req, 200, view));
+	}
+	w = xcalloc(1, sizeof(*w));
+	if (http_argument_get_string(req, "after", &v) == WEB_OK)
+		w->after = strtoull(v, NULL, 10);
+	return (notif_queue_request(req, w, id));
 }
 
 /*
