@@ -34,7 +34,7 @@ static struct {
 	bool		 compare;	/* the comparison's form open */
 	bool		 conf;		/* the flags' form open */
 	bool		 picked;	/* where, chosen by hand: jail */
-	char		 jail[64];	/* "" the host */
+	char		 jail[sizeof(app.jail)];	/* "" the host */
 	char		 prof[40];	/* the relay picked: a profile, "" the
 					 * plain one (arcana_relay_flags) */
 	char		 shown[40];	/* the one shown, and its jobs': the
@@ -128,7 +128,7 @@ static void
 rl_load(const char *sid)
 {
 	struct server	*s;
-	char		 in[120], *q;
+	char		 in[sizeof(rl.jail) + sizeof("{\"jail\":\"\"}")], *q;
 
 	if (strcmp(sid, rl.r.sid) != 0)
 		rl.picked = false;
@@ -146,13 +146,13 @@ rl_load(const char *sid)
  * change that cuts the console's own way to the host is undone.
  */
 static const char *
-rl_extra(struct server *s)
+rl_extra(struct server *s, bool safe)
 {
-	static char	 extra[120];
+	static char	 extra[sizeof(rl.jail) + sizeof(",\"jail\":\"\"")];
 	char		*q;
 
 	if (rl_where(s)[0] == '\0')
-		return (",\"safe\":true");
+		return (safe ? ",\"safe\":true" : NULL);
 	q = json_quote(rl_where(s));
 	snprintf(extra, sizeof(extra), ",\"jail\":%s", q);
 	free(q);
@@ -177,7 +177,7 @@ rl_send(struct server *s, const char *verb, const char *const *words,
 		w[n++] = pw;
 		words = w;
 	}
-	json = job_json("speeder", verb, words, n, NULL, rl_extra(s));
+	json = job_json("speeder", verb, words, n, NULL, rl_extra(s, true));
 	job_send(s, json, title, JOB_RELAY, rl_where(s));
 }
 
@@ -203,16 +203,9 @@ static void
 rl_monitor_send(struct server *s, const char *verb, const char *const *w,
     size_t n, const char *title)
 {
-	char	*json, extra[96], *q;
+	char	*json;
 
-	extra[0] = '\0';
-	if (rl_where(s)[0] != '\0') {
-		q = json_quote(rl_where(s));
-		snprintf(extra, sizeof(extra), ",\"jail\":%s", q);
-		free(q);
-	}
-	json = job_json("monitor", verb, w, n, NULL, extra[0] != '\0' ? extra :
-	    NULL);
+	json = job_json("monitor", verb, w, n, NULL, rl_extra(s, false));
 	job_send(s, json, title, JOB_RELAY, rl_where(s));
 }
 

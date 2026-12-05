@@ -777,6 +777,10 @@ Written and tested with stand-ins only:
   requested (agent_test:speeder, relay_rc, config_bundle;
   console_test:speeder; pwa_test:pwa_storage_relay).
   Speederv2 takes the key on its command line.
+- The Mail and Relay editors keep a draft when a job in another jail
+  finishes, even when a jail and its host share a name. Service reads
+  and changes preserve all 255 bytes of a jail name
+  (pwa_test:pwa_mail_jail_scope, pwa_relay_jail_scope, pwa_mail_relay_long_jail).
 - The Devices page offers an explicit downgrade to host administrators
   for a newer Agent with signed and compressed update support. Settings
   distinguishes known newer, older, equal and unknown Agent versions

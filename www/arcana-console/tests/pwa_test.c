@@ -17786,6 +17786,139 @@ ATF_TC_CLEANUP(pwa_mail_host_scope, tc)
 	browser_stop();
 }
 
+ATF_TC_WITH_CLEANUP(pwa_mail_relay_long_jail);
+ATF_TC_HEAD(pwa_mail_relay_long_jail, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "Mail and Relay send the complete jail "
+	    "name in reads, edits, installs and relay monitor jobs");
+	atf_tc_set_md_var(tc, "timeout", "120");
+}
+ATF_TC_BODY(pwa_mail_relay_long_jail, tc)
+{
+	char	name[256];
+	FILE	*fp;
+
+	prologue(tc, 1);
+	/* Add two running jails to the fake inventory, distinct at byte 255. */
+	memset(name, 'j', sizeof(name) - 2);
+	name[sizeof(name) - 1] = '\0';
+	ATF_REQUIRE((fp = fopen("jails", "a")) != NULL);
+	name[sizeof(name) - 2] = 'x';
+	fprintf(fp, "%s 51 inherit /jails/long-a\n", name);
+	name[sizeof(name) - 2] = 'y';
+	fprintf(fp, "%s 52 inherit /jails/long-b\n", name);
+	ATF_REQUIRE(fclose(fp) == 0);
+
+	/* Let the usual jail read supply the picker, but keep jobs in Chromium. */
+	run("const send = window.fetch; const s = window.longJail = "
+	    "{x:'j'.repeat(254) + 'x', y:'j'.repeat(254) + 'y', "
+	    "reads:{ml:[], rl:[]}, jobs:[], missing:false}; "
+	    "s.picker = tab => document.querySelector('select[data-input=' + "
+	    "tab + '-where]'); s.pick = (tab, name) => { const p = s.picker(tab); "
+	    "s.before = s.reads[tab].length; p.value = name; "
+	    "p.dispatchEvent(new Event('input', {bubbles:true})); }; "
+	    "const reply = (mod, body) => Promise.resolve(new Response("
+	    "JSON.stringify({[mod + ':output']:body}), "
+	    "{headers:{'Content-Type':'application/yang-data+json'}})); "
+	    "window.fetch = (u, o) => { const p = new URL(u.url || u, "
+	    "location.href).pathname; const mail = p.endsWith("
+	    "'/arcana-smtpd:smtpd/read'); if (mail || p.endsWith("
+	    "'/arcana-speeder:speeder/read')) { "
+	    "const mod = mail ? 'arcana-smtpd' : 'arcana-speeder'; "
+	    "const jail = JSON.parse(o.body)[mod + ':input'].jail || ''; "
+	    "s.reads[mail ? 'ml' : 'rl'].push(jail); "
+	    "const installed = !s.missing; "
+	    "return reply(mod, mail ? {installed, jail, "
+	    "spec:JSON.stringify({listeners:[{on:'localhost'}], "
+	    "domains:['mail.example.test']})} : {installed, jail, "
+	    "role:'client', flags:'-c -l127.0.0.1:18000 -r192.0.2.60:19000', "
+	    "listen:'127.0.0.1:18000', remote:'192.0.2.60:19000'}); } "
+	    "if (p.endsWith('/arcana-jobs:submit')) { const ids = []; "
+	    "for (const c of JSON.parse(o.body)['arcana-jobs:input'].change) { "
+	    "s.jobs.push(c); ids.push(String(5000 + s.jobs.length)); } "
+	    "return reply('arcana-jobs', {id:ids}); } "
+	    "if (p.includes('/arcana-jobs:jobs/job=500') && p.endsWith('/read')) "
+	    "return reply('arcana-jobs', {state:'done', ok:true}); "
+	    "return send(u, o); };");
+	host_tab("jails");
+	host_tab("mail");
+	wait_js("[...longJail.picker('ml').options].some(o => "
+	    "o.value === longJail.x) && [...longJail.picker('ml').options]"
+	    ".some(o => o.value === longJail.y)", 20);
+	run("longJail.pick('ml', longJail.x)");
+	wait_js("longJail.reads.ml.length > longJail.before && "
+	    "document.querySelector('section.mailview')", 10);
+	ATF_CHECK_MSG(js_true("longJail.picker('ml').value === longJail.x && "
+	    "longJail.reads.ml.at(-1) === longJail.x"),
+	    "Mail read did not keep the first full jail name");
+	click_when("button[data-act=ml-conf]", 10);
+	run("const f = document.querySelector('form[data-form=ml-conf]'); "
+	    "f.domains.value = 'draft.example.test'; f.requestSubmit()");
+	queued_run();
+	wait_js("longJail.jobs.length === 1", 10);
+	ATF_CHECK_MSG(js_true("longJail.jobs[0].smtpd.jail === longJail.x && "
+	    "JSON.parse(longJail.jobs[0].smtpd.text).domains[0] === "
+	    "'draft.example.test'"), "Mail edit named the wrong jail");
+	run("longJail.missing = true; longJail.pick('ml', longJail.y)");
+	wait_js("longJail.reads.ml.length > longJail.before && "
+	    "document.querySelector('button[data-act=ml-install]')", 10);
+	ATF_CHECK_MSG(js_true("longJail.picker('ml').value === longJail.y && "
+	    "longJail.reads.ml.at(-1) === longJail.y"),
+	    "Mail read did not keep the second full jail name");
+	click_when("button[data-act=ml-install]", 10);
+	queued_run();
+	wait_js("longJail.jobs.length === 2", 10);
+	ATF_CHECK_MSG(js_true("longJail.jobs[1]['pkg-install'].jail === "
+	    "longJail.y && longJail.jobs[1]['pkg-install'].packages[0] === "
+	    "'opensmtpd'"), "Mail install named the wrong jail");
+
+	run("longJail.missing = false");
+	host_tab("relay");
+	wait_js("document.querySelector('section.relayview')", 10);
+	run("longJail.pick('rl', longJail.x)");
+	wait_js("longJail.reads.rl.length > longJail.before && "
+	    "document.querySelector('section.relayview')", 10);
+	ATF_CHECK_MSG(js_true("longJail.picker('rl').value === longJail.x && "
+	    "longJail.reads.rl.at(-1) === longJail.x"),
+	    "Relay read did not keep the first full jail name");
+	click_when("button[data-act=rl-conf]", 10);
+	run("const f = document.querySelector('form[data-form=rl-conf]'); "
+	    "f.remote.value = '192.0.2.61:19000'; f.requestSubmit()");
+	queued_run();
+	wait_js("longJail.jobs.length === 3", 10);
+	ATF_CHECK_MSG(js_true("longJail.jobs[2].speeder.jail === longJail.x && "
+	    "longJail.jobs[2].speeder.args.includes('remote=192.0.2.61:19000') "
+	    "&& !longJail.jobs[2].safe"), "Relay edit named the wrong jail");
+	click_when("button[data-act=rl-compare]", 10);
+	run("const f = document.querySelector('form[data-form=rl-compare]'); "
+	    "f.tunnel.value = '198.51.100.61'; f.requestSubmit()");
+	queued_run();
+	wait_js("longJail.jobs.length === 5", 10);
+	ATF_CHECK_MSG(js_true("longJail.jobs.slice(3).every(c => "
+	    "c.monitor.jail === longJail.x) && "
+	    "longJail.jobs[3].monitor.args.includes('name=fec-raw') && "
+	    "longJail.jobs[4].monitor.args.includes('name=fec-tunnel')"),
+	    "Relay comparison monitors named the wrong jail");
+	run("longJail.missing = true; longJail.pick('rl', longJail.y)");
+	wait_js("longJail.reads.rl.length > longJail.before && "
+	    "document.querySelector('button[data-act=rl-install]')", 10);
+	ATF_CHECK_MSG(js_true("longJail.picker('rl').value === longJail.y && "
+	    "longJail.reads.rl.at(-1) === longJail.y"),
+	    "Relay read did not keep the second full jail name");
+	click_when("button[data-act=rl-install]", 10);
+	queued_run();
+	wait_js("longJail.jobs.length === 6", 10);
+	ATF_CHECK_MSG(js_true("longJail.jobs[5]['pkg-install'].jail === "
+	    "longJail.y && longJail.jobs[5]['pkg-install'].packages[0] === "
+	    "'udpspeeder'"), "Relay install named the wrong jail");
+}
+ATF_TC_CLEANUP(pwa_mail_relay_long_jail, tc)
+{
+
+	browser_stop();
+}
+
 /*
  * BIRD's whole file from its box: a line more, parsed by bird and put
  * in place, the file before kept beside.
@@ -20201,6 +20334,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pwa_forms_system);
 	ATF_TP_ADD_TC(tp, pwa_forms_mail);
 	ATF_TP_ADD_TC(tp, pwa_mail_host_scope);
+	ATF_TP_ADD_TC(tp, pwa_mail_relay_long_jail);
 	ATF_TP_ADD_TC(tp, pwa_forms_bird);
 	ATF_TP_ADD_TC(tp, pwa_forms_nacm);
 	ATF_TP_ADD_TC(tp, pwa_forms_ca);

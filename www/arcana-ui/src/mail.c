@@ -21,7 +21,7 @@ static struct {
 	bool		 text;		/* smtpd.conf as text, Arcana's own */
 	char		 table[72];	/* the table being edited, or "" */
 	bool		 picked;	/* where, chosen by hand: jail */
-	char		 jail[64];	/* "" the host */
+	char		 jail[sizeof(app.jail)];	/* "" the host */
 } ml;
 
 /* Read again at the next draw (the Refresh button). */
@@ -156,7 +156,7 @@ static void
 ml_load(const char *sid)
 {
 	struct server	*s;
-	char		 in[320], *q;
+	char		 in[sizeof(ml.jail) + sizeof("{\"jail\":\"\"}")], *q;
 
 	/* Another host: its own choice. */
 	if (strcmp(sid, ml.r.sid) != 0)
@@ -174,7 +174,7 @@ ml_load(const char *sid)
 static const char *
 ml_extra(struct server *s)
 {
-	static char	extra[96];
+	static char	extra[sizeof(ml.jail) + sizeof(",\"jail\":\"\"")];
 	char		*q;
 
 	if (ml_where(s)[0] == '\0')
