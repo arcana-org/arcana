@@ -93,6 +93,14 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.27
+
+- When a Settings save fails, the page keeps unsaved fields and keyboard
+  focus. Retrying sends the original edit. A delayed error from
+  Notifications also preserves edits made after switching to Console.
+- A live read or terminal now delivers the final queued output when its
+  worker finishes. A closing WebSocket drains its last frame and closes.
+
 ### Console 0.495.26
 
 - Interface Labels and Templates let other requests proceed while
