@@ -3885,7 +3885,7 @@ done:
  * Returns NULL with the reply sent when the request goes no further.
  */
 static struct call	*call_open(struct http_request *, enum op, bool, bool,
-			    bool);
+			    bool, bool);
 
 static struct call *
 call_new(struct http_request *req, enum op op)
@@ -3915,7 +3915,7 @@ call_new(struct http_request *req, enum op op)
 	/* Updating the agent or the console from it, and building, are
 	 * the host's admin's. */
 	return (call_open(req, op, mutate, mutate, op == OP_AGENT_UPDATE ||
-	    op == OP_AGENT_BUILD || op == OP_CONSOLE_UPDATE));
+	    op == OP_AGENT_BUILD || op == OP_CONSOLE_UPDATE, false));
 }
 
 /*
@@ -3924,7 +3924,7 @@ call_new(struct http_request *req, enum op op)
  */
 static struct call *
 call_open(struct http_request *req, enum op op, bool checked, bool mutate,
-    bool admin)
+    bool admin, bool settings_checked)
 {
 	const struct server	*s;
 	struct call		*c;
@@ -3932,7 +3932,8 @@ call_open(struct http_request *req, enum op op, bool checked, bool mutate,
 	char			 sid[16];
 
 	t0 = now_us();
-	if (!guard(req, checked))
+	if (!(settings_checked ? guard_current(req, checked) : guard(req,
+	    checked)))
 		return (NULL);
 	t1 = now_us();
 	if (!(op == OP_RESTCONF ? restconf_host(req->path, sid,
@@ -4035,6 +4036,7 @@ api_call_free(struct http_request *req)
 {
 	struct call	*c;
 
+	settings_refresh_free(req);
 	ucl_object_unref(req->template_input);
 	req->template_input = NULL;
 	store_snapshot_free(&req->templates_read);
@@ -4252,20 +4254,25 @@ api_restconf_host(struct http_request *req)
 	struct rcreq	*rc;
 	ucl_object_t	*body = NULL;
 	const char	*why = NULL, *ctype = NULL, *accept = NULL;
-	bool		 cbor;
+	bool		 cbor, get;
 	int		 st, role;
 
 	if (req->hdlr_extra != NULL)
 		return (call_finish(req));
+	get = req->method == HTTP_METHOD_GET;
+	if (get && !settings_refresh_read(req))
+		return (WEB_RETRY);
 	/* An action's role is its own: one that reads a viewer's, a
 	 * token's that reads, but every POST of a browser's checked. */
 	rc = restconf_parse(req->path, req->query_string, &why);
-	if ((role = restconf_act_role(rc)) == RC_ACT_NONE)
+	if ((role = restconf_act_role(rc)) == RC_ACT_NONE && !get)
 		c = call_new(req, OP_RESTCONF);
+	else if (role == RC_ACT_NONE)
+		c = call_open(req, OP_RESTCONF, false, false, false, true);
 	else
 		c = call_open(req, OP_RESTCONF, role != RC_ACT_READ ||
 		    session_valid(req), role != RC_ACT_READ, role ==
-		    RC_ACT_ADMIN);
+		    RC_ACT_ADMIN, get);
 	if (c == NULL) {
 		restconf_free(rc);
 		return (WEB_OK);
@@ -4569,7 +4576,7 @@ api_transport_switch(struct http_request *req)
 	}
 	/* Moving where a host is reached is its admin's, as a move is
 	 * (servers.c). */
-	if ((c = call_open(req, OP_HELLO, true, true, true)) == NULL)
+	if ((c = call_open(req, OP_HELLO, true, true, true, false)) == NULL)
 		return (WEB_OK);
 	to = NULL;
 	if ((body = read_json(req)) != NULL)

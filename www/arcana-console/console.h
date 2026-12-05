@@ -153,6 +153,8 @@ void		 api_push_free(struct http_request *);
 /* settings.c: the settings changed from the console. */
 void		 settings_init(const char *, const char *);
 void		 config_refresh(void);
+bool		 settings_refresh_read(struct http_request *);
+void		 settings_refresh_free(struct http_request *);
 char		*settings_peek(const char *);
 ucl_object_t	*settings_snapshot(void);
 char		*settings_peek_in(const ucl_object_t *, const char *);
@@ -272,6 +274,7 @@ int		 reply_error(struct http_request *, int, const char *,
 		    const char *, ...) __printflike(4, 5);
 ucl_object_t	*read_json(struct http_request *);
 bool		 guard(struct http_request *, bool);
+bool		 guard_current(struct http_request *, bool);
 enum { TOKEN_NONE, TOKEN_READ, TOKEN_WRITE };
 int		 token_kind(struct http_request *);
 const char	*token_login(const char *, char *, size_t);

@@ -15448,8 +15448,8 @@ CONSOLE_TC(restconf_read_settings_stat, "A mounted GET checks Settings "
 ATF_TC_BODY(restconf_read_settings_stat, tc)
 {
 	struct resp	r;
-	struct stat	sb;
 	char		data[256], cand[256], path[320];
+	char		*observed;
 
 	ATF_REQUIRE(mkdir("data", 0700) == 0);
 	put("data/settings.json", "{\"safe_wait\":\"25\"}");
@@ -15460,17 +15460,17 @@ ATF_TC_BODY(restconf_read_settings_stat, tc)
 	EXPECT(&r, 200);
 	resp_free(&r);
 
-	/* Only guard's metadata check is needed with the settings loaded
-	 * and no timer override on the host. Record the Console loop alone. */
+	/* One warm metadata lookup, on the worker rather than the loop. */
 	put("settings-stat.count", "");
 	http("GET", path, NULL, &r);
 	EXPECT(&r, 200);
 	ATF_CHECK_STREQ("FreeBSD", jstr(&r, "arcana-host:host.sysname"));
 	resp_free(&r);
-	ATF_REQUIRE(stat("settings-stat.count", &sb) == 0);
+	observed = slurp_file("settings-stat.count");
+	ATF_REQUIRE(observed != NULL);
 	ATF_REQUIRE(unlink("settings-stat.count") == 0);
-	ATF_CHECK_MSG(sb.st_size == 1, "expected just the guard's Settings "
-	    "lookup for the GET, saw %jd", (intmax_t)sb.st_size);
+	ATF_CHECK_STREQ("W", observed);
+	free(observed);
 }
 
 CONSOLE_TC(restconf_jobs_safe_wait, "arcana-jobs:submit through the fleet "
@@ -32841,6 +32841,108 @@ ATF_TC_BODY(settings_publish_responsive, tc)
 
 #undef SET_HSTS
 
+static pid_t
+mounted_settings_get(const char *path, int expected, const char *marker)
+{
+	struct resp	r;
+	pid_t		pid;
+	bool		ok;
+
+	ATF_REQUIRE((pid = fork()) != -1);
+	if (pid != 0)
+		return (pid);
+	http("GET", path, NULL, &r);
+	ok = r.status == expected;
+	if (ok && marker != NULL)
+		put(marker, "");
+	if (!ok)
+		fprintf(stderr, "%s: wanted status %d, got %d\n", path,
+		    expected, r.status);
+	resp_free(&r);
+	_exit(ok ? 0 : 1);
+}
+
+CONSOLE_TC(restconf_read_settings_responsive, "Mounted GETs share a worker "
+    "Settings check, keeping other reads alive through a disconnect")
+ATF_TC_BODY(restconf_read_settings_responsive, tc)
+{
+	struct pollfd	peer;
+	struct resp	r;
+	struct stat	st, before, after;
+	char		data[256], cand[256], path[320], ds[320], byte;
+	char		*request;
+	pid_t		clients[8], labels;
+	int		status;
+	bool		closed, responsive;
+
+	if (system("command -v curl >/dev/null 2>&1") != 0)
+		atf_tc_skip("curl is needed for the HTTPS response header");
+	ATF_REQUIRE(mkdir("data", 0700) == 0);
+	put("data/settings.json", "{\"hsts_days\":\"365\"}");
+	ATF_REQUIRE(setenv("FAKE_CONFIG_DOC_READ", "1", 1) == 0);
+	harness_tls_port = free_port();
+	rc_lab(tc, data, cand, sizeof(cand));
+	snprintf(path, sizeof(path), "%s/arcana-host:host", data);
+	snprintf(ds, sizeof(ds), "/restconf/ds/ietf-datastores:operational/"
+	    "arcana-fleet:fleet/host=%s/arcana-host:host", strrchr(data, '=') + 1);
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("FreeBSD", jstr(&r, "arcana-host:host.sysname"));
+	resp_free(&r);
+	ATF_REQUIRE(settings_hsts(365));
+	ATF_REQUIRE(stat("data/settings.json", &before) == 0);
+
+	/* Suspend an observation that already saw the old file. A burst
+	 * of late readers must stay queued without taking other workers. */
+	put("settings-read.hold", "");
+	peer.fd = console_socket();
+	peer.events = POLLIN;
+	ATF_REQUIRE(fcntl(peer.fd, F_SETFD, FD_CLOEXEC) != -1);
+	ATF_REQUIRE(asprintf(&request, "GET %s HTTP/1.1\r\nHost: localhost:"
+	    "8443\r\nCookie: %s\r\n\r\n", path, cookie) != -1);
+	ATF_REQUIRE(write(peer.fd, request, strlen(request)) ==
+	    (ssize_t)strlen(request));
+	free(request);
+	wait_for("read.started");
+	put("settings-read.overlap", "");
+	for (size_t i = 0; i < nitems(clients) - 1; i++)
+		clients[i] = mounted_settings_get(i % 2 == 0 ? path : ds, 200,
+		    "mount.replied");
+	labels = mounted_settings_get(CC "labels", 200, "read.checked");
+	for (int i = 0; i < 150 && access("read.checked", F_OK) == -1; i++)
+		usleep(20000);
+	responsive = access("read.checked", F_OK) == 0;
+	ATF_CHECK_MSG(access("mount.replied", F_OK) == -1,
+	    "a mounted GET passed the held observation");
+	ATF_REQUIRE(stat("read.started", &st) == 0);
+	ATF_CHECK_MSG(st.st_size == 0, "extra Settings checks entered the pool");
+
+	put("data/settings.peer", "{\"hsts_days\":\"7\"}");
+	ATF_REQUIRE(rename("data/settings.peer", "data/settings.json") == 0);
+	ATF_REQUIRE(stat("data/settings.json", &after) == 0);
+	ATF_REQUIRE(before.st_mtim.tv_sec != after.st_mtim.tv_sec ||
+	    before.st_mtim.tv_nsec != after.st_mtim.tv_nsec);
+	clients[nitems(clients) - 1] = mounted_settings_get(ds, 200, NULL);
+	ATF_REQUIRE(shutdown(peer.fd, SHUT_WR) == 0);
+	closed = poll(&peer, 1, 3000) == 1 && read(peer.fd, &byte, 1) == 0;
+	close(peer.fd);
+	ATF_REQUIRE(unlink("settings-read.overlap") == 0);
+	put("read.release", "");
+	ATF_REQUIRE(waitpid(labels, &status, 0) == labels);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	for (size_t i = 0; i < nitems(clients); i++) {
+		ATF_REQUIRE(waitpid(clients[i], &status, 0) == clients[i]);
+		ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	}
+	ATF_CHECK_MSG(responsive, "the unrelated labels worker waited for "
+	    "the held mounted GET");
+	ATF_CHECK_MSG(closed, "the abandoned mounted GET did not disconnect "
+	    "while the check was held");
+	ATF_CHECK_MSG(settings_hsts(7), "the first mounted GET after a manual "
+	    "replacement did not publish the new Settings");
+	held_read_clear();
+}
+
 CONSOLE_TC(workflow_reads_responsive, "Saved Workflow definition reads and "
     "client disconnects leave HTTP health responsive")
 ATF_TC_BODY(workflow_reads_responsive, tc)
@@ -33038,6 +33140,45 @@ check_held_access(const char *hold, const char *method, const char *path,
 	    "%s %s used the caller's former access", method, path);
 	held_read_clear();
 	strlcpy(cookie, old_cookie, sizeof(cookie));
+}
+
+CONSOLE_TC(restconf_read_settings_access, "A mounted read checks the live "
+    "host role and session after the asynchronous Settings check")
+ATF_TC_BODY(restconf_read_settings_access, tc)
+{
+	static const char no_host[] = "{\"arcana-console:user\":[{\"name\":"
+	    "\"mount-user\",\"role\":[\"mount-no-host\"]}]}";
+	struct authn	user;
+	struct resp	r;
+	char		data[256], cand[256], path[320], admin[sizeof(cookie)];
+	pid_t		client;
+	int		status;
+
+	ATF_REQUIRE(setenv("FAKE_CONFIG_DOC_READ", "1", 1) == 0);
+	rc_lab(tc, data, cand, sizeof(cand));
+	snprintf(path, sizeof(path), "%s/arcana-host:host", data);
+	r1_role("mount-viewer", "member", "viewer");
+	cc_role("mount-no-host", "member", "");
+	strlcpy(admin, cookie, sizeof(admin));
+	cc_user(&user, "mount-user", "\"role\":[\"mount-viewer\"]", -7);
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	check_held_access("settings-read.hold", "GET", path, NULL, "mount-user",
+	    no_host, admin, 404, "FreeBSD");
+
+	strlcpy(cookie, admin, sizeof(cookie));
+	put("settings-read.hold", "");
+	client = mounted_settings_get(path, 401, NULL);
+	wait_for("read.started");
+	http("POST", "/api/auth/logout", NULL, &r);
+	put("read.release", "");
+	ATF_REQUIRE(waitpid(client, &status, 0) == client);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "the mounted GET accepted a session closed while it waited");
+	held_read_clear();
 }
 
 CONSOLE_TC(label_template_read_access, "Label host access and template "
@@ -37927,6 +38068,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, token_safe_jobs);
 	ATF_TP_ADD_TC(tp, restconf_jobs_safe_wait);
 	ATF_TP_ADD_TC(tp, restconf_read_settings_stat);
+	ATF_TP_ADD_TC(tp, restconf_read_settings_responsive);
+	ATF_TP_ADD_TC(tp, restconf_read_settings_access);
 	ATF_TP_ADD_TC(tp, sapnet);
 	ATF_TP_ADD_TC(tp, sapnet_attach);
 	ATF_TP_ADD_TC(tp, ca_responsive);

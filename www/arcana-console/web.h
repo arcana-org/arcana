@@ -138,6 +138,7 @@ struct transfer_read;
 struct store_snapshot;
 struct ucl_object_s;
 struct cplug_waiter;
+struct settings_waiter;
 
 struct http_request {
 	int			 method;
@@ -153,6 +154,7 @@ struct http_request {
 	struct store_snapshot	*templates_read;
 	struct ucl_object_s	*template_input; /* while apply waits for disk */
 	struct cplug_waiter	*cplug_waiter;	/* plugin catalogue check */
+	struct settings_waiter	*settings_waiter; /* mounted GET preflight */
 	struct conn		*owner;		/* of a WebSocket being made */
 	struct http_body	*http_body;	/* NULL when it had none */
 

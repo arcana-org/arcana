@@ -2028,15 +2028,34 @@ stat(const char *path, struct stat *sb)
 			hold = "labels-read.hold";
 		else if (strcmp(base + 1, "templates.json") == 0)
 			hold = "templates-read.hold";
-		else if (strcmp(base + 1, "settings.json") == 0 &&
-		    pthread_main_np() != 0) {
+		else if (strcmp(base + 1, "settings.json") == 0) {
+			char where = pthread_main_np() != 0 ? 'L' : 'W';
 			int fd;
 
 			fd = open("settings-stat.count", O_WRONLY | O_APPEND |
 			    O_CLOEXEC);
 			if (fd != -1) {
-				(void)write(fd, "\n", 1);
+				(void)write(fd, &where, 1);
 				close(fd);
+			}
+			/* Capture the old metadata before suspending the first
+			 * observation. Later worker reads can be held as a group. */
+			if (access("settings-read.overlap", F_OK) == 0 &&
+			    where == 'W')
+				pause_reads();
+			if (access("settings-read.hold", F_OK) == 0) {
+				int rc = getstat(path, sb);
+				int saved = errno;
+
+				if (pause_once("settings-read.hold", "read.started",
+				    "read.release")) {
+					fd = open("read.finished", O_WRONLY | O_CREAT,
+					    0600);
+					if (fd != -1)
+						close(fd);
+					errno = saved;
+					return (rc);
+				}
 			}
 		}
 	}

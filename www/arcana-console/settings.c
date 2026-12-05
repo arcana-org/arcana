@@ -986,21 +986,25 @@ settings_init(const char *update_check, const char *update_url)
 	load();
 }
 
-/* Another worker may have changed the settings: read them again. */
-void
-config_refresh(void)
+static bool
+settings_changed(struct timespec before)
 {
 	struct stat	sb;
 	char		path[1024];
 
 	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, SETTINGS_FILE);
-	if (stat(path, &sb) == -1) {
-		if (loaded.tv_sec != 0)
-			load();
-		return;
-	}
-	if (sb.st_mtim.tv_sec != loaded.tv_sec || sb.st_mtim.tv_nsec !=
-	    loaded.tv_nsec)
+	if (stat(path, &sb) == -1)
+		return (before.tv_sec != 0);
+	return (sb.st_mtim.tv_sec != before.tv_sec || sb.st_mtim.tv_nsec !=
+	    before.tv_nsec);
+}
+
+/* Another worker may have changed the settings: read them again. */
+void
+config_refresh(void)
+{
+
+	if (settings_changed(loaded))
 		load();
 }
 
@@ -1079,6 +1083,7 @@ struct settings_observation {
 	ucl_object_t	*overrides;
 	struct timespec	 mtime;
 	uint64_t	 revision;
+	bool		 changed;
 };
 
 static int
@@ -1088,6 +1093,15 @@ settings_observe(struct task *task)
 
 	o->overrides = read_overrides(&o->mtime);
 	return (0);
+}
+
+static void
+settings_observation_free(struct settings_observation *o)
+{
+
+	task_destroy(&o->task);
+	ucl_object_unref(o->overrides);
+	free(o);
 }
 
 /* Keep the write's place until its saved settings have been published. */
@@ -1105,10 +1119,7 @@ settings_saved(struct http_request *req, struct settings_observation **slot)
 			publish_overrides(o->overrides, o->mtime);
 			cyang_changed("settings");
 		}
-		task_destroy(&o->task);
-		if (o->overrides != NULL)
-			ucl_object_unref(o->overrides);
-		free(o);
+		settings_observation_free(o);
 		*slot = NULL;
 		o = NULL;
 		if (current)
@@ -1123,6 +1134,110 @@ settings_saved(struct http_request *req, struct settings_observation **slot)
 		task_bind_request(&o->task, req);
 		task_run(&o->task);
 	}
+	return (false);
+}
+
+/* The loop owns the waiters. A worker only holds the file observation. */
+struct settings_waiter {
+	TAILQ_ENTRY(settings_waiter)	 link;
+	struct http_request		*req;
+	uint64_t			 batch, revision;
+	bool				 queued;
+};
+
+static TAILQ_HEAD(, settings_waiter) settings_waiters =
+    TAILQ_HEAD_INITIALIZER(settings_waiters);
+static uint64_t settings_batch;
+static bool settings_checking;
+
+static void settings_refresh_start(void);
+
+static int
+settings_refresh_run(struct task *task)
+{
+	struct settings_observation *o = (struct settings_observation *)task;
+
+	o->changed = settings_changed(o->mtime);
+	if (o->changed)
+		return (settings_observe(task));
+	return (0);
+}
+
+static void
+settings_refresh_done(struct task *task)
+{
+	struct settings_observation	*o = (struct settings_observation *)task;
+	struct settings_waiter		*w;
+
+	/* A save or another route may have already published a newer view. */
+	if (o->revision == loaded_revision) {
+		if (o->changed)
+			publish_overrides(o->overrides, o->mtime);
+		while ((w = TAILQ_FIRST(&settings_waiters)) != NULL &&
+		    w->batch <= settings_batch) {
+			TAILQ_REMOVE(&settings_waiters, w, link);
+			w->queued = false;
+			w->revision = loaded_revision;
+			http_request_wakeup(w->req);
+		}
+	}
+	settings_observation_free(o);
+	settings_checking = false;
+	settings_refresh_start();
+}
+
+static void
+settings_refresh_start(void)
+{
+	struct settings_observation *o;
+
+	if (settings_checking || TAILQ_EMPTY(&settings_waiters))
+		return;
+	settings_checking = true;
+	settings_batch++;
+	o = xcalloc(1, sizeof(*o));
+	o->mtime = loaded;
+	o->revision = loaded_revision;
+	task_create(&o->task, settings_refresh_run);
+	task_bind_callback(&o->task, settings_refresh_done);
+	task_run(&o->task);
+}
+
+void
+settings_refresh_free(struct http_request *req)
+{
+	struct settings_waiter *w = req->settings_waiter;
+
+	if (w == NULL)
+		return;
+	if (w->queued)
+		TAILQ_REMOVE(&settings_waiters, w, link);
+	free(w);
+	req->settings_waiter = NULL;
+}
+
+/* Requests arriving after a file check starts need the next check. */
+bool
+settings_refresh_read(struct http_request *req)
+{
+	struct settings_waiter *w = req->settings_waiter;
+
+	if (w != NULL && !w->queued && w->revision == loaded_revision) {
+		settings_refresh_free(req);
+		return (true);
+	}
+	if (w == NULL) {
+		w = xcalloc(1, sizeof(*w));
+		w->req = req;
+		req->settings_waiter = w;
+	}
+	if (!w->queued) {
+		w->batch = settings_batch + 1;
+		w->queued = true;
+		TAILQ_INSERT_TAIL(&settings_waiters, w, link);
+	}
+	http_request_sleep(req);
+	settings_refresh_start();
 	return (false);
 }
 

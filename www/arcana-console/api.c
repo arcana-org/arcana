@@ -126,11 +126,19 @@ read_json(struct http_request *req)
 bool
 guard(struct http_request *req, bool mutate)
 {
+
+	config_refresh();
+	return (guard_current(req, mutate));
+}
+
+/* Entry for the mounted GET that already checked Settings. */
+bool
+guard_current(struct http_request *req, bool mutate)
+{
 	const char		*v, *code;
 	char			 why[300];
 	int			 st;
 
-	config_refresh();
 	/*
 	 * Who may touch the path (cnodes.c's one table): a session's user
 	 * by their role and tenant; an API token (a bearer's, or the session
