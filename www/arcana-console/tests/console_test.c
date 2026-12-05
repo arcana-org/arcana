@@ -33628,6 +33628,108 @@ mounted_settings_get(const char *path, int expected, const char *marker)
 	_exit(ok ? 0 : 1);
 }
 
+static pid_t
+held_host_read(const char *sid, const char *name)
+{
+	struct resp	r;
+	char		path[256];
+	pid_t		pid;
+
+	ATF_REQUIRE((pid = fork()) != -1);
+	if (pid != 0)
+		return (pid);
+	snprintf(path, sizeof(path), FLEET "%s/arcana-services:services/"
+	    "service=%s/read", sid, name);
+	rc_act(path, NULL, &r);
+	_exit(r.status == 200 ? 0 : 1);
+}
+
+CONSOLE_TC(host_pool_reserve, "Slow mounted host reads leave a worker for "
+    "local requests and let waiting hosts proceed when one finishes")
+ATF_TC_BODY(host_pool_reserve, tc)
+{
+	struct authn	 a;
+	struct resp	 r;
+	char		 slow[2][16], healthy[16], path[256], token[128];
+	pid_t		 reads[2], local, other;
+	int		 status;
+	bool		 responsive;
+
+	harness_task_threads = 2;
+	start(tc, 0, NULL);
+	enrol(&a);
+	cc_host("slow-one", "jgd.sock", slow[0], sizeof(slow[0]));
+	cc_host("slow-two", "./jgd.sock", slow[1], sizeof(slow[1]));
+	cc_host("healthy", "././jgd.sock", healthy, sizeof(healthy));
+	rc_act(CC "tokens/create", "\"name\":\"pool\",\"kind\":\"write\"", &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE(jstr(&r, "token") != NULL);
+	snprintf(token, sizeof(token), "{\"token\":\"%s\"}", jstr(&r, "token"));
+	resp_free(&r);
+	/* Only these disposable scripts' status reads wait in the Agent. */
+	put("rc.d/poolslowone", "#!/bin/sh\n");
+	put("rc.d/poolslowtwo", "#!/bin/sh\n");
+	ATF_REQUIRE(chmod("rc.d/poolslowone", 0755) == 0);
+	ATF_REQUIRE(chmod("rc.d/poolslowtwo", 0755) == 0);
+	ATF_REQUIRE(rename("fake-service", "fake-service.original") == 0);
+	put("fake-service", "#!/bin/sh\n"
+	    "case \"$1 $2\" in 'poolslowone status'|'poolslowtwo status')\n"
+	    "  touch \"$1.started\"\n"
+	    "  for i in $(seq 1 120); do\n"
+	    "    [ ! -f \"$1.release\" ] || break\n"
+	    "    sleep 0.1\n"
+	    "  done ;;\n"
+	    "esac\nexec ./fake-service.original \"$@\"\n");
+	ATF_REQUIRE(chmod("fake-service", 0755) == 0);
+
+	reads[0] = held_host_read(slow[0], "poolslowone");
+	wait_for("poolslowone.started");
+	reads[1] = held_host_read(slow[1], "poolslowtwo");
+	/* On the unreserved pool the second call enters before local work. */
+	for (int i = 0; i < 50 && access("poolslowtwo.started", F_OK) == -1; i++)
+		usleep(20000);
+	snprintf(path, sizeof(path), FLEET "%s/arcana-host:host", healthy);
+	other = mounted_settings_get(path, 200, "host.replied");
+	ATF_REQUIRE((local = fork()) != -1);
+	if (local == 0) {
+		http("GET", CC "labels", NULL, &r);
+		if (r.status != 200)
+			_exit(1);
+		resp_free(&r);
+		http("GET", CC "plugins", NULL, &r);
+		if (r.status != 200)
+			_exit(1);
+		resp_free(&r);
+		cookie[0] = '\0';
+		http("POST", "/api/auth/login/token", token, &r);
+		if (r.status != 200 || cookie[0] == '\0')
+			_exit(1);
+		resp_free(&r);
+		put("local.replied", "");
+		_exit(0);
+	}
+	for (int i = 0; i < 200 && access("local.replied", F_OK) == -1; i++)
+		usleep(20000);
+	responsive = access("local.replied", F_OK) == 0;
+	ATF_CHECK_MSG(access("poolslowtwo.started", F_OK) == -1,
+	    "a second host call took the only worker available to local work");
+	ATF_CHECK_MSG(access("host.replied", F_OK) == -1,
+	    "the healthy host bypassed the host call waiting ahead of it");
+	put("poolslowone.release", "");
+	wait_for("poolslowtwo.started");
+	put("poolslowtwo.release", "");
+	for (size_t i = 0; i < nitems(reads); i++) {
+		ATF_REQUIRE(waitpid(reads[i], &status, 0) == reads[i]);
+		ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	}
+	ATF_REQUIRE(waitpid(other, &status, 0) == other);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(local, &status, 0) == local);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_CHECK_MSG(responsive, "Labels, catalogue or token login waited for "
+	    "a slow host call");
+}
+
 CONSOLE_TC(restconf_read_settings_responsive, "Mounted GETs share a worker "
     "Settings check, keeping other reads alive through a disconnect")
 ATF_TC_BODY(restconf_read_settings_responsive, tc)
@@ -39001,6 +39103,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, token_safe_jobs);
 	ATF_TP_ADD_TC(tp, restconf_jobs_safe_wait);
 	ATF_TP_ADD_TC(tp, restconf_read_settings_stat);
+	ATF_TP_ADD_TC(tp, host_pool_reserve);
 	ATF_TP_ADD_TC(tp, restconf_read_settings_responsive);
 	ATF_TP_ADD_TC(tp, restconf_read_settings_access);
 	ATF_TP_ADD_TC(tp, sapnet);

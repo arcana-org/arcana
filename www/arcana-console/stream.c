@@ -729,7 +729,7 @@ stream_message(struct conn *c, u_int8_t op, void *data, size_t len)
 			task_bind_callback(&s->task, stream_ready);
 			task_bind_principal(&s->task,
 			    &((struct sock *)c->hdlr_extra)->b.who);
-			task_run(&s->task);
+			task_run_host(&s->task);
 		}
 		ucl_object_unref(o);
 		return;
@@ -792,7 +792,7 @@ stream_message(struct conn *c, u_int8_t op, void *data, size_t len)
 		task_bind_callback(&s->task, stream_ready);
 		task_bind_principal(&s->task,
 		    &((struct sock *)c->hdlr_extra)->b.who);
-		task_run(&s->task);
+		task_run_host(&s->task);
 	}
 	ucl_object_unref(o);
 }

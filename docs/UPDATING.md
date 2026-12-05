@@ -93,6 +93,13 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.37
+
+- Mounted host requests and live host read streams leave one worker
+  available for local Console requests when the pool has two or more
+  workers. Local sign-in and plugin catalogue reads can continue while
+  slow hosts occupy the other workers.
+
 ### Console 0.495.36
 
 - The Console reads and hashes plugin assets in a worker. While a file

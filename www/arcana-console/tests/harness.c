@@ -44,6 +44,7 @@ bool		 send_xjg = true;
 const char	*origin_hdr = ORIGIN;
 char		 harness_origin[64] = ORIGIN;
 int		 harness_port;
+int		 harness_task_threads = 4;
 char		 harness_webconf[1024];	/* appended to web.conf */
 char		 harness_server[1024];	/* and inside its server { } */
 static char	 console_path[MAXPATHLEN];
@@ -1701,13 +1702,14 @@ start(const atf_tc_t *tc, int port, const char *webroot)
 	/* No test asks the Internet: the release feed is a port nothing
 	 * listens on, refused at once.  The console stays the user's. */
 	snprintf(buf, sizeof(buf), "server {\n\tlisten = [ \"%s\" ];\n"
-	    "\twebroot = \"%s\";\n\tuser = \"\";\n\ttask_threads = 4;\n%s}\n"
+	    "\twebroot = \"%s\";\n\tuser = \"\";\n\ttask_threads = %d;\n%s}\n"
 	    "rp_id = \"%s\";\norigin = \"%s\";\n"
 	    "datadir = \"%s/data\";\ncookie_secure = false;\n"
 	    "agent_binary = \"%s\";\nsendmail = \"%s/tools/sendmail\";\n"
 	    "update_url = \"https://127.0.0.1:9/releases/latest\";\n"
-	    "%s%s%s", listen, webroot != NULL ? webroot : www, harness_server,
-	    RP_ID, harness_origin, cwd, send, cwd, local, tls, harness_webconf);
+	    "%s%s%s", listen, webroot != NULL ? webroot : www,
+	    harness_task_threads, harness_server, RP_ID, harness_origin, cwd,
+	    send, cwd, local, tls, harness_webconf);
 	put("web.conf", buf);
 
 	snprintf(buf, sizeof(buf), "unix:%s/jgd.sock", cwd);

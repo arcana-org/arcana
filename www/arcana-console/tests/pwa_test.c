@@ -14267,9 +14267,12 @@ ATF_TC_BODY(pwa_map_discovery, tc)
 	    "for (const id of d.hosts) j['arcana-console:hosts'].host.push({ "
 	    "id, name: id, uri: 'tcp://' + id + '.example:4310' }); "
 	    "const reply = new Response(null, { status: r.status, headers: "
-	    "r.headers }); reply.text = () => { queueMicrotask(() => "
+	    "r.headers }); reply.text = () => { d.sent.length = 0; "
+	    "queueMicrotask(() => "
 	    "queueMicrotask(() => { d.loaded = true; })); "
-	    "return Promise.resolve(JSON.stringify(j)); }; return reply; }); "
+	    "return Promise.resolve(JSON.stringify(j)); }; "
+	    "if (d.hold) return new Promise(resolve => { "
+	    "d.deliver = () => resolve(reply); }); return reply; }); "
 	    "return oldFetch(u, o); }; "
 	    "d.reload = () => { const b = document.createElement('button'); "
 	    "b.dataset.act = 'servers-again'; document.body.appendChild(b); "
@@ -14278,8 +14281,12 @@ ATF_TC_BODY(pwa_map_discovery, tc)
 	map_open();
 	wait_js("document.querySelector('svg.topo .tnode.up[data-arg=dl0]')",
 	    10);
-	run("discovery.sent.length = 0; discovery.hosts.push('dl1'); "
+	/* An old-host sweep can run before the new inventory arrives. */
+	run("discovery.sent.length = 0; discovery.hold = true; "
+	    "discovery.hosts.push('dl1'); "
 	    "discovery.reload();");
+	wait_js("discovery.deliver && discovery.sent.includes('dl0')", 15);
+	run("discovery.hold = false; discovery.deliver()");
 	wait_js("document.querySelector("
 	    "\"svg.topo .tlink .hit[data-arg*='|10.240.0.1|10.240.0.2']\")",
 	    15);
@@ -14290,8 +14297,7 @@ ATF_TC_BODY(pwa_map_discovery, tc)
 	map_open();
 	wait_js("discovery.sent.includes('dl0') && discovery.sent.includes('dl1')",
 	    5);
-	run("discovery.sent.length = 0; discovery.hosts.push('dl2', 'dl3', "
-	    "'dl4'); discovery.reload();");
+	run("discovery.hosts.push('dl2', 'dl3', 'dl4'); discovery.reload();");
 	wait_js("document.querySelector("
 	    "\"svg.topo .tlink .hit[data-arg*='|10.240.0.5|10.240.0.6']\")",
 	    15);

@@ -438,8 +438,33 @@ struct task_msg {
 static pthread_mutex_t	pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t	pool_cond = PTHREAD_COND_INITIALIZER;
 static TAILQ_HEAD(, task) pool_q = TAILQ_HEAD_INITIALIZER(pool_q);
+static TAILQ_HEAD(, task) host_q = TAILQ_HEAD_INITIALIZER(host_q);
+static int		pool_hosts;	/* host tasks admitted to the pool */
 static TAILQ_HEAD(, task) ready_q = TAILQ_HEAD_INITIALIZER(ready_q);
 static pthread_mutex_t	ready_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* The pool lock is held. Leave work already in the pool in order. */
+static void
+pool_enqueue(struct task *t)
+{
+
+	TAILQ_INSERT_TAIL(&pool_q, t, list);
+	pthread_cond_signal(&pool_cond);
+}
+
+static void
+pool_host_done(void)
+{
+	struct task	*next;
+
+	pthread_mutex_lock(&pool_lock);
+	if ((next = TAILQ_FIRST(&host_q)) != NULL) {
+		TAILQ_REMOVE(&host_q, next, list);
+		pool_enqueue(next);
+	} else
+		pool_hosts--;
+	pthread_mutex_unlock(&pool_lock);
+}
 
 /* For the loop: t has something to say.  Either lock is held by none. */
 static void
@@ -514,6 +539,8 @@ pool_thread(void *arg)
 		rc = t->entry(t);
 		acting_task = NULL;
 		web_act(NULL);
+		if (t->host)
+			pool_host_done();
 		/*
 		 * Finished and on the loop's list in one step: the loop may
 		 * destroy and free t as soon as it sees it finished (a
@@ -593,8 +620,26 @@ task_run(struct task *t)
 {
 
 	pthread_mutex_lock(&pool_lock);
-	TAILQ_INSERT_TAIL(&pool_q, t, list);
-	pthread_cond_signal(&pool_cond);
+	pool_enqueue(t);
+	pthread_mutex_unlock(&pool_lock);
+}
+
+void
+task_run_host(struct task *t)
+{
+
+	if (srv.task_threads == 1) {
+		task_run(t);
+		return;
+	}
+	t->host = true;
+	pthread_mutex_lock(&pool_lock);
+	if (pool_hosts == srv.task_threads - 1)
+		TAILQ_INSERT_TAIL(&host_q, t, list);
+	else {
+		pool_hosts++;
+		pool_enqueue(t);
+	}
 	pthread_mutex_unlock(&pool_lock);
 }
 

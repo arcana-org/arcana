@@ -3973,7 +3973,7 @@ call_start(struct http_request *req, struct call *c)
 	req->hdlr_extra = c;
 	task_create(&c->task, call_run);
 	task_bind_request(&c->task, req);
-	task_run(&c->task);
+	task_run_host(&c->task);
 	return (WEB_RETRY);
 }
 
@@ -4607,7 +4607,7 @@ api_transport_switch(struct http_request *req)
 	task_bind_request(&c->task, req);
 	/* The URI just made of the server's own: no server's yet. */
 	c->task.who.flags |= P_F_NEWURI;
-	task_run(&c->task);
+	task_run_host(&c->task);
 	return (WEB_RETRY);
 }
 

@@ -279,6 +279,7 @@ struct task {
 	int			 result;
 	bool			 queued;	/* on the loop's list of ready */
 	bool			 destroyed;
+	bool			 host;		/* uses a host slot in the pool */
 	pthread_mutex_t		 lock;
 	STAILQ_HEAD(, task_msg)	 chan;		/* from the task to the loop */
 	TAILQ_ENTRY(task)	 list;
@@ -323,6 +324,8 @@ void		 task_bind_callback(struct task *, task_cb *);
 void		 task_bind_reply(struct task *, task_cb *);
 void		 task_bind_principal(struct task *, const struct principal *);
 void		 task_run(struct task *);
+/* Leave one worker available to local work when the pool has more than one. */
+void		 task_run_host(struct task *);
 int		 task_state(struct task *);
 int		 task_finished(struct task *);
 void		 task_destroy(struct task *);
