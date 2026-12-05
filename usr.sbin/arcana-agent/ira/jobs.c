@@ -1980,7 +1980,7 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 
 		change = &j->jail_allow_change;
 		rc = change->file ? undo_files_back(j, w, &e) : 0;
-		if (change->live && jail_allow_undo(w, sp, change->jid,
+		if (change->live && jail_allow_undo(w, sp, change,
 		    j->undo_vars, j->undo_nvars, &le) != 0) {
 			if (rc == 0)
 				e = le;

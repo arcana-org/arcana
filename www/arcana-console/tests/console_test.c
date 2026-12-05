@@ -8938,7 +8938,7 @@ ATF_TC_BODY(event_history_metadata, tc)
 	struct authn	 a;
 	struct resp	 r;
 	const char	*id;
-	char		 sid[16], path[128], history[25];
+	char		 sid[16], path[128], history[25], restarted[25] = "";
 
 	start(tc, 0, NULL);
 	enrol(&a);
@@ -8965,12 +8965,24 @@ ATF_TC_BODY(event_history_metadata, tc)
 	resp_free(&r);
 
 	agent_restart();
-	workflow_sensor_lines("lab sensor history", 1);
-	(void)workflow_sensor_event(sid, "lab sensor history\"");
+	/* The new Agent has its own identifier even with no events. */
+	for (int i = 0; i < 100; i++) {
+		rc_act(path, "\"include-history-id\":true", &r);
+		id = r.status == 200 ? jstr(&r, "history-id") : NULL;
+		if (id != NULL && strlen(id) == sizeof(restarted) - 1 &&
+		    strcmp(history, id) != 0)
+			strlcpy(restarted, id, sizeof(restarted));
+		resp_free(&r);
+		if (restarted[0] != '\0')
+			break;
+		usleep(100000);
+	}
+	ATF_REQUIRE_MSG(restarted[0] != '\0',
+	    "the restarted Agent did not return a new history identifier");
 	rc_act(path, "\"include-history-id\":true", &r);
 	EXPECT(&r, 200);
 	ATF_REQUIRE((id = jstr(&r, "history-id")) != NULL);
-	ATF_CHECK(strcmp(history, id) != 0);
+	ATF_CHECK_STREQ(restarted, id);
 	resp_free(&r);
 }
 
@@ -31501,7 +31513,7 @@ check_read_responsive(const char *hold, const char *path, const char *field,
 		const char *value;
 
 		http("GET", path, NULL, &r);
-		value = jstr(&r, field);
+		value = field != NULL ? jstr(&r, field) : r.body;
 		put("read.replied", "");
 		_exit(r.status == 200 && value != NULL &&
 		    strcmp(value, expected) == 0 ? 0 : 1);
@@ -31526,7 +31538,7 @@ check_read_responsive(const char *hold, const char *path, const char *field,
 	put("read.release", "");
 	http("GET", path, NULL, &r);
 	EXPECT(&r, 200);
-	ATF_CHECK_STREQ(expected, jstr(&r, field));
+	ATF_CHECK_STREQ(expected, field != NULL ? jstr(&r, field) : r.body);
 	resp_free(&r);
 	wait_for("read.finished");
 	held_read_clear();
@@ -31550,8 +31562,12 @@ pstore_fixture(const atf_tc_t *tc, const char *file, char *owner, size_t len)
 	ATF_REQUIRE(mkdir("plugins", 0755) == 0);
 	cdata_put("good", "\"trusted\":true,\"entry\":[\"main.js\"]");
 	put("plugins/good/main.js", "void 0;\n");
-	ATF_REQUIRE(snprintf(path, sizeof(path), "%s/data/plugin-store/%s", cwd,
-	    file) < (int)sizeof(path));
+	if (file == NULL)
+		ATF_REQUIRE(snprintf(path, sizeof(path),
+		    "%s/data/console-plugins.json", cwd) < (int)sizeof(path));
+	else
+		ATF_REQUIRE(snprintf(path, sizeof(path), "%s/data/plugin-store/%s", cwd,
+		    file) < (int)sizeof(path));
 	ATF_REQUIRE(setenv("FAKE_CPLUG_READ", path, 1) == 0);
 	snprintf(harness_webconf, sizeof(harness_webconf), "plugins_dir = "
 	    "\"%s/plugins\";\n", cwd);
@@ -31569,6 +31585,142 @@ pstore_fixture(const atf_tc_t *tc, const char *file, char *owner, size_t len)
 	http("PUT", pstore_private, pstore_value, &r);
 	EXPECT(&r, 204);
 	resp_free(&r);
+}
+
+CONSOLE_TC(cplug_state_reads_responsive, "Saved enablement checks for "
+    "catalogue, root, assets and stores leave health responsive")
+ATF_TC_BODY(cplug_state_reads_responsive, tc)
+{
+	char	owner[sizeof(cookie)];
+
+	pstore_fixture(tc, NULL, owner, sizeof(owner));
+	check_read_responsive("plugin-read.hold", CC "plugins",
+	    "arcana-console:plugins.plugin.0.enabled", "true");
+	check_read_responsive("plugin-read.hold", CC "plugins/plugin=good",
+	    "arcana-console:plugin.0.enabled", "true");
+	check_read_responsive("plugin-read.hold", "/restconf/data",
+	    "arcana-console:plugins.plugin.0.enabled", "true");
+	check_read_responsive("plugin-read.hold", "/plugins/good/main.js",
+	    NULL, "void 0;\n");
+	check_read_responsive("plugin-read.hold", pstore_private, pstore_field,
+	    "personal");
+	check_read_responsive("plugin-read.hold", pstore_shared,
+	    pstore_shared_field, "shared");
+}
+
+CONSOLE_TC(cplug_state_publication, "Late readers see a replacement, and "
+    "an enablement save publishes after its client disconnects")
+ATF_TC_BODY(cplug_state_publication, tc)
+{
+	static const char state[] = "data/console-plugins.json";
+	static const char asset[] = "/plugins/good/main.js";
+	struct resp	r;
+	struct stat	sb;
+	char		owner[sizeof(cookie)], inode[32];
+	pid_t		first, later;
+	int		status;
+	bool		responsive;
+
+	pstore_fixture(tc, NULL, owner, sizeof(owner));
+	http("GET", asset, NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	put("plugin-state-captured.hold", "");
+	ATF_REQUIRE((first = fork()) != -1);
+	if (first == 0) {
+		http("GET", asset, NULL, &r);
+		_exit(r.status == 200 || r.status == 404 ? 0 : 1);
+	}
+	wait_for("read.started");
+	put("data/peer-plugins.json", "{\"enabled\":{}}");
+	ATF_REQUIRE(rename("data/peer-plugins.json", state) == 0);
+	ATF_REQUIRE((later = fork()) != -1);
+	if (later == 0) {
+		put("late.started", "");
+		http("GET", "/restconf/data", NULL, &r);
+		if (r.status != 200 || !has(cplug_str(&r, "good", "enabled"),
+		    "false"))
+			_exit(1);
+		resp_free(&r);
+		http("GET", pstore_private, NULL, &r);
+		if (r.status != 404)
+			_exit(1);
+		resp_free(&r);
+		http("GET", pstore_shared, NULL, &r);
+		_exit(r.status == 404 ? 0 : 1);
+	}
+	wait_for("late.started");
+	responsive = held_read_health();
+	ATF_REQUIRE(waitpid(first, &status, 0) == first);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(later, &status, 0) == later);
+	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "a later request did not see the manually disabled plugin");
+	ATF_CHECK_MSG(responsive, "health waited for captured enablement");
+	ATF_REQUIRE(unlink("read.started") == 0);
+	ATF_REQUIRE(unlink("read.release") == 0);
+	ATF_REQUIRE(unlink("read.checked") == 0);
+
+	/* A committed enablement must be observed off-loop before its
+	 * write releases the queue, even if the caller goes away. */
+	strlcpy(cookie, owner, sizeof(cookie));
+	ATF_REQUIRE(stat(state, &sb) == 0);
+	snprintf(inode, sizeof(inode), "%ju\n", (uintmax_t)sb.st_ino);
+	put("plugin-state-publish.hold", inode);
+	ATF_REQUIRE((first = fork()) != -1);
+	if (first == 0) {
+		r1_enable("good", "true", &r);
+		put("read.replied", "");
+		_exit(1);
+	}
+	wait_for("read.started");
+	ATF_REQUIRE(kill(first, SIGTERM) == 0);
+	ATF_REQUIRE(waitpid(first, &status, 0) == first);
+	ATF_CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
+	responsive = held_read_health();
+	ATF_CHECK_MSG(responsive, "health waited for the saved enablement");
+	http("GET", CC "plugins", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("true", cplug_str(&r, "good", "enabled"));
+	resp_free(&r);
+	wait_for("read.finished");
+	held_read_clear();
+
+	/* The held gate has already identified Bob. Deleting the user
+	 * while it waits must prevent the returned store from being read. */
+	{
+		struct authn bob;
+
+		cc_user(&bob, "lateuser", "\"role\":[\"viewer\"]", -8);
+		http("PUT", pstore_private, pstore_value, &r);
+		EXPECT(&r, 204);
+		resp_free(&r);
+	}
+	put("plugin-read.hold", "");
+	ATF_REQUIRE((first = fork()) != -1);
+	if (first == 0) {
+		http("GET", pstore_private, NULL, &r);
+		_exit(r.status == 401 || r.status == 403 ? 0 : 1);
+	}
+	wait_for("read.started");
+	strlcpy(cookie, owner, sizeof(cookie));
+	ATF_REQUIRE((later = fork()) != -1);
+	if (later == 0) {
+		http("DELETE", CC "users/user=lateuser", NULL, &r);
+		if (r.status == 204)
+			put("user.removed", "");
+		_exit(r.status == 204 ? 0 : 1);
+	}
+	for (int i = 0; i < 150 && access("user.removed", F_OK) == -1; i++)
+		usleep(20000);
+	responsive = access("user.removed", F_OK) == 0;
+	put("read.release", "");
+	ATF_REQUIRE(waitpid(later, &status, 0) == later);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(first, &status, 0) == first);
+	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "a removed user could read their saved store");
+	ATF_CHECK_MSG(responsive, "user removal waited for a plugin reader");
 }
 
 CONSOLE_TC(pstore_reads_responsive, "A held plugin store read leaves "
@@ -38121,6 +38273,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, cyang_workflows);
 	ATF_TP_ADD_TC(tp, workflow_store_order);
 	ATF_TP_ADD_TC(tp, run_reads_responsive);
+	ATF_TP_ADD_TC(tp, cplug_state_reads_responsive);
+	ATF_TP_ADD_TC(tp, cplug_state_publication);
 	ATF_TP_ADD_TC(tp, pstore_reads_responsive);
 	ATF_TP_ADD_TC(tp, pstore_reads_overlap);
 	ATF_TP_ADD_TC(tp, pstore_read_revoked);

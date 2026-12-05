@@ -753,6 +753,7 @@ api_restconf_data(struct http_request *req)
 		}
 		rc = l3nm_vn_into(req, top);
 		if (rc == WEB_RETRY || req->status != 0) {
+			cplugs_read_free(req);
 			ucl_object_unref(top);
 			return (rc);
 		}

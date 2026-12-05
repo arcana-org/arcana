@@ -588,9 +588,10 @@ int		 jail_allow_live(struct work *, int, const char **, size_t,
 		    const char ***);
 const char	*jail_allow_check(const struct arc_job_spec *);
 struct jail_allow_change {
-	int	 jid;
-	bool	 file;
-	bool	 live;
+	const char	*jroot;
+	int		 jid;
+	bool		 file;
+	bool		 live;
 };
 int		 do_jail_allow(struct work *, const struct arc_job_spec *,
 		    struct jail_allow_change *, const char **);
@@ -598,7 +599,8 @@ int		 jail_allow_undo_prepare(struct work *, const struct arc_job_spec *,
 		    struct jail_allow_change *, const char **, struct arc_variable **,
 		    size_t *, const char **);
 int		 jail_allow_undo(struct work *, const struct arc_job_spec *,
-		    int, const struct arc_variable *, size_t, const char **);
+		    const struct jail_allow_change *, const struct arc_variable *,
+		    size_t, const char **);
 struct json_rsp;
 void		 do_jail_files(struct work *, struct json_rsp *);
 

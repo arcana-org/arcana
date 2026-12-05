@@ -410,6 +410,7 @@ jail_allow_undo_prepare(struct work *w, const struct arc_job_spec *sp,
 	struct cconf		 conf;
 	struct jc_conf		 jc;
 	struct jc_file		*f;
+	struct jinfo		 ji;
 	struct arc_variable	*vars;
 	const struct cjail	*cj;
 	const char		**names, **live, *eq;
@@ -438,9 +439,15 @@ jail_allow_undo_prepare(struct work *w, const struct arc_job_spec *sp,
 		*pathp = wstrdup(w, f->path);
 		jc_free(&jc);
 	}
-	if (!sp->live || (jid = jail_lookup(w, sp->jail)) < 0)
+	if (!sp->live || (jid = jail_named(w, sp->jail, &ji)) < 0)
 		return (0);
+	if (ji.path[0] != '/') {
+		*errp = wfmt(w, "could not determine the root of jail '%s'",
+		    sp->jail);
+		return (-1);
+	}
 	change->jid = jid;
+	change->jroot = ji.path;
 	if (jail_allow_names(w, &names, &n) != 0 || (nl = jail_allow_live(w,
 	    jid, names, n, &live)) < 0) {
 		*errp = wfmt(w, "%s: its parameters now could not be read: %s",
@@ -477,18 +484,32 @@ jail_allow_undo_prepare(struct work *w, const struct arc_job_spec *sp,
 
 /* The live values back as they were, on the jail still running. */
 int
-jail_allow_undo(struct work *w, const struct arc_job_spec *sp, int jid,
-    const struct arc_variable *vars, size_t nvars, const char **errp)
+jail_allow_undo(struct work *w, const struct arc_job_spec *sp,
+    const struct jail_allow_change *change, const struct arc_variable *vars,
+    size_t nvars, const char **errp)
 {
 	struct allow_word	 aws[ALLOW_MAX];
+	struct jinfo		 ji;
 	size_t			 i;
 	int			 current;
 
-	if (nvars == 0 || (current = jail_lookup(w, sp->jail)) < 0)
+	if (nvars == 0)
 		return (0);
-	if (current != jid) {
-		*errp = wfmt(w, "the jail ID changed from %d to %d", jid,
+	if ((current = jail_named(w, sp->jail, &ji)) < 0) {
+		/* A stopped jail has no live settings to restore. A jail
+		 * whose identity could not be read cannot be verified. */
+		if (jail_lookup(w, sp->jail) < 0)
+			return (0);
+		*errp = "the current jail root could not be read";
+		return (-1);
+	}
+	if (current != change->jid) {
+		*errp = wfmt(w, "the jail ID changed from %d to %d", change->jid,
 		    current);
+		return (-1);
+	}
+	if (strcmp(ji.path, change->jroot) != 0) {
+		*errp = "the jail root changed";
 		return (-1);
 	}
 	for (i = 0; i < nvars && i < ALLOW_MAX; i++) {
@@ -496,5 +517,5 @@ jail_allow_undo(struct work *w, const struct arc_job_spec *sp, int jid,
 		aws[i].value = vars[i].value != NULL && strcmp(vars[i].value,
 		    "1") == 0;
 	}
-	return (live_change(w, jid, aws, i, errp) < 0 ? -1 : 0);
+	return (live_change(w, current, aws, i, errp) < 0 ? -1 : 0);
 }

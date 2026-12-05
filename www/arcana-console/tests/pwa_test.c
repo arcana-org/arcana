@@ -10681,7 +10681,8 @@ ATF_TC_HEAD(pwa_settings_failed_draft, tc)
 {
 
 	atf_tc_set_md_var(tc, "descr", "Failed Settings writes preserve the "
-	    "active draft for retry and preserve drafts on another Settings tab");
+	    "active draft for retry and on another Settings tab; a late DMA "
+	    "read preserves the Telegram draft and focus");
 	atf_tc_set_md_var(tc, "timeout", "120");
 }
 ATF_TC_BODY(pwa_settings_failed_draft, tc)
@@ -10695,6 +10696,9 @@ ATF_TC_BODY(pwa_settings_failed_draft, tc)
 	    "new Response(JSON.stringify({'ietf-alarms:alarm-inventory': "
 	    "{'alarm-type': []}}), {headers: {'Content-Type': "
 	    "'application/yang-data+json'}})); "
+	    "if (path.endsWith('/arcana-system:system/read') && "
+	    "!draftTest.dmaReply) return new Promise(resolve => { "
+	    "draftTest.dmaReply = () => resolve(fetch0(u, o)); }); "
 	    "if (path.endsWith('arcana-console:settings') && "
 	    "o?.method === 'PATCH') { draftTest.calls.push(JSON.parse(o.body)); "
 	    "if (draftTest.hold) return new Promise(resolve => { "
@@ -10724,7 +10728,8 @@ ATF_TC_BODY(pwa_settings_failed_draft, tc)
 	    "getComputedStyle(e).display === 'none'; };");
 	click_when(".rail-foot button[data-act=settings]", 10);
 	click_when("button[data-act=set-tab][data-arg=notify]", 10);
-	wait_js("draftTest.readDone && draftTest.to() && draftTest.chat()", 10);
+	wait_js("draftTest.readDone && draftTest.dmaReply && draftTest.to() && "
+	    "draftTest.chat()", 10);
 	ATF_CHECK_MSG(js_true("draftTest.hidden()"),
 	    "an empty Settings alert must stay hidden");
 	run("draftTest.to().value = 'draft@example.test'; "
@@ -10735,6 +10740,12 @@ ATF_TC_BODY(pwa_settings_failed_draft, tc)
 	run("draftTest.chat().value = '-941'; draftTest.chat().focus();");
 	ATF_REQUIRE(js_true("draftTest.chat().value === '-941' && "
 	    "document.activeElement === draftTest.chat()"));
+	/* The relay form can appear while another editor has focus. */
+	run("draftTest.dmaReply()");
+	wait_js("document.querySelector('form[data-form=dma]')", 10);
+	ATF_CHECK_MSG(js_true("draftTest.chat().value === '-941' && "
+	    "document.activeElement === draftTest.chat()"),
+	    "the late DMA read discarded the Telegram draft or focus");
 	run("draftTest.reply()");
 	wait_js("draftTest.error() && !draftTest.mail().querySelector("
 	    "'button.primary').disabled", 10);

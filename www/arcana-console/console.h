@@ -923,7 +923,8 @@ ucl_object_t	*cplugs_yang(struct http_request *);
 int		 cplugs_yang_changes(struct http_request *, const ucl_object_t *,
 		    const ucl_object_t *, ucl_object_t **, char *, size_t);
 int		 cplugs_save(const ucl_object_t *, char *, size_t);
-void		 cplugs_refresh(void);
+struct cplug_observation;
+bool		 cplugs_saved(struct http_request *, struct cplug_observation **);
 ucl_object_t	*credentials_yang(struct http_request *);
 int		 credentials_yang_changes(struct http_request *,
 		    const ucl_object_t *, const ucl_object_t *, ucl_object_t **,

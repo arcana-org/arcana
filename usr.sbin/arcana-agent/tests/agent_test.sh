@@ -13440,9 +13440,26 @@ safe_sysfile_rc_later_expression_cleanup()
 	stop_daemon
 }
 
+# Agent jobs launch their tools with a separate environment. Pass the
+# selected test tool through the fixture directory.
+native_sysrc_fixture()
+{
+	local tool
+
+	tool=$(atf_config_get native_sysrc /usr/sbin/sysrc)
+	case "$tool" in
+	/*) ;;
+	*) atf_fail "native_sysrc must be an absolute executable path" ;;
+	esac
+	[ -f "$tool" ] && [ -x "$tool" ] ||
+	    atf_fail "native_sysrc must be an absolute executable path"
+	printf '%s\n' "$tool" > native-sysrc.path
+}
+
 # Use native sysrc's matching and editing against only the two test files.
 safe_sysfile_layers_start()
 {
+	native_sysrc_fixture
 	safe_mode_start
 	mv fake-sysrc fake-sysrc.original
 	printf 'kern_securelevel_enable="NO"\nkern_securelevel="-1"\n' \
@@ -13461,6 +13478,7 @@ if [ "$1" = -f ]; then
 	*) exit 2 ;;
 	esac
 fi
+IFS= read -r native_sysrc < native-sysrc.path || exit 2
 layer_sysrc()
 {
 	if [ -n "$files" ]; then
@@ -13468,7 +13486,7 @@ layer_sysrc()
 	else
 		set -- -f "$PWD/rc.conf" -f "$PWD/rc.conf.local" "$@"
 	fi
-	env -u RC_CONFS RC_DEFAULTS="$PWD/rc.layer-defaults" /usr/sbin/sysrc "$@"
+	env -u RC_CONFS RC_DEFAULTS="$PWD/rc.layer-defaults" "$native_sysrc" "$@"
 }
 case "$*" in
 '-i -F -n '*|'-i -Fn '*)
@@ -14508,10 +14526,11 @@ if [ -f l2-fail-write ] && [ "$1 $2" = '-j 4' ]; then
 	fi
 	# Feed native sysrc the fixture path only. It preserves the order of
 	# existing assignments, so the tests can compare the exact bytes.
+	IFS= read -r native_sysrc < native-sysrc.path || exit 2
 	layer_sysrc()
 	{
 		env -u RC_CONFS RC_DEFAULTS="$PWD/l2-test-defaults" \
-		    /usr/sbin/sysrc -f "$PWD/edge-root/etc/rc.conf" "$@"
+		    "$native_sysrc" -f "$PWD/edge-root/etc/rc.conf" "$@"
 	}
 	case "$*" in
 	'-i -Fn '*|'-i -F -n '*)
@@ -14561,6 +14580,169 @@ bridge_recovery_check()
 	atf_check -o inline:'down\n' cat member-state
 	sort edge-root/etc/rc.conf > after
 	atf_check cmp before after
+}
+
+# Only the disposable fake accepts writes. Its legacy wrapper refuses -r.
+legacy_sysrc()
+{
+	mv fake-sysrc fake-sysrc.compat
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+for arg do
+	case "$arg" in
+	-r|-rn)
+		printf '%s\n' "$*" >> raw-reads
+		if [ -f legacy-sysrc ]; then
+			echo 'fixture sysrc: illegal option -- r' >&2
+			exit 1
+		fi
+		;;
+	esac
+done
+case "$*" in
+*=*) printf '%s\n' "$*" >> boot-writes ;;
+esac
+exec "${0%/*}/fake-sysrc.compat" "$@"
+EOF
+	chmod +x fake-sysrc
+	touch legacy-sysrc
+}
+
+legacy_live_log()
+{
+	mv "$1" "$1.compat"
+	cat > "$1" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> live-commands
+exec "$0.compat" "$@"
+EOF
+	chmod +x "$1"
+}
+
+atf_test_case safe_route_legacy_raw_read cleanup
+safe_route_legacy_raw_read_head()
+{
+	atf_set descr 'Safe persistent routes require raw boot reads before changing the live route'
+}
+safe_route_legacy_raw_read_body()
+{
+	cat > fake-helper <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> route.calls
+case "$3" in
+route-snapshot) echo '#total 0' ;;
+route-add) touch live-route ;;
+route-del) rm -f live-route ;;
+esac
+EOF
+	chmod +x fake-helper
+	start_daemon
+	legacy_sysrc
+	cp rc.conf raw-read.before
+	: > route.calls
+	: > boot-writes
+
+	atf_check -s ignore -o save:job.out "$JGC" -s -p -c "$SOCK" \
+	    route add 192.0.2.0/24 198.51.100.1 name trial
+	atf_check -o not-match:' route-(add|del) ' cat route.calls
+	atf_check -o empty cat boot-writes
+	atf_check cmp raw-read.before rc.conf
+	atf_check -o match:'^-i -rn static_routes$' cat raw-reads
+	atf_check -o match:'static_routes requires a sysrc raw read' cat job.out
+}
+safe_route_legacy_raw_read_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_alias_legacy_raw_read cleanup
+safe_alias_legacy_raw_read_head()
+{
+	atf_set descr 'Safe persistent address additions probe raw boot syntax before adding the live alias'
+}
+safe_alias_legacy_raw_read_body()
+{
+	safe_alias_start
+	legacy_sysrc
+	cp edge-root/etc/rc.conf raw-read.before
+	: > if-address.calls
+	: > boot-writes
+
+	atf_check -s ignore -o save:job.out "$JGC" -s -p -j edge -c "$SOCK" \
+	    interface edge0 add 198.51.100.10/25
+	atf_check -o not-match:' (-)?alias$' cat if-address.calls
+	atf_check -o inline:'198.51.100.10/26\n' cat live-address
+	atf_check -o empty cat boot-writes
+	atf_check cmp raw-read.before edge-root/etc/rc.conf
+	atf_check -o match:'^-j 4 -i -rn ifconfig_edge0_alias0$' cat raw-reads
+	atf_check -o match:'ifconfig_edge0_alias0 requires a sysrc raw read' cat job.out
+}
+safe_alias_legacy_raw_read_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_clone_legacy_raw_read cleanup
+safe_clone_legacy_raw_read_head()
+{
+	atf_set descr 'Persistent interface creation probes raw boot syntax before creating the clone'
+}
+safe_clone_legacy_raw_read_body()
+{
+	safe_clone_fixture
+	legacy_sysrc
+	legacy_live_log fake-ifconfig
+	: > live-commands
+	: > boot-writes
+
+	atf_check -s ignore -o save:job.out "$JGC" -s -p -j edge -c "$SOCK" \
+	    interface tap9 create
+	atf_check -o not-match:' tap9 (create|destroy)$' cat live-commands
+	atf_check -o empty cat boot-writes
+	safe_clone_check
+	atf_check -o match:'^-j 4 -i -rn cloned_interfaces$' cat raw-reads
+	atf_check -o match:'cloned_interfaces requires a sysrc raw read' cat job.out
+}
+safe_clone_legacy_raw_read_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_l2_legacy_raw_read cleanup
+safe_l2_legacy_raw_read_head()
+{
+	atf_set descr 'Safe persistent bridge and Geneve jobs probe raw syntax before touching the live interface'
+}
+safe_l2_legacy_raw_read_body()
+{
+	bridge_recovery_start
+	legacy_sysrc
+	legacy_live_log fake-ifconfig
+	cp edge-root/etc/rc.conf raw-read.before
+	: > live-commands
+	: > boot-writes
+
+	atf_check -s ignore -o save:bridge.out "$JGC" -s -p -j edge \
+	    -c "$SOCK" bridge bridge7 addm tap9
+	atf_check -s ignore -o save:geneve.out "$JGC" -s -p -j edge \
+	    -c "$SOCK" geneve geneve7 create id 7 local 192.0.2.1 remote 192.0.2.2
+	atf_check -o not-match:'(addm|tap9 up|geneve7 create|geneve7 destroy)' \
+	    cat live-commands
+	atf_check -o empty cat boot-writes
+	atf_check cmp raw-read.before edge-root/etc/rc.conf
+	atf_check -o match:'^-j 4 -i -rn ifconfig_bridge7$' \
+	    -o match:'^-j 4 -i -rn cloned_interfaces$' cat raw-reads
+	atf_check -o match:'ifconfig_bridge7 requires a sysrc raw read' cat bridge.out
+	atf_check -o match:'cloned_interfaces requires a sysrc raw read' cat geneve.out
+
+	# The unsupported option does not affect a live-only bridge change.
+	atf_check -o match:'done' "$JGC" -s -j edge -c "$SOCK" bridge bridge7 addm tap9
+	atf_check test -f member-attached
+	atf_check cmp raw-read.before edge-root/etc/rc.conf
+}
+safe_l2_legacy_raw_read_cleanup()
+{
+	stop_daemon
 }
 
 atf_test_case bridge_recovery_up cleanup
@@ -14743,6 +14925,7 @@ bridge_recovery_boot_write_body()
 {
 	local boot mode
 
+	native_sysrc_fixture
 	bridge_recovery_start
 	boot=edge-root/etc/rc.conf
 	cp "$boot" boot.original
@@ -14781,6 +14964,7 @@ geneve_recovery_boot_write_body()
 {
 	local boot mode source
 
+	native_sysrc_fixture
 	bridge_recovery_start
 	boot=edge-root/etc/rc.conf
 	: > allow-tunnel-configuration
@@ -33195,6 +33379,63 @@ safe_ipfw_switch_jail_primary_cleanup()
 	stop_daemon
 }
 
+atf_test_case safe_ipfw_legacy_raw_read cleanup
+safe_ipfw_legacy_raw_read_head()
+{
+	atf_set descr 'A missing, inherited or explicit boot setting still requires a native raw read before changing the switch'
+}
+safe_ipfw_legacy_raw_read_body()
+{
+	local contents state id
+
+	safe_ipfw_switch_setup
+	legacy_sysrc
+	legacy_live_log fake-ipfw
+	for state in missing inherited explicit; do
+		: > edge/etc/rc.conf
+		: > rc.defaults
+		contents='firewall_enable="NO"'
+		case "$state" in
+		inherited) printf '%s\n' "$contents" > rc.defaults ;;
+		explicit) printf '%s\n' "$contents" > edge/etc/rc.conf ;;
+		esac
+		cp edge/etc/rc.conf raw-read.before
+		cp rc.defaults raw-defaults.before
+		: > live-commands
+		: > boot-writes
+		: > raw-reads
+		printf '0\n' > firewall.jail
+		atf_check -s ignore -o save:job.out "$JGC" -s -p -j edge \
+		    -c "$SOCK" ipfw enable
+		atf_check -o empty cat live-commands
+		atf_check -o empty cat boot-writes
+		atf_check cmp raw-read.before edge/etc/rc.conf
+		atf_check cmp raw-defaults.before rc.defaults
+		atf_check -o match:'^-j 4 -f /etc/rc.conf -i -rn firewall_enable$' \
+		    cat raw-reads
+		atf_check -o match:'firewall_enable requires a sysrc raw read' cat job.out
+	done
+
+	# An empty reply with status 1 means missing on a capable sysrc.
+	rm legacy-sysrc
+	: > edge/etc/rc.conf
+	atf_check -o save:queued.out "$JGC" -q -s -W 30 -p -j edge \
+	    -c "$SOCK" ipfw enable
+	id=$(queued_id queued.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "supported sysrc did not save a new assignment"
+	atf_check -o match:'^firewall_enable="YES"$' cat edge/etc/rc.conf
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone$' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o empty cat edge/etc/rc.conf
+	atf_check -o inline:'0\n' cat firewall.jail
+}
+safe_ipfw_legacy_raw_read_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case safe_ipfw_switch_refuse_origin cleanup
 safe_ipfw_switch_refuse_origin_head()
 {
@@ -36514,6 +36755,7 @@ atf_init_test_cases()
 	atf_add_test_case safe_ipfw_switch_before_write
 	atf_add_test_case safe_ipfw_switch_foreign_file
 	atf_add_test_case safe_ipfw_switch_jail_primary
+	atf_add_test_case safe_ipfw_legacy_raw_read
 	atf_add_test_case safe_ipfw_switch_refuse_origin
 	atf_add_test_case neighbours
 	atf_add_test_case multicast
@@ -36580,6 +36822,10 @@ atf_init_test_cases()
 	atf_add_test_case safe_if_destroy
 	atf_add_test_case safe_if_destroy_rc_expression
 	atf_add_test_case safe_l2
+	atf_add_test_case safe_route_legacy_raw_read
+	atf_add_test_case safe_alias_legacy_raw_read
+	atf_add_test_case safe_clone_legacy_raw_read
+	atf_add_test_case safe_l2_legacy_raw_read
 	atf_add_test_case bridge_recovery_up
 	atf_add_test_case bridge_recovery_save
 	atf_add_test_case bridge_recovery_timeout

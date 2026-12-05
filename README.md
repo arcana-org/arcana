@@ -94,6 +94,12 @@ What it needs:
 - for the tests: `devel/git`, `ftp/curl`, `lang/python3`, and
   `www/chromium` (with chromedriver) for the browser test.
 
+The boot-setting rollback tests use base `sysrc -r` to read unexpanded
+assignments from temporary configuration files. On an older 16-CURRENT
+test host, set Kyua's `test_suites.FreeBSD.native_sysrc` to the absolute
+path of a compatible `sysrc` executable. That executable needs its
+matching shell library.
+
 `make WITHOUT_CONSOLE=yes` builds only what a host runs, without
 libwebsockets, emscripten or the libraries' sources.
 The console is built without its cluster (Raft and all) unless

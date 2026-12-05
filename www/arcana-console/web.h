@@ -139,6 +139,7 @@ struct feed_read;
 struct store_snapshot;
 struct ucl_object_s;
 struct cplug_waiter;
+struct cplug_state_read;
 struct settings_waiter;
 
 struct http_request {
@@ -156,6 +157,7 @@ struct http_request {
 	struct store_snapshot	*templates_read;
 	struct ucl_object_s	*template_input; /* while apply waits for disk */
 	struct cplug_waiter	*cplug_waiter;	/* plugin catalogue check */
+	struct cplug_state_read *cplug_state_read;
 	struct settings_waiter	*settings_waiter; /* mounted GET preflight */
 	struct conn		*owner;		/* of a WebSocket being made */
 	struct http_body	*http_body;	/* NULL when it had none */

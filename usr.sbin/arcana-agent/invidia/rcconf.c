@@ -82,6 +82,25 @@ rc_missing(const struct execres *res)
 	return (res->status == 1 && res->outlen == 0 && res->errlen == 0);
 }
 
+static char *rc_boot_line(struct work *, const struct execres *);
+
+static bool
+rc_raw_missing(const struct execres *res)
+{
+
+	return (rc_missing(res) && !res->truncated && !res->timedout &&
+	    !res->cancelled);
+}
+
+static int
+rc_raw_unavailable(struct work *w, const char *name, const char **errp)
+{
+
+	if (errp != NULL)
+		*errp = wfmt(w, "%s requires a sysrc raw read (-r)", name);
+	return (-1);
+}
+
 /* An unset variable has no value or diagnostic. */
 static int
 rc_read_mode(struct work *w, const char *name, const char *mode,
@@ -90,6 +109,7 @@ rc_read_mode(struct work *w, const char *name, const char *mode,
 	struct execres	 res;
 	char		*argv[5];
 	size_t		 n;
+	bool		 raw = strcmp(mode, "-rn") == 0;
 
 	*value = NULL;
 	if (!rc_name_ok(name)) {
@@ -104,11 +124,17 @@ rc_read_mode(struct work *w, const char *name, const char *mode,
 	argv[3] = (char *)(uintptr_t)name;
 	argv[4] = NULL;
 	if (run_read(w, argv, &res) != 0) {
-		if (rc_missing(&res))
+		if (raw ? rc_raw_missing(&res) : rc_missing(&res))
 			return (0);
+		if (raw)
+			return (rc_raw_unavailable(w, name, errp));
 		if (errp != NULL)
 			*errp = wtext(w, wmask(w, exec_error(w, &res, "sysrc")));
 		return (-1);
+	}
+	if (raw) {
+		*value = rc_boot_line(w, &res);
+		return (*value != NULL ? 0 : rc_raw_unavailable(w, name, errp));
 	}
 	if (res.out != NULL) {
 		n = strcspn(res.out, "\n");
@@ -186,14 +212,16 @@ int
 rc_read_raw_override(struct work *w, const char *name, const char **value,
     const char **override, const char **errp)
 {
+	const char	*raw;
 
-	if (rc_read_override(w, name, value, override, errp) != 0)
+	/* Even an override created from an inherited setting needs raw undo. */
+	if (rc_read_override(w, name, value, override, errp) != 0 ||
+	    rc_read_raw(w, name, &raw, errp) != 0)
 		return (-1);
 	if (*override == NULL)
 		return (0);
-	if (rc_read_raw(w, name, override, errp) != 0)
-		return (-1);
-	if (*override != NULL)
+	*override = raw;
+	if (raw != NULL)
 		return (0);
 	*errp = wfmt(w, "%s changed while reading its override", name);
 	return (-1);
@@ -362,21 +390,27 @@ rc_boot_file(struct work *w, const char *origin)
 /* Read the local override even when a later file shadows our write. */
 static int
 rc_boot_read(struct work *w, const char *file, const char *key,
-    const char **raw)
+    const char **raw, const char **errp)
 {
 	struct execres	 res;
-	const char	*origin;
+	const char	*origin, *current, *value = NULL;
 
 	*raw = NULL;
-	if (rc_boot_origin(w, file, key, &origin) != 0)
+	if (rc_boot_origin(w, file, key, &origin) != 0 ||
+	    (origin != NULL && !rc_same(origin, file)))
 		return (-1);
-	if (origin == NULL)
-		return (0);
-	if (strcmp(origin, file) != 0 ||
-	    rc_boot_run(w, file, "-rn", key, true, &res) != 0 ||
-	    (*raw = rc_boot_line(w, &res)) == NULL ||
-	    rc_boot_origin(w, file, key, &origin) != 0 || !rc_same(origin, file))
+	if (rc_boot_run(w, file, "-rn", key, true, &res) != 0) {
+		if (!rc_raw_missing(&res))
+			return (rc_raw_unavailable(w, key, errp));
+		if (origin != NULL)
+			return (-1);
+	} else if ((value = rc_boot_line(w, &res)) == NULL)
+		return (rc_raw_unavailable(w, key, errp));
+	if (rc_boot_origin(w, file, key, &current) != 0 ||
+	    !rc_same(origin, current))
 		return (-1);
+	if (origin != NULL)
+		*raw = value;
 	return (0);
 }
 
@@ -384,7 +418,7 @@ int
 rc_boot_prepare(struct work *w, struct rc_boot_setting *s, const char *key,
     const char **errp)
 {
-	const char	*origin;
+	const char	*origin, *e = NULL;
 
 	if (rc_boot_origin(w, NULL, key, &origin) != 0)
 		goto unknown;
@@ -392,7 +426,7 @@ rc_boot_prepare(struct work *w, struct rc_boot_setting *s, const char *key,
 	if (s->file == NULL || s->file[0] != '/' || s->file[1] == '\0' ||
 	    strcmp(s->file, "/etc/defaults/rc.conf") == 0 ||
 	    !rc_value_ok(s->file) || strpbrk(s->file, " \t*?[") != NULL ||
-	    rc_boot_read(w, s->file, key, &s->before) != 0 ||
+	    rc_boot_read(w, s->file, key, &s->before, &e) != 0 ||
 	    ((origin != NULL) != (s->before != NULL)))
 		goto unknown;
 	if (!rc_value_ok(s->before)) {
@@ -402,7 +436,8 @@ rc_boot_prepare(struct work *w, struct rc_boot_setting *s, const char *key,
 	s->key = key;
 	return (0);
 unknown:
-	*errp = wfmt(w, "could not establish the boot file for %s", key);
+	*errp = e != NULL ? e :
+	    wfmt(w, "could not establish the boot file for %s", key);
 	return (-1);
 }
 
@@ -443,12 +478,13 @@ rc_boot_restore(struct work *w, const struct rc_boot_setting *s,
     const char *edit, const char **errp)
 {
 	struct execres	 res;
-	const char	*raw, *arg, *opt;
+	const char	*raw, *arg, *opt, *e = NULL;
 
 	if (s->assigned == NULL)
 		return (0);
-	if (rc_boot_read(w, s->file, s->key, &raw) != 0) {
-		*errp = wfmt(w, "could not read the boot file for %s", s->key);
+	if (rc_boot_read(w, s->file, s->key, &raw, &e) != 0) {
+		*errp = e != NULL ? e :
+		    wfmt(w, "could not read the boot file for %s", s->key);
 		return (-1);
 	}
 	if (rc_same(raw, s->before))

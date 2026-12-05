@@ -755,6 +755,13 @@ The
 program, which reads and writes their
 .Xr rc.conf 5
 variables.
+To save a change whose rollback needs the original assignment, the agent
+requires the
+.Fl r
+option of
+.Xr sysrc 8 .
+It reads the literal value so that it can distinguish a saved expression
+from the value that expression has today.
 .It Fl U Ar program
 The file an update replaces.
 The default is the running program.

@@ -93,6 +93,21 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.35 and Agent 0.352.38
+
+- In Settings → Notifications, the Telegram editor keeps its draft and
+  keyboard focus when the mail relay settings finish loading.
+- The Console checks saved plugin enablement in a worker when reading
+  the plugin list, an individual plugin, the RESTCONF root, assets or
+  plugin stores. Other requests can proceed during that file lookup.
+- Before restoring a running jail’s permission settings, the Agent now
+  verifies the saved jail ID and root directory. It reports when it
+  cannot verify the live target and handles the saved host file separately.
+- On older FreeBSD systems, a boot setting could be created even when
+  the installed `sysrc` could not read back its literal value for rollback.
+  The Agent now checks for that raw read before applying affected changes
+  to the running system or its boot configuration.
+
 ### Console 0.495.34
 
 - The Console reads saved Threat Feeds definitions and status in a worker.

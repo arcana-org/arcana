@@ -54,6 +54,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <glob.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -134,11 +135,35 @@ static struct cplug_scan *inventory_scan;
 static TAILQ_HEAD(, cplug_waiter) inventory_waiters =
     TAILQ_HEAD_INITIALIZER(inventory_waiters);
 
-static struct {
-	struct timespec	 mtim;	/* of console-plugins.json */
-	bool		 read;
+struct cplug_state {
+	struct stat	 sb;
 	ucl_object_t	*doc;
-} enablement;
+	bool		 present;
+	bool		 checked;
+};
+
+struct cplug_observation {
+	struct task	 task;
+	struct cplug_state previous, view;
+	atomic_bool	 started;
+	uint64_t	 batch;
+};
+
+struct cplug_state_read {
+	TAILQ_ENTRY(cplug_state_read) link;
+	struct http_request	*req;
+	uint64_t		 batch;
+	bool			 ready;
+};
+
+static struct cplug_state enablement;
+static struct cplug_observation *enablement_active, *enablement_save;
+static uint64_t enablement_batch;
+static TAILQ_HEAD(, cplug_state_read) enablement_waiters =
+    TAILQ_HEAD_INITIALIZER(enablement_waiters);
+static bool enablement_read(struct http_request *);
+static void enablement_read_free(struct http_request *);
+static void enablement_done(struct task *);
 
 static const struct {
 	const char	*ext;
@@ -1381,6 +1406,7 @@ cplugs_read_free(struct http_request *req)
 		req->cplug_waiter = NULL;
 		free(w);
 	}
+	enablement_read_free(req);
 }
 
 static void
@@ -1411,7 +1437,8 @@ cplugs_read(struct http_request *req)
 	struct cplug_scan	*scan;
 
 	if (cp.scanned && now_ms() - cp.checked < CHECK_MS)
-		return (true);
+		return (enablement_read(req));
+	enablement_read_free(req);
 	if (w == NULL) {
 		w = xcalloc(1, sizeof(*w));
 		w->req = req;
@@ -1457,27 +1484,152 @@ state_load(const struct stat *sb)
 	return (st);
 }
 
-/* On the loop, before reading an ETag and after a successful write. */
-void
-cplugs_refresh(void)
+static void
+enablement_stat(struct cplug_state *view)
 {
-	struct stat	 sb;
-	char		 path[MAXPATHLEN];
-	bool		 present;
+	char	path[MAXPATHLEN];
 
 	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, CPLUG_STATE);
-	present = stat(path, &sb) == 0;
-	if (!present)
-		memset(&sb, 0, sizeof(sb));
-	if (enablement.read && same_time(&sb.st_mtim, &enablement.mtim))
+	view->present = stat(path, &view->sb) == 0;
+	if (!view->present)
+		memset(&view->sb, 0, sizeof(view->sb));
+}
+
+static bool
+same_state_file(const struct cplug_state *a, const struct cplug_state *b)
+{
+
+	return (a->present == b->present &&
+	    a->sb.st_dev == b->sb.st_dev && a->sb.st_ino == b->sb.st_ino &&
+	    a->sb.st_size == b->sb.st_size &&
+	    same_time(&a->sb.st_mtim, &b->sb.st_mtim) &&
+	    same_time(&a->sb.st_ctim, &b->sb.st_ctim));
+}
+
+static int
+enablement_run(struct task *task)
+{
+	struct cplug_observation *o = (struct cplug_observation *)task;
+	struct cplug_state after;
+
+	atomic_store(&o->started, true);
+	enablement_stat(&o->view);
+	if (o->previous.checked && same_state_file(&o->view, &o->previous))
+		return (WEB_OK);
+	o->view.doc = state_load(o->view.present ? &o->view.sb : NULL);
+	if (o->view.doc == NULL)
+		o->view.doc = state_load(NULL);
+	/* A replacement while opening the file cannot certify this stamp. */
+	enablement_stat(&after);
+	o->view.checked = same_state_file(&o->view, &after);
+	return (WEB_OK);
+}
+
+static void
+enablement_start(void)
+{
+	struct cplug_observation *o;
+
+	if (enablement_active != NULL)
 		return;
-	ucl_object_unref(enablement.doc);
-	if ((enablement.doc = state_load(present ? &sb : NULL)) == NULL)
-		enablement.doc = state_load(NULL);
-	if (enablement.read)
-		cyang_changed("plugins");
-	enablement.mtim = sb.st_mtim;
-	enablement.read = true;
+	if ((o = enablement_save) != NULL)
+		enablement_save = NULL;
+	else {
+		if (TAILQ_EMPTY(&enablement_waiters))
+			return;
+		o = xcalloc(1, sizeof(*o));
+		task_create(&o->task, enablement_run);
+		task_bind_callback(&o->task, enablement_done);
+	}
+	atomic_init(&o->started, false);
+	o->previous.sb = enablement.sb;
+	o->previous.present = enablement.present;
+	o->previous.checked = enablement.checked;
+	o->batch = ++enablement_batch;
+	enablement_active = o;
+	task_run(&o->task);
+}
+
+static void
+enablement_done(struct task *task)
+{
+	struct cplug_observation *o = (struct cplug_observation *)task;
+	struct cplug_state_read *r;
+
+	if (o->view.doc != NULL) {
+		if (enablement.doc != NULL)
+			cyang_changed("plugins");
+		ucl_object_unref(enablement.doc);
+		enablement = o->view;
+	}
+	while ((r = TAILQ_FIRST(&enablement_waiters)) != NULL &&
+	    r->batch <= o->batch) {
+		TAILQ_REMOVE(&enablement_waiters, r, link);
+		r->ready = true;
+		http_request_wakeup(r->req);
+	}
+	enablement_active = NULL;
+	task_destroy(task);
+	free(o);
+	enablement_start();
+}
+
+/* Keep the writer's place until the file has been observed after saving. */
+bool
+cplugs_saved(struct http_request *req, struct cplug_observation **slot)
+{
+	struct cplug_observation *o = *slot;
+
+	if (o != NULL && task_finished(&o->task)) {
+		*slot = NULL;
+		enablement_done(&o->task);
+		return (true);
+	}
+	http_request_sleep(req);
+	if (o == NULL) {
+		o = xcalloc(1, sizeof(*o));
+		*slot = o;
+		task_create(&o->task, enablement_run);
+		task_bind_request(&o->task, req);
+		enablement_save = o;
+		enablement_start();
+	}
+	return (false);
+}
+
+static bool
+enablement_read(struct http_request *req)
+{
+	struct cplug_state_read *r = req->cplug_state_read;
+
+	if (r != NULL && r->ready)
+		return (true);
+	http_request_sleep(req);
+	if (r == NULL) {
+		r = xcalloc(1, sizeof(*r));
+		req->cplug_state_read = r;
+		r->req = req;
+		/* A request arriving after the stat starts needs the next view. */
+		r->batch = enablement_active != NULL &&
+		    !atomic_load(&enablement_active->started) ?
+		    enablement_active->batch : enablement_batch + 1;
+		TAILQ_INSERT_TAIL(&enablement_waiters, r, link);
+		enablement_start();
+	}
+	return (false);
+}
+
+static void
+enablement_read_free(struct http_request *req)
+{
+	struct cplug_state_read *r = req->cplug_state_read;
+
+	if (r == NULL)
+		return;
+	if (!r->ready)
+		TAILQ_REMOVE(&enablement_waiters, r, link);
+	req->cplug_state_read = NULL;
+	free(r);
 }
 
 static bool
@@ -1769,7 +1921,6 @@ api_cplug_file(struct http_request *req)
 		return (not_found(req));
 	if (!cplugs_read(req))
 		return (WEB_RETRY);
-	cplugs_refresh();
 	if ((p = plug_find(id)) == NULL || p->error != NULL || !enabled(id))
 		return (not_found(req));
 	for (i = 0; i < p->nfiles; i++)
@@ -2264,7 +2415,6 @@ api_cplug_store(struct http_request *req)
 		return (reply_error(req, 404, "not_found", "no such plugin"));
 	if (!cplugs_read(req))
 		return (WEB_RETRY);
-	cplugs_refresh();
 	if ((p = plug_find(id)) == NULL || p->error != NULL || !enabled(id))
 		return (reply_error(req, 404, "not_found", "no plugin %s "
 		    "enabled", id));
@@ -2273,8 +2423,12 @@ api_cplug_store(struct http_request *req)
 	if (!shared && cplug_store_pending(user))
 		return (reply_error(req, 503, "store", "the former user's "
 		    "plugin stores are being removed"));
-	if (req->method == HTTP_METHOD_GET)
-		return (pstore_serve_read(req, name));
+	if (req->method == HTTP_METHOD_GET) {
+		status = pstore_serve_read(req, name);
+		if (status == WEB_RETRY)
+			enablement_read_free(req);
+		return (status);
+	}
 	if (shared && user_console(user) != CROLE_OWNER &&
 	    user_console(user) != CROLE_OPERATOR)
 		return (reply_error(req, 403, "role", "a plugin's shared store "

@@ -1186,6 +1186,16 @@ do_l2_job(struct work *w, const struct arc_job_spec *sp,
 	name = sp->interface;
 	create = sp->kind == ARC_JOB_KIND_GENEVE && strcmp(sp->verb,
 	    "create") == 0;
+	/* A boot read must be available before changing the live interface. */
+	if (change != NULL && sp->persist && !w->dry) {
+		var = create ? "cloned_interfaces" :
+		    wfmt(w, "ifconfig_%s", rc_ifname(w, name));
+		exec_set_secret(true);
+		rc = rc_read_raw(w, var, &cur, errp);
+		exec_set_secret(false);
+		if (rc != 0)
+			return (-1);
+	}
 	live_needed = true;
 	if (change != NULL && sp->kind == ARC_JOB_KIND_BRIDGE &&
 	    bridge_change_needed(w, sp, &live_needed, errp) != 0)

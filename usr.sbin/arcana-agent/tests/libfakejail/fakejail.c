@@ -1965,6 +1965,8 @@ pause_reads(void)
 		usleep(20000);
 }
 
+static _Thread_local int plugin_save_lock = -1;
+
 /* A plugin writer reads its state after checking the owner's accounts. */
 int
 stat(const char *path, struct stat *sb)
@@ -1975,11 +1977,15 @@ stat(const char *path, struct stat *sb)
 	if ((getstat = (int (*)(const char *, struct stat *))real("stat")) ==
 	    NULL)
 		return (-1);
-	if (getenv("FAKE_CLUSTER_PLUGIN_SAVE") != NULL &&
-	    pthread_main_np() == 0 && (base = strrchr(path, '/')) != NULL &&
-	    strcmp(base + 1, "console-plugins.json") == 0)
-		pause_once("plugin-save.hold", "plugin-save.started",
-		    "plugin-save.release");
+	if (plugin_save_lock != -1 && (base = strrchr(path, '/')) != NULL &&
+	    strcmp(base + 1, "console-plugins.json") == 0) {
+		int fd = plugin_save_lock;
+
+		plugin_save_lock = -1;
+		if (file_is(fd, "console-plugins.lock", false))
+			pause_once("plugin-save.hold", "plugin-save.started",
+			    "plugin-save.release");
+	}
 	if (getenv("FAKE_SDWAN_STATE_READ") != NULL &&
 	    (base = strrchr(path, '/')) != NULL &&
 	    strcmp(base + 1, "sdwan-state.json") == 0)
@@ -2095,9 +2101,30 @@ stat(const char *path, struct stat *sb)
 	}
 	if ((plugin = getenv("FAKE_CPLUG_READ")) != NULL) {
 		if (strcmp(path, plugin) == 0) {
+			struct stat seen;
+			uintmax_t inode;
+			FILE *fp;
+
+			if (access("plugin-state-captured.hold", F_OK) == 0) {
+				int rc = getstat(path, sb);
+				int saved = errno;
+
+				if (pause_once("plugin-state-captured.hold",
+				    "read.started", "read.release")) {
+					errno = saved;
+					return (rc);
+				}
+			}
+			if ((fp = fopen("plugin-state-publish.hold", "r")) != NULL) {
+				if (fscanf(fp, "%ju", &inode) == 1 &&
+				    getstat(path, &seen) == 0 &&
+				    (uintmax_t)seen.st_ino != inode)
+					hold = "plugin-state-publish.hold";
+				fclose(fp);
+			}
 			if (access("plugin-overlap.hold", F_OK) == 0)
 				pause_reads();
-			else
+			else if (hold == NULL)
 				hold = "plugin-read.hold";
 		} else if (base != NULL && strcmp(base + 1, "transfers.json") == 0)
 			pause_once("plugin-root.hold", "plugin-root.started",
@@ -2327,7 +2354,7 @@ fsync(int fd)
 int
 flock(int fd, int op)
 {
-	int	 marker;
+	int	 marker, rc;
 	int	(*lock)(int, int);
 
 	if ((lock = (int (*)(int, int))real("flock")) == NULL)
@@ -2350,7 +2377,15 @@ flock(int fd, int op)
 		if (marker != -1)
 			close(marker);
 	}
-	return (lock(fd, op));
+	rc = lock(fd, op);
+	/* Only the writer holds this lock. Its later state stat is after
+	 * it has captured the account fence. */
+	if (rc == 0 && op == LOCK_EX &&
+	    getenv("FAKE_CLUSTER_PLUGIN_SAVE") != NULL &&
+	    access("plugin-save.hold", F_OK) == 0 &&
+	    file_is(fd, "console-plugins.lock", false))
+		plugin_save_lock = fd;
+	return (rc);
 }
 
 /*

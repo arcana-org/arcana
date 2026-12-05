@@ -917,6 +917,7 @@ Written and tested with stand-ins only:
   independently. The `jail_allow_partial`, `jail_allow_undo_file_failure`
   and `jail_allow_restarted` cases cover a refused live update, a blocked
   file restore and a replacement jail with the same name.
+  The live rollback also verifies the recorded root of the jail.
 - `agent_test:safe_if_state_read_failure` checks that an unreadable live
   up/down state stops a safe interface job before it changes anything.
   `agent_test:safe_if_state_partial` checks the live state after a failed

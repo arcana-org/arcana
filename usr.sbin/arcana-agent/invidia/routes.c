@@ -856,6 +856,14 @@ do_route_tracked(struct work *w, const char *destination, const char *gateway,
 		    "digits and _, not first a digit, 64 at most", more->name);
 		return (-1);
 	}
+	list = af == AF_INET ? "static_routes" : "ipv6_static_routes";
+	if (change != NULL && persist) {
+		exec_set_secret(true);
+		rc = rc_read_raw(w, list, &e, errp);
+		exec_set_secret(false);
+		if (rc != 0)
+			return (-1);
+	}
 	query = (struct route_query){ .destination = words[0], .fib = fib,
 	    .metric = more->metric, .af = af };
 	if (change != NULL && remove && !more->rc_only && !w->dry &&
@@ -897,7 +905,6 @@ do_route_tracked(struct work *w, const char *destination, const char *gateway,
 	}
 	if (!persist)
 		return (0);
-	list = af == AF_INET ? "static_routes" : "ipv6_static_routes";
 	pfx = af == AF_INET ? "" : "ipv6_";
 	/* Kept already by some name: the one it goes on by, unless another
 	 * is given. */

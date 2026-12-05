@@ -534,7 +534,7 @@ do_if_address_tracked(struct work *w, const char *ifname, const char *address,
     bool remove, bool persist, struct if_alias_change *change,
     const char **errp)
 {
-	const char	*addr, *before, *e;
+	const char	*addr, *before, *e, *raw;
 	int		 af, plen, rc;
 	bool		 safe_remove;
 
@@ -577,6 +577,14 @@ do_if_address_tracked(struct work *w, const char *ifname, const char *address,
 		}
 	}
 	safe_remove = persist && remove && change != NULL;
+	if (persist && !remove && change != NULL) {
+		exec_set_secret(true);
+		rc = rc_read_raw(w, wfmt(w, "ifconfig_%s_alias0",
+		    rc_ifname(w, ifname)), &raw, errp);
+		exec_set_secret(false);
+		if (rc != 0)
+			return (-1);
+	}
 	if (safe_remove) {
 		if (undo_jail_scope(w, "interface address change", errp) != 0)
 			return (-1);
@@ -1530,7 +1538,7 @@ if_create(struct work *w, const struct arc_job_spec *sp, bool restoring,
 	struct execres		 res;
 	const char		*name, *addr, *rcif, *rcvar, *before, *e, *boot;
 	char			*argv[12], *create, *alias;
-	int			 how, n, af, plen;
+	int			 how, n, af, plen, rc;
 	bool			 six, tunnel;
 
 	if (change == NULL)
@@ -1611,6 +1619,14 @@ if_create(struct work *w, const struct arc_job_spec *sp, bool restoring,
 		*errp = "the far end's inner address is an address, and "
 		    "comes with this end's";
 		return (-1);
+	}
+
+	if (sp->persist && strncmp(sp->interface, "wg", 2) != 0) {
+		exec_set_secret(true);
+		rc = rc_read_raw(w, "cloned_interfaces", &before, errp);
+		exec_set_secret(false);
+		if (rc != 0)
+			return (-1);
 	}
 
 	/* What is given at its creation, and kept as create_args. */

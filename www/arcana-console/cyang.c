@@ -91,6 +91,7 @@ struct cyang_write {
 	struct rcreq		*rc;
 	struct workflow_observation *workflow;
 	struct settings_observation *settings;
+	struct cplug_observation *plugin;
 	ucl_object_t		*changes;
 	ucl_object_t		*output;
 	char			*json;
@@ -156,7 +157,7 @@ static struct cyang_writes credential_writes = {
 };
 static struct cyang_writes plugin_writes = {
 	TAILQ_HEAD_INITIALIZER(plugin_writes.pending), cplugs_yang_changes,
-	cplugs_save, cplugs_refresh, NULL
+	cplugs_save, NULL, NULL
 };
 static struct cyang_writes workflow_writes = {
 	TAILQ_HEAD_INITIALIZER(workflow_writes.pending), workflows_yang_changes,
@@ -618,8 +619,6 @@ cyang_into(struct http_request *req, ucl_object_t *top)
 		return (false);
 	if (may(req, CYANG_DATA "transfers", false) && !transfers_read(req))
 		return (false);
-	if (may(req, CYANG_DATA "plugins", false) && !cplugs_read(req))
-		return (false);
 	if (may(req, CYANG_DATA "prefix-lists", false) && !pfxlists_read(req))
 		return (false);
 	if (may(req, CYANG_DATA "labels", false) && !labels_read(req))
@@ -628,12 +627,12 @@ cyang_into(struct http_request *req, ucl_object_t *top)
 		return (false);
 	if (may(req, CYANG_DATA "threat-feeds", false) && !feeds_read(req))
 		return (false);
+	if (may(req, CYANG_DATA "plugins", false) && !cplugs_read(req))
+		return (false);
 	for (size_t i = 0; i < nitems(parts); i++) {
 		snprintf(path, sizeof(path), CYANG_DATA "%s", parts[i].name);
 		if (!may(req, path, false))
 			continue;
-		if (parts[i].writes == &plugin_writes)
-			cplugs_refresh();
 		snprintf(key, sizeof(key), MODULE ":%s", parts[i].name);
 		put(top, key, value_of(req, &parts[i]));
 	}
@@ -1141,6 +1140,9 @@ publish_write(struct cyang_write *w)
 	if (w->queue == &settings_writes && !w->action &&
 	    w->task.result == 0 && !settings_saved(w->req, &w->settings))
 		return (false);
+	if (w->queue == &plugin_writes && w->task.result == 0 &&
+	    !cplugs_saved(w->req, &w->plugin))
+		return (false);
 	w->published = true;
 	if (w->queue == &users_writes)
 		users_saved(w->changes, w->task.result == 0);
@@ -1321,8 +1323,6 @@ serve_ordered(struct http_request *req, const struct part *p)
 		    (p->writes == &labels_writes && !labels_read(req)) ||
 		    (p->writes == &template_writes && !templates_read(req)))
 			return (WEB_RETRY);
-		if (p->writes == &plugin_writes)
-			cplugs_refresh();
 		rc = req->method == HTTP_METHOD_POST ? action(req, w) : -1;
 		if (rc == -1)
 			rc = serve_data(req, p, w);
