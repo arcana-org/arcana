@@ -32468,11 +32468,16 @@ ATF_TC_BODY(workflow_reads_responsive, tc)
 	static const char field[] = "arcana-console:workflow.0.name";
 	static const char change[] = "{\"arcana-console:workflow\":[{\"id\":"
 	    "\"000000a1\",\"name\":\"renamed\"}]}";
-	struct authn	a;
-	struct resp	r;
-	struct stat	st;
-	char		marker[48], tag[48], saved[48], hdr[96];
-	int		fd;
+	static const char departed[] = "{\"arcana-console:workflow\":[{\"id\":"
+	    "\"000000a1\",\"name\":\"committed after disconnect\"}]}";
+	struct authn	 a;
+	struct resp	 r;
+	struct stat	 st;
+	struct pollfd	 peer;
+	char		 marker[48], tag[48], saved[48], hdr[96], *request;
+	char		 byte;
+	int		 fd;
+	bool		 closed;
 
 	/* The scheduler never runs in this definition-only fixture. */
 	ATF_REQUIRE(mkdir("data", 0700) == 0);
@@ -32529,6 +32534,50 @@ ATF_TC_BODY(workflow_reads_responsive, tc)
 	ATF_REQUIRE(resp_header(&r, "etag", tag, sizeof(tag)) != NULL);
 	ATF_CHECK_STREQ(saved, tag);
 	resp_free(&r);
+
+	/* Wait for the server to close before allowing the committed view
+	 * to publish. An ordinary socket EOF exercises request cleanup. */
+	ATF_REQUIRE(stat("data/workflows.json", &st) == 0);
+	snprintf(marker, sizeof(marker), "%ju", (uintmax_t)st.st_ino);
+	put("workflow-publish.hold", marker);
+	peer.fd = console_socket();
+	peer.events = POLLIN;
+	ATF_REQUIRE(asprintf(&request, "PATCH %s HTTP/1.1\r\nHost: localhost:"
+	    "8443\r\nOrigin: %s\r\nCookie: %s\r\nX-Arcana: 1\r\n"
+	    "If-Match: %s\r\nContent-Type: application/json\r\n"
+	    "Content-Length: %zu\r\n\r\n%s", entry, harness_origin, cookie,
+	    saved, strlen(departed), departed) != -1);
+	ATF_REQUIRE(write(peer.fd, request, strlen(request)) ==
+	    (ssize_t)strlen(request));
+	free(request);
+	wait_for("read.started");
+	ATF_REQUIRE(shutdown(peer.fd, SHUT_WR) == 0);
+	closed = poll(&peer, 1, 3000) == 1 && read(peer.fd, &byte, 1) == 0;
+	close(peer.fd);
+	put("workflow-read.count", "");
+	put("read.release", "");
+	ATF_REQUIRE_MSG(closed, "the server did not close the abandoned edit");
+
+	/* Count the post-save parse's stat and the following cache hit. */
+	snprintf(hdr, sizeof(hdr), "If-None-Match: %s\r\n", saved);
+	http_with("GET", entry, hdr, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("committed after disconnect", jstr(&r, field));
+	ATF_REQUIRE(resp_header(&r, "etag", tag, sizeof(tag)) != NULL);
+	ATF_CHECK(strcmp(tag, saved) != 0);
+	resp_free(&r);
+	ATF_CHECK_MSG(system("test \"$(wc -l < workflow-read.count)\" -eq 2") == 0,
+	    "the first reader had to reload the committed workflow");
+	ATF_REQUIRE(unlink("workflow-read.count") == 0);
+	held_read_clear();
+
+	snprintf(hdr, sizeof(hdr), "If-None-Match: %s\r\n", tag);
+	http_with("GET", entry, hdr, NULL, &r);
+	EXPECT(&r, 304);
+	ATF_REQUIRE(resp_header(&r, "etag", saved, sizeof(saved)) != NULL);
+	ATF_CHECK_STREQ(tag, saved);
+	resp_free(&r);
+
 	put("data/workflows.new", "{\"workflows\":[{\"id\":\"000000a1\","
 	    "\"name\":\"peer replacement\",\"steps\":[{\"id\":\"hello\","
 	    "\"read\":\"hello\"}]}]}");
