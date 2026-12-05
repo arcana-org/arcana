@@ -2050,7 +2050,7 @@ callback(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 			STAILQ_REMOVE_HEAD(&c->out, next);
 			free(m);
 		}
-		if (!STAILQ_EMPTY(&c->out))
+		if (c->closing || !STAILQ_EMPTY(&c->out))
 			lws_callback_on_writable(wsi);
 		return (0);
 	case LWS_CALLBACK_CLOSED:

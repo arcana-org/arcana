@@ -639,7 +639,10 @@ term_ready(struct task *task)
 {
 	struct term	*t = (struct term *)task;
 	uint32_t	 len;
+	bool		 finished;
 
+	/* If the producer can still write, completion calls us again. */
+	finished = task_finished(task);
 	while (task_channel_pending(task)) {
 		len = task_channel_read(task, msgbuf, TERM_MSG);
 		if (len < 1 || len > TERM_MSG || t->c == NULL)
@@ -649,7 +652,7 @@ term_ready(struct task *task)
 	}
 	if (t->c != NULL)
 		atomic_store(&t->room, ws_queued(t->c) < TERM_WS_MAX);
-	if (task_finished(task)) {
+	if (finished) {
 		if (t->c != NULL)
 			ws_close(t->c);
 		term_free(t);

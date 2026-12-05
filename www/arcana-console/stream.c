@@ -565,8 +565,11 @@ stream_ready(struct task *t)
 {
 	struct stream	*s;
 	u_int32_t	 len;
+	bool		 finished;
 
 	s = (struct stream *)t;
+	/* If the producer can still write, completion calls us again. */
+	finished = task_finished(t);
 	if (s->c != NULL && !stream_host_ok(s->c, s->sid))
 		atomic_store(&s->stop, true);
 	/* Every part that is there: the event comes once for several. */
@@ -578,7 +581,7 @@ stream_ready(struct task *t)
 			ws_send(s->c, WS_OP_TEXT, part,
 			    len);
 	}
-	if (task_finished(t))
+	if (finished)
 		stream_free(s);
 }
 
