@@ -15392,6 +15392,230 @@ ATF_TC_CLEANUP(pwa_storage_relay, tc)
 }
 
 /* A job from one Relay tab may finish after the operator has changed hosts. */
+/* The host and a jail share the same display name. Jobs and reads are
+ * answered in the browser; the disposable Agent only provides inventory. */
+static void
+part_service_jail_scope(const atf_tc_t *tc, bool mail)
+{
+
+	prologue(tc, 2);
+	run(mail ? "window.scopeMail = true;" : "window.scopeMail = false;");
+	run("const mail = scopeMail, kind = mail ? 'smtpd' : 'speeder', "
+	    "prefix = mail ? 'ml' : 'rl', field = mail ? 'domains' : 'remote'; "
+	    "const s = window.serviceScope = {jobs: [], finish: [], "
+	    "held:[], hold:false, applied:false, monitor:61, monitorReads:0, "
+	    "jobReads:0}; "
+	    "s.base = jail => mail ? (jail || 'host') + '.example.test' : "
+	    "'192.0.2.' + (jail === 'lab' ? 62 : jail === 'gw' ? 63 : 61) + "
+	    "':19000'; s.draft = mail ? 'draft.example.test' : "
+	    "'192.0.2.68:19000'; "
+	    "s.where = () => document.querySelector('select[data-input=' + "
+	    "prefix + '-where]'); "
+	    "s.pick = jail => { const e = s.where(); e.value = jail; "
+	    "e.dispatchEvent(new Event('input', {bubbles:true})); }; "
+	    "s.field = () => document.querySelector('form[data-form=' + "
+	    "prefix + '-conf] [name=' + field + ']'); "
+	    "s.summary = () => document.querySelector((mail ? '.mailview' : "
+	    "'.relayview') + ' dl.kv')?.textContent || ''; "
+	    "const title = t => t.textContent.startsWith(mail ? 'smtpd.conf' : "
+	    "'speederv2'); s.done = () => "
+	    "[...document.querySelectorAll('.dock .op.o-ok .t')].filter(title)"
+	    ".length; s.title = () => "
+	    "[...document.querySelectorAll('.dock .op .t')].find(title)"
+	    "?.textContent; "
+	    "s.edit = () => { s.editor = s.field(); s.editor.value = s.draft; "
+	    "s.editor.focus(); s.editor.setSelectionRange(3,3); }; "
+	    "s.intact = () => s.field() === s.editor && "
+	    "document.activeElement === s.editor && s.editor.value === s.draft "
+	    "&& s.editor.selectionStart === 3; "
+	    "s.release = () => { s.hold = false; "
+	    "s.held.splice(0).forEach(f => f()); }; "
+	    "const send = window.fetch, response = body => new Response("
+	    "JSON.stringify(body), {headers:"
+	    "{'Content-Type':'application/yang-data+json'}}), "
+	    "reply = (mod, body) => response({[mod + ':output']:body}); "
+	    "window.fetch = (u, o) => { const p = new URL(u.url || u, "
+	    "location.href).pathname; "
+	    "if (p.endsWith('/arcana-jails:jails') && p.includes('/host=')) "
+	    "return Promise.resolve(response({'arcana-jails:jails':{jail:"
+	    "[{name:'lab', jid:91, state:'running'},"
+	    "{name:'gw', jid:92, state:'running'}]}})); "
+	    "if (p.endsWith('/arcana-' + kind + ':' + kind + '/read')) { "
+	    "const jail = JSON.parse(o.body)['arcana-' + kind + ':input']"
+	    ".jail || ''; const v = jail === 'lab' && s.applied ? s.draft : "
+	    "s.base(jail); "
+	    "if (s.fail) return Promise.resolve(new Response(JSON.stringify("
+	    "{'ietf-restconf:errors':{error:[{'error-tag':'operation-failed', "
+	    "'error-message':'fixture service read failed'}]}}), {status:503, "
+	    "headers:{'Content-Type':'application/yang-data+json'}})); "
+	    "const body = mail ? {installed:true, running:true, enabled:true, "
+	    "spec:JSON.stringify({listeners:[{on:'localhost'}], domains:[v]})} "
+	    ": {installed:true, role:'client', jail, "
+	    "flags:'-c -l127.0.0.1:18000 -r'+v, "
+	    "listen:'127.0.0.1:18000', remote:v}; "
+	    "const r = reply('arcana-' + kind, body); "
+	    "if (s.hold) return new Promise(f => s.held.push(() => f(r))); "
+	    "return Promise.resolve(r); } "
+	    "if (p.endsWith('/arcana-probe:probes/read')) { s.monitorReads++; "
+	    "return Promise.resolve(reply('arcana-probe', "
+	    "{target:['', 'lab', 'gw'].map(jail => ({id:'fec-raw', jail, "
+	    "address:'198.51.100.'+s.monitor}))})); } "
+	    "if (p.endsWith('/arcana-jobs:jobs')) { s.jobReads++; "
+	    "return Promise.resolve(response({'arcana-jobs:jobs':{lanes:3}})); "
+	    "} if (p.endsWith('/arcana-jobs:submit')) { "
+	    "const job = JSON.parse(o.body)['arcana-jobs:input'].change[0]; "
+	    "s.jobs.push(job[kind]); return Promise.resolve(reply('arcana-jobs', "
+	    "{id:[String(4241+s.jobs.length)]})); } "
+	    "const id = p.match(/arcana-jobs:jobs\\/job=(424[2345])\\/read$/); "
+	    "if (id) return new Promise(f => { s.finish[Number(id[1])-4242] = "
+	    "() => f(reply('arcana-jobs', {state:'done',ok:true})); }); "
+	    "return send(u, o); };");
+	host_open("lab");
+	host_tab("jails");
+	click_when(".hostbar button[data-act=refresh]", 10);
+	host_tab("jobs");
+	wait_js("document.querySelector('#jobs-lanes')?.value === '3'", 10);
+	host_tab(mail ? "mail" : "relay");
+	wait_js("serviceScope.where()?.querySelector('option[value=lab]') && "
+	    "serviceScope.where()?.querySelector('option[value=gw]') && "
+	    "serviceScope.summary().includes(serviceScope.base(''))", 15);
+	run("serviceScope.pick('lab')");
+	wait_js("serviceScope.summary().includes(serviceScope.base('lab'))", 10);
+	click_when(mail ? "button[data-act=ml-conf]" :
+	    "button[data-act=rl-conf]", 10);
+	run("serviceScope.field().form.requestSubmit()");
+	queued_run();
+	wait_js("serviceScope.finish[0]", 10);
+	ATF_REQUIRE(js_true("serviceScope.jobs[0].jail === 'lab'"));
+
+	run("serviceScope.pick('')");
+	wait_js("serviceScope.summary().includes(serviceScope.base(''))", 10);
+	click_when(mail ? "button[data-act=ml-conf]" :
+	    "button[data-act=rl-conf]", 10);
+	if (!mail)
+		wait_js("document.querySelector('.relay-impact')?.textContent"
+		    ".includes('198.51.100.61')", 10);
+	run("document.querySelector('.dock:not(.open) > header')?.click(); "
+	    "const s = serviceScope; s.edit(); s.hold = true; "
+	    "s.before = s.monitorReads;");
+	/* Hold the periodic config read, so the next periodic pass cannot
+	 * refresh the monitor inventory on the completion's behalf. */
+	if (!mail)
+		wait_js("serviceScope.held.length && "
+		    "serviceScope.monitorReads > serviceScope.before", 10);
+	run("const s = serviceScope; s.monitor = 64; s.completedTitle = s.title(); "
+	    "s.priorJobs = s.jobReads; s.finish[0]()");
+	wait_js("serviceScope.done() === 1 && "
+	    "serviceScope.jobReads > serviceScope.priorJobs", 10);
+	ATF_REQUIRE_MSG(js_true("serviceScope.intact()"),
+	    "a jail job discarded the same-named host's draft or focus");
+	ATF_CHECK_MSG(js_true("serviceScope.completedTitle && "
+	    "[...document.querySelectorAll('.toast')].some(t => "
+	    "t.textContent.includes(serviceScope.completedTitle + ': done'))"),
+	    "the completion toast omitted the submitted job's title");
+	if (!mail)
+		wait_js("document.querySelector('.relay-impact')?.textContent"
+		    ".includes('198.51.100.64')", 10);
+	run("serviceScope.release(); serviceScope.editor.form.requestSubmit()");
+	queued_run();
+	wait_js("serviceScope.finish[1]", 10);
+	ATF_REQUIRE(js_true("!serviceScope.jobs[1].jail"));
+
+	run("serviceScope.pick('lab')");
+	wait_js("serviceScope.summary().includes(serviceScope.base('lab'))", 10);
+	click_when(mail ? "button[data-act=ml-conf]" :
+	    "button[data-act=rl-conf]", 10);
+	run("const s = serviceScope; s.edit(); s.hold = true; s.finish[1]();");
+	wait_js("serviceScope.done() === 2", 10);
+	ATF_REQUIRE_MSG(js_true("serviceScope.intact()"),
+	    "a host job discarded the same-named jail's draft or focus");
+
+	run("serviceScope.release(); serviceScope.editor.form.requestSubmit()");
+	queued_run();
+	wait_js("serviceScope.finish[2]", 10);
+	ATF_REQUIRE(js_true("serviceScope.jobs[2].jail === 'lab' && "
+	    "serviceScope.jobs[2].verb === 'conf' && (scopeMail ? "
+	    "JSON.parse(serviceScope.jobs[2].text).domains[0] === "
+	    "serviceScope.draft : serviceScope.jobs[2].args.includes("
+	    "'remote=' + serviceScope.draft))"));
+	run("const s = serviceScope; s.applied = true; s.hold = true; "
+	    "s.finish[2]()");
+	wait_js("serviceScope.done() === 3 && !serviceScope.summary()", 10);
+	run("serviceScope.release()");
+	wait_js("serviceScope.summary().includes(serviceScope.draft)", 10);
+
+	click_when(mail ? "button[data-act=ml-conf]" :
+	    "button[data-act=rl-conf]", 10);
+	run("serviceScope.edit(); serviceScope.pick('gw');");
+	wait_js("serviceScope.summary().includes(serviceScope.base('gw'))", 10);
+	ATF_CHECK_MSG(!js_true("serviceScope.editor.isConnected"),
+	    "choosing a different jail retained the old editor");
+	click_when(mail ? "button[data-act=ml-conf]" :
+	    "button[data-act=rl-conf]", 10);
+	run("serviceScope.field().form.requestSubmit()");
+	queued_run();
+	wait_js("serviceScope.finish[3]", 10);
+	ATF_REQUIRE(js_true("serviceScope.jobs[3].jail === 'gw'"));
+
+	run("serviceScope.pick('lab')");
+	wait_js("serviceScope.summary().includes(serviceScope.draft)", 10);
+	click_when(mail ? "button[data-act=ml-conf]" :
+	    "button[data-act=rl-conf]", 10);
+	run("const s = serviceScope; s.edit(); s.hold = true; s.finish[3]()");
+	wait_js("serviceScope.done() === 4", 10);
+	ATF_REQUIRE_MSG(js_true("serviceScope.intact()"),
+	    "a job in another jail discarded the selected jail's draft or focus");
+
+	run("serviceScope.release(); serviceScope.fail = true; "
+	    "document.querySelector('.hostbar button[data-act=refresh]').click()");
+	wait_js("document.querySelector('main').textContent.includes("
+	    "'fixture service read failed')", 10);
+	run("serviceScope.fail = false;");
+	click_when(mail ? "button[data-act=ml-retry]" :
+	    "button[data-act=rl-retry]", 10);
+	wait_js("serviceScope.where()?.value === 'lab' && "
+	    "(serviceScope.summary().includes(serviceScope.draft) || "
+	    "serviceScope.field()?.value.trim() === serviceScope.draft)", 10);
+}
+
+ATF_TC_WITH_CLEANUP(pwa_relay_jail_scope);
+ATF_TC_HEAD(pwa_relay_jail_scope, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "Relay jobs respect the selected jail "
+	    "while comparison data is still refreshed for the host");
+	atf_tc_set_md_var(tc, "timeout", "120");
+}
+ATF_TC_BODY(pwa_relay_jail_scope, tc)
+{
+
+	part_service_jail_scope(tc, false);
+}
+ATF_TC_CLEANUP(pwa_relay_jail_scope, tc)
+{
+
+	browser_stop();
+}
+
+ATF_TC_WITH_CLEANUP(pwa_mail_jail_scope);
+ATF_TC_HEAD(pwa_mail_jail_scope, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "Mail jobs respect the selected jail "
+	    "even when a jail and host share a name");
+	atf_tc_set_md_var(tc, "timeout", "120");
+}
+ATF_TC_BODY(pwa_mail_jail_scope, tc)
+{
+
+	part_service_jail_scope(tc, true);
+}
+ATF_TC_CLEANUP(pwa_mail_jail_scope, tc)
+{
+
+	browser_stop();
+}
+
 ATF_TC_WITH_CLEANUP(pwa_relay_host_scope);
 ATF_TC_HEAD(pwa_relay_host_scope, tc)
 {
@@ -19885,6 +20109,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pwa_plugins_wg);
 	ATF_TP_ADD_TC(tp, pwa_storage_relay);
 	ATF_TP_ADD_TC(tp, pwa_relay_host_scope);
+	ATF_TP_ADD_TC(tp, pwa_relay_jail_scope);
+	ATF_TP_ADD_TC(tp, pwa_mail_jail_scope);
 	ATF_TP_ADD_TC(tp, pwa_plugins_netmap);
 	ATF_TP_ADD_TC(tp, pwa_hosts);
 	ATF_TP_ADD_TC(tp, pwa_agent_downgrade);

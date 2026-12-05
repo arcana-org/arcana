@@ -32,20 +32,11 @@ mail_refresh(void)
 	res_drop(&ml.r);
 }
 
-/* A completed job invalidates the Mail view of its own host. */
-void
-mail_job_done(const char *sid)
-{
-
-	if (strcmp(ml.r.sid, sid) == 0)
-		mail_refresh();
-}
-
 /* Where OpenSMTPD is looked for: the place picked in the tab, else
  * where the host says the plugin is ("" the host itself, a jail's
  * name), else the host. */
 static const char *
-ml_where(struct server *s)
+ml_where(const struct server *s)
 {
 	const char	*at;
 
@@ -53,6 +44,15 @@ ml_where(struct server *s)
 		return (ml.jail);
 	at = plugin_anywhere(s, "smtpd");
 	return (at != NULL ? at : "");
+}
+
+/* The Mail editor belongs to the host and jail it shows. */
+void
+mail_job_done(const struct server *s, const char *jail)
+{
+
+	if (strcmp(ml.r.sid, s->id) == 0 && strcmp(ml_where(s), jail) == 0)
+		mail_refresh();
 }
 
 /*
@@ -189,8 +189,7 @@ static void
 send(struct server *s, char *json, const char *title)
 {
 
-	job_send(s, json, title, JOB_MAIL, ml_where(s)[0] != '\0' ?
-	    ml_where(s) : s->name);
+	job_send(s, json, title, JOB_MAIL, ml_where(s));
 }
 
 static void

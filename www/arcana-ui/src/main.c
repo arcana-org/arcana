@@ -2184,7 +2184,7 @@ dispatch(const char *act, const char *arg, const char *value)
 		} else if (app.tab == TAB_MAIL) {
 			mail_refresh();
 		} else if (app.tab == TAB_RELAY) {
-			relay_refresh(NULL);
+			relay_refresh();
 		} else if (app.tab == TAB_MONITORING) {
 			usage_host_open(s);
 		} else if (app.tab == TAB_PACKAGES) {

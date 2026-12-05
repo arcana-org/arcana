@@ -753,20 +753,27 @@ job_finished(struct op *op, bool ok, const char *err)
 {
 	struct server	*s;
 	struct jailui	*ju;
+	char		 title[sizeof(op->title)], target[sizeof(op->target)];
+	int		 id, what;
 
 	op->job = 0;
 	if ((s = server_by_id(op->sid)) == NULL)
 		return;
+	/* A quiet read adds an Activity entry and moves the ops. */
+	id = op->id;
+	what = op->what;
+	strlcpy(title, op->title, sizeof(title));
+	strlcpy(target, op->target, sizeof(target));
 	if (s->jobs != NULL)
 		refresh_jobs(s);
-	if (op->what == JOB_WATCH)
+	if (what == JOB_WATCH)
 		return;
 	/* What a job changed is read again by the page: no tasks. */
 	app.quiet = true;
-	switch (op->what) {
+	switch (what) {
 	case JOB_JAIL:
 	case JOB_ADDRESS:
-		ju = jailui(s, op->target);
+		ju = jailui(s, target);
 		ju->pending = PEND_NONE;
 		ju->error[0] = '\0';
 		if (!ok)
@@ -781,14 +788,14 @@ job_finished(struct op *op, bool ok, const char *err)
 			refresh_services(s, false);
 		/* The service open, if it is the job's: none open is none. */
 		if (app.service[0] != '\0' && strcmp(svc_key(app.service),
-		    op->target) == 0)
+		    target) == 0)
 			service_config(app.service);
 		break;
 	case JOB_SVC_OFF:
 		/* Stopped: now not started at boot. */
 		refresh_system(s, true);
 		if (ok)
-			sysview_svc_off(s, op->target);
+			sysview_svc_off(s, target);
 		break;
 	case JOB_KERNEL:
 		refresh_kernel(s, true);
@@ -821,11 +828,11 @@ job_finished(struct op *op, bool ok, const char *err)
 	case JOB_MAIL:
 		/* Installed, the host's plugins say so too. */
 		refresh_jails(s, false);
-		mail_job_done(s->id);
+		mail_job_done(s, target);
 		break;
 	case JOB_RELAY:
 		refresh_jails(s, false);
-		relay_refresh(s->id);
+		relay_job_done(s, target);
 		break;
 	case JOB_MONITOR:
 		monitors_refresh();
@@ -838,7 +845,7 @@ job_finished(struct op *op, bool ok, const char *err)
 		refresh_sysctl(s, true);
 		break;
 	case JOB_FIREWALL:
-		firewall_job_done(op->title, ok, err);
+		firewall_job_done(title, ok, err);
 		refresh_firewall(s, true);
 		break;
 	case JOB_STORAGE:
@@ -859,18 +866,17 @@ job_finished(struct op *op, bool ok, const char *err)
 		 * A plugin's packages: the host says again what it has, and
 		 * the plugin's tab reads once it does.
 		 */
-		if (ok && strncmp(op->title, "pkg install ", 12) == 0) {
+		if (ok && strncmp(title, "pkg install ", 12) == 0) {
 			s->loading = false;
 			refresh_jails(s, false);
 		}
-		/* The refresh adds a quiet activity entry and moves the ops. */
-		if (!ok && op->what == JOB_PACKAGES)
+		if (!ok && what == JOB_PACKAGES && (op = op_find(id)) != NULL)
 			osversion_ask(err, false, op);
 		if (strcmp(app.pkg.sid, s->id) == 0 &&
-		    strcmp(app.pkg.jail, op->target) == 0) {
+		    strcmp(app.pkg.jail, target) == 0) {
 			snprintf(app.pkg.result, sizeof(app.pkg.result),
-			    "%s: %s %s", op->target[0] != '\0' ? op->target :
-			    "host", strncmp(op->title, "pkg audit -F", 12) == 0 ?
+			    "%s: %s %s", target[0] != '\0' ? target :
+			    "host", strncmp(title, "pkg audit -F", 12) == 0 ?
 			    "the vulnerability database fetched:" : "pkg upgrade",
 			    ok ? "finished" : "failed");
 			refresh_packages(s, false);
@@ -878,7 +884,7 @@ job_finished(struct op *op, bool ok, const char *err)
 		break;
 	}
 	app.quiet = false;
-	toast(!ok, "%s: %s", op->title, ok ? "done" : err != NULL ? err :
+	toast(!ok, "%s: %s", title, ok ? "done" : err != NULL ? err :
 	    "failed");
 }
 
@@ -1032,10 +1038,12 @@ job_poll_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 	const ucl_object_t	*t;
 	const char		*st;
 	char			 url[300];
+	int			 id;
 	bool			 ok;
 
 	c = arg;
-	op = op_find(c->op);
+	id = c->op;
+	op = op_find(id);
 	free(c);
 	if (op == NULL || op->job == 0)
 		return;
@@ -1120,9 +1128,10 @@ job_poll_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 			arc_push_send(not_undone ? "Arcana: NOT UNDONE" : ok ?
 			    "Arcana: done" : "Arcana: failed", body);
 	}
-	/* A job is over here, not in op_done: what follows from it. */
+	/* Resubmitting after allow.chflags may add an op. */
 	chflags_after(op, ok, err);
-	job_finished(op, ok, err);
+	if ((op = op_find(id)) != NULL)
+		job_finished(op, ok, err);
 }
 
 /* Host sid's jobs changed (sse.c): its running ones read now, its Jobs

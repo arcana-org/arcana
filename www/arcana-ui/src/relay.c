@@ -44,15 +44,13 @@ static struct {
 	bool		 adding;	/* a new profile's form open */
 } rl;
 
-/* Read this host's resources again, or both for an explicit refresh. */
+/* Read both resources again on explicit refresh. */
 void
-relay_refresh(const char *sid)
+relay_refresh(void)
 {
 
-	if (sid == NULL || strcmp(rl.r.sid, sid) == 0)
-		res_drop(&rl.r);
-	if (sid == NULL || strcmp(rl.m.sid, sid) == 0)
-		res_drop(&rl.m);
+	res_drop(&rl.r);
+	res_drop(&rl.m);
 }
 
 static void
@@ -82,7 +80,7 @@ relay_tick(double now)
 /* Where the relay is looked for: picked here, else where the host says
  * the plugin is, else the host. */
 static const char *
-rl_where(struct server *s)
+rl_where(const struct server *s)
 {
 	const char	*at;
 
@@ -90,6 +88,17 @@ rl_where(struct server *s)
 		return (rl.jail);
 	at = plugin_anywhere(s, "speederv2");
 	return (at != NULL ? at : "");
+}
+
+/* The editor belongs to one jail, the monitor inventory to the host. */
+void
+relay_job_done(const struct server *s, const char *jail)
+{
+
+	if (strcmp(rl.r.sid, s->id) == 0 && strcmp(rl_where(s), jail) == 0)
+		res_drop(&rl.r);
+	if (strcmp(rl.m.sid, s->id) == 0)
+		res_drop(&rl.m);
 }
 
 /*
@@ -169,8 +178,7 @@ rl_send(struct server *s, const char *verb, const char *const *words,
 		words = w;
 	}
 	json = job_json("speeder", verb, words, n, NULL, rl_extra(s));
-	job_send(s, json, title, JOB_RELAY, rl_where(s)[0] != '\0' ?
-	    rl_where(s) : s->name);
+	job_send(s, json, title, JOB_RELAY, rl_where(s));
 }
 
 /* Its package being installed where the tab looks. */
@@ -205,8 +213,7 @@ rl_monitor_send(struct server *s, const char *verb, const char *const *w,
 	}
 	json = job_json("monitor", verb, w, n, NULL, extra[0] != '\0' ? extra :
 	    NULL);
-	job_send(s, json, title, JOB_RELAY, rl_where(s)[0] != '\0' ?
-	    rl_where(s) : s->name);
+	job_send(s, json, title, JOB_RELAY, rl_where(s));
 }
 
 static void

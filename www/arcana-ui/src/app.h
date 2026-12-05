@@ -1414,7 +1414,7 @@ void		 view_mail(struct html *, struct server *);
 bool		 mail_form(const char *, const ucl_object_t *);
 bool		 mail_action(const char *, const char *, const char *);
 void		 mail_refresh(void);
-void		 mail_job_done(const char *);
+void		 mail_job_done(const struct server *, const char *);
 /* monitors.c: Network › Tunnel quality, the tunnels measured. */
 void		 view_monitors(struct html *, struct server *,
 		    const ucl_object_t *);
@@ -1428,7 +1428,8 @@ void		 probe_spark(struct html *, const ucl_object_t *);
 void		 view_relay(struct html *, struct server *);
 bool		 relay_form(const char *, const ucl_object_t *);
 bool		 relay_action(const char *, const char *, const char *);
-void		 relay_refresh(const char *);
+void		 relay_refresh(void);
+void		 relay_job_done(const struct server *, const char *);
 void		 relay_tick(double);
 const char	*plugin_anywhere(const struct server *, const char *);
 void		 view_hostsec(struct html *, struct server *);
