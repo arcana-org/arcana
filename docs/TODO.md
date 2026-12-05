@@ -538,8 +538,8 @@ Written and tested with stand-ins only:
   users cannot read accounting for their own processes and have no
   visible child jail. The remaining check needs a lab Agent with
   permission to read counters for a disposable child jail.
-- SD-WAN still needs lab checks for BFD steering, native storage-fullness
-  faults, DHCPv6 at a UNI (dnsmasq's enable-ra), undoing
+- SD-WAN still needs lab checks for BFD steering, fullness faults on
+  non-ZFS mounts, DHCPv6 at a UNI (dnsmasq's enable-ra), undoing
   rtadvd and dnsmasq setup, SLAAC on a UCS, a UCS in a VRF, and BGP with
   the underlay. The ipfw `fwd` rule for the service's resolver loads,
   but no DNS query has gone through it.
@@ -554,7 +554,11 @@ Written and tested with stand-ins only:
   hold raises no event. A sustained crossing raises one Major memory
   fault. A sustained reading more than five percentage points below
   the threshold clears it once.
-  The storage-fullness tests use a stand-in for `zpool list`.
+  A disposable Agent matched the pool capacity from native `zpool list`.
+  At 85.756% use, its allocated bytes fell between the native readings
+  taken before and after the sample. Its 2% threshold raised one Major
+  storage fault. Restoring the 100% threshold cleared the same fault once.
+  The regular storage-fullness tests use a stand-in for `zpool list`.
 - The Security section (URL filters, Antivirus, IDS/IPS) without
   SD-WAN, with the real plugins; and in a real jail: Suricata in a vnet
   jail taking what its own ipfw diverts, by pcap in a jail of the
