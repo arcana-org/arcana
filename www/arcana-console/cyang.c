@@ -629,6 +629,10 @@ cyang_into(struct http_request *req, ucl_object_t *top)
 		return (false);
 	if (may(req, CYANG_DATA "prefix-lists", false) && !pfxlists_read(req))
 		return (false);
+	if (may(req, CYANG_DATA "labels", false) && !labels_read(req))
+		return (false);
+	if (may(req, CYANG_DATA "templates", false) && !templates_read(req))
+		return (false);
 	for (size_t i = 0; i < nitems(parts); i++) {
 		snprintf(path, sizeof(path), CYANG_DATA "%s", parts[i].name);
 		if (!may(req, path, false))
@@ -1171,7 +1175,9 @@ api_cyang_free(struct http_request *req)
 	runs_read_free(req);
 	transfers_read_free(req);
 	cplugs_read_free(req);
-	pfxlists_read_free(req);
+	store_snapshot_free(&req->pfxlist_read);
+	store_snapshot_free(&req->labels_read);
+	store_snapshot_free(&req->templates_read);
 	if (w == NULL) {
 		servers_dns_free(req);
 		return;
@@ -1287,7 +1293,9 @@ serve_ordered(struct http_request *req, const struct part *p)
 			tokens_refresh();
 		if (p->writes == &plugin_writes && !cplugs_read(req))
 			return (WEB_RETRY);
-		if (p->writes == &prefix_writes && !pfxlists_read(req))
+		if ((p->writes == &prefix_writes && !pfxlists_read(req)) ||
+		    (p->writes == &labels_writes && !labels_read(req)) ||
+		    (p->writes == &template_writes && !templates_read(req)))
 			return (WEB_RETRY);
 		refresh_view(p);
 		rc = req->method == HTTP_METHOD_POST ? action(req, w) : -1;

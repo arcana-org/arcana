@@ -134,7 +134,8 @@ struct task;
 struct host_dns;
 struct run_read;
 struct transfer_read;
-struct pfxlist_read;
+struct store_snapshot;
+struct ucl_object_s;
 struct cplug_waiter;
 
 struct http_request {
@@ -145,7 +146,10 @@ struct http_request {
 	struct host_dns		*host_dns;	/* host registry validation */
 	struct run_read		*run_read;	/* workflow run snapshot */
 	struct transfer_read	*transfer_read;	/* transfer history */
-	struct pfxlist_read	*pfxlist_read;	/* prefix list snapshot */
+	struct store_snapshot	*pfxlist_read;
+	struct store_snapshot	*labels_read;
+	struct store_snapshot	*templates_read;
+	struct ucl_object_s	*template_input; /* while apply waits for disk */
 	struct cplug_waiter	*cplug_waiter;	/* plugin catalogue check */
 	struct conn		*owner;		/* of a WebSocket being made */
 	struct http_body	*http_body;	/* NULL when it had none */

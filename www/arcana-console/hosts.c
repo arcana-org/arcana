@@ -4030,6 +4030,9 @@ api_call_free(struct http_request *req)
 {
 	struct call	*c;
 
+	ucl_object_unref(req->template_input);
+	req->template_input = NULL;
+	store_snapshot_free(&req->templates_read);
 	servers_dns_free(req);
 	if (req->host_dns != NULL || (c = req->hdlr_extra) == NULL ||
 	    !task_finished(&c->task))
@@ -4454,7 +4457,9 @@ api_config_apply(struct http_request *req)
 		return (call_finish(req));
 	if ((c = call_new(req, OP_CONFIG_APPLY)) == NULL)
 		return (WEB_OK);
-	if ((body = read_json(req)) == NULL) {
+	body = req->template_input;
+	req->template_input = NULL;
+	if (body == NULL && (body = read_json(req)) == NULL) {
 		call_release(c);
 		free(c);
 		return (reply_error(req, 400, "invalid", "a JSON object: bundle "
@@ -4479,19 +4484,26 @@ api_config_apply(struct http_request *req)
 			return (reply_error(req, 403, "role", "the templates are "
 			    "the console's operators' and owners'"));
 		}
-		if (!template_name_ok(tn) || (json = template_render(tn,
-		    req_tenant(req), ucl_object_lookup(body, "values"), why,
-		    sizeof(why))) == NULL) {
-			/* tn is the body's: the reply first. */
-			if (!template_name_ok(tn))
-				strlcpy(why, "a template's name", sizeof(why));
+		json = NULL;
+		if (!template_name_ok(tn))
+			strlcpy(why, "a template's name", sizeof(why));
+		else if (!templates_read(req)) {
+			/* read_json() consumed the input. Recheck access on wake. */
+			req->template_input = body;
+			call_release(c);
+			free(c);
+			return (WEB_RETRY);
+		} else
+			json = template_render(req, tn, req_tenant(req),
+			    ucl_object_lookup(body, "values"), why, sizeof(why));
+		store_snapshot_free(&req->templates_read);
+		if (json == NULL) {
 			ucl_object_unref(body);
 			call_release(c);
 			free(c);
 			return (reply_error(req, 400, "invalid", "%s", why));
 		}
-		c->text = xstrdup(json);
-		free(json);
+		c->text = json;
 	} else if (fid != NULL && (from = server_find(fid)) != NULL &&
 	    host_role_ok(req, fid, false, false)) {
 		c->from_uri = xstrdup(from->uri);

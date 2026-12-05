@@ -97,37 +97,6 @@ label_of(const char *sid, const char *ifname, char *buf, size_t len)
 	return (buf);
 }
 
-/* The labels of the hosts the request may read alone. */
-static ucl_object_t *
-seen_load(struct http_request *req)
-{
-	ucl_object_t		*all, *out;
-	const ucl_object_t	*v;
-	ucl_object_iter_t	 it;
-	const char		*k;
-	char			 sid[16];
-	size_t			 n;
-
-	all = all_load();
-	out = ucl_object_typed_new(UCL_OBJECT);
-	it = NULL;
-	while ((v = ucl_object_iterate(ucl_object_lookup(all, "labels"), &it,
-	    true)) != NULL) {
-		k = ucl_object_key(v);
-		if ((n = strcspn(k, "/")) == 0 || n >= sizeof(sid) ||
-		    k[n] != '/')
-			continue;
-		memcpy(sid, k, n);
-		sid[n] = '\0';
-		if (host_role_ok(req, sid, false, false))
-			put(out, k, ucl_object_copy(v));
-	}
-	ucl_object_unref(all);
-	all = ucl_object_typed_new(UCL_OBJECT);
-	put(all, "labels", out);
-	return (all);
-}
-
 /*
  * The labels changed as set says, {"server/interface": "text"}, an empty
  * text taking one away, each checked before any is kept. 0, or the
@@ -193,32 +162,44 @@ labels_save(const ucl_object_t *set, char *why, size_t len)
 
 /* ---- arcana-console's labels (cyang.c) ------------------------------- */
 
-/* arcana-console:labels's value: each label by its host and interface. */
+bool
+labels_read(struct http_request *req)
+{
+
+	return (store_snapshot_read(req, &req->labels_read, all_load));
+}
+
+/* arcana-console:labels's value, filtered with the caller's current access. */
 ucl_object_t *
 labels_yang(struct http_request *req)
 {
-	ucl_object_t		*all, *arr, *e, *o;
-	const ucl_object_t	*v;
+	ucl_object_t		*arr, *e, *o;
+	const ucl_object_t	*all, *v;
 	ucl_object_iter_t	 it;
 	const char		*k;
+	char			 sid[16];
 	size_t			 n;
 
-	all = seen_load(req);
+	all = store_snapshot_value(req->labels_read);
 	arr = ucl_object_typed_new(UCL_ARRAY);
 	it = NULL;
 	while ((v = ucl_object_iterate(ucl_object_lookup(all, "labels"), &it,
 	    true)) != NULL) {
 		k = ucl_object_key(v);
-		if (ucl_object_type(v) != UCL_STRING || (n = strcspn(k, "/")) ==
-		    0 || k[n] != '/' || k[n + 1] == '\0')
+		n = strcspn(k, "/");
+		if (ucl_object_type(v) != UCL_STRING || n == 0 ||
+		    n >= sizeof(sid) || k[n] != '/' || k[n + 1] == '\0')
+			continue;
+		memcpy(sid, k, n);
+		sid[n] = '\0';
+		if (!host_role_ok(req, sid, false, false))
 			continue;
 		e = ucl_object_typed_new(UCL_OBJECT);
-		put(e, "host", ucl_object_fromlstring(k, n));
+		put(e, "host", ucl_object_fromstring(sid));
 		put(e, "interface", ucl_object_fromstring(k + n + 1));
 		put(e, "text", ucl_object_fromstring(ucl_object_tostring(v)));
 		ucl_array_append(arr, e);
 	}
-	ucl_object_unref(all);
 	o = ucl_object_typed_new(UCL_OBJECT);
 	put(o, "label", arr);
 	return (o);

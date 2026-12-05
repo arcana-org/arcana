@@ -180,6 +180,10 @@ int		 settings_ldap_lock(struct store_lock *, const ucl_object_t *,
 		    char *, size_t);
 int		 store_read(const char *, ucl_object_t **);
 ucl_object_t	*store_load(const char *);
+bool		 store_snapshot_read(struct http_request *,
+		    struct store_snapshot **, ucl_object_t *(*)(void));
+const ucl_object_t *store_snapshot_value(const struct store_snapshot *);
+void		 store_snapshot_free(struct store_snapshot **);
 ucl_object_t	*store_load_map(const char *, const char *);
 ucl_object_t	*store_load_list(const char *, const char *);
 int		 store_save(const char *, const ucl_object_t *);
@@ -867,17 +871,18 @@ int		 cyang_output(struct http_request *, ucl_object_t *);
 const ucl_object_t *cyang_entry(const ucl_object_t *, const char *,
 		    const char *);
 bool		 cyang_same(const ucl_object_t *, const ucl_object_t *);
+bool		 templates_read(struct http_request *);
 ucl_object_t	*templates_yang(struct http_request *);
 int		 templates_yang_changes(struct http_request *,
 		    const ucl_object_t *, const ucl_object_t *, ucl_object_t **,
 		    char *, size_t);
 int		 templates_save(const ucl_object_t *, char *, size_t);
+bool		 labels_read(struct http_request *);
 ucl_object_t	*labels_yang(struct http_request *);
 int		 labels_yang_changes(struct http_request *, const ucl_object_t *,
 		    const ucl_object_t *, ucl_object_t **, char *, size_t);
 int		 labels_save(const ucl_object_t *, char *, size_t);
 bool		 pfxlists_read(struct http_request *);
-void		 pfxlists_read_free(struct http_request *);
 ucl_object_t	*pfxlists_yang(struct http_request *);
 ucl_object_t	*pfxlists_yang_changes(const ucl_object_t *,
 		    const ucl_object_t *);
@@ -954,9 +959,8 @@ void		 api_troubleshoot_free(struct http_request *);
 int		 api_config_apply(struct http_request *);
 /* templates.c: configuration templates, a host's setup by name. */
 bool		 template_name_ok(const char *);
-ucl_object_t	*template_get(const char *);
-char		*template_render(const char *, const char *,
-		    const ucl_object_t *, char *, size_t);
+char		*template_render(struct http_request *, const char *,
+		    const char *, const ucl_object_t *, char *, size_t);
 int		 api_transport_switch(struct http_request *);
 int		 api_stream(struct http_request *);
 void		 stream_connect(struct conn *);

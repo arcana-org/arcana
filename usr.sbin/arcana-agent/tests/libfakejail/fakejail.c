@@ -1983,6 +1983,12 @@ stat(const char *path, struct stat *sb)
 	if (base != NULL && getenv("FAKE_PREFIX_LIST_READ") != NULL &&
 	    strcmp(base + 1, "prefix-lists.json") == 0)
 		hold = "prefix-read.hold";
+	if (base != NULL && getenv("FAKE_CONFIG_DOC_READ") != NULL) {
+		if (strcmp(base + 1, "labels.json") == 0)
+			hold = "labels-read.hold";
+		else if (strcmp(base + 1, "templates.json") == 0)
+			hold = "templates-read.hold";
+	}
 	if ((plugin = getenv("FAKE_CPLUG_READ")) != NULL) {
 		if (strcmp(path, plugin) == 0)
 			hold = "plugin-read.hold";

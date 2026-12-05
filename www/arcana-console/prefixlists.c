@@ -265,56 +265,18 @@ pfxlists_snapshot(void)
 	return (o);
 }
 
-struct pfxlist_read {
-	struct task	 task;
-	ucl_object_t	*value;
-};
-
-static int
-pfxlists_read_run(struct task *task)
-{
-	struct pfxlist_read	*r = (struct pfxlist_read *)task;
-
-	r->value = pfxlists_snapshot();
-	return (WEB_OK);
-}
-
 bool
 pfxlists_read(struct http_request *req)
 {
-	struct pfxlist_read	*r = req->pfxlist_read;
 
-	if (r != NULL && task_finished(&r->task))
-		return (true);
-	http_request_sleep(req);
-	if (r == NULL) {
-		r = xcalloc(1, sizeof(*r));
-		req->pfxlist_read = r;
-		task_create(&r->task, pfxlists_read_run);
-		task_bind_request(&r->task, req);
-		task_run(&r->task);
-	}
-	return (false);
-}
-
-void
-pfxlists_read_free(struct http_request *req)
-{
-	struct pfxlist_read	*r = req->pfxlist_read;
-
-	if (r == NULL || !task_finished(&r->task))
-		return;
-	task_destroy(&r->task);
-	ucl_object_unref(r->value);
-	free(r);
-	req->pfxlist_read = NULL;
+	return (store_snapshot_read(req, &req->pfxlist_read, pfxlists_snapshot));
 }
 
 ucl_object_t *
 pfxlists_yang(struct http_request *req)
 {
 
-	return (ucl_object_ref(req->pfxlist_read->value));
+	return (ucl_object_ref(store_snapshot_value(req->pfxlist_read)));
 }
 
 /* The changes to keep, with null for the lists taken away. */

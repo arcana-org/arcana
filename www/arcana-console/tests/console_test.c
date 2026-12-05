@@ -32265,6 +32265,274 @@ ATF_TC_BODY(pfxlists_read_revoked, tc)
 	resp_free(&r);
 }
 
+static const char template_read_path[] = CC "templates/template=edge";
+static const char template_read_entry[] = "arcana-console:template.0.description";
+static const char template_read_list[] =
+    "arcana-console:templates.template.0.description";
+static const char template_read_body[] = "{\"arcana-console:template\":["
+    "{\"name\":\"edge\",\"description\":\"updated template\",\"file\":[{"
+    "\"path\":\"/etc/motd\",\"mode\":\"0644\",\"owner\":\"root\","
+    "\"group\":\"wheel\",\"text\":\"fixture\"}]}]}";
+static const char label_read_entry[] = "arcana-console:label.0.text";
+static const char label_read_list[] = "arcana-console:labels.label.0.text";
+
+static void
+check_held_request(const char *hold, const char *method, const char *path,
+    const char *headers, const char *body, int expected, const char *fragment)
+{
+	struct resp	r;
+	pid_t		client;
+	int		status;
+	bool		responsive;
+
+	put(hold, "");
+	ATF_REQUIRE((client = fork()) != -1);
+	if (client == 0) {
+		http_with(method, path, headers, body, &r);
+		put("read.replied", "");
+		if (r.status != expected || (fragment != NULL &&
+		    strstr(r.body, fragment) == NULL)) {
+			fprintf(stderr, "%s %s: %d %s\n", method, path, r.status,
+			    r.body);
+			_exit(1);
+		}
+		_exit(0);
+	}
+	responsive = held_read_health();
+	ATF_REQUIRE(waitpid(client, &status, 0) == client);
+	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "%s %s did not return the expected reply", method, path);
+	ATF_CHECK_MSG(responsive, "health waited for %s %s", method, path);
+	held_read_clear();
+}
+
+static void
+check_held_document(const char *hold, const char *collection, const char *path,
+    const char *list_field, const char *entry_field, const char *before,
+    const char *body, const char *after)
+{
+	struct resp	r;
+	char		etag[64], next[64], hdr[96];
+
+	check_read_responsive(hold, collection, list_field, before);
+	check_read_responsive(hold, path, entry_field, before);
+	check_read_responsive(hold, "/restconf/data", list_field, before);
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE(resp_header(&r, "etag", etag, sizeof(etag)) != NULL);
+	resp_free(&r);
+	snprintf(hdr, sizeof(hdr), "If-Match: %s\r\n", etag);
+	check_held_request(hold, "PUT", path, hdr, body, 204, NULL);
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ(after, jstr(&r, entry_field));
+	ATF_REQUIRE(resp_header(&r, "etag", next, sizeof(next)) != NULL);
+	ATF_CHECK(strcmp(etag, next) != 0);
+	resp_free(&r);
+	http_with("PUT", path, hdr, body, &r);
+	EXPECT(&r, 412);
+	resp_free(&r);
+}
+
+CONSOLE_TC(label_template_reads_responsive, "Label and template requests "
+    "wait for saved documents off the HTTP loop")
+ATF_TC_BODY(label_template_reads_responsive, tc)
+{
+	struct authn	admin;
+	char		sid[16], path[128], body[256];
+
+	ATF_REQUIRE(setenv("FAKE_CONFIG_DOC_READ", "1", 1) == 0);
+	start(tc, 0, NULL);
+	enrol(&admin);
+	cc_host("here", "jgd.sock", sid, sizeof(sid));
+	snprintf(path, sizeof(path), CC "labels/label=%s,em0", sid);
+	snprintf(body, sizeof(body), "{\"labels\":{\"%s/em0\":\"uplink\"}}",
+	    sid);
+	put("data/labels.json", body);
+	snprintf(body, sizeof(body), "{\"arcana-console:label\":[{\"host\":\"%s\","
+	    "\"interface\":\"em0\",\"text\":\"new uplink\"}]}", sid);
+	check_held_document("labels-read.hold", CC "labels", path,
+	    label_read_list, label_read_entry, "uplink", body, "new uplink");
+
+	put("data/templates.json", "{\"templates\":{\"edge\":{\"description\":"
+	    "\"edge template\"}}}");
+	check_held_document("templates-read.hold", CC "templates",
+	    template_read_path, template_read_list, template_read_entry,
+	    "edge template", template_read_body, "updated template");
+}
+
+/* An account edit is independent of the document whose lookup is held. */
+static void
+check_held_access(const char *hold, const char *method, const char *path,
+    const char *body, const char *user, const char *account,
+    const char *admin_cookie, int expected, const char *hidden)
+{
+	struct resp	r;
+	char		old_cookie[sizeof(cookie)], user_path[96];
+	pid_t		client;
+	int		status;
+
+	strlcpy(old_cookie, cookie, sizeof(old_cookie));
+	put(hold, "");
+	ATF_REQUIRE((client = fork()) != -1);
+	if (client == 0) {
+		http(method, path, body, &r);
+		if (r.status != expected || (hidden != NULL &&
+		    strstr(r.body, hidden) != NULL)) {
+			fprintf(stderr, "%s %s: %d %s\n", method, path, r.status,
+			    r.body);
+			_exit(1);
+		}
+		_exit(0);
+	}
+	wait_for("read.started");
+	strlcpy(cookie, admin_cookie, sizeof(cookie));
+	snprintf(user_path, sizeof(user_path), CC "users/user=%s", user);
+	http("PUT", user_path, account, &r);
+	put("read.release", "");
+	ATF_REQUIRE(waitpid(client, &status, 0) == client);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "%s %s used the caller's former access", method, path);
+	held_read_clear();
+	strlcpy(cookie, old_cookie, sizeof(cookie));
+}
+
+CONSOLE_TC(label_template_read_access, "Label host access and template "
+    "tenancy are resolved after the saved read")
+ATF_TC_BODY(label_template_read_access, tc)
+{
+	static const char label_viewer[] = "{\"arcana-console:user\":[{\"name\":"
+	    "\"label-user\",\"role\":[\"label-viewer\"]}]}";
+	static const char label_unscoped[] = "{\"arcana-console:user\":[{\"name\":"
+	    "\"label-user\",\"role\":[\"no-label-host\"]}]}";
+	static const char template_b[] = "{\"arcana-console:user\":[{\"name\":"
+	    "\"template-user\",\"role\":[\"template-editor\"],\"tenant\":\"b\"}]}";
+	static const char template_noedit[] = "{\"arcana-console:user\":[{\"name\":"
+	    "\"template-user\",\"role\":[\"no-label-host\"],\"tenant\":\"b\"}]}";
+	struct authn	admin, label_user, template_user;
+	struct resp	r;
+	char		sid[16], path[128], body[256], keep[sizeof(cookie)];
+
+	ATF_REQUIRE(setenv("FAKE_CONFIG_DOC_READ", "1", 1) == 0);
+	start(tc, 0, NULL);
+	enrol(&admin);
+	cc_host("here", "jgd.sock", sid, sizeof(sid));
+	snprintf(path, sizeof(path), CC "labels/label=%s,em0", sid);
+	snprintf(body, sizeof(body), "{\"labels\":{\"%s/em0\":\"secret label\"}}",
+	    sid);
+	put("data/labels.json", body);
+	snprintf(body, sizeof(body), "{\"arcana-console:label\":[{\"host\":\"%s\","
+	    "\"interface\":\"em0\",\"text\":\"new uplink\"}]}", sid);
+	r1_role("label-editor", "member", "operator");
+	r1_role("label-viewer", "member", "viewer");
+	cc_role("no-label-host", "member", "");
+	cc_role("template-editor", "operator", "");
+	strlcpy(keep, cookie, sizeof(keep));
+	cc_user(&label_user, "label-user", "\"role\":[\"label-editor\"]", -7);
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE_STREQ("secret label", jstr(&r, label_read_entry));
+	resp_free(&r);
+	check_held_access("labels-read.hold", "PUT", path, body,
+	    "label-user", label_viewer, keep, 403, NULL);
+	check_held_access("labels-read.hold", "GET", "/restconf/data", NULL,
+	    "label-user", label_unscoped, keep, 200, "secret label");
+	strlcpy(cookie, keep, sizeof(cookie));
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("secret label", jstr(&r, label_read_entry));
+	resp_free(&r);
+
+	put("data/templates.json", "{\"templates\":{\"edge\":{\"tenant\":\"a\","
+	    "\"description\":\"tenant a template\"},\"core\":{\"tenant\":\"b\","
+	    "\"description\":\"tenant b template\"}}}");
+	cc_user(&template_user, "template-user", "\"role\":[\"template-editor\"],"
+	    "\"tenant\":\"a\"", -7);
+	http("GET", template_read_path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE_STREQ("tenant a template", jstr(&r, template_read_entry));
+	resp_free(&r);
+	check_held_access("templates-read.hold", "GET", "/restconf/data", NULL,
+	    "template-user", template_b, keep, 200, "tenant a template");
+	http("GET", CC "templates/template=core", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("tenant b template", jstr(&r, template_read_entry));
+	resp_free(&r);
+	check_held_access("templates-read.hold", "PUT", template_read_path,
+	    template_read_body, "template-user", template_noedit, keep, 403, NULL);
+	strlcpy(cookie, keep, sizeof(cookie));
+	http("GET", template_read_path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("tenant a template", jstr(&r, template_read_entry));
+	resp_free(&r);
+}
+
+static const char template_preview_input[] = "{\"arcana-console:input\":{"
+    "\"template\":\"edge\",\"dry-run\":true,\"values\":{\"name\":\"edge-preview\"}}}";
+
+static void
+template_preview_seed(void)
+{
+
+	put("data/templates.json", "{\"templates\":{\"edge\":{\"files\":[{"
+	    "\"path\":\"/etc/rc.conf\",\"mode\":\"0644\",\"owner\":\"root\","
+	    "\"group\":\"wheel\",\"text\":\"hostname={{name}}\\n\"}]}}}");
+}
+
+CONSOLE_TC(template_apply_read_responsive, "Template preview waits for the "
+    "selected saved document off the HTTP loop")
+ATF_TC_BODY(template_apply_read_responsive, tc)
+{
+	struct authn	admin;
+	char		sid[16], path[128];
+
+	ATF_REQUIRE(setenv("FAKE_CONFIG_DOC_READ", "1", 1) == 0);
+	start(tc, 0, NULL);
+	enrol(&admin);
+	cc_host("here", "jgd.sock", sid, sizeof(sid));
+	snprintf(path, sizeof(path), CC "hosts/host=%s/apply-configuration", sid);
+	template_preview_seed();
+	check_held_request("templates-read.hold", "POST", path, "",
+	    template_preview_input, 200, "+hostname=edge-preview");
+	ATF_CHECK(system("! grep -q edge-preview root/etc/rc.conf") == 0);
+}
+
+CONSOLE_TC(template_apply_read_access, "Template preview rechecks both "
+    "console and target-host access after reading the saved document")
+ATF_TC_BODY(template_apply_read_access, tc)
+{
+	static const char template_member[] = "{\"arcana-console:user\":[{"
+	    "\"name\":\"preview-user\",\"role\":[\"preview-member\"]}]}";
+	static const char target_viewer[] = "{\"arcana-console:user\":[{"
+	    "\"name\":\"preview-user\",\"role\":[\"preview-viewer\"]}]}";
+	struct authn	admin, user;
+	char		sid[16], path[128], keep[sizeof(cookie)], user_cookie[sizeof(cookie)];
+
+	ATF_REQUIRE(setenv("FAKE_CONFIG_DOC_READ", "1", 1) == 0);
+	start(tc, 0, NULL);
+	enrol(&admin);
+	cc_host("here", "jgd.sock", sid, sizeof(sid));
+	snprintf(path, sizeof(path), CC "hosts/host=%s/apply-configuration", sid);
+	template_preview_seed();
+	r1_role("preview-operator", "operator", "operator");
+	r1_role("preview-member", "member", "operator");
+	r1_role("preview-viewer", "operator", "viewer");
+	strlcpy(keep, cookie, sizeof(keep));
+	cc_user(&user, "preview-user", "\"role\":[\"preview-operator\"]", -7);
+	strlcpy(user_cookie, cookie, sizeof(user_cookie));
+	check_held_access("templates-read.hold", "POST", path,
+	    template_preview_input, "preview-user", template_member, keep,
+	    403, "edge-preview");
+	strlcpy(cookie, keep, sizeof(cookie));
+	r1_roles("preview-user", "preview-operator");
+	strlcpy(cookie, user_cookie, sizeof(cookie));
+	check_held_access("templates-read.hold", "POST", path,
+	    template_preview_input, "preview-user", target_viewer, keep,
+	    403, "edge-preview");
+}
+
 CONSOLE_TC(transfer_reads_responsive, "The Console answers health while a "
     "transfer list, entry or root read waits for disk")
 ATF_TC_BODY(transfer_reads_responsive, tc)
@@ -36918,6 +37186,10 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, cyang_templates);
 	ATF_TP_ADD_TC(tp, cyang_template_batch);
 	ATF_TP_ADD_TC(tp, cyang_labels);
+	ATF_TP_ADD_TC(tp, label_template_reads_responsive);
+	ATF_TP_ADD_TC(tp, label_template_read_access);
+	ATF_TP_ADD_TC(tp, template_apply_read_responsive);
+	ATF_TP_ADD_TC(tp, template_apply_read_access);
 	ATF_TP_ADD_TC(tp, cyang_pfxlists);
 	ATF_TP_ADD_TC(tp, pfxlists_reads_responsive);
 	ATF_TP_ADD_TC(tp, pfxlists_read_revoked);

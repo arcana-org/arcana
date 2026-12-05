@@ -186,18 +186,11 @@ all_load(void)
 	return (o);
 }
 
-/* A template, a copy; NULL when there is none of that name. */
-ucl_object_t *
-template_get(const char *name)
+bool
+templates_read(struct http_request *req)
 {
-	ucl_object_t		*all, *t;
-	const ucl_object_t	*v;
 
-	all = all_load();
-	v = ucl_object_lookup(ucl_object_lookup(all, "templates"), name);
-	t = v != NULL ? ucl_object_copy(v) : NULL;
-	ucl_object_unref(all);
-	return (t);
+	return (store_snapshot_read(req, &req->templates_read, all_load));
 }
 
 /*
@@ -322,18 +315,18 @@ seen_by(const ucl_object_t *t, const char *tenant)
  * tenant's ("": any) or a placeholder has no value.
  */
 char *
-template_render(const char *name, const char *tenant,
+template_render(struct http_request *req, const char *name, const char *tenant,
     const ucl_object_t *values, char *why, size_t wlen)
 {
-	ucl_object_t		*t, *b, *files, *nf;
-	const ucl_object_t	*f, *vars, *v;
+	ucl_object_t		*b, *files, *nf;
+	const ucl_object_t	*all, *t, *f, *vars, *v;
 	ucl_object_iter_t	 it;
 	unsigned char		*json;
 	char			 missing[40], *text;
 
-	if ((t = template_get(name)) == NULL || !seen_by(t, tenant)) {
-		if (t != NULL)
-			ucl_object_unref(t);
+	all = store_snapshot_value(req->templates_read);
+	t = ucl_object_lookup(ucl_object_lookup(all, "templates"), name);
+	if (t == NULL || !seen_by(t, tenant)) {
 		snprintf(why, wlen, "no template %s", name);
 		return (NULL);
 	}
@@ -351,7 +344,6 @@ template_render(const char *name, const char *tenant,
 			    "path"), missing);
 			ucl_object_unref(files);
 			ucl_object_unref(b);
-			ucl_object_unref(t);
 			return (NULL);
 		}
 		nf = ucl_object_copy(f);
@@ -366,7 +358,6 @@ template_render(const char *name, const char *tenant,
 		put(b, "facts", ucl_object_copy(v));
 	json = ucl_object_emit(b, UCL_EMIT_JSON_COMPACT);
 	ucl_object_unref(b);
-	ucl_object_unref(t);
 	return ((char *)json);
 }
 
@@ -409,14 +400,14 @@ each(const ucl_object_t *list, const char *const *keys)
 ucl_object_t *
 templates_yang(struct http_request *req)
 {
-	ucl_object_t		*all, *arr, *e, *a, *x, *o;
-	const ucl_object_t	*t, *f, *v;
+	ucl_object_t		*arr, *e, *a, *x, *o;
+	const ucl_object_t	*all, *t, *f, *v;
 	ucl_object_iter_t	 it, fit;
 	unsigned char		*json;
 	const char		*tenant;
 
 	tenant = req_tenant(req);
-	all = all_load();
+	all = store_snapshot_value(req->templates_read);
 	arr = ucl_object_typed_new(UCL_ARRAY);
 	it = NULL;
 	while ((t = ucl_object_iterate(ucl_object_lookup(all, "templates"),
@@ -456,7 +447,6 @@ templates_yang(struct http_request *req)
 			    ucl_object_lookup(t, "updated"))));
 		ucl_array_append(arr, e);
 	}
-	ucl_object_unref(all);
 	o = ucl_object_typed_new(UCL_OBJECT);
 	put(o, "template", arr);
 	return (o);

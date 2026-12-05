@@ -78,6 +78,63 @@ store_load(const char *name)
 	return (doc);
 }
 
+/* A request keeps its worker's saved view until it replies or leaves. */
+struct store_snapshot {
+	struct task	 task;
+	ucl_object_t	*(*load)(void);
+	ucl_object_t	*value;
+};
+
+static int
+snapshot_run(struct task *task)
+{
+	struct store_snapshot	*s = (struct store_snapshot *)task;
+
+	s->value = s->load();
+	return (WEB_OK);
+}
+
+bool
+store_snapshot_read(struct http_request *req, struct store_snapshot **slot,
+    ucl_object_t *(*load)(void))
+{
+	struct store_snapshot	*s = *slot;
+
+	if (s != NULL && task_finished(&s->task))
+		return (true);
+	http_request_sleep(req);
+	if (s == NULL) {
+		s = xcalloc(1, sizeof(*s));
+		s->load = load;
+		*slot = s;
+		task_create(&s->task, snapshot_run);
+		task_bind_request(&s->task, req);
+		task_run(&s->task);
+	}
+	return (false);
+}
+
+/* The loop borrows the value once store_snapshot_read() has succeeded. */
+const ucl_object_t *
+store_snapshot_value(const struct store_snapshot *s)
+{
+
+	return (s != NULL ? s->value : NULL);
+}
+
+void
+store_snapshot_free(struct store_snapshot **slot)
+{
+	struct store_snapshot	*s = *slot;
+
+	if (s == NULL || !task_finished(&s->task))
+		return;
+	task_destroy(&s->task);
+	ucl_object_unref(s->value);
+	free(s);
+	*slot = NULL;
+}
+
 /* Open an object for merging, initializing a missing object or member. */
 static ucl_object_t *
 store_load_container(const char *name, const char *key, ucl_type_t type)
