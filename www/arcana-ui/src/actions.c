@@ -48,6 +48,7 @@ struct ctx {
 
 static void	osversion_ask(const char *, bool, const struct op *);
 static void	 who_set(const ucl_object_t *);
+static void	 alarm_types_rebuild(void);
 static void	 kput(ucl_object_t *, const char *, ucl_object_t *);
 static struct ctx *ctx_new(void);
 static struct op *op_new(const char *, const char *);
@@ -1599,7 +1600,7 @@ servers_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 	ucl_object_iter_t	 it;
 	char			 selid[9];
 	int			 nold, i;
-	bool			 joined = false;
+	bool			 joined = false, alarms_gone = false;
 
 	if (status != 200) {
 		if (status == 0)
@@ -1673,8 +1674,14 @@ servers_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 			ucl_object_unref(old[i].stats);
 		if (old[i].jobs != NULL)
 			ucl_object_unref(old[i].jobs);
+		if (old[i].alarm_types != NULL) {
+			ucl_object_unref(old[i].alarm_types);
+			alarms_gone = true;
+		}
 		free(old[i].jui);
 	}
+	if (alarms_gone)
+		alarm_types_rebuild();
 	app.servers_loaded = true;
 	app.sel = -1;
 	for (i = 0; i < app.nservers; i++)
@@ -5453,6 +5460,37 @@ alert_cases(const char *key)
 	return (a);
 }
 
+/* Merge only on a new inventory or when a host's inventory goes away. */
+static void
+alarm_types_rebuild(void)
+{
+	const ucl_object_t	*t;
+	ucl_object_iter_t	 it;
+	ucl_object_t		*types;
+	const char		*id;
+	int			 i;
+
+	types = ucl_object_typed_new(UCL_OBJECT);
+	for (i = 0; i < app.nservers; i++) {
+		it = NULL;
+		while ((t = ucl_object_iterate(app.servers[i].alarm_types, &it,
+		    true)) != NULL) {
+			id = ucl_object_key(t);
+			if (ucl_object_lookup(types, id) == NULL)
+				ucl_object_insert_key(types, ucl_object_fromstring(
+				    ucl_object_tostring(t)), id, 0, true);
+		}
+	}
+	if (app.alarm_types != NULL)
+		ucl_object_unref(app.alarm_types);
+	app.alarm_types = types;
+}
+
+struct inventory_read {
+	char		sid[9];
+	uint64_t	request;
+};
+
 /*
  * A host's alarm inventory (RFC 8632): each type it may raise, by its
  * description, kept for the alerts' cases, a type the page does not
@@ -5461,17 +5499,22 @@ alert_cases(const char *key)
 static void
 inventory_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 {
+	struct inventory_read	*r = arg;
+	struct server		*s;
 	const ucl_object_t	*t;
 	ucl_object_iter_t	 it = NULL;
+	ucl_object_t		*types;
 	const char		*id, *c, *d;
 	char			 label[200];
+	bool			 current;
 
 	(void)err;
-	(void)arg;
-	if (status != 200)
+	s = server_by_id(r->sid);
+	current = s != NULL && s->alarm_request == r->request;
+	free(r);
+	if (!current || status != 200 || ucl_object_type(o) != UCL_OBJECT)
 		return;
-	if (app.alarm_types == NULL)
-		app.alarm_types = ucl_object_typed_new(UCL_OBJECT);
+	types = ucl_object_typed_new(UCL_OBJECT);
 	/* rc_get() gives the node's inside: its list. */
 	while ((t = ucl_object_iterate(jget(o, "alarm-type"), &it, true)) !=
 	    NULL) {
@@ -5479,17 +5522,25 @@ inventory_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 			continue;
 		if ((c = strchr(id, ':')) != NULL)
 			id = c + 1;
-		if (*id == '\0' || ucl_object_lookup(app.alarm_types, id) !=
-		    NULL)
+		if (*id == '\0' || ucl_object_lookup(types, id) != NULL)
 			continue;
 		d = jstr(t, "description");
 		snprintf(label, sizeof(label), "%s", d != NULL && *d != '\0' ?
 		    d : id);
 		if (label[0] >= 'a' && label[0] <= 'z')
 			label[0] = (char)(label[0] - 'a' + 'A');
-		ucl_object_insert_key(app.alarm_types,
-		    ucl_object_fromstring(label), id, 0, true);
+		ucl_object_insert_key(types, ucl_object_fromstring(label), id,
+		    0, true);
 	}
+	if (s->alarm_types != NULL) {
+		if (ucl_object_compare(s->alarm_types, types) == 0) {
+			ucl_object_unref(types);
+			return;
+		}
+		ucl_object_unref(s->alarm_types);
+	}
+	s->alarm_types = types;
+	alarm_types_rebuild();
 }
 
 void
@@ -5508,14 +5559,24 @@ load_settings(void)
 void
 load_alarm_inventory(void)
 {
-	char	url[200];
+	static uint64_t		 request;
+	struct inventory_read	*r;
+	struct server		*s;
+	char			 url[200];
+	int			 i;
 
 	if (app.by_token)
 		return;
-	for (int i = 0; i < app.nservers; i++)
-		rc_get(rc_h(url, sizeof(url), app.servers[i].id,
-		    "ietf-alarms:alarms/alarm-inventory"), NULL, inventory_cb,
-		    NULL);
+	for (i = 0; i < app.nservers; i++) {
+		s = &app.servers[i];
+		if ((r = calloc(1, sizeof(*r))) == NULL)
+			abort();
+		snprintf(r->sid, sizeof(r->sid), "%s", s->id);
+		/* A host that leaves and returns must not reuse its old read. */
+		s->alarm_request = r->request = ++request;
+		rc_get(rc_h(url, sizeof(url), s->id,
+		    "ietf-alarms:alarms/alarm-inventory"), NULL, inventory_cb, r);
+	}
 }
 
 /* The settings merged: read again, said saved. */

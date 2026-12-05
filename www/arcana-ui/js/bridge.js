@@ -1100,10 +1100,14 @@ addToLibrary({
 	arc_patch__deps: ["$UTF8ToString", "$arcBusy", "$arcTerm"],
 	arc_patch: function (idp, htmlp) {
 		var el = document.getElementById(UTF8ToString(idp));
-		var html = UTF8ToString(htmlp);
+		var html = UTF8ToString(htmlp), field = document.activeElement;
 
 		if (el === null)
 			return;
+		/* A notification case can move when another case disappears. */
+		if (!el.contains(field) ||
+		    field.closest("table.cases tr[data-case]") === null)
+			field = null;
 		morphdom(el, "<div>" + html + "</div>", {
 			childrenOnly: true,
 			/*
@@ -1151,7 +1155,7 @@ addToLibrary({
 				if (tag !== "INPUT" && tag !== "TEXTAREA" &&
 				    tag !== "SELECT")
 					return (true);
-				if (from === document.activeElement)
+				if (from === document.activeElement || from === field)
 					return (false);
 				if (tag === "SELECT") {
 					was = now = -1;
@@ -1176,6 +1180,9 @@ addToLibrary({
 				    to.defaultValue === from.defaultValue));
 			}
 		});
+		if (field !== null && field.isConnected &&
+		    document.activeElement === document.body)
+			field.focus({ preventScroll: true });
 		if (typeof arcColsApply === "function")
 			arcColsApply(el);
 		if (typeof arcCards === "function")

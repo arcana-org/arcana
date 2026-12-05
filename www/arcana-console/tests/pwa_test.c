@@ -10507,6 +10507,164 @@ ATF_TC_CLEANUP(pwa_notify_inventory, tc)
 	browser_stop();
 }
 
+/* A setting can outlive the host that first described its alarm type. */
+ATF_TC_WITH_CLEANUP(pwa_notify_inventory_removed);
+ATF_TC_HEAD(pwa_notify_inventory_removed, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "Notification inventory follows the "
+	    "visible hosts and ignores late replies without losing saved cases");
+	atf_tc_set_md_var(tc, "timeout", "120");
+}
+ATF_TC_BODY(pwa_notify_inventory_removed, tc)
+{
+	bool	draft_ok;
+
+	prologue(tc, 2);
+	run("window.inventoryReady = false; const root = '/restconf/data/"
+	    "arcana-console:'; Promise.all([fetch(root + 'hosts').then(r => "
+	    "r.json()), fetch(root + 'settings', {method:'PATCH', headers: "
+	    "{'Content-Type':'application/yang-data+json', 'X-Arcana':'1'}, "
+	    "body: JSON.stringify({'arcana-console:settings': { 'mail-case': "
+	    "[{type:'stale-saved', include:false, cooldown:17}], "
+	    "'telegram-case': [{type:'stale-saved', include:true, "
+	    "cooldown:23}]}})})]).then(([j, r]) => {const hosts = "
+	    "j['arcana-console:hosts'].host; window.liveId = hosts.find("
+	    "s => s.name === 'lab').id; window.oldId = hosts.find("
+	    "s => s.name === 'lab2').id; inventoryReady = r.ok; });");
+	wait_js("window.inventoryReady", 10);
+	run("window.inv = {round: 0, hidden: false, held: [], settled: 0}; "
+	    "const realFetch = window.fetch; const reply = types => new "
+	    "Response(JSON.stringify({'ietf-alarms:alarm-inventory': "
+	    "{'alarm-type': types.map(([id, label]) => ({'alarm-type-id': "
+	    "'test:' + id, description: label}))}}), {headers: "
+	    "{'Content-Type':'application/yang-data+json'}}); "
+	    "window.fetch = (u, o) => { const path = new URL(String(u.url || "
+	    "u), location.href).pathname; if (path.endsWith('/alarm-inventory')) "
+	    "{ if (path.includes('host=' + oldId + '/')) { "
+	    "if (inv.round === 0) return Promise.resolve(reply(["
+	    "['stale-only', 'Removed host only'], ['stale-middle', "
+	    "'Also removed'], ['stale-saved', 'Old label'], "
+	    "['stale-shared', 'Old shared label']])); "
+	    "if (inv.round === 1) return new Promise(resolve => "
+	    "inv.held.push(() => { const r = reply([['stale-late', 'Late row'], "
+	    "['stale-only', 'Removed host only'], ['stale-shared', "
+	    "'Late shared label']]); const text = r.text.bind(r); r.text = () "
+	    "=> text().then(t => { setTimeout(() => inv.settled++, 0); "
+	    "return t; }); resolve(r); })); "
+	    "return Promise.resolve(reply([['stale-new', 'Rejoined host'], "
+	    "['stale-shared', 'New shared label']])); } "
+	    "if (inv.round === 1) return Promise.resolve(new Response('{}', "
+	    "{status:503})); return Promise.resolve(reply(inv.round === 0 ? "
+	    "[['stale-live', 'Surviving host'], ['stale-shared', "
+	    "'Live shared label']] : [['stale-live', 'Updated survivor'], "
+	    "['stale-shared', 'New shared label']])); } "
+	    "const r = realFetch(u, o); if (path.endsWith("
+	    "'arcana-console:settings') && o?.method === 'PATCH') { "
+	    "inv.patch = JSON.parse(o.body); return r.then(res => { "
+	    "inv.saved = res.ok; return res; }); } "
+	    "if (!inv.hidden || !path.endsWith("
+	    "'arcana-console:hosts')) return r; return r.then(async res => { "
+	    "const j = await res.json(), h = j['arcana-console:hosts']; "
+	    "h.host = h.host.filter(s => s.id !== oldId); return new Response("
+	    "JSON.stringify(j), {status: res.status, headers: res.headers}); "
+	    "}); }; window.refreshInventoryHosts = () => { const b = document."
+	    "createElement('button'); b.dataset.act = 'servers-again'; "
+	    "document.body.append(b); b.click(); b.remove(); };");
+	click_when(".rail-foot button[data-act=settings]", 10);
+	click_when("button[data-act=set-tab][data-arg=notify]", 10);
+	wait_js("document.querySelector('table.mailcases tr[data-case=stale-"
+	    "only]') && document.querySelector('table.mailcases tr[data-case="
+	    "stale-live]') && document.querySelector('table.mailcases "
+	    "tr[data-case=stale-saved] b').textContent === 'Old label'", 15);
+
+	run("inv.round = 1");
+	for (int i = 1; i <= 2; i++) {
+		click_when("button[data-act=set-tab][data-arg=look]", 10);
+		click_when("button[data-act=set-tab][data-arg=notify]", 10);
+	}
+	wait_js("inv.held.length === 2", 10);
+	ATF_CHECK(js_true("document.querySelector('table.mailcases "
+	    "tr[data-case=stale-live] b').textContent === 'Surviving host'"));
+	/* Put the removal-only rows immediately before the row being edited. */
+	click_when("table.mailcases th[data-value='1']", 10);
+	click_when("table.mailcases th.asc[data-value='1']", 10);
+	wait_js("(() => { const row = document.querySelector('table.mailcases "
+	    "tr[data-case=stale-live]'); return row?.previousElementSibling"
+	    "?.dataset.case === 'stale-middle' && row.previousElementSibling"
+	    ".previousElementSibling?.dataset.case === 'stale-only'; })()", 10);
+	run("const row = document.querySelector('table.mailcases "
+	    "tr[data-case=stale-live]'); inv.draft = row.querySelector("
+	    "'[inputmode=numeric]'); inv.draft.focus(); inv.draft.value = '41'; "
+	    "inv.draft.setSelectionRange(1, 1); row.querySelector("
+	    "'[type=checkbox]').checked = false;");
+	ATF_REQUIRE(js_true("document.activeElement === inv.draft"));
+	run("inv.hidden = true; refreshInventoryHosts();");
+	wait_js("document.querySelector('.rail [data-act=select-fleet] "
+	    ".count').textContent === '1'", 15);
+	ATF_CHECK_MSG(js_true("!document.querySelector('tr[data-case=stale-"
+	    "only], tr[data-case=stale-middle]') && document.querySelector("
+	    "'table.mailcases tr[data-case=stale-shared] b').textContent "
+	    "=== 'Live shared label'"),
+	    "rows or descriptions from the removed host remained visible");
+	ATF_CHECK_MSG(js_true("['mailcases', 'tgcases'].every((name, i) => { "
+	    "const row = document.querySelector('table.' + name + "
+	    "' tr[data-case=stale-saved]'); return row.querySelector('b')."
+	    "textContent === 'stale-saved' && row.querySelector('[type=checkbox]')"
+	    ".checked === !!i && row.querySelector('[inputmode=numeric]')."
+	    "value === (i ? '23' : '17'); })"),
+	    "saved case values or fallback labels changed on host removal");
+	ATF_CHECK_MSG(js_true("document.activeElement === inv.draft && "
+	    "inv.draft.selectionStart === 1 && inv.draft.closest('tr')"
+	    "?.dataset.case === 'stale-live'"),
+	    "focus and caret must stay in the surviving case's cooldown");
+	draft_ok = js_true("(() => { const row = document.querySelector("
+	    "'table.mailcases tr[data-case=stale-live]'), cd = row.querySelector("
+	    "'[inputmode=numeric]'), on = row.querySelector('[type=checkbox]'); "
+	    "return cd.name === 'case-cd:stale-live' && cd.value === '41' && "
+	    "on.name === 'case-in:stale-live' && !on.checked; })()");
+	ATF_CHECK_MSG(draft_ok, "the surviving case must retain its draft and "
+	    "form field names when other rows disappear");
+	if (draft_ok) {
+		run("document.querySelector('form[data-form=settings-mail]')"
+		    ".requestSubmit()");
+		wait_js("inv.saved === true", 10);
+		ATF_CHECK_MSG(js_true("(() => { const edits = inv.patch["
+		    "'ietf-yang-patch:yang-patch'].edit.filter(e => "
+		    "e.target.startsWith('/mail-case=')); return edits.length "
+		    "=== 1 && edits[0].target === '/mail-case=stale-live' && "
+		    "edits[0].value['arcana-console:mail-case'][0].type === "
+		    "'stale-live' && edits[0].value['arcana-console:mail-case']"
+		    "[0].cooldown === 41 && !edits[0].value["
+		    "'arcana-console:mail-case'][0].include; })()"),
+		    "only the surviving case should receive the submitted draft");
+	}
+	run("inv.held[0]()");
+	wait_js("inv.settled === 1", 10);
+	ATF_CHECK_MSG(!js_true("document.querySelector('tr[data-case=stale-"
+	    "late]')"), "a removed host's late reply added a case");
+
+	run("inv.round = 2; inv.hidden = false; refreshInventoryHosts();");
+	wait_js("document.querySelector('.rail [data-act=select-fleet] "
+	    ".count').textContent === '2'", 15);
+	click_when("button[data-act=set-tab][data-arg=look]", 10);
+	click_when("button[data-act=set-tab][data-arg=notify]", 10);
+	wait_js("document.querySelector('tr[data-case=stale-new]')", 15);
+	run("inv.held[1]()");
+	wait_js("inv.settled === 2", 10);
+	ATF_CHECK_MSG(js_true("!document.querySelector('tr[data-case=stale-"
+	    "late], tr[data-case=stale-only]') && document.querySelector("
+	    "'table.mailcases tr[data-case=stale-live] b').textContent === "
+	    "'Updated survivor' && document.querySelector('table.mailcases "
+	    "tr[data-case=stale-shared] b').textContent === 'New shared label'"),
+	    "a stale response or previous label survived the fresh inventories");
+}
+ATF_TC_CLEANUP(pwa_notify_inventory_removed, tc)
+{
+
+	browser_stop();
+}
+
 /*
  * What the page is told is text, however hostile: an alarm's type that
  * holds markup, quotes, an ampersand and a newline (the console's
@@ -10557,6 +10715,12 @@ ATF_TC_BODY(pwa_hostile, tc)
 	    "window.H) && [...document.querySelectorAll('table.mailcases "
 	    "input[inputmode=numeric]')].some(i => i.name === 'case-cd:' + "
 	    "window.H)"));
+	ATF_CHECK_MSG(js_true("(() => { const row = [...document.querySelectorAll("
+	    "'table.mailcases tr')].find(r => r.dataset.case === window.H); "
+	    "return row.id.startsWith('mailcases-row-') && "
+	    "decodeURIComponent(row.id.slice('mailcases-row-'.length)) "
+	    "=== window.H && document.getElementById(row.id) === row; })()"),
+	    "the row's DOM key must encode the whole case type");
 	/* Every data-act the page's own: no word of the value's. */
 	ATF_CHECK(js_true("[...document.querySelectorAll('[data-act]')]"
 	    ".every(e => e.dataset.act !== 'pwn' && !e.dataset.act.includes("
@@ -19375,6 +19539,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pwa_transport_switch);
 	ATF_TP_ADD_TC(tp, pwa_notify_cases);
 	ATF_TP_ADD_TC(tp, pwa_notify_inventory);
+	ATF_TP_ADD_TC(tp, pwa_notify_inventory_removed);
 	ATF_TP_ADD_TC(tp, pwa_hostile);
 	ATF_TP_ADD_TC(tp, pwa_route_late);
 	ATF_TP_ADD_TC(tp, pwa_flows_wf);

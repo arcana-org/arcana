@@ -1786,7 +1786,9 @@ case_table(struct html *h, int way)
 	arr = alert_cases(key);
 	rows = tbl_rows(id, arr, casecols, 4, app.case_filter[way]);
 	for (i = 0; (r = rows[i]) != NULL; i++) {
-		h_raw(h, "<tr");
+		h_fmt(h, "<tr id=\"%s-row-", id);
+		h_url(h, jstr(r, "type"));
+		h_raw(h, "\"");
 		h_attr(h, "data-case", jstr(r, "type"));
 		h_raw(h, "><td><b>");
 		h_txt(h, jstr(r, "label"));
