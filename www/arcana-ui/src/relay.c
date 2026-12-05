@@ -44,13 +44,15 @@ static struct {
 	bool		 adding;	/* a new profile's form open */
 } rl;
 
-/* Read again at the next draw. */
+/* Read this host's resources again, or both for an explicit refresh. */
 void
-relay_refresh(void)
+relay_refresh(const char *sid)
 {
 
-	res_drop(&rl.r);
-	res_drop(&rl.m);
+	if (sid == NULL || strcmp(rl.r.sid, sid) == 0)
+		res_drop(&rl.r);
+	if (sid == NULL || strcmp(rl.m.sid, sid) == 0)
+		res_drop(&rl.m);
 }
 
 static void
@@ -923,7 +925,8 @@ view_relay(struct html *h, struct server *s)
 		/* With FEC and without: two monitors, compared. */
 		h_raw(h, "<section class=\"relay-impact\"><h3>What FEC does to "
 		    "the tunnel</h3>");
-		if (rl.m.o == NULL && !rl.m.loading)
+		if (strcmp(rl.m.sid, s->id) != 0 ||
+		    (rl.m.o == NULL && !rl.m.loading))
 			rl_load_monitors(s->id);
 		if (cmp_monitor(s, CMP_RAW) != NULL || cmp_monitor(s, CMP_TUN) !=
 		    NULL)

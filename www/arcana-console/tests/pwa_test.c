@@ -15391,6 +15391,120 @@ ATF_TC_CLEANUP(pwa_storage_relay, tc)
 	browser_stop();
 }
 
+/* A job from one Relay tab may finish after the operator has changed hosts. */
+ATF_TC_WITH_CLEANUP(pwa_relay_host_scope);
+ATF_TC_HEAD(pwa_relay_host_scope, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "An unrelated host's relay completion "
+	    "preserves the open Relay draft, with comparison scoped to its host");
+	atf_tc_set_md_var(tc, "timeout", "120");
+}
+ATF_TC_BODY(pwa_relay_host_scope, tc)
+{
+
+	prologue(tc, 2);
+	run("window.relayScope = {a: '', b: '', reply: null, oldMonitor: false, "
+	    "hold: false, held: [], jailRead: false}; "
+	    "const send = window.fetch; fetch('/restconf/data/arcana-console:"
+	    "hosts').then(r => r.json()).then(j => { const h = "
+	    "j['arcana-console:hosts'].host; relayScope.a = "
+	    "h.find(x => x.name === 'lab').id; relayScope.b = "
+	    "h.find(x => x.name === 'lab2').id; }); "
+	    "const reply = (mod, body) => new Response(JSON.stringify("
+	    "{[mod + ':output']: body}), {headers: "
+	    "{'Content-Type':'application/yang-data+json'}}); "
+	    "window.fetch = (u, o) => { const p = new URL(String(u.url || u), "
+	    "location.href).pathname; const id = p.split('/').find("
+	    "k => k.startsWith('host='))?.slice(5); "
+	    "const s = relayScope; const isA = id === s.a, isB = id === s.b; "
+	    "if (!isA && !isB) return send(u, o); "
+	    "if (p.endsWith('/arcana-speeder:speeder/read')) { const jail = "
+	    "JSON.parse(o.body)['arcana-speeder:input'].jail; "
+	    "if (jail === 'gw') s.jailRead = true; "
+	    "const remote = jail ? '192.0.2.63:19000' : "
+	    "isA ? '192.0.2.61:19000' : '192.0.2.62:19000'; "
+	    "const r = reply('arcana-speeder', {installed: true, role: 'client', "
+	    "flags: '-c -l127.0.0.1:18000 -r' + remote, "
+	    "listen: '127.0.0.1:18000', remote, jail}); "
+	    "if (isB && s.hold) return new Promise(resolve => "
+	    "s.held.push(() => resolve(r))); return Promise.resolve(r); } "
+	    "if (p.endsWith('/arcana-probe:probes/read')) { "
+	    "const r = reply('arcana-probe', {target: isA ? "
+	    "[{id:'fec-raw', address:'198.51.100.61'}] : []}); "
+	    "return Promise.resolve(r); } "
+	    "if (isA && p.endsWith('/arcana-jobs:submit')) return "
+	    "Promise.resolve(reply('arcana-jobs', {id: ['4242']})); "
+	    "if (isA && p.endsWith('/arcana-jobs:jobs/job=4242/read')) return "
+	    "new Promise(resolve => { s.reply = () => resolve("
+	    "reply('arcana-jobs', {state:'done', ok:true})); }); "
+	    "return send(u, o); };");
+	wait_js("relayScope.a && relayScope.b", 10);
+	host_tab("relay");
+	wait_js("document.querySelector('.relay-impact')?.textContent"
+	    ".includes('198.51.100.61')", 20);
+	click_when("button[data-act=rl-conf]", 10);
+	run("document.querySelector('form[data-form=rl-conf]').requestSubmit()");
+	queued_run();
+	wait_js("relayScope.reply", 10);
+
+	/* Catch even one draw of A's comparison on B before periodic reads. */
+	run("const s = relayScope; s.watch = new MutationObserver(() => { "
+	    "if (document.querySelector('.hostbar[data-server=lab2]') && "
+	    "document.querySelector('.relayview dl.kv')?.textContent"
+	    ".includes('192.0.2.62:19000') && document.querySelector("
+	    "'.relay-impact')?.textContent.includes('198.51.100.61')) "
+	    "s.oldMonitor = true; }); s.watch.observe(document.body, "
+	    "{childList:true, subtree:true, characterData:true});");
+	host_open("lab2");
+	host_tab("relay");
+	wait_js("document.querySelector('.relayview dl.kv')?.textContent"
+	    ".includes('192.0.2.62:19000')", 20);
+	ATF_CHECK_MSG(js_true("!relayScope.oldMonitor && !document.querySelector("
+	    "'.relay-impact')?.textContent.includes('198.51.100.61')"),
+	    "the selected host showed the other host's monitor comparison");
+	run("relayScope.watch.disconnect(); "
+	    "const d = document.querySelector('.dock:not(.open) > header'); "
+	    "if (d) d.click();");
+	click_when("button[data-act=rl-conf]", 10);
+	run("const s = relayScope; s.editor = document.querySelector("
+	    "'form[data-form=rl-conf] [name=remote]'); "
+	    "s.editor.value = '192.0.2.68:19000'; s.editor.focus(); "
+	    "s.editor.setSelectionRange(2, 2); s.hold = true; s.reply();");
+	wait_js("Array.from(document.querySelectorAll('.dock .op.o-ok')).some(o "
+	    "=> o.querySelector('.t')?.textContent.startsWith('speederv2') && "
+	    "o.querySelector('.s')?.textContent === 'lab')", 10);
+	ATF_CHECK_MSG(js_true("document.querySelector('form[data-form=rl-conf] "
+	    "[name=remote]') === relayScope.editor && document.activeElement "
+	    "=== relayScope.editor && relayScope.editor.selectionStart === 2 && "
+	    "relayScope.editor.value === '192.0.2.68:19000'"),
+	    "the other host's job completion discarded the Relay draft or focus");
+	run("relayScope.hold = false; relayScope.held.splice(0).forEach(f => f())");
+
+	/* A deliberate host or jail change still replaces the previous editor. */
+	host_open("lab");
+	host_tab("relay");
+	wait_js("document.querySelector('.relayview dl.kv')?.textContent"
+	    ".includes('192.0.2.61:19000')", 20);
+	ATF_CHECK_MSG(!js_true("relayScope.editor.isConnected"),
+	    "switching hosts retained the previous host's Relay editor");
+	run("if (!document.querySelector('form[data-form=rl-conf]')) "
+	    "document.querySelector('button[data-act=rl-conf]').click(); "
+	    "relayScope.editor = document.querySelector('form[data-form=rl-conf] "
+	    "[name=remote]'); relayScope.editor.value = '192.0.2.67:19000'; "
+	    "const p = document.querySelector('select[data-input=rl-where]'); "
+	    "p.value = 'gw'; p.dispatchEvent(new Event('input', {bubbles:true}));");
+	wait_js("relayScope.jailRead && document.querySelector('.relayview "
+	    "dl.kv')?.textContent.includes('192.0.2.63:19000')", 20);
+	ATF_CHECK_MSG(!js_true("relayScope.editor.isConnected"),
+	    "switching jails retained the previous scope's Relay editor");
+}
+ATF_TC_CLEANUP(pwa_relay_host_scope, tc)
+{
+
+	browser_stop();
+}
+
 ATF_TC_WITH_CLEANUP(pwa_storage_dma);
 ATF_TC_HEAD(pwa_storage_dma, tc)
 {
@@ -19665,6 +19779,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pwa_plugins_netpaths);
 	ATF_TP_ADD_TC(tp, pwa_plugins_wg);
 	ATF_TP_ADD_TC(tp, pwa_storage_relay);
+	ATF_TP_ADD_TC(tp, pwa_relay_host_scope);
 	ATF_TP_ADD_TC(tp, pwa_plugins_netmap);
 	ATF_TP_ADD_TC(tp, pwa_hosts);
 	ATF_TP_ADD_TC(tp, pwa_agent_downgrade);

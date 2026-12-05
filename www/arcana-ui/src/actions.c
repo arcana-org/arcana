@@ -825,7 +825,7 @@ job_finished(struct op *op, bool ok, const char *err)
 		break;
 	case JOB_RELAY:
 		refresh_jails(s, false);
-		relay_refresh();
+		relay_refresh(s->id);
 		break;
 	case JOB_MONITOR:
 		monitors_refresh();
