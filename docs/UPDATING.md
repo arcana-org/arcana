@@ -93,6 +93,13 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.30
+
+- When Mail or Relay detects that its plugin moved to another jail, it
+  clears the previous jail’s configuration, draft and pending confirmation
+  before loading the new jail. An inventory update that keeps the same
+  selection preserves the draft and keyboard focus.
+
 ### Console 0.495.29
 
 - Mail and Relay keep an unsaved form open when a job finishes in a
