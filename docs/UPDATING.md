@@ -93,6 +93,15 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.28
+
+- Reading and saving Workflow definitions leaves the Console responsive
+  while storage is busy. Concurrent readers share a file check, and a
+  completed save publishes its revision even if the client disconnects.
+- In Mail and Relay, a job finishing on another host preserves the current
+  host's unsaved form and keyboard focus. Switching hosts in Relay also
+  clears the previous host's tunnel comparison while the new readings load.
+
 ### Console 0.495.27
 
 - When a Settings save fails, the page keeps unsaved fields and keyboard
