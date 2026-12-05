@@ -28046,6 +28046,387 @@ history_hold_storage_cleanup()
 	stop_daemon
 }
 
+# Two independent inventories, with a successful empty view and an
+# error of each. The fake pool command matches the sampler's argv only.
+storage_inventory_start()
+{
+	local d
+
+	d=$(pwd)
+	mkdir -p root/etc root/var/run
+	cat > fake-zpool <<'EOS'
+#!/bin/sh
+[ "$*" = 'list -Hp -o name,size,alloc' ] || exit 1
+mode=$(cat pool.inventory)
+case "$mode" in
+full) printf 'labpool\t100\t95\n' ;;
+equal) printf 'labpool\t100\t86\n' ;;
+low) printf 'labpool\t100\t80\n' ;;
+low-new) printf 'labpool\t100\t80\nlab-new\t100\t1\n' ;;
+several) printf 'labpool\t100\t95\nlab-lower\t100\t95\nlab-missing\t100\t95\n' ;;
+mixed|stderr-mixed)
+	[ "$mode" != stderr-mixed ] || printf '%s\n' 'inventory diagnostic' >&2
+	printf 'labpool\t-\t-\nlab-lower\t100\t1\nlab higher\t100\t95\n'
+	;;
+unmeasured) printf 'labpool\t-\t-\n' ;;
+stderr-unmeasured)
+	printf '%s\n' 'inventory diagnostic' >&2
+	printf 'lab-uncertain\t-\t-\n'
+	;;
+empty) ;;
+blank) printf '\n\n' ;;
+stderr-empty) printf '%s\n' 'inventory diagnostic' >&2 ;;
+malformed) printf 'labpool\t100\t1\nbad row\n' ;;
+binary) printf '\000bad row\n' ;;
+# ARC_MAX_OUTPUT is 256 KiB. End the retained prefix on a whole
+# record so the parser alone cannot detect the missing pool row.
+truncated) awk 'BEGIN {
+	for (i = 0; i < 16384; i++)
+		printf "aux%06d\t100\t1\n", i
+	print "labpool\t100\t95"
+}' ;;
+fail) exit 1 ;;
+*) exit 2 ;;
+esac
+EOS
+	chmod +x fake-zpool
+	FAKEMNTINFO="$d/mount.inventory"
+	export FAKEMNTINFO
+	DAEMON_ARGS="--root $d/root -h /usr/bin/false -Z $d/fake-zpool --archive $d/archive --stamp-port 0 --smtpd-watch 0 --subscriptions $d/subscriptions.cbor --devd-pipe $d/no-devd.pipe"
+	start_daemon
+}
+
+storage_inventory_sample()
+{
+	"$JGC" -c "$SOCK" history | sed -n 's/.*"samples"://p' |
+	    grep -Eo '\[[0-9]+,' | tail -1 | tr -d '[,'
+}
+
+# A fresh sample after the inventory pass is a barrier. The next
+# history row cannot be appended until the preceding storage pass ends.
+storage_inventory_pass()
+{
+	local previous current i advanced limit
+
+	limit=$1
+	# A changed limit requests an immediate pass. Both positive limits
+	# are below the fixture's 95% reading.
+	if [ "$limit" -eq 90 ] && grep -qx 'storage=90' history.conf 2>/dev/null; then
+		limit=91
+	fi
+	atf_check -o ignore "$JGC" -c "$SOCK" history set 1 20 0 0 0 "$limit" hold "${2:-0}"
+	previous=$(storage_inventory_sample)
+	advanced=0
+	for i in $(seq 1 120); do
+		current=$(storage_inventory_sample)
+		if [ -n "$current" ] && [ "$current" != "$previous" ]; then
+			advanced=$((advanced + 1))
+			previous=$current
+		fi
+		[ "$advanced" -eq 2 ] && return
+		sleep 0.1
+	done
+	atf_fail "no completed storage inventory pass"
+}
+
+storage_inventory_fault()
+{
+	atf_check -o match:"\"object\":\"$1\",\"by\":\"sampler\",[^}]*\"cleared\":$2" \
+	    "$JGC" -c "$SOCK" sdwan
+}
+
+atf_test_case history_storage_inventory cleanup
+history_storage_inventory_head()
+{
+	atf_set "descr" "A failed storage inventory keeps its own faults while the other inventory can clear a disappeared resource"
+	atf_set "timeout" "90"
+}
+history_storage_inventory_body()
+{
+	local mode
+
+	echo full > pool.inventory
+	echo /lab-storage > mount.inventory
+	storage_inventory_start
+	storage_inventory_pass 90
+	storage_inventory_fault labpool false
+	storage_inventory_fault /lab-storage false
+
+	# A command failure cannot clear the pool. The successful mount
+	# snapshot still clears a disappeared mount.
+	echo fail > pool.inventory
+	echo empty > mount.inventory
+	storage_inventory_pass 90
+	storage_inventory_fault labpool false
+	storage_inventory_fault /lab-storage true
+	atf_check -o not-match:'"what":"storage","name":"labpool",[^}]*"over":false' \
+	    "$JGC" -c "$SOCK" events
+
+	# A malformed row makes even a preceding under-limit row
+	# unusable. A list longer than ARC_MAX_OUTPUT is also incomplete.
+	for mode in malformed binary truncated; do
+		echo "$mode" > pool.inventory
+		storage_inventory_pass 90
+		storage_inventory_fault labpool false
+	done
+
+	echo full > pool.inventory
+	echo /lab-storage > mount.inventory
+	storage_inventory_pass 90
+	storage_inventory_fault labpool false
+	storage_inventory_fault /lab-storage false
+
+	# The reverse: getmntinfo fails, while zpool successfully says empty.
+	echo empty > pool.inventory
+	echo fail > mount.inventory
+	storage_inventory_pass 90
+	storage_inventory_fault labpool true
+	storage_inventory_fault /lab-storage false
+	atf_check -o inline:'1\n' sh -c '"$1" -c "$2" events |
+	    grep -Eo "\"what\":\"storage\",\"name\":\"/lab-storage\",[^}]*\"over\":false" |
+	    wc -l | tr -d " "' sh "$JGC" "$SOCK"
+
+	# Turning the threshold off clears even an unreadable inventory.
+	echo fail > pool.inventory
+	storage_inventory_pass 0
+	storage_inventory_fault /lab-storage true
+}
+history_storage_inventory_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case history_storage_persisted cleanup
+history_storage_persisted_head()
+{
+	atf_set "descr" "Persisted storage faults survive failed first inventories and reconcile when their own inventories succeed"
+	atf_set "timeout" "90"
+}
+history_storage_persisted_body()
+{
+	local ago
+
+	ago=$(($(date +%s) - 90))
+	cat > sdwan-faults.json <<EOF
+[{"t":$ago,"type":"storage","was":"Major","object":"labpool","by":"sampler","description":"pool previously over","cleared":false},{"t":$ago,"type":"storage","was":"Major","object":"lab-uncertain","by":"sampler","description":"pool previously over","cleared":false},{"t":$ago,"type":"storage","was":"Major","object":"/lab-storage","by":"sampler","description":"mount previously over","cleared":false}]
+EOF
+	echo fail > pool.inventory
+	echo fail > mount.inventory
+	storage_inventory_start
+	storage_inventory_pass 90
+	storage_inventory_fault labpool false
+	storage_inventory_fault lab-uncertain false
+	storage_inventory_fault /lab-storage false
+
+	echo stderr-unmeasured > pool.inventory
+	storage_inventory_pass 90
+	storage_inventory_fault lab-uncertain false
+
+	echo unmeasured > pool.inventory
+	echo empty > mount.inventory
+	storage_inventory_pass 90
+	storage_inventory_fault labpool false
+	storage_inventory_fault lab-uncertain true
+	storage_inventory_fault /lab-storage true
+	atf_check -o not-match:'"what":"storage","name":"labpool",[^}]*"over":false' \
+	    "$JGC" -c "$SOCK" events
+
+	echo empty > pool.inventory
+	storage_inventory_pass 90
+	storage_inventory_fault labpool true
+}
+history_storage_persisted_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case history_storage_unmeasured cleanup
+history_storage_unmeasured_head()
+{
+	atf_set "descr" "A known pool with unavailable capacity keeps its fault while healthy rows and absent pools still reconcile"
+	atf_set "timeout" "60"
+}
+history_storage_unmeasured_body()
+{
+	local mode
+
+	echo several > pool.inventory
+	echo empty > mount.inventory
+	storage_inventory_start
+	storage_inventory_pass 90
+	storage_inventory_fault labpool false
+	storage_inventory_fault lab-lower false
+	storage_inventory_fault lab-missing false
+
+	for mode in blank stderr-empty; do
+		echo "$mode" > pool.inventory
+		storage_inventory_pass 90
+		storage_inventory_fault lab-missing false
+	done
+
+	# Rows still provide observations. A diagnostic means a missing
+	# row cannot show that its pool is gone.
+	echo stderr-mixed > pool.inventory
+	storage_inventory_pass 90
+	storage_inventory_fault labpool false
+	storage_inventory_fault lab-lower true
+	storage_inventory_fault lab-missing false
+	storage_inventory_fault 'lab higher' false
+
+	echo mixed > pool.inventory
+	storage_inventory_pass 90
+	storage_inventory_fault labpool false
+	storage_inventory_fault lab-missing true
+	atf_check -o match:'"what":"storage","name":"lab-lower","value":1,[^}]*"over":false' \
+	    -o match:'"what":"storage","name":"lab-missing","limit":[0-9]+,"over":false' \
+	    -o match:'"what":"storage","name":"lab higher","value":95,[^}]*"over":true' \
+	    -o not-match:'"what":"storage","name":"labpool",[^}]*"over":false' \
+	    "$JGC" -c "$SOCK" events
+}
+history_storage_unmeasured_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case history_storage_clear_hold cleanup
+history_storage_clear_hold_head()
+{
+	atf_set "descr" "An open storage alarm survives equality and reconciliation before its held clear"
+	atf_set "timeout" "60"
+}
+history_storage_clear_hold_body()
+{
+	local no_clear
+
+	no_clear='"what":"storage","name":"labpool",[^}]*"over":false'
+	echo full > pool.inventory
+	echo empty > mount.inventory
+	storage_inventory_start
+	storage_inventory_pass 90
+	storage_inventory_fault labpool false
+
+	# 86% equals the 91% limit's clear boundary.
+	echo equal > pool.inventory
+	storage_inventory_pass 91
+	storage_inventory_fault labpool false
+	atf_check -o not-match:"$no_clear" "$JGC" -c "$SOCK" events
+
+	# A lower reading starts the hold and leaves the fault open.
+	echo low > pool.inventory
+	storage_inventory_pass 90 7
+	storage_inventory_fault labpool false
+	atf_check -o not-match:"$no_clear" "$JGC" -c "$SOCK" events
+
+	# Another observation after the hold must complete the existing
+	# crossing. A new hold at that observation would not clear here.
+	sleep 7
+	storage_inventory_pass 91 7
+	storage_inventory_fault labpool true
+	atf_check -o inline:'1\n' sh -c '"$1" -c "$2" events |
+	    grep -Eo "\"what\":\"storage\",\"name\":\"labpool\",\"value\":80,\"limit\":91,\"over\":false" |
+	    wc -l | tr -d " "' sh "$JGC" "$SOCK"
+}
+history_storage_clear_hold_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case history_storage_bookkeeping cleanup
+history_storage_bookkeeping_head()
+{
+	atf_set "descr" "Failing to record one mount for reconciliation keeps persisted alarms of that source"
+	atf_set "timeout" "60"
+}
+history_storage_bookkeeping_body()
+{
+	local ago
+
+	ago=$(($(date +%s) - 90))
+	cat > sdwan-faults.json <<EOF
+[{"t":$ago,"type":"storage","was":"Major","object":"labpool","by":"sampler","description":"pool previously over","cleared":false},{"t":$ago,"type":"storage","was":"Major","object":"/lab-storage","by":"sampler","description":"mount previously over","cleared":false},{"t":$ago,"type":"storage","was":"Major","object":"/lab-other","by":"sampler","description":"mount previously over","cleared":false}]
+EOF
+	echo empty > pool.inventory
+	echo 'oom /lab-storage' > mount.inventory
+	storage_inventory_start
+	storage_inventory_pass 90
+	atf_check -o match:'fakegetmntinfo: refused storage bookkeeping strdup' \
+	    cat daemon.out
+	storage_inventory_fault labpool true
+	storage_inventory_fault /lab-storage false
+	storage_inventory_fault /lab-other false
+
+	echo /lab-storage > mount.inventory
+	storage_inventory_pass 90
+	storage_inventory_fault /lab-storage false
+	storage_inventory_fault /lab-other true
+}
+history_storage_bookkeeping_cleanup()
+{
+	stop_daemon
+}
+
+storage_restart_fault()
+{
+	storage_raised=$(($(date +%s) - 90))
+	cat > sdwan-faults.json <<EOF
+[{"t":$storage_raised,"type":"storage","was":"Major","object":"labpool","by":"sampler","description":"pool previously over","cleared":false}]
+EOF
+	printf 'step=1\nkeep=20\ncpu=0\nmem=0\nswap=0\nstorage=90\nhold=%s\n' "$1" > history.conf
+	echo low-new > pool.inventory
+	echo empty > mount.inventory
+	storage_inventory_start
+}
+
+atf_test_case history_storage_restart_hold cleanup
+history_storage_restart_hold_head()
+{
+	atf_set "descr" "A persisted storage alarm begins the clear hold on its first low measured sample"
+	atf_set "timeout" "60"
+}
+history_storage_restart_hold_body()
+{
+	local storage_raised
+
+	storage_restart_fault 7
+	storage_inventory_pass 90 7
+	storage_inventory_fault labpool false
+	atf_check -o not-match:'"object":"lab-new"' "$JGC" -c "$SOCK" sdwan
+	atf_check -o not-match:'"what":"storage","name":"labpool",[^}]*"over":' \
+	    "$JGC" -c "$SOCK" events
+
+	sleep 7
+	storage_inventory_pass 90 7
+	atf_check -o match:"\"t\":$storage_raised,[^}]*\"object\":\"labpool\",\"by\":\"sampler\",[^}]*\"cleared\":true" \
+	    -o not-match:'"object":"lab-new"' "$JGC" -c "$SOCK" sdwan
+	atf_check -o inline:'1\n' sh -c '"$1" -c "$2" events |
+	    grep -Eo "\"what\":\"storage\",\"name\":\"labpool\",\"value\":80,[^}]*\"over\":false" |
+	    wc -l | tr -d " "' sh "$JGC" "$SOCK"
+}
+history_storage_restart_hold_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case history_storage_restart_immediate cleanup
+history_storage_restart_immediate_head()
+{
+	atf_set "descr" "Zero hold clears a persisted storage alarm on the first low measured sample"
+	atf_set "timeout" "30"
+}
+history_storage_restart_immediate_body()
+{
+	local storage_raised
+
+	storage_restart_fault 0
+	storage_inventory_pass 90
+	atf_check -o match:"\"t\":$storage_raised,[^}]*\"object\":\"labpool\",\"by\":\"sampler\",[^}]*\"cleared\":true" \
+	    -o not-match:'"object":"lab-new"' "$JGC" -c "$SOCK" sdwan
+}
+history_storage_restart_immediate_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case history_hold_off cleanup
 history_hold_off_head()
 {
@@ -35644,6 +36025,13 @@ atf_init_test_cases()
 	atf_add_test_case sdwan_blocks
 	atf_add_test_case sdwan_proxy
 	atf_add_test_case history_hold_storage
+	atf_add_test_case history_storage_inventory
+	atf_add_test_case history_storage_persisted
+	atf_add_test_case history_storage_unmeasured
+	atf_add_test_case history_storage_clear_hold
+	atf_add_test_case history_storage_bookkeeping
+	atf_add_test_case history_storage_restart_hold
+	atf_add_test_case history_storage_restart_immediate
 	atf_add_test_case sdwan_dhcp_dns
 	atf_add_test_case vpn_bird_safe
 	atf_add_test_case observe_rules

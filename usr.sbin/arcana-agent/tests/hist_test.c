@@ -130,6 +130,14 @@ fault_clear(const char *type __unused, const char *obj __unused,
 {
 }
 
+bool
+fault_open_as(const char *type __unused, const char *object __unused,
+    const char *severity __unused)
+{
+
+	return (false);
+}
+
 int
 fault_reconcile(const char *by __unused, const char *type __unused,
     const char *const *scope __unused, struct fault_live *v, size_t n,

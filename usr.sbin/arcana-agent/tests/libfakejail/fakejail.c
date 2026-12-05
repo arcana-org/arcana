@@ -84,6 +84,7 @@
 #include <sys/ioctl.h>
 #include <sys/jail.h>
 #include <sys/module.h>
+#include <sys/mount.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/sockio.h>
@@ -2311,4 +2312,73 @@ flock(int fd, int op)
 			close(marker);
 	}
 	return (lock(fd, op));
+}
+
+/*
+ * Refuse one strdup of a fixture mountpoint on the sampler's thread,
+ * after getmntinfo has supplied it to the bookkeeping path.
+ */
+static _Thread_local const char *fail_mount_strdup;
+
+char *
+strdup(const char *word)
+{
+	static char *(*real)(const char *);
+
+	if (fail_mount_strdup != NULL && strcmp(word, fail_mount_strdup) == 0) {
+		fail_mount_strdup = NULL;
+		fputs("fakegetmntinfo: refused storage bookkeeping strdup\n", stderr);
+		errno = ENOMEM;
+		return (NULL);
+	}
+	if (real == NULL)
+		real = dlsym(RTLD_NEXT, "strdup");
+	return (real(word));
+}
+
+/*
+ * With FAKEMNTINFO, a file of one line: an absolute mountpoint to report
+ * at 95% used, "empty" for an inventory containing only devfs, or "fail"
+ * for an I/O error. An "oom " prefix refuses the sampler's first copy of
+ * that mountpoint. Without FAKEMNTINFO, getmntinfo is the host's.
+ */
+int
+getmntinfo(struct statfs **mnt, int flags)
+{
+	static int		(*real)(struct statfs **, int);
+	static _Thread_local struct statfs fs;
+	const char		*file;
+	FILE			*fp;
+	char			 line[MNAMELEN], *name;
+
+	if ((file = getenv("FAKEMNTINFO")) == NULL) {
+		if (real == NULL)
+			real = dlsym(RTLD_NEXT, "getmntinfo");
+		return (real(mnt, flags));
+	}
+	if ((fp = fopen(file, "r")) == NULL)
+		return (0);
+	if (fgets(line, sizeof(line), fp) == NULL)
+		line[0] = '\0';
+	fclose(fp);
+	line[strcspn(line, "\n")] = '\0';
+	memset(&fs, 0, sizeof(fs));
+	fail_mount_strdup = NULL;
+	name = strncmp(line, "oom ", 4) == 0 ? line + 4 : line;
+	if (name[0] == '/') {
+		strlcpy(fs.f_fstypename, "ufs", sizeof(fs.f_fstypename));
+		strlcpy(fs.f_mntonname, name, sizeof(fs.f_mntonname));
+		if (name != line)
+			fail_mount_strdup = fs.f_mntonname;
+		fs.f_flags = MNT_LOCAL;
+		fs.f_blocks = 100;
+		fs.f_bfree = fs.f_bavail = 5;
+	} else if (strcmp(line, "empty") == 0) {
+		strlcpy(fs.f_fstypename, "devfs", sizeof(fs.f_fstypename));
+	} else {
+		errno = EIO;
+		return (0);
+	}
+	*mnt = &fs;
+	return (1);
 }

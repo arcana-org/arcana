@@ -983,12 +983,11 @@ thresholds(const float *row)
 	rules_check(row, now);
 }
 
-/* The file systems of a pass that may be over the limit (its tenth
- * below it or more): their faults kept, every other's cleared. */
+/* Resources of a pass whose alarms are still held open. */
 static char	**judged;
 static size_t	  njudged, capjudged;
 
-static void
+static bool
 judged_add(const char *name)
 {
 	char	**nv;
@@ -996,12 +995,14 @@ judged_add(const char *name)
 	if (njudged == capjudged) {
 		if ((nv = reallocarray(judged, capjudged + 16, sizeof(*nv))) ==
 		    NULL)
-			return;
+			return (false);
 		judged = nv;
 		capjudged += 16;
 	}
-	if ((judged[njudged] = strdup(name)) != NULL)
-		njudged++;
+	if ((judged[njudged] = strdup(name)) == NULL)
+		return (false);
+	njudged++;
+	return (true);
 }
 
 /* A storage threshold event: name's share over its limit, or under it
@@ -1023,24 +1024,30 @@ storage_event(const char *name, double pct, unsigned int limit, bool on)
 }
 
 /* A file system's share in use against the limit: a fault either way. */
-static void
+static bool
 storage_one(const char *name, double pct, unsigned int limit)
 {
 	int	i;
-	bool	want;
+	bool	kept, persisted, recorded, want;
 
-	if (limit != 0 && pct > (double)limit - 5)
-		judged_add(name);
 	for (i = 0; i < nstorage_over; i++)
 		if (strcmp(storage_over[i].name, name) == 0)
 			break;
+	/* Take up an open storage alarm before judging the first reading.
+	 * A low reading then starts the clear hold even after a restart. */
+	persisted = i == nstorage_over && limit != 0 &&
+	    fault_open_as("storage", name, "Major");
+	kept = limit != 0 && (persisted || pct >= (double)limit - 5 ||
+	    (i < nstorage_over && storage_over[i].over));
+	recorded = !kept || judged_add(name);
 	if (i == nstorage_over) {
-		if (limit == 0 || pct <= (double)limit || nstorage_over ==
-		    STORAGE_MAX)
-			return;
+		if (limit == 0 || nstorage_over == STORAGE_MAX ||
+		    (!persisted && pct <= (double)limit))
+			return (recorded);
 		memset(&storage_over[i], 0, sizeof(storage_over[i]));
 		snprintf(storage_over[i].name, sizeof(storage_over[i].name),
 		    "%s", name);
+		storage_over[i].over = persisted;
 		nstorage_over++;
 	}
 	storage_over[i].seen = true;
@@ -1050,19 +1057,20 @@ storage_one(const char *name, double pct, unsigned int limit)
 		/* Back before it lasted: nothing to keep. */
 		if (!storage_over[i].over && !storage_over[i].h.pending)
 			storage_over[i] = storage_over[--nstorage_over];
-		return;
+		return (recorded);
 	}
 	if (storage_over[i].over) {
 		storage_over[i] = storage_over[--nstorage_over];
 		storage_event(name, pct, limit, false);
 		fault_clear("storage", name, "%s at %.0f%%, under %u%% again",
 		    name, pct, limit);
-		return;
+		return (recorded);
 	}
 	storage_over[i].over = true;
 	storage_event(name, pct, limit, true);
 	fault_set("storage", "Major", name, "sampler", "%s %.0f%% full, over "
 	    "%u%%", name, pct, limit);
+	return (recorded);
 }
 
 /*
@@ -1072,17 +1080,24 @@ storage_one(const char *name, double pct, unsigned int limit)
  * until it is under the limit again.
  */
 static void
-storage_reconcile(void)
+storage_reconcile(bool pools_ok, bool mounts_ok)
 {
+	/* Pool names have no slash; mount fault objects are absolute. */
+	static const char *const pool_scope[] = { "!/", NULL };
+	static const char *const mount_scope[] = { "/", NULL };
+	const char *const	*scope;
 	struct fault_live	*fl;
 	size_t			 k;
 	int			 i;
 
+	if (!pools_ok && !mounts_ok)
+		goto out;
+	scope = !pools_ok ? mount_scope : !mounts_ok ? pool_scope : NULL;
 	if ((fl = calloc(njudged + 1, sizeof(*fl))) == NULL)
 		goto out;
 	for (k = 0; k < njudged; k++)
 		fl[k].object = judged[k];
-	(void)fault_reconcile("sampler", "storage", NULL, fl, njudged,
+	(void)fault_reconcile("sampler", "storage", scope, fl, njudged,
 	    "under its limit, or gone");
 	for (k = 0; k < njudged; k++) {
 		if (!fl[k].open)
@@ -1099,14 +1114,107 @@ storage_reconcile(void)
 			nstorage_over++;
 		}
 		storage_over[i].seen = true;
-		storage_over[i].over = true;
-		storage_over[i].h.pending = false;
+		/* A persisted alarm can replace a pending raise. Keep
+		 * the held clear of an alarm already tracked as open. */
+		if (!storage_over[i].over) {
+			storage_over[i].over = true;
+			storage_over[i].h.pending = false;
+		}
 	}
 	free(fl);
 out:
 	for (k = 0; k < njudged; k++)
 		free(judged[k]);
 	njudged = 0;
+}
+
+/* An unavailable pool is present, with no observation of its use. */
+static bool
+storage_unmeasured(const char *name)
+{
+	bool recorded;
+	int i;
+
+	recorded = judged_add(name);
+	for (i = 0; i < nstorage_over; i++)
+		if (strcmp(storage_over[i].name, name) == 0)
+			break;
+	if (i == nstorage_over)
+		return (recorded);
+	if (!storage_over[i].over) {
+		storage_over[i] = storage_over[--nstorage_over];
+		return (recorded);
+	}
+	storage_over[i].seen = true;
+	storage_over[i].h.pending = false;
+	return (recorded);
+}
+
+/* zpool's decimal count, or "-" if the property cannot be measured. */
+static bool
+storage_count(const char *s, uint64_t *value, bool *known)
+{
+
+	*known = strcmp(s, "-") != 0;
+	if (!*known) {
+		*value = 0;
+		return (true);
+	}
+	if (s[0] == '\0' || s[strspn(s, "0123456789")] != '\0')
+		return (false);
+	errno = 0;
+	*value = strtoull(s, NULL, 10);
+	return (errno == 0);
+}
+
+/* Validate the whole pool list before trusting any presence or absence. */
+static bool
+storage_pools(struct work *w, const struct execres *res, unsigned int limit,
+    bool *recorded)
+{
+	struct { const char *name; double pct; } *pools;
+	const char	*p;
+	char		*line, *it, *f[3];
+	uint64_t	 size, alloc;
+	size_t		 i, k, n, nlines;
+	bool		 ok, sized, allocated;
+
+	if (strlen(res->out) != res->outlen)
+		return (false);
+	if (res->outlen == 0)
+		return (true);
+	for (nlines = 1, p = res->out; *p != '\0'; p++)
+		if (*p == '\n')
+			nlines++;
+	if ((pools = calloc(nlines, sizeof(*pools))) == NULL)
+		return (false);
+	it = wstrndup(w, res->out, res->outlen);
+	n = 0;
+	ok = false;
+	while ((line = strsep(&it, "\n")) != NULL) {
+		if (line[0] == '\0')
+			continue;
+		for (k = 0; k < nitems(f); k++)
+			if ((f[k] = strsep(&line, "\t")) == NULL)
+				break;
+		if (k != nitems(f) || line != NULL || f[0][0] == '\0' ||
+		    strpbrk(f[0], "/\r") != NULL ||
+		    !storage_count(f[1], &size, &sized) ||
+		    !storage_count(f[2], &alloc, &allocated) ||
+		    (sized && allocated && alloc > size))
+			goto out;
+		pools[n].name = f[0];
+		pools[n++].pct = sized && allocated && size != 0 ?
+		    100.0 * (double)alloc / (double)size : -1;
+	}
+	for (i = 0; i < n; i++)
+		if (!(pools[i].pct < 0 ? storage_unmeasured(pools[i].name) :
+		    storage_one(pools[i].name, pools[i].pct, limit)))
+			*recorded = false;
+	ok = n > 0;
+out:
+	free(pools);
+	return (ok);
 }
 
 /*
@@ -1125,8 +1233,10 @@ storage_fullness(void)
 	struct execres	 res;
 	struct work	 w;
 	unsigned int	 limit;
-	char		*argv[6], *copy, *line, *it, *f[3];
-	double		 used, pct, size;
+	char		*argv[6];
+	double		 used, pct;
+	bool		 pools_ok = true, mounts_ok = true;
+	bool		 pools_recorded = true, mounts_recorded = true;
 	size_t		 k;
 	time_t		 now;
 	int		 i, n;
@@ -1151,21 +1261,14 @@ storage_fullness(void)
 		argv[3] = (char *)(uintptr_t)"-o";
 		argv[4] = (char *)(uintptr_t)"name,size,alloc";
 		argv[5] = NULL;
-		if (access(opts.zpool_bin, X_OK) == 0 && run_exec(&w, argv,
-		    &res) == 0 && res.out != NULL) {
-			copy = wstrndup(&w, res.out, res.outlen);
-			for (it = copy; (line = strsep(&it, "\n")) != NULL; ) {
-				for (k = 0; k < 3; k++)
-					if ((f[k] = strsep(&line, "\t")) == NULL)
-						break;
-				if (k < 3 || (size = strtod(f[1], NULL)) <= 0)
-					continue;
-				storage_one(f[0], 100.0 * strtod(f[2], NULL) /
-				    size, limit);
-			}
-		}
+		pools_ok = access(opts.zpool_bin, X_OK) == 0 &&
+		    run_exec(&w, argv, &res) == 0 && !w.oom && res.out != NULL &&
+		    !res.truncated && !res.timedout && !res.cancelled &&
+		    res.stalled == 0 && storage_pools(&w, &res, limit,
+		    &pools_recorded) && res.errlen == 0;
 		work_free(&w);
 		n = getmntinfo(&mnt, MNT_NOWAIT);
+		mounts_ok = n > 0;
 		for (i = 0; i < n; i++) {
 			for (k = 0; k < nitems(skip); k++)
 				if (strcmp(mnt[i].f_fstypename, skip[k]) == 0)
@@ -1179,13 +1282,19 @@ storage_fullness(void)
 			if (used + (double)mnt[i].f_bavail <= 0)
 				continue;
 			pct = 100.0 * used / (used + (double)mnt[i].f_bavail);
-			storage_one(mnt[i].f_mntonname, pct, limit);
+			if (!storage_one(mnt[i].f_mntonname, pct, limit))
+				mounts_recorded = false;
 		}
 	}
-	/* Over before, and not seen now (or no limit): cleared. */
+	/* A successful inventory can clear its disappeared resources. */
 	for (i = nstorage_over - 1; i >= 0; i--) {
 		if (storage_over[i].seen)
 			continue;
+		if (storage_over[i].name[0] == '/' ? !mounts_ok : !pools_ok) {
+			storage_over[i].h.pending = false;
+			if (storage_over[i].over)
+				continue;
+		}
 		if (!storage_over[i].over) {
 			storage_over[i] = storage_over[--nstorage_over];
 			continue;
@@ -1195,8 +1304,9 @@ storage_fullness(void)
 		    "%s: no storage limit now" : "%s is gone", storage_over[i].name);
 		storage_over[i] = storage_over[--nstorage_over];
 	}
-	/* And those an agent before this one left. */
-	storage_reconcile();
+	/* Reconcile persisted alarms only from a fully recorded inventory. */
+	storage_reconcile(pools_ok && pools_recorded,
+	    mounts_ok && mounts_recorded);
 }
 
 /*
