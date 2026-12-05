@@ -93,6 +93,24 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.26
+
+- Interface Labels and Templates let other requests proceed while
+  the Console loads their saved data. Template preview and apply
+  use the caller's current access to the host and template.
+- Notifications drops alarm types learned only from a host that
+  leaves the fleet. An edit in another row keeps its value and keyboard
+  focus. Saved mail and Telegram rules stay available.
+- A STAMP peer whose Agent restarts can reuse event numbers. When
+  the Agent provides a history identifier, the Console detects the
+  new history and reads the public halves used by its tunnel probes.
+- Reading or editing Prefix Lists now lets the Console answer other
+  requests while it waits for the saved document. This covers an
+  individual list, the collection and the RESTCONF data root. A queued
+  edit still checks the caller's current access and the document ETag.
+- A request that closes as its worker finishes now releases the
+  worker's result through the route's cleanup function.
+
 ### Console 0.495.24 and Agent 0.352.34
 
 - Workflow subscriptions can distinguish a restarted Agent even when

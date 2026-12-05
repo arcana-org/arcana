@@ -356,7 +356,10 @@
   to Notifications, including a direct link. Other Settings sections
   and the host rollback timer avoid the fleet-wide read. Reentering
   Notifications retries the currently visible hosts
-  (pwa_test:pwa_notify_inventory). Settings has a { } Schema panel
+  (pwa_test:pwa_notify_inventory). The last successful inventory
+  for each visible host contributes its labels. Removing a host drops
+  its unsaved types, even if an older request finishes later
+  (pwa_test:pwa_notify_inventory_removed). Settings has a { } Schema panel
   with the generated arcana-console tree (pwa_test:pwa_shell).
 - The mesh: agents joined by SCTP associations, each to at least a
   configured number of others (2 unless set), so that the console
@@ -535,11 +538,14 @@ Written and tested with stand-ins only:
   users cannot read accounting for their own processes and have no
   visible child jail. The remaining check needs a lab Agent with
   permission to read counters for a disposable child jail.
-- SD-WAN: the steering by BFD on the lab, resource faults; DNS sent to
+- SD-WAN: the steering by BFD on the lab, other resource faults; DNS sent to
   the service's resolver by ipfw `fwd` (ipfw takes the rule; no query
   has gone through it); DHCPv6 at a UNI (dnsmasq's enable-ra) and the
   unmake of rtadvd and dnsmasq; SLAAC on a UCS, a UCS in a VRF, BGP
   with the underlay.
+  The aggregate CPU fault was raised and cleared in a disposable
+  unprivileged Agent using native `kern.cp_time` samples at ambient
+  load. The check changed and restored only the fixture's threshold.
 - The Security section (URL filters, Antivirus, IDS/IPS) without
   SD-WAN, with the real plugins; and in a real jail: Suricata in a vnet
   jail taking what its own ipfw diverts, by pcap in a jail of the
@@ -659,7 +665,11 @@ Written and tested with stand-ins only:
   public half reaches the console through the same event when the
   pair is replaced by hand. Console 0.495.20 retries a failed public
   half read and reads newly referenced interfaces on an existing host.
-  It retries a refused apply after a minute.
+  It retries a refused apply after a minute. Console 0.495.26
+  compares event histories when the Agent supports them and rechecks
+  the referenced public halves on a change, including when the
+  restarted Agent has already caught up to the previous event number
+  (console_test:sdwan_apply_stamp_history).
 - libwebsockets 5.1 ends a whole HTTP/2 connection (GOAWAY
   PROTOCOL_ERROR, "Another stream not allowed", lib/sansio/h2/http2.c
   in lws_h2_parse_frame_header()) for a HEADERS frame that would open
@@ -1248,8 +1258,17 @@ Written and tested with stand-ins only:
   transfer and RESTCONF root routes. The reply filters against current
   access to both hosts (console_test:transfer_reads_responsive,
   transfer_reads_revoked).
-- Blocking calls left on the loop include store.c's fsync(2) of other
-  documents written from request handlers.
+- Prefix Lists loads its saved document in a worker after the request
+  enters the document queue. Collection and entry reads, writes with
+  an ETag, and the RESTCONF root keep the HTTP loop responsive during
+  a delayed filesystem lookup. An edit whose caller loses access
+  while waiting leaves the saved document intact
+  (console_test:pfxlists_reads_responsive, pfxlists_read_revoked).
+  Interface Labels, Templates and template preview and apply also load
+  their saved documents off the HTTP loop. Tests cover a held lookup,
+  disconnect, stale ETag, and loss of host or template access.
+  Other request handlers still need a call-path review for blocking
+  document access, including durable writes through store.c.
 - The settings mail test waits for sendmail in a task and replies with
   the recipients from that send. Health and settings edits continue
   while the mailer is held (console_test:cyang_settings_actions).
