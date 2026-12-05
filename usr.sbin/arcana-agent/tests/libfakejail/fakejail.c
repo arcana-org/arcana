@@ -1949,6 +1949,21 @@ pause_once(const char *hold, const char *started, const char *release)
 	return (true);
 }
 
+/* Each overlapping saved-read lookup waits, and records its arrival. */
+static void
+pause_reads(void)
+{
+	int	fd;
+
+	fd = open("read.started", O_WRONLY | O_APPEND | O_CREAT, 0600);
+	if (fd != -1) {
+		(void)write(fd, "\n", 1);
+		close(fd);
+	}
+	for (int i = 0; i < 600 && access("read.release", F_OK) == -1; i++)
+		usleep(20000);
+}
+
 /* A plugin writer reads its state after checking the owner's accounts. */
 int
 stat(const char *path, struct stat *sb)
@@ -2014,9 +2029,12 @@ stat(const char *path, struct stat *sb)
 			hold = "templates-read.hold";
 	}
 	if ((plugin = getenv("FAKE_CPLUG_READ")) != NULL) {
-		if (strcmp(path, plugin) == 0)
-			hold = "plugin-read.hold";
-		else if (base != NULL && strcmp(base + 1, "transfers.json") == 0)
+		if (strcmp(path, plugin) == 0) {
+			if (access("plugin-overlap.hold", F_OK) == 0)
+				pause_reads();
+			else
+				hold = "plugin-read.hold";
+		} else if (base != NULL && strcmp(base + 1, "transfers.json") == 0)
 			pause_once("plugin-root.hold", "plugin-root.started",
 			    "plugin-root.release");
 	}

@@ -1920,6 +1920,127 @@ pstore_load(const char *name, char etag[36], ucl_object_t **out)
 	return (0);
 }
 
+struct pstore_read {
+	struct task		 task;
+	TAILQ_ENTRY(pstore_read) link;
+	struct http_request	*req;
+	ucl_object_t		*doc;
+	char			 name[MAXPATHLEN], etag[36];
+	enum { PSTORE_WAITING, PSTORE_RUNNING, PSTORE_READY } state;
+};
+
+/*
+ * A slow file takes one worker. Other files may use spare workers and
+ * one worker stays available to other task producers whenever possible.
+ */
+static TAILQ_HEAD(, pstore_read) pstore_pending =
+    TAILQ_HEAD_INITIALIZER(pstore_pending), pstore_active =
+    TAILQ_HEAD_INITIALIZER(pstore_active);
+static int pstore_readers;
+static void pstore_reads_start(struct pstore_read *);
+
+static int
+pstore_read_run(struct task *task)
+{
+	struct pstore_read *r = (struct pstore_read *)task;
+
+	return (pstore_load(r->name, r->etag, &r->doc));
+}
+
+static void
+pstore_read_done(struct task *task)
+{
+	struct pstore_read *r = (struct pstore_read *)task;
+
+	TAILQ_REMOVE(&pstore_active, r, link);
+	pstore_readers--;
+	task_destroy(task);
+	r->state = PSTORE_READY;
+	if (r->req != NULL)
+		http_request_wakeup(r->req);
+	else {
+		ucl_object_unref(r->doc);
+		free(r);
+	}
+	pstore_reads_start(NULL);
+}
+
+static void
+pstore_reads_start(struct pstore_read *r)
+{
+	struct pstore_read	*next, *active;
+	int			 limit;
+
+	limit = task_worker_count();
+	if (limit > 1)
+		limit--;
+	TAILQ_FOREACH_FROM_SAFE(r, &pstore_pending, link, next) {
+		if (pstore_readers >= limit)
+			break;
+		TAILQ_FOREACH(active, &pstore_active, link)
+			if (strcmp(active->name, r->name) == 0)
+				break;
+		if (active != NULL)
+			continue;
+		TAILQ_REMOVE(&pstore_pending, r, link);
+		TAILQ_INSERT_TAIL(&pstore_active, r, link);
+		r->state = PSTORE_RUNNING;
+		pstore_readers++;
+		task_create(&r->task, pstore_read_run);
+		task_bind_callback(&r->task, pstore_read_done);
+		task_run(&r->task);
+	}
+}
+
+static void
+pstore_read_free(struct http_request *req)
+{
+	struct pstore_read *r = req->hdlr_extra;
+
+	if (r == NULL)
+		return;
+	req->hdlr_extra = NULL;
+	if (r->state == PSTORE_RUNNING) {
+		r->req = NULL;
+		return;
+	}
+	if (r->state == PSTORE_WAITING)
+		TAILQ_REMOVE(&pstore_pending, r, link);
+	ucl_object_unref(r->doc);
+	free(r);
+}
+
+static int
+pstore_serve_read(struct http_request *req, const char *name)
+{
+	struct pstore_read	*r = req->hdlr_extra;
+	ucl_object_t		*doc;
+
+	if (r != NULL && r->state == PSTORE_READY) {
+		if (r->task.result != 0)
+			return (reply_error(req, 500, "store", "%s could not be "
+			    "read", name));
+		if (r->doc == NULL)
+			return (reply_error(req, 404, "not_found", "nothing is "
+			    "stored"));
+		http_response_header(req, "etag", r->etag);
+		doc = r->doc;
+		r->doc = NULL;
+		return (reply_json(req, 200, doc));
+	}
+	http_request_sleep(req);
+	if (r == NULL) {
+		r = xcalloc(1, sizeof(*r));
+		r->req = req;
+		strlcpy(r->name, name, sizeof(r->name));
+		req->hdlr_extra = r;
+		TAILQ_INSERT_TAIL(&pstore_pending, r, link);
+		/* Existing waiters already had an admission turn. */
+		pstore_reads_start(r);
+	}
+	return (WEB_RETRY);
+}
+
 /* The body, a JSON object of PSTORE_MAX bytes at most, into *op: 0, else
  * 413 or 400. */
 static int
@@ -2043,6 +2164,10 @@ api_cplug_store_free(struct http_request *req)
 	bool			 first;
 
 	cplugs_read_free(req);
+	if (req->method == HTTP_METHOD_GET) {
+		pstore_read_free(req);
+		return;
+	}
 	if (w == NULL || (w->started && !task_finished(&w->task)))
 		return;
 	first = TAILQ_FIRST(&pstore_writes) == w;
@@ -2125,7 +2250,7 @@ api_cplug_store(struct http_request *req)
 	bool		 shared;
 	int		 status;
 
-	if ((w = req->hdlr_extra) != NULL)
+	if (req->method != HTTP_METHOD_GET && (w = req->hdlr_extra) != NULL)
 		return (pstore_serve_write(req, w));
 	plen = strlen(req->path);
 	shared = plen > 13 && strcmp(req->path + plen - 13, "/shared-store") ==
@@ -2148,16 +2273,8 @@ api_cplug_store(struct http_request *req)
 	if (!shared && cplug_store_pending(user))
 		return (reply_error(req, 503, "store", "the former user's "
 		    "plugin stores are being removed"));
-	if (req->method == HTTP_METHOD_GET) {
-		if (pstore_load(name, etag, &o) != 0)
-			return (reply_error(req, 500, "store", "%s could not be "
-			    "read", name));
-		if (o == NULL)
-			return (reply_error(req, 404, "not_found", "nothing is "
-			    "stored"));
-		http_response_header(req, "etag", etag);
-		return (reply_json(req, 200, o));
-	}
+	if (req->method == HTTP_METHOD_GET)
+		return (pstore_serve_read(req, name));
 	if (shared && user_console(user) != CROLE_OWNER &&
 	    user_console(user) != CROLE_OPERATOR)
 		return (reply_error(req, 403, "role", "a plugin's shared store "

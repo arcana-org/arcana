@@ -31502,6 +31502,195 @@ check_read_responsive(const char *hold, const char *path, const char *field,
 	held_read_clear();
 }
 
+static const char pstore_private[] = CC "plugins/plugin=good/store";
+static const char pstore_shared[] = CC "plugins/plugin=good/shared-store";
+static const char pstore_value[] = "{\"arcana-console:store\":"
+    "{\"sample\":\"personal\"}}";
+static const char pstore_field[] = "arcana-console:store.sample";
+static const char pstore_shared_field[] = "arcana-console:shared-store.sample";
+
+static void
+pstore_fixture(const atf_tc_t *tc, const char *file, char *owner, size_t len)
+{
+	struct authn	admin, other;
+	struct resp	r;
+	char		cwd[MAXPATHLEN], path[MAXPATHLEN];
+
+	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
+	ATF_REQUIRE(mkdir("plugins", 0755) == 0);
+	cdata_put("good", "\"trusted\":true,\"entry\":[\"main.js\"]");
+	put("plugins/good/main.js", "void 0;\n");
+	ATF_REQUIRE(snprintf(path, sizeof(path), "%s/data/plugin-store/%s", cwd,
+	    file) < (int)sizeof(path));
+	ATF_REQUIRE(setenv("FAKE_CPLUG_READ", path, 1) == 0);
+	snprintf(harness_webconf, sizeof(harness_webconf), "plugins_dir = "
+	    "\"%s/plugins\";\n", cwd);
+	start(tc, 0, NULL);
+	enrol(&admin);
+	strlcpy(owner, cookie, len);
+	r1_enable("good", "true", &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	http("PUT", pstore_shared, "{\"arcana-console:shared-store\":"
+	    "{\"sample\":\"shared\"}}", &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	cc_user(&other, "bob", "\"role\":[\"viewer\"]", -8);
+	http("PUT", pstore_private, pstore_value, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+}
+
+CONSOLE_TC(pstore_reads_responsive, "A held plugin store read leaves "
+    "health responsive, including when the reader disconnects")
+ATF_TC_BODY(pstore_reads_responsive, tc)
+{
+	struct resp	r;
+	char		owner[sizeof(cookie)], before[36], after[36];
+
+	pstore_fixture(tc, "good.user.bob.json", owner, sizeof(owner));
+	http("GET", pstore_private, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE(resp_header(&r, "etag", before, sizeof(before)) != NULL);
+	resp_free(&r);
+	check_read_responsive("plugin-read.hold", pstore_private, pstore_field,
+	    "personal");
+	http("GET", pstore_private, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE(resp_header(&r, "etag", after, sizeof(after)) != NULL);
+	ATF_CHECK_STREQ(before, after);
+	resp_free(&r);
+
+	strlcpy(cookie, owner, sizeof(cookie));
+	http("GET", pstore_private, NULL, &r);
+	EXPECT(&r, 404);
+	resp_free(&r);
+	http("GET", pstore_shared, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("shared", jstr(&r, pstore_shared_field));
+	resp_free(&r);
+	put("data/plugin-store/good.shared.json", "[1]");
+	http("GET", pstore_shared, NULL, &r);
+	EXPECT(&r, 500);
+	resp_free(&r);
+}
+
+static void
+pstore_wait(const char *file, bool *ready)
+{
+
+	for (int i = 0; i < 150 && access(file, F_OK) == -1; i++)
+		usleep(20000);
+	*ready = access(file, F_OK) == 0;
+}
+
+CONSOLE_TC(pstore_reads_overlap, "Overlapping reads of one plugin store "
+    "leave a distinct store and worker-backed request responsive")
+ATF_TC_BODY(pstore_reads_overlap, tc)
+{
+	struct resp	r;
+	struct pollfd	peer;
+	char		owner[sizeof(cookie)], byte;
+	pid_t		readers[4], probe;
+	int		status;
+	bool		distinct, closed;
+
+	pstore_fixture(tc, "good.user.bob.json", owner, sizeof(owner));
+	put("plugin-overlap.hold", "");
+	for (size_t i = 0; i < nitems(readers); i++) {
+		ATF_REQUIRE((readers[i] = fork()) != -1);
+		if (readers[i] == 0) {
+			const char *value;
+
+			http("GET", pstore_private, NULL, &r);
+			value = jstr(&r, pstore_field);
+			_exit(r.status == 200 && value != NULL && strcmp(value,
+			    "personal") == 0 ? 0 : 1);
+		}
+		if (i == 0)
+			wait_for("read.started");
+	}
+	peer.fd = console_socket();
+	peer.events = POLLIN;
+	ATF_REQUIRE(dprintf(peer.fd, "GET %s HTTP/1.1\r\nHost: localhost:"
+	    "8443\r\nCookie: %s\r\n\r\n", pstore_private, cookie) > 0);
+	ATF_REQUIRE((probe = fork()) != -1);
+	if (probe == 0) {
+		const char *value;
+
+		close(peer.fd);
+		http("GET", CC "prefix-lists", NULL, &r);
+		if (r.status != 200)
+			_exit(1);
+		resp_free(&r);
+		http("GET", pstore_shared, NULL, &r);
+		value = jstr(&r, pstore_shared_field);
+		if (r.status != 200 || value == NULL || strcmp(value, "shared") != 0)
+			_exit(1);
+		put("probe.replied", "");
+		_exit(0);
+	}
+	pstore_wait("probe.replied", &distinct);
+	ATF_REQUIRE(shutdown(peer.fd, SHUT_WR) == 0);
+	closed = distinct && poll(&peer, 1, 3000) == 1 &&
+	    read(peer.fd, &byte, 1) == 0;
+	close(peer.fd);
+	ATF_CHECK_MSG(distinct, "a distinct store or worker-backed read waited "
+	    "for the held personal store");
+	ATF_CHECK_MSG(closed, "the server did not close the queued reader");
+	ATF_CHECK_EQ(0, system("test \"$(wc -l < read.started)\" -eq 1"));
+	put("read.release", "");
+	ATF_REQUIRE(waitpid(probe, &status, 0) == probe);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	for (size_t i = 0; i < nitems(readers); i++) {
+		ATF_REQUIRE(waitpid(readers[i], &status, 0) == readers[i]);
+		ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	}
+	ATF_CHECK_EQ(0, system("test \"$(wc -l < read.started)\" -eq 4"));
+}
+
+CONSOLE_TC(pstore_read_revoked, "A plugin store read rechecks console "
+    "membership before returning its saved value")
+ATF_TC_BODY(pstore_read_revoked, tc)
+{
+	struct resp	r;
+	char		owner[sizeof(cookie)];
+	pid_t		reader, remove;
+	int		status;
+	bool		removed;
+
+	pstore_fixture(tc, "good.shared.json", owner, sizeof(owner));
+	put("plugin-read.hold", "");
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		http("GET", pstore_shared, NULL, &r);
+		_exit(r.status == 401 && jstr(&r, pstore_shared_field) == NULL ?
+		    0 : 1);
+	}
+	wait_for("read.started");
+	strlcpy(cookie, owner, sizeof(cookie));
+	ATF_REQUIRE((remove = fork()) != -1);
+	if (remove == 0) {
+		http("DELETE", CC "users/user=bob", NULL, &r);
+		if (r.status != 204)
+			_exit(1);
+		put("user.removed", "");
+		_exit(0);
+	}
+	pstore_wait("user.removed", &removed);
+	put("read.release", "");
+	ATF_CHECK_MSG(removed, "membership change waited for the store");
+	ATF_REQUIRE(waitpid(remove, &status, 0) == remove);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "a removed user received the plugin store");
+	http("GET", pstore_shared, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("shared", jstr(&r, pstore_shared_field));
+	resp_free(&r);
+}
+
 CONSOLE_TC(run_reads_responsive, "The Console answers health while a "
     "workflow run read waits for disk")
 ATF_TC_BODY(run_reads_responsive, tc)
@@ -37440,6 +37629,9 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, cyang_workflows);
 	ATF_TP_ADD_TC(tp, workflow_store_order);
 	ATF_TP_ADD_TC(tp, run_reads_responsive);
+	ATF_TP_ADD_TC(tp, pstore_reads_responsive);
+	ATF_TP_ADD_TC(tp, pstore_reads_overlap);
+	ATF_TP_ADD_TC(tp, pstore_read_revoked);
 	ATF_TP_ADD_TC(tp, run_reads_revoked);
 	ATF_TP_ADD_TC(tp, run_store_order);
 	ATF_TP_ADD_TC(tp, cyang_templates);

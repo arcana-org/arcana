@@ -308,6 +308,7 @@ void		 auth_sessions_quiesce(void);
 void		 credentials_quiesce(void);
 void		 store_quiesce(void);
 
+int		 task_worker_count(void);
 void		 task_create(struct task *, task_fn *);
 void		 task_bind_request(struct task *, struct http_request *);
 void		 task_bind_callback(struct task *, task_cb *);

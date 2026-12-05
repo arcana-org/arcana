@@ -534,6 +534,13 @@ pool_thread(void *arg)
 	return (NULL);
 }
 
+int
+task_worker_count(void)
+{
+
+	return (srv.task_threads);
+}
+
 void
 task_create(struct task *t, task_fn *entry)
 {
