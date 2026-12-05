@@ -15443,6 +15443,36 @@ rc_safe_job(const char *data, const char *addr, int wait)
 	return (timer);
 }
 
+CONSOLE_TC(restconf_read_settings_stat, "A mounted GET checks Settings "
+    "once for authorization without reading the rollback timer")
+ATF_TC_BODY(restconf_read_settings_stat, tc)
+{
+	struct resp	r;
+	struct stat	sb;
+	char		data[256], cand[256], path[320];
+
+	ATF_REQUIRE(mkdir("data", 0700) == 0);
+	put("data/settings.json", "{\"safe_wait\":\"25\"}");
+	ATF_REQUIRE(setenv("FAKE_CONFIG_DOC_READ", "1", 1) == 0);
+	rc_lab(tc, data, cand, sizeof(cand));
+	snprintf(path, sizeof(path), "%s/arcana-host:host", data);
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+
+	/* Only guard's metadata check is needed with the settings loaded
+	 * and no timer override on the host. Record the Console loop alone. */
+	put("settings-stat.count", "");
+	http("GET", path, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("FreeBSD", jstr(&r, "arcana-host:host.sysname"));
+	resp_free(&r);
+	ATF_REQUIRE(stat("settings-stat.count", &sb) == 0);
+	ATF_REQUIRE(unlink("settings-stat.count") == 0);
+	ATF_CHECK_MSG(sb.st_size == 1, "expected just the guard's Settings "
+	    "lookup for the GET, saw %jd", (intmax_t)sb.st_size);
+}
+
 CONSOLE_TC(restconf_jobs_safe_wait, "arcana-jobs:submit through the fleet "
     "mount: a safe change with no safe-wait takes the host's timer, else "
     "Settings'; its own wins, out of the bounds Settings has 400")
@@ -37896,6 +37926,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, restconf_job_confirm);
 	ATF_TP_ADD_TC(tp, token_safe_jobs);
 	ATF_TP_ADD_TC(tp, restconf_jobs_safe_wait);
+	ATF_TP_ADD_TC(tp, restconf_read_settings_stat);
 	ATF_TP_ADD_TC(tp, sapnet);
 	ATF_TP_ADD_TC(tp, sapnet_attach);
 	ATF_TP_ADD_TC(tp, ca_responsive);

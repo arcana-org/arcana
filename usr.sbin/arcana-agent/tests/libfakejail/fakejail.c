@@ -2027,6 +2027,17 @@ stat(const char *path, struct stat *sb)
 			hold = "labels-read.hold";
 		else if (strcmp(base + 1, "templates.json") == 0)
 			hold = "templates-read.hold";
+		else if (strcmp(base + 1, "settings.json") == 0 &&
+		    pthread_main_np() != 0) {
+			int fd;
+
+			fd = open("settings-stat.count", O_WRONLY | O_APPEND |
+			    O_CLOEXEC);
+			if (fd != -1) {
+				(void)write(fd, "\n", 1);
+				close(fd);
+			}
+		}
 	}
 	if (base != NULL && getenv("FAKE_CONFIG_DOC_READ") != NULL &&
 	    strcmp(base + 1, "settings.json") == 0) {

@@ -3954,7 +3954,9 @@ call_open(struct http_request *req, enum op op, bool checked, bool mutate,
 	c->sname = xstrdup(s->name);
 	c->uri = xstrdup(s->uri);
 	c->peer = s->peer_name != NULL ? xstrdup(s->peer_name) : NULL;
-	c->safe_wait = servers_safe_wait(s->uri);
+	/* Mounted GETs have no job timer. */
+	if (op != OP_RESTCONF || !c->reads)
+		c->safe_wait = servers_safe_wait(s->uri);
 	snprintf(c->route, sizeof(c->route), "%s %s",
 	    req->method == HTTP_METHOD_GET ? "GET" :
 	    req->method == HTTP_METHOD_DELETE ? "DELETE" :
@@ -4305,10 +4307,10 @@ api_restconf_host(struct http_request *req)
 		}
 	}
 	/* A job's safe-wait the host's timer (OP_JOB_SUBMIT's too). */
-	if ((st = restconf_prepare(c->rc, req->method, ctype, body,
-	    &why)) == 0 && (st = restconf_safe_wait(c->rc,
-	    servers_safe_wait(c->uri), &why)) == 0 &&
-	    (st = restconf_media(c->rc, accept, &why)) == 0)
+	st = restconf_prepare(c->rc, req->method, ctype, body, &why);
+	if (st == 0 && req->method != HTTP_METHOD_GET)
+		st = restconf_safe_wait(c->rc, servers_safe_wait(c->uri), &why);
+	if (st == 0 && (st = restconf_media(c->rc, accept, &why)) == 0)
 		st = restconf_precondition(req, c->rc, c->uri);
 	if (st != 0) {
 		(void)restconf_refuse(req, c->rc, c->uri, st, why);
