@@ -611,6 +611,8 @@ enum hosts_event_history {
 	HOSTS_EVENTS_HISTORY,
 };
 struct ygula_events_meta;
+char		*hosts_events_with_meta(const char *, const char *, const char *,
+		    uint64_t, int *, struct ygula_events_meta *);
 int		 hosts_events_on(cbl_conn *, const char *, uint64_t,
 		    enum hosts_event_history *, ucl_object_t **,
 		    struct ygula_events_meta *);

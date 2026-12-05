@@ -87,6 +87,7 @@
 #include "amclust.h"
 #include "console.h"
 #include "restconf.h"
+#include "ygula.h"
 
 #define	STATE_FILE	"sdwan-state.json"
 #define	LOCK_FILE	"sdwan.lock"
@@ -12303,15 +12304,17 @@ static void
 stamp_tick(const ucl_object_t *st, time_t now, ucl_object_t *due)
 {
 	static ucl_object_t	*cursors, *covered, *tried;
-	const ucl_object_t	*b, *v, *e, *h, *data;
+	const ucl_object_t	*b, *v, *e, *h, *data, *cursor;
 	ucl_object_iter_t	 it, vit;
-	ucl_object_t		*fars, *ifs, *ans, *seen;
+	ucl_object_t		*fars, *ifs, *ans, *seen, *saved, *next;
+	struct ygula_events_meta meta;
 	char			 sid[96], ifn[32], ref[160], why[400];
 	char			 uri[256], peer[256], name[128], jail[64], *json;
-	const char		*fsid;
-	int64_t			 last;
+	const char		*fsid, *history;
+	size_t			 history_len;
+	uint64_t		 last;
 	int			 status;
-	bool			 full, ready;
+	bool			 same_peer, history_changed, full, ready;
 
 	if (cursors == NULL) {
 		cursors = ucl_object_typed_new(UCL_OBJECT);
@@ -12320,6 +12323,7 @@ stamp_tick(const ucl_object_t *st, time_t now, ucl_object_t *due)
 	/* The far ends named, each its interfaces. */
 	fars = ucl_object_typed_new(UCL_OBJECT);
 	seen = ucl_object_typed_new(UCL_OBJECT);
+	saved = ucl_object_typed_new(UCL_OBJECT);
 	it = NULL;
 	while ((b = ucl_object_iterate(ucl_object_lookup(st, "stamp_sent"), &it,
 	    true)) != NULL) {
@@ -12343,16 +12347,26 @@ stamp_tick(const ucl_object_t *st, time_t now, ucl_object_t *due)
 		if (!edge_ref(fsid, uri, sizeof(uri), peer, sizeof(peer), name,
 		    sizeof(name), jail, sizeof(jail)))
 			continue;
-		v = ucl_object_lookup(cursors, fsid);
-		last = v != NULL ? ucl_object_toint(v) : 0;
-		json = hosts_events(uri, peer[0] != '\0' ? peer : NULL, name,
-		    (uint64_t)last, &status);
+		cursor = ucl_object_lookup(cursors, fsid);
+		same_peer = cursor != NULL &&
+		    strcmp(str(cursor, "uri"), uri) == 0 &&
+		    strcmp(str(cursor, "peer"), peer) == 0;
+		last = same_peer ? (uint64_t)ucl_object_toint(
+		    ucl_object_lookup(cursor, "last")) : 0;
+		json = hosts_events_with_meta(uri, peer[0] != '\0' ? peer : NULL,
+		    name, last, &status, &meta);
 		ans = parse(json);
 		free(json);
-		data = status == 200 ? ucl_object_lookup(ans, "data") : NULL;
-		full = data != NULL && (v == NULL || ucl_object_toint(
-		    ucl_object_lookup(data, "first")) > last + 1 ||
-		    ucl_object_toint(ucl_object_lookup(data, "last")) < last);
+		data = status == 200 && meta.has_last ?
+		    ucl_object_lookup(ans, "data") : NULL;
+		history = ucl_object_tolstring(ucl_object_lookup(cursor,
+		    "history"), &history_len);
+		history_changed = meta.has_history_id && (history == NULL ||
+		    history_len != sizeof(meta.history_id) || memcmp(history,
+		    meta.history_id, sizeof(meta.history_id)) != 0);
+		full = data != NULL && (!same_peer || history_changed ||
+		    meta.last < last || (meta.has_first && meta.first > last &&
+		    meta.first - last > 1));
 		vit = NULL;
 		while (data != NULL && !full && (e = ucl_object_iterate(
 		    ucl_object_lookup(data, "events"), &vit, true)) != NULL) {
@@ -12376,19 +12390,32 @@ stamp_tick(const ucl_object_t *st, time_t now, ucl_object_t *due)
 			    ucl_object_key(e));
 			if (ucl_object_lookup(seen, ref) != NULL)
 				continue;
-			if ((!full && ucl_object_lookup(covered, ref) != NULL) ||
+			if ((same_peer && !full &&
+			    ucl_object_lookup(covered, ref) != NULL) ||
 			    (data != NULL && stamp_read(fsid, ucl_object_key(e),
 			    "read from its agent: not the half its far end was "
 			    "given")))
 				put(seen, ref, B(true));
 		}
-		if (data != NULL)
-			put(cursors, fsid, I(ucl_object_toint(ucl_object_lookup(
-			    data, "last"))));
+		if (data != NULL) {
+			next = ucl_object_typed_new(UCL_OBJECT);
+			put(next, "uri", S(uri));
+			put(next, "peer", S(peer));
+			put(next, "last", I((int64_t)meta.last));
+			if (meta.has_history_id)
+				put(next, "history", ucl_object_fromlstring(
+				    (const char *)meta.history_id,
+				    sizeof(meta.history_id)));
+			put(saved, fsid, next);
+		} else if (same_peer)
+			put(saved, fsid,
+			    ucl_object_ref((ucl_object_t *)(uintptr_t)cursor));
 		if (ans != NULL)
 			ucl_object_unref(ans);
 	}
 	ucl_object_unref(fars);
+	ucl_object_unref(cursors);
+	cursors = saved;
 	if (covered != NULL)
 		ucl_object_unref(covered);
 	covered = seen;

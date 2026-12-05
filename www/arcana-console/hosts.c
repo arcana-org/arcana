@@ -271,6 +271,7 @@ struct call {
 	char			 logname[129];	/* log: the file */
 	uint64_t		 pos;		/* log: from where; history: after when */
 	bool			 has_pos;
+	struct ygula_events_meta *event_meta;
 	uint32_t		 lines;		/* log: at most */
 	bool			 fresh;		/* a connection of its own, not kept */
 	/* A live read: each step the host tells as it runs, as JSON. */
@@ -617,6 +618,7 @@ static bool	pool_take_own(const char *, const char *, bool,
 		    struct pooled *);
 static const char *hosts_dial(const char *, const char *, cbl_conn **,
 		    cbl_tls **);
+static bool	events_history_cached(cbl_conn *);
 
 static bool
 is_sctp(const char *uri)
@@ -3266,8 +3268,9 @@ connected:
 		break;
 	case OP_EVENTS:
 		ysteps_begin(conn, c, &ys);
-		ok = events_read(conn, c->uri, c->has_pos, c->pos, false, &e,
-		    NULL, ywhy, sizeof(ywhy)) == 0;
+		ok = events_read(conn, c->uri, c->has_pos, c->pos,
+		    c->event_meta != NULL && events_history_cached(conn), &e,
+		    c->event_meta, ywhy, sizeof(ywhy)) == 0;
 		ysteps_end(conn, &ys, &steps, &nsteps);
 		if (!ok)
 			put_str(top, "error", ywhy);
@@ -5738,6 +5741,33 @@ events_have_history(cbl_conn *conn)
 	return (have);
 }
 
+/*
+ * On the Console's outgoing Agent connections the application data
+ * holds the manager's discovery result.  A shared SCTP association may
+ * have more than one borrower.  Use the pool lock for the saved value,
+ * leaving it unlocked while the Agent is asked.
+ */
+static bool
+events_history_cached(cbl_conn *conn)
+{
+	static char	 present, absent;
+	void		*known, *found;
+
+	pthread_mutex_lock(&pool_lock);
+	known = cbl_conn_udata(conn);
+	pthread_mutex_unlock(&pool_lock);
+	if (known == NULL) {
+		found = events_have_history(conn) ? &present : &absent;
+		pthread_mutex_lock(&pool_lock);
+		if ((known = cbl_conn_udata(conn)) == NULL) {
+			cbl_conn_set_udata(conn, found);
+			known = found;
+		}
+		pthread_mutex_unlock(&pool_lock);
+	}
+	return (known == &present);
+}
+
 /* Read on the workflow's own subscription and as the same reader. */
 int
 hosts_events_on(cbl_conn *conn, const char *uri, uint64_t after,
@@ -5762,12 +5792,29 @@ char *
 hosts_events(const char *uri, const char *peer, const char *name,
     uint64_t after, int *status)
 {
+
+	return (hosts_events_with_meta(uri, peer, name, after, status, NULL));
+}
+
+/* The manager alone negotiates pooled reads with history metadata. */
+char *
+hosts_events_with_meta(const char *uri, const char *peer, const char *name,
+    uint64_t after, int *status, struct ygula_events_meta *meta)
+{
 	struct call	*c;
 
+	if (meta != NULL) {
+		memset(meta, 0, sizeof(*meta));
+		if (acting.kind != P_CONSOLE) {
+			*status = 403;
+			return (NULL);
+		}
+	}
 	c = xcalloc(1, sizeof(*c));
 	c->op = OP_EVENTS;
 	c->reads = true;
 	c->has_pos = true;
 	c->pos = after;
+	c->event_meta = meta;
 	return (self_call(c, uri, peer, name, "events", status));
 }

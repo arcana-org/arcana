@@ -20251,8 +20251,10 @@ ATF_TC_BODY(sdwan_loop, tc)
 	resp_free(&r);
 }
 
-/* Hosts a and b on the stand-in agent, b by another spelling of its
- * socket: their ids into sa and sb. */
+/* A test may put a pauseable relay in front of b's socket. */
+static int r4_b_relay = -1;
+
+/* Hosts a and b on the stand-in agent, their ids into sa and sb. */
 static void
 r4_hosts(char *sa, char *sb, size_t len)
 {
@@ -20261,7 +20263,8 @@ r4_hosts(char *sa, char *sb, size_t len)
 	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
 	snprintf(uri, sizeof(uri), "unix:%s/jgd.sock", cwd);
 	host_add("a", uri, sa, len);
-	snprintf(uri, sizeof(uri), "unix:%s/./jgd.sock", cwd);
+	snprintf(uri, sizeof(uri), "unix:%s/%s", cwd,
+	    r4_b_relay >= 0 ? "sensor.sock" : "./jgd.sock");
 	host_add("b", uri, sb, len);
 }
 
@@ -24000,6 +24003,80 @@ ATF_TC_BODY(sdwan_apply_stamp_read_retry, tc)
 	sleep(6);
 	ATF_CHECK(system("awk '/its probes made again by the console/ { n++ } "
 	    "END { exit(n != 1) }' data/sdwan-audit.jsonl") == 0);
+}
+
+CONSOLE_TC_LONG(sdwan_apply_stamp_history, "SD-WAN refreshes its peer half "
+    "after an Agent restart with overlapping event numbers")
+ATF_TC_BODY(sdwan_apply_stamp_history, tc)
+{
+	struct authn	 a;
+	struct resp	 r;
+	FILE		*fp;
+	char		 sa[16], sb[16], doc[8192], lifn[32], laddr[64];
+	char		 refa[80], refb[80], ha[64], hb[64], now[64];
+	char		 next[45], marker[80];
+	uint64_t	 old, head;
+	int		 i;
+
+	need_fibs(2);
+	ATF_REQUIRE(setenv("FAKE_STAMP_READ", "sdwan-key-gif103.pem", 1) == 0);
+	r4_b_relay = workflow_sensor_bridge();
+	ATF_REQUIRE(write(r4_b_relay, "+", 1) == 1);
+	sdwan_apply_start(tc, &a, sa, sb, sizeof(sa), doc, sizeof(doc), lifn,
+	    sizeof(lifn), laddr, sizeof(laddr));
+	sdwan_apply_done();
+	snprintf(refa, sizeof(refa), "${stamp:%s:gif102}", sa);
+	snprintf(refb, sizeof(refb), "${stamp:%s:gif103}", sb);
+	stamp_sent_of(sb, refa, ha, sizeof(ha));
+	stamp_sent_of(sa, refb, hb, sizeof(hb));
+	ATF_REQUIRE(strlen(ha) == 44 && strlen(hb) == 44);
+
+	workflow_sensor_lines("lab stamp old head", 16);
+	old = workflow_sensor_event(sa, "lab stamp old head\"");
+	sleep(7);	/* The manager polls b while its old history is available. */
+	ATF_REQUIRE(write(r4_b_relay, "-", 1) == 1);
+	ATF_REQUIRE_EQ(0, system("umask 077 && openssl genpkey -algorithm "
+	    "X25519 -out stamp-history.next && openssl pkey -in "
+	    "stamp-history.next -pubout -outform DER | tail -c 32 | "
+	    "openssl base64 -A > stamp-history.pub"));
+	ATF_REQUIRE((fp = fopen("stamp-history.pub", "r")) != NULL);
+	ATF_REQUIRE_EQ(sizeof(next) - 1, fread(next, 1, sizeof(next) - 1, fp));
+	ATF_REQUIRE_EQ(0, fclose(fp));
+	next[sizeof(next) - 1] = '\0';
+	ATF_REQUIRE(strcmp(next, hb) != 0);
+	ATF_REQUIRE_EQ(0, rename("stamp-history.next", "sdwan-key-gif103.pem"));
+	agent_restart();
+
+	snprintf(marker, sizeof(marker), "\"public\":\"%s\"", next);
+	head = workflow_sensor_event(sa, marker);
+	ATF_REQUIRE_MSG(head <= old, "the key event passed the old head");
+	/* Keep b paused until the new history has passed the old head. */
+	for (i = 0; head <= old + 32 && i < 40; i++) {
+		snprintf(marker, sizeof(marker), "lab stamp overlap %d", i);
+		workflow_sensor_lines(marker, 16);
+		strlcat(marker, "\"", sizeof(marker));
+		head = workflow_sensor_event(sa, marker);
+	}
+	ATF_REQUIRE_MSG(head > old + 32, "the restarted journal did not overlap");
+	put("stamp-read.refuse", "");
+	ATF_REQUIRE(write(r4_b_relay, "+", 1) == 1);
+	wait_for("stamp-read.refused");
+	sleep(6);
+	stamp_sent_of(sa, refb, now, sizeof(now));
+	ATF_CHECK_STREQ(hb, now);
+	ATF_REQUIRE_EQ(0, unlink("stamp-read.refuse"));
+	ATF_REQUIRE_MSG(stamp_given(sa, refb, hb, now, sizeof(now)),
+	    "the peer's retained change was not recovered after the failed read");
+	ATF_CHECK_STREQ(next, now);
+	sdwan_wait(&r);
+	ATF_CHECK_STREQ("done", jstr(&r, "apply.state"));
+	resp_free(&r);
+	stamp_sent_of(sb, refa, now, sizeof(now));
+	ATF_CHECK_STREQ(ha, now);
+	sleep(6);
+	ATF_CHECK(system("awk '/its probes made again by the console/ { n++ } "
+	    "END { exit(n != 1) }' data/sdwan-audit.jsonl") == 0);
+	close(r4_b_relay);
 }
 
 /*
@@ -37035,6 +37112,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, sdwan_apply_change);
 	ATF_TP_ADD_TC(tp, sdwan_apply_stamp_half);
 	ATF_TP_ADD_TC(tp, sdwan_apply_stamp_read_retry);
+	ATF_TP_ADD_TC(tp, sdwan_apply_stamp_history);
 	ATF_TP_ADD_TC(tp, sdwan_apply);
 	ATF_TP_ADD_TC(tp, feeds_local);
 	ATF_TP_ADD_TC(tp, sdwan_uswe);

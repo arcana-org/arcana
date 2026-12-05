@@ -68,7 +68,10 @@ int	ygula_events(cbl_conn *conn, bool has_after, uint64_t after,
 	    ucl_object_t **data, char *err, size_t errlen);
 struct ygula_events_meta {
 	bool		has_last;
+	bool		has_first;
 	bool		has_history_id;
+	uint64_t	last;
+	uint64_t	first;
 	uint8_t		history_id[16];
 };
 int	ygula_events_with_meta(cbl_conn *, bool, uint64_t, bool,

@@ -680,6 +680,9 @@ ygula_events_with_meta(cbl_conn *conn, bool has_after, uint64_t after,
 	    errlen)) == 0) {
 		if (meta != NULL) {
 			meta->has_last = out.has_last;
+			meta->has_first = out.has_first;
+			meta->last = out.last;
+			meta->first = out.first;
 			meta->has_history_id = out.history_id.p != NULL &&
 			    out.history_id.len == sizeof(meta->history_id);
 			if (meta->has_history_id)
