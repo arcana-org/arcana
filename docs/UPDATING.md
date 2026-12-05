@@ -93,6 +93,13 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.34
+
+- The Console reads saved Threat Feeds definitions and status in a worker.
+  Concurrent reads share the work. Requests arriving after a lookup
+  starts get a fresh view, including when the feed is read through the
+  RESTCONF root. A slow lookup leaves other workers available.
+
 ### Console 0.495.33 and Agent 0.352.37
 
 - RESTCONF host reads now check for Settings file changes in a worker.
