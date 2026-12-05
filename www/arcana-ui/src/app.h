@@ -1398,6 +1398,12 @@ struct res {
 	char		 error[256];	/* why the read failed, or "" */
 	unsigned	 gen;		/* a reply not the latest is dropped */
 };
+struct plugin_scope {
+	char		 jail[sizeof(app.jail)];	/* "" for the host */
+	bool		 picked;	/* explicitly selected */
+};
+bool		 res_select_plugin(struct res *, struct plugin_scope *,
+		    const struct server *, const char *, const char *);
 void		 res_load(struct res *, const char *, const char *);
 void		 res_yread(struct res *, const char *, const char *,
 		    const char *, ucl_object_t *(*)(const ucl_object_t *));

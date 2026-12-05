@@ -75,6 +75,40 @@ res_drop(struct res *r)
 	r->loading = false;
 }
 
+/* Select the plugin's jail before drawing or submitting a form. An explicit
+ * choice lasts while that jail is running on the same host. */
+bool
+res_select_plugin(struct res *r, struct plugin_scope *scope,
+    const struct server *s, const char *plugin, const char *choice)
+{
+	const char	*state;
+	bool		 new_host;
+
+	new_host = strcmp(s->id, r->sid) != 0;
+	if (choice != NULL)
+		scope->picked = true;
+	else {
+		if (new_host)
+			scope->picked = false;
+		else if (scope->picked && scope->jail[0] != '\0' &&
+		    s->list != NULL) {
+			state = jstr(find_jail(s, scope->jail), "state");
+			scope->picked = state != NULL &&
+			    strcmp(state, "running") == 0;
+		}
+		choice = scope->picked ? scope->jail : plugin_anywhere(s, plugin);
+	}
+	if (choice == NULL)
+		choice = "";
+	if (!new_host && strcmp(scope->jail, choice) == 0)
+		return (false);
+	if (choice != scope->jail)
+		strlcpy(scope->jail, choice, sizeof(scope->jail));
+	strlcpy(r->sid, s->id, sizeof(r->sid));
+	res_drop(r);
+	return (true);
+}
+
 /* Asked for, of a host, at a URL; another host's read is dropped first. */
 void
 res_load(struct res *r, const char *sid, const char *url)

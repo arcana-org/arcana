@@ -33,8 +33,7 @@ static struct {
 	double		 fetched;
 	bool		 compare;	/* the comparison's form open */
 	bool		 conf;		/* the flags' form open */
-	bool		 picked;	/* where, chosen by hand: jail */
-	char		 jail[sizeof(app.jail)];	/* "" the host */
+	struct plugin_scope scope;
 	char		 prof[40];	/* the relay picked: a profile, "" the
 					 * plain one (arcana_relay_flags) */
 	char		 shown[40];	/* the one shown, and its jobs': the
@@ -61,6 +60,7 @@ rl_load_monitors(const char *sid)
 }
 
 static void rl_load(const char *);
+static bool rl_scope(const struct server *, const char *);
 
 /* While shown, both read again every few seconds, the last kept. */
 void
@@ -69,25 +69,30 @@ relay_tick(double now)
 	struct server	*s;
 
 	if (!app.visible || app.node != NODE_HOST || app.tab != TAB_RELAY ||
-	    rl.r.loading || rl.r.o == NULL || now - rl.fetched <
-	    RELAY_TICK_MS || (s = cur_server()) == NULL)
+	    (s = cur_server()) == NULL || rl_scope(s, NULL) || rl.r.loading ||
+	    rl.r.o == NULL || now - rl.fetched < RELAY_TICK_MS)
 		return;
 	rl.fetched = now;
 	rl_load(s->id);
 	rl_load_monitors(s->id);
 }
 
-/* Where the relay is looked for: picked here, else where the host says
- * the plugin is, else the host. */
-static const char *
-rl_where(const struct server *s)
+/*
+ * Reconcile the picker and the resource before drawing or acting.
+ * Only a different host or jail invalidates the data and its editors.
+ */
+static bool
+rl_scope(const struct server *s, const char *jail)
 {
-	const char	*at;
 
-	if (rl.picked)
-		return (rl.jail);
-	at = plugin_anywhere(s, "speederv2");
-	return (at != NULL ? at : "");
+	if (!res_select_plugin(&rl.r, &rl.scope, s, "speederv2", jail))
+		return (false);
+	rl.compare = rl.conf = rl.adding = rl.port = false;
+	rl.prof[0] = rl.shown[0] = '\0';
+	if (app.modal == MODAL_CONFIRM &&
+	    strncmp(app.confirm.act, "rl-", 3) == 0)
+		app.modal = MODAL_NONE;
+	return (true);
 }
 
 /* The editor belongs to one jail, the monitor inventory to the host. */
@@ -95,7 +100,7 @@ void
 relay_job_done(const struct server *s, const char *jail)
 {
 
-	if (strcmp(rl.r.sid, s->id) == 0 && strcmp(rl_where(s), jail) == 0)
+	if (strcmp(rl.r.sid, s->id) == 0 && strcmp(rl.scope.jail, jail) == 0)
 		res_drop(&rl.r);
 	if (strcmp(rl.m.sid, s->id) == 0)
 		res_drop(&rl.m);
@@ -127,14 +132,11 @@ rl_conv(const ucl_object_t *o)
 static void
 rl_load(const char *sid)
 {
-	struct server	*s;
-	char		 in[sizeof(rl.jail) + sizeof("{\"jail\":\"\"}")], *q;
+	char		 in[sizeof(rl.scope.jail) + sizeof("{\"jail\":\"\"}")], *q;
 
-	if (strcmp(sid, rl.r.sid) != 0)
-		rl.picked = false;
 	snprintf(in, sizeof(in), "{}");
-	if ((s = cur_server()) != NULL && rl_where(s)[0] != '\0') {
-		q = json_quote(rl_where(s));
+	if (rl.scope.jail[0] != '\0') {
+		q = json_quote(rl.scope.jail);
 		snprintf(in, sizeof(in), "{\"jail\":%s}", q);
 		free(q);
 	}
@@ -146,14 +148,14 @@ rl_load(const char *sid)
  * change that cuts the console's own way to the host is undone.
  */
 static const char *
-rl_extra(struct server *s, bool safe)
+rl_extra(bool safe)
 {
-	static char	 extra[sizeof(rl.jail) + sizeof(",\"jail\":\"\"")];
+	static char	 extra[sizeof(rl.scope.jail) + sizeof(",\"jail\":\"\"")];
 	char		*q;
 
-	if (rl_where(s)[0] == '\0')
+	if (rl.scope.jail[0] == '\0')
 		return (safe ? ",\"safe\":true" : NULL);
-	q = json_quote(rl_where(s));
+	q = json_quote(rl.scope.jail);
 	snprintf(extra, sizeof(extra), ",\"jail\":%s", q);
 	free(q);
 	return (extra);
@@ -177,8 +179,8 @@ rl_send(struct server *s, const char *verb, const char *const *words,
 		w[n++] = pw;
 		words = w;
 	}
-	json = job_json("speeder", verb, words, n, NULL, rl_extra(s, true));
-	job_send(s, json, title, JOB_RELAY, rl_where(s));
+	json = job_json("speeder", verb, words, n, NULL, rl_extra(true));
+	job_send(s, json, title, JOB_RELAY, rl.scope.jail);
 }
 
 /* Its package being installed where the tab looks. */
@@ -205,8 +207,8 @@ rl_monitor_send(struct server *s, const char *verb, const char *const *w,
 {
 	char	*json;
 
-	json = job_json("monitor", verb, w, n, NULL, rl_extra(s, false));
-	job_send(s, json, title, JOB_RELAY, rl_where(s));
+	json = job_json("monitor", verb, w, n, NULL, rl_extra(false));
+	job_send(s, json, title, JOB_RELAY, rl.scope.jail);
 }
 
 static void
@@ -478,7 +480,7 @@ cmp_monitor(struct server *s, const char *name)
 	while ((m = ucl_object_iterate(jget(rl.m.o, "monitors"), &it, true)) !=
 	    NULL) {
 		j = jstr(m, "jail") != NULL ? jstr(m, "jail") : "";
-		if (strcmp(j, rl_where(s)) == 0 && jstr(m, "id") != NULL &&
+		if (strcmp(j, rl.scope.jail) == 0 && jstr(m, "id") != NULL &&
 		    strcmp(jstr(m, "id"), name) == 0)
 			return (m);
 	}
@@ -751,9 +753,14 @@ view_relay(struct html *h, struct server *s)
 	ucl_object_iter_t	 it;
 	bool			 running, enabled, set;
 
+	(void)rl_scope(s, NULL);
 	h_raw(h, "<div class=\"toolbar\"><label class=\"secpick\">Where "
-	    "<select data-input=\"rl-where\"><option value=\"\"");
-	if (rl_where(s)[0] == '\0')
+	    "<select data-input=\"rl-where\" id=\"rl-where-");
+	h_txt(h, s->id);
+	h_raw(h, "/");
+	h_txt(h, rl.scope.jail);
+	h_raw(h, "\"><option value=\"\"");
+	if (rl.scope.jail[0] == '\0')
 		h_raw(h, " selected");
 	h_raw(h, ">the host</option>");
 	it = NULL;
@@ -764,7 +771,7 @@ view_relay(struct html *h, struct server *s)
 			continue;
 		h_raw(h, "<option");
 		h_attr(h, "value", jstr(e, "name"));
-		if (strcmp(rl_where(s), jstr(e, "name")) == 0)
+		if (strcmp(rl.scope.jail, jstr(e, "name")) == 0)
 			h_raw(h, " selected");
 		h_raw(h, ">jail ");
 		h_txt(h, jstr(e, "name"));
@@ -785,16 +792,16 @@ view_relay(struct html *h, struct server *s)
 		} else
 			h_raw(h, "on this host");
 		/* A jail without pkg: bootstrapped first, as the admin asks. */
-		if (pkg_boot_wanted(s, rl_where(s))) {
+		if (pkg_boot_wanted(s, rl.scope.jail)) {
 			h_raw(h, ": a plugin, the port net/udpspeeder.</span>"
 			    "</div>");
-			(void)pkg_boot_box(h, s, rl_where(s));
+			(void)pkg_boot_box(h, s, rl.scope.jail);
 		} else
 			h_fmt(h, ": a plugin, the port net/udpspeeder.</span>"
 			    "<button class=\"primary small\" data-act=\""
 			    "rl-install\"%s>%s</button></div>", rl_installing(s,
-			    rl_where(s)) ? " disabled" : "", rl_installing(s,
-			    rl_where(s)) ? "Installing…" : "Install udpspeeder");
+			    rl.scope.jail) ? " disabled" : "", rl_installing(s,
+			    rl.scope.jail) ? "Installing…" : "Install udpspeeder");
 		h_raw(h, "<div class=\"empty\"><p>No FEC relay here.</p><p "
 		    "class=\"dim\">speederv2 carries a tunnel's UDP over a lossy "
 		    "link with forward error correction: redundant packets, so a "
@@ -973,6 +980,8 @@ rl_server(void)
 
 	if ((s = cur_server()) == NULL)
 		toast(true, "No host is chosen");
+	else if (rl_scope(s, NULL) || rl.r.o == NULL)
+		s = NULL;
 	return (s);
 }
 
@@ -1093,12 +1102,8 @@ relay_action(const char *act, const char *arg, const char *value)
 	size_t		 i;
 
 	if (strcmp(act, "input:rl-where") == 0) {
-		rl.picked = true;
-		snprintf(rl.jail, sizeof(rl.jail), "%s", value != NULL ? value :
-		    "");
-		rl.conf = rl.adding = rl.port = false;
-		rl.prof[0] = rl.shown[0] = '\0';
-		res_drop(&rl.r);
+		if ((s = cur_server()) != NULL)
+			(void)rl_scope(s, value != NULL ? value : "");
 		render();
 		return (true);
 	}
@@ -1176,7 +1181,7 @@ relay_action(const char *act, const char *arg, const char *value)
 		return (true);
 	}
 	if (strcmp(act, "rl-install") == 0) {
-		jail = rl_where(s);
+		jail = rl.scope.jail;
 		if (pkg_boot_wanted(s, jail))
 			return (true);
 		qj = json_quote(jail);

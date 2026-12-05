@@ -15391,14 +15391,17 @@ ATF_TC_CLEANUP(pwa_storage_relay, tc)
 	browser_stop();
 }
 
-/* A job from one Relay tab may finish after the operator has changed hosts. */
 /* The host and a jail share the same display name. Jobs and reads are
  * answered in the browser; the disposable Agent only provides inventory. */
 static void
 part_service_jail_scope(const atf_tc_t *tc, bool mail)
 {
+	FILE	*fp;
 
 	prologue(tc, 2);
+	ATF_REQUIRE((fp = fopen("jails", "a")) != NULL);
+	ATF_REQUIRE(fputs("lab 91 inherit /jails/lab\n", fp) >= 0);
+	ATF_REQUIRE(fclose(fp) == 0);
 	run(mail ? "window.scopeMail = true;" : "window.scopeMail = false;");
 	run("const mail = scopeMail, kind = mail ? 'smtpd' : 'speeder', "
 	    "prefix = mail ? 'ml' : 'rl', field = mail ? 'domains' : 'remote'; "
@@ -15436,10 +15439,6 @@ part_service_jail_scope(const atf_tc_t *tc, bool mail)
 	    "reply = (mod, body) => response({[mod + ':output']:body}); "
 	    "window.fetch = (u, o) => { const p = new URL(u.url || u, "
 	    "location.href).pathname; "
-	    "if (p.endsWith('/arcana-jails:jails') && p.includes('/host=')) "
-	    "return Promise.resolve(response({'arcana-jails:jails':{jail:"
-	    "[{name:'lab', jid:91, state:'running'},"
-	    "{name:'gw', jid:92, state:'running'}]}})); "
 	    "if (p.endsWith('/arcana-' + kind + ':' + kind + '/read')) { "
 	    "const jail = JSON.parse(o.body)['arcana-' + kind + ':input']"
 	    ".jail || ''; const v = jail === 'lab' && s.applied ? s.draft : "
@@ -15477,8 +15476,9 @@ part_service_jail_scope(const atf_tc_t *tc, bool mail)
 	wait_js("document.querySelector('#jobs-lanes')?.value === '3'", 10);
 	host_tab(mail ? "mail" : "relay");
 	wait_js("serviceScope.where()?.querySelector('option[value=lab]') && "
-	    "serviceScope.where()?.querySelector('option[value=gw]') && "
-	    "serviceScope.summary().includes(serviceScope.base(''))", 15);
+	    "serviceScope.where()?.querySelector('option[value=gw]')", 15);
+	run("serviceScope.pick('')");
+	wait_js("serviceScope.summary().includes(serviceScope.base(''))", 10);
 	run("serviceScope.pick('lab')");
 	wait_js("serviceScope.summary().includes(serviceScope.base('lab'))", 10);
 	click_when(mail ? "button[data-act=ml-conf]" :
@@ -15724,6 +15724,149 @@ ATF_TC_BODY(pwa_relay_host_scope, tc)
 	    "switching jails retained the previous scope's Relay editor");
 }
 ATF_TC_CLEANUP(pwa_relay_host_scope, tc)
+{
+
+	browser_stop();
+}
+
+/* A refreshed inventory can move both automatically selected plugins. */
+ATF_TC_WITH_CLEANUP(pwa_service_inventory_move);
+ATF_TC_HEAD(pwa_service_inventory_move, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "Mail and Relay follow automatic plugin "
+	    "moves, with each view's read and editor scoped to its selected jail");
+	atf_tc_set_md_var(tc, "timeout", "120");
+}
+ATF_TC_BODY(pwa_service_inventory_move, tc)
+{
+
+	prologue(tc, 1);
+	run("const fetch0 = window.fetch, send = WebSocket.prototype.send; "
+	    "const s = window.pluginMove = {at:'one', spare:'spare', hold:false, "
+	    "pending:[], reads:[], jobs:0}; "
+	    "const rows = () => ({'arcana-jails:jails':{jail:"
+	    "['one','two',s.spare].map((name,i) => ({name,jid:80+i,"
+	    "state:'running',vnet:true,plugin:name === s.at ? "
+	    "['smtpd','speederv2'] : []}))}}); "
+	    "const reply = (obj,status=200) => new Response(JSON.stringify(obj), "
+	    "{status,headers:{'Content-Type':'application/yang-data+json'}}); "
+	    "WebSocket.prototype.send = function(t) { "
+	    "if (typeof t === 'string' && this.url.endsWith('/api/stream')) { "
+	    "const m = JSON.parse(t); if (m.path === 'arcana-jails:jails') { "
+	    "s.sid = m.server; const body = rows(); queueMicrotask(() => "
+	    "this.dispatchEvent(new MessageEvent('message', "
+	    "{data:JSON.stringify({id:m.id,status:200,reply:body})}))); "
+	    "return; } } return send.call(this,t); }; "
+	    "window.fetch = async (u,o) => { const p = new URL(u.url || u, "
+	    "location.href).pathname, host=p.split('/').find(x=>x.startsWith('host=')); "
+	    "if (!host) return fetch0(u,o); "
+	    "if (p.endsWith('/arcana-jails:jails')) { s.sid = host.slice(5); "
+	    "return reply(rows()); } "
+	    "if (p.endsWith('/arcana-host:host')) { const r = await fetch0(u,o); "
+	    "if (!r.ok) return r; const j = await r.json(); "
+	    "if (j['arcana-host:host']) j['arcana-host:host'].plugin = []; "
+	    "return reply(j); } "
+	    "if (p.endsWith('/arcana-jobs:submit')) { s.jobs++; "
+	    "return reply({'ietf-restconf:errors':{error:[{"
+	    "'error-message':'Unexpected fixture job'}]}},400); } "
+	    "const m=p.endsWith('/arcana-smtpd:smtpd/read') ? 'arcana-smtpd' : "
+	    "p.endsWith('/arcana-speeder:speeder/read') ? 'arcana-speeder' : ''; "
+	    "if (!m) return fetch0(u,o); "
+	    "const jail = JSON.parse(o.body)[m+':input'].jail || 'host'; "
+	    "s.reads.push([m,jail]); "
+	    "const remote = '192.0.2.'+(jail==='one'?61:jail==='two'?62:63)+"
+	    "':19000'; const body = m === 'arcana-smtpd' ? "
+	    "{installed:true,running:true,enabled:true,jail,spec:JSON.stringify("
+	    "{listeners:[{on:'localhost'}],domains:[jail+'.example.test']})} : "
+	    "{installed:true,running:true,role:'client',"
+	    "flags:'-c -l127.0.0.1:18000 -r'+remote,"
+	    "listen:'127.0.0.1:18000',remote,jail}; "
+	    "const r = reply({[m+':output']:body}); "
+	    "if (jail === 'two' && s.hold) "
+	    "return new Promise(resolve => s.pending.push(() => resolve(r))); "
+	    "return r; };");
+	run("const s = pluginMove; "
+	    "s.mail = () => document.querySelector('.mailview dl.kv')?.textContent; "
+	    "s.relay = () => document.querySelector('.relayview dl.kv')?.textContent; "
+	    "s.pick = p => document.querySelector('[data-input='+p+'-where]'); "
+	    "s.editor = p => document.querySelector(p === 'ml' ? "
+	    "'form[data-form=ml-conf] [name=domains]' : "
+	    "'form[data-form=rl-conf] [name=remote]'); "
+	    "s.announce = () => window.arcanaStream.dispatchEvent("
+	    "new MessageEvent('fleet',{data:JSON.stringify({"
+	    "'ietf-restconf:notification':{'arcana-fleet:fleet':{host:[{id:s.sid,"
+	    "'arcana-events:event':{kind:'arcana-events:jail-state',"
+	    "'jail-state':{jail:s.at,state:'running'}}}]}}})})); "
+	    "s.release = () => {s.hold=false;s.pending.splice(0).forEach(f=>f());}; "
+	    "s.choose = (p,v) => {const el=s.pick(p); el.value=v; "
+	    "el.dispatchEvent(new Event('input',{bubbles:true}));};");
+	host_open(NULL);
+	host_tab("jails");
+	wait_js("document.querySelector('#j-one') && "
+	    "document.querySelector('#j-two') && pluginMove.sid", 15);
+	host_tab("mail");
+	wait_js("pluginMove.pick('ml')?.value === 'one' && "
+	    "pluginMove.mail()?.includes('one.example.test')", 15);
+	host_tab("relay");
+	wait_js("pluginMove.pick('rl')?.value === 'one' && "
+	    "pluginMove.relay()?.includes('192.0.2.61:19000')", 15);
+	host_tab("mail");
+	wait_js("window.arcanaStream?.readyState === 1 && "
+	    "Object.values(window.arcanaStreams || {}).includes('fleet') && "
+	    "pluginMove.sid", 10);
+
+	/* An unrelated inventory update leaves the current draft and cursor. */
+	click_when("button[data-act=ml-conf]", 10);
+	run("const s = pluginMove; s.draft = s.editor('ml'); "
+	    "s.draft.value='pending.example.test'; s.draft.focus(); "
+	    "s.draft.setSelectionRange(2, 2); s.spare='other'; s.announce();");
+	wait_js("Array.from(pluginMove.pick('ml').options).some("
+	    "o => o.value === 'other')", 10);
+	ATF_CHECK_MSG(js_true("pluginMove.editor('ml') === pluginMove.draft && "
+	    "document.activeElement === pluginMove.draft && "
+	    "pluginMove.draft.value === 'pending.example.test' && "
+	    "pluginMove.draft.selectionStart === 2"),
+	    "an unrelated jail inventory update discarded the Mail draft");
+	click_when("button[data-act=ml-enable][data-arg=no]", 10);
+	wait_js("document.querySelector('form[data-form=confirm]')", 10);
+	run("const s = pluginMove; s.hold=true; s.at='two'; s.announce();");
+	wait_js("pluginMove.pick('ml')?.value === 'two'", 15);
+	ATF_CHECK_MSG(js_true("!pluginMove.mail() && !pluginMove.draft.isConnected "
+	    "&& !document.querySelector('form[data-form=confirm]')"),
+	    "Mail kept previous-jail data, editor or confirmation during the move");
+	run("pluginMove.release();");
+	wait_js("pluginMove.mail() || pluginMove.editor('ml')", 15);
+	ATF_CHECK_MSG(js_true("pluginMove.mail()?.includes('two.example.test')"),
+	    "Mail did not read the configuration in the new jail");
+
+	/* Relay still has a cached read from the previously selected jail. */
+	run("pluginMove.hold=true;");
+	host_tab("relay");
+	wait_js("pluginMove.pick('rl')?.value === 'two'", 15);
+	ATF_CHECK_MSG(!js_true("pluginMove.relay()?.includes('192.0.2.61:19000')"),
+	    "Relay showed the previous jail's configuration while loading");
+	run("pluginMove.release();");
+	wait_js("pluginMove.relay()", 15);
+	ATF_CHECK_MSG(js_true("pluginMove.relay().includes('192.0.2.62:19000')"),
+	    "Relay did not read the configuration in the new jail");
+	ATF_CHECK_MSG(js_true("pluginMove.reads.some(([m,j]) => "
+	    "m === 'arcana-smtpd' && j === 'two') && "
+	    "pluginMove.reads.some(([m,j]) => m === 'arcana-speeder' && "
+	    "j === 'two') && pluginMove.jobs === 0"),
+	    "the automatic move must read both installations without any jobs");
+
+	/* A manual selection of the same jail survives an automatic move. */
+	host_tab("mail");
+	run("const s=pluginMove; s.choose('ml','two'); s.spare='again'; "
+	    "s.at='one'; s.announce();");
+	wait_js("Array.from(pluginMove.pick('ml').options).some("
+	    "o => o.value === 'again') && pluginMove.mail()", 10);
+	ATF_CHECK_MSG(js_true("pluginMove.pick('ml').value === 'two' && "
+	    "pluginMove.mail()?.includes('two.example.test')"),
+	    "a manual selection did not survive the plugin inventory change");
+}
+ATF_TC_CLEANUP(pwa_service_inventory_move, tc)
 {
 
 	browser_stop();
@@ -20279,6 +20422,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pwa_map_full);
 	ATF_TP_ADD_TC(tp, pwa_storage_zfs);
 	ATF_TP_ADD_TC(tp, pwa_host_gaps);
+	ATF_TP_ADD_TC(tp, pwa_service_inventory_move);
 	ATF_TP_ADD_TC(tp, pwa_storage_dma);
 	ATF_TP_ADD_TC(tp, pwa_flows_builder);
 	ATF_TP_ADD_TC(tp, pwa_nettab_kinds);

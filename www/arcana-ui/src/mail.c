@@ -20,8 +20,7 @@ static struct {
 	bool		 conf;		/* the configuration form open */
 	bool		 text;		/* smtpd.conf as text, Arcana's own */
 	char		 table[72];	/* the table being edited, or "" */
-	bool		 picked;	/* where, chosen by hand: jail */
-	char		 jail[sizeof(app.jail)];	/* "" the host */
+	struct plugin_scope scope;
 } ml;
 
 /* Read again at the next draw (the Refresh button). */
@@ -32,18 +31,22 @@ mail_refresh(void)
 	res_drop(&ml.r);
 }
 
-/* Where OpenSMTPD is looked for: the place picked in the tab, else
- * where the host says the plugin is ("" the host itself, a jail's
- * name), else the host. */
-static const char *
-ml_where(const struct server *s)
+/*
+ * Reconcile the picker and the resource before drawing or acting.
+ * Only a different host or jail invalidates the data and its editors.
+ */
+static bool
+ml_scope(const struct server *s, const char *jail)
 {
-	const char	*at;
 
-	if (ml.picked)
-		return (ml.jail);
-	at = plugin_anywhere(s, "smtpd");
-	return (at != NULL ? at : "");
+	if (!res_select_plugin(&ml.r, &ml.scope, s, "smtpd", jail))
+		return (false);
+	ml.conf = ml.text = false;
+	ml.table[0] = '\0';
+	if (app.modal == MODAL_CONFIRM &&
+	    strncmp(app.confirm.act, "ml-", 3) == 0)
+		app.modal = MODAL_NONE;
+	return (true);
 }
 
 /* The Mail editor belongs to the host and jail it shows. */
@@ -51,7 +54,7 @@ void
 mail_job_done(const struct server *s, const char *jail)
 {
 
-	if (strcmp(ml.r.sid, s->id) == 0 && strcmp(ml_where(s), jail) == 0)
+	if (strcmp(ml.r.sid, s->id) == 0 && strcmp(ml.scope.jail, jail) == 0)
 		mail_refresh();
 }
 
@@ -155,15 +158,11 @@ ml_conv(const ucl_object_t *o)
 static void
 ml_load(const char *sid)
 {
-	struct server	*s;
-	char		 in[sizeof(ml.jail) + sizeof("{\"jail\":\"\"}")], *q;
+	char		 in[sizeof(ml.scope.jail) + sizeof("{\"jail\":\"\"}")], *q;
 
-	/* Another host: its own choice. */
-	if (strcmp(sid, ml.r.sid) != 0)
-		ml.picked = false;
 	snprintf(in, sizeof(in), "{}");
-	if ((s = cur_server()) != NULL && ml_where(s)[0] != '\0') {
-		q = json_quote(ml_where(s));
+	if (ml.scope.jail[0] != '\0') {
+		q = json_quote(ml.scope.jail);
 		snprintf(in, sizeof(in), "{\"jail\":%s}", q);
 		free(q);
 	}
@@ -172,14 +171,14 @@ ml_load(const char *sid)
 
 /* A job's extra: the jail it is done in, when OpenSMTPD is a jail's. */
 static const char *
-ml_extra(struct server *s)
+ml_extra(void)
 {
-	static char	extra[sizeof(ml.jail) + sizeof(",\"jail\":\"\"")];
+	static char	extra[sizeof(ml.scope.jail) + sizeof(",\"jail\":\"\"")];
 	char		*q;
 
-	if (ml_where(s)[0] == '\0')
+	if (ml.scope.jail[0] == '\0')
 		return (NULL);
-	q = json_quote(ml_where(s));
+	q = json_quote(ml.scope.jail);
 	snprintf(extra, sizeof(extra), ",\"jail\":%s", q);
 	free(q);
 	return (extra);
@@ -189,7 +188,7 @@ static void
 send(struct server *s, char *json, const char *title)
 {
 
-	job_send(s, json, title, JOB_MAIL, ml_where(s));
+	job_send(s, json, title, JOB_MAIL, ml.scope.jail);
 }
 
 static void
@@ -737,9 +736,14 @@ view_mail(struct html *h, struct server *s)
 	bool			 running;
 
 	/* Where: the host, or any running jail of it, picked here. */
+	(void)ml_scope(s, NULL);
 	h_raw(h, "<div class=\"toolbar\"><label class=\"secpick\">Where "
-	    "<select data-input=\"ml-where\"><option value=\"\"");
-	if (ml_where(s)[0] == '\0')
+	    "<select data-input=\"ml-where\" id=\"ml-where-");
+	h_txt(h, s->id);
+	h_raw(h, "/");
+	h_txt(h, ml.scope.jail);
+	h_raw(h, "\"><option value=\"\"");
+	if (ml.scope.jail[0] == '\0')
 		h_raw(h, " selected");
 	h_raw(h, ">the host</option>");
 	it = NULL;
@@ -750,7 +754,7 @@ view_mail(struct html *h, struct server *s)
 			continue;
 		h_raw(h, "<option");
 		h_attr(h, "value", jstr(e, "name"));
-		if (strcmp(ml_where(s), jstr(e, "name")) == 0)
+		if (strcmp(ml.scope.jail, jstr(e, "name")) == 0)
 			h_raw(h, " selected");
 		h_raw(h, ">jail ");
 		h_txt(h, jstr(e, "name"));
@@ -1148,6 +1152,8 @@ ml_server(void)
 
 	if ((s = cur_server()) == NULL)
 		toast(true, "No host is chosen");
+	else if (ml_scope(s, NULL) || ml.r.o == NULL)
+		s = NULL;
 	return (s);
 }
 
@@ -1168,7 +1174,7 @@ mail_form(const char *form, const ucl_object_t *f)
 		check = jstr(f, "how") != NULL && strcmp(jstr(f, "how"), "check")
 		    == 0;
 		send(s, job_json("smtpd", "conf-text", w1, check ? 1 : 0, jstr(f,
-		    "text"), ml_extra(s)), check ? "smtpd.conf checked" :
+		    "text"), ml_extra()), check ? "smtpd.conf checked" :
 		    "smtpd.conf written");
 		if (!check)
 			ml.text = false;
@@ -1179,7 +1185,7 @@ mail_form(const char *form, const ucl_object_t *f)
 		    v[0] == '\0' || v[strspn(v, "0123456789")] != '\0')
 			return (true);
 		w[0] = v;
-		send(s, job_json("smtpd", "watch", w, 1, NULL, ml_extra(s)),
+		send(s, job_json("smtpd", "watch", w, 1, NULL, ml_extra()),
 		    strcmp(v, "0") == 0 ? "The queue is no fault, however long" :
 		    "The queue's limit set");
 		return (true);
@@ -1193,7 +1199,7 @@ mail_form(const char *form, const ucl_object_t *f)
 		snprintf(title, sizeof(title), "smtpd table %s: entries put in",
 		    w[0]);
 		send(s, job_json("smtpd", "entry", w, 1, jstr(f, "text"),
-		    ml_extra(s)), title);
+		    ml_extra()), title);
 		return (true);
 	}
 	if (strcmp(form, "ml-table") == 0) {
@@ -1202,7 +1208,7 @@ mail_form(const char *form, const ucl_object_t *f)
 		w[0] = jstr(f, "name");
 		snprintf(title, sizeof(title), "smtpd table %s written", w[0]);
 		send(s, job_json("smtpd", "table", w, 1, jstr(f, "text") != NULL ?
-		    jstr(f, "text") : "", ml_extra(s)), title);
+		    jstr(f, "text") : "", ml_extra()), title);
 		ml.table[0] = '\0';
 		return (true);
 	}
@@ -1290,7 +1296,7 @@ mail_form(const char *form, const ucl_object_t *f)
 	free(json);
 	/* Over the admin's own file: said to replace it, as warned. */
 	if (asprintf(&json, "{\"kind\":\"smtpd\",\"verb\":\"conf\",\"text\":%s%s%s}",
-	    q, ml_extra(s) != NULL ? ml_extra(s) : "", conf_own(ml.r.o) ?
+	    q, ml_extra() != NULL ? ml_extra() : "", conf_own(ml.r.o) ?
 	    ",\"force\":true" : "") == -1)
 		abort();
 	free(q);
@@ -1307,12 +1313,8 @@ mail_action(const char *act, const char *arg, const char *value)
 	char		 title[96], body[300];
 
 	if (strcmp(act, "input:ml-where") == 0) {
-		ml.picked = true;
-		snprintf(ml.jail, sizeof(ml.jail), "%s", value != NULL ? value :
-		    "");
-		ml.conf = false;
-		ml.table[0] = '\0';
-		res_drop(&ml.r);
+		if ((s = cur_server()) != NULL)
+			(void)ml_scope(s, value != NULL ? value : "");
 		render();
 		return (true);
 	}
@@ -1355,7 +1357,7 @@ mail_action(const char *act, const char *arg, const char *value)
 		return (true);
 	if (strcmp(act, "ml-install") == 0) {
 		char	*json, *qj;
-		const char *jail = ml_where(s);
+		const char *jail = ml.scope.jail;
 
 		if (pkg_boot_wanted(s, jail))
 			return (true);
@@ -1398,7 +1400,7 @@ mail_action(const char *act, const char *arg, const char *value)
 		w2[1] = value;
 		snprintf(title, sizeof(title), "smtpd table %s: %s taken out",
 		    arg, value);
-		send(s, job_json("smtpd", "unentry", w2, 2, NULL, ml_extra(s)),
+		send(s, job_json("smtpd", "unentry", w2, 2, NULL, ml_extra()),
 		    title);
 		return (true);
 	}
@@ -1415,7 +1417,7 @@ mail_action(const char *act, const char *arg, const char *value)
 		snprintf(title, sizeof(title), "smtpd %s", strcmp(arg, "yes") ==
 		    0 ? "enabled and started" : "stopped and disabled");
 		w[0] = strcmp(arg, "yes") == 0 ? "enable=yes" : "enable=no";
-		send(s, job_json("smtpd", "enable", w, 1, NULL, ml_extra(s)), title);
+		send(s, job_json("smtpd", "enable", w, 1, NULL, ml_extra()), title);
 		return (true);
 	}
 	if (strcmp(act, "ml-pause") == 0 || strcmp(act, "ml-resume") == 0 ||
@@ -1427,7 +1429,7 @@ mail_action(const char *act, const char *arg, const char *value)
 
 		w[0] = arg;
 		snprintf(title, sizeof(title), "smtpd %s %s", verb, arg);
-		send(s, job_json("smtpd", verb, w, 1, NULL, ml_extra(s)), title);
+		send(s, job_json("smtpd", verb, w, 1, NULL, ml_extra()), title);
 		return (true);
 	}
 	return (false);
