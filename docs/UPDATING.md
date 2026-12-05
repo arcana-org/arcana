@@ -93,6 +93,14 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Agent 0.352.35
+
+- Safe edits to securelevel boot settings now check the literal rc.conf
+  assignments before writing. If an original expression cannot be
+  restored, the job stops before its first write. Rollback preserves a
+  later expression even when it evaluates to the value Arcana wrote,
+  and still restores the other setting when it can.
+
 ### Console 0.495.32
 
 - Reading a host through RESTCONF now skips two Settings file lookups
