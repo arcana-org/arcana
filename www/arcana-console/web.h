@@ -135,6 +135,7 @@ struct host_dns;
 struct run_read;
 struct workflow_read;
 struct transfer_read;
+struct feed_read;
 struct store_snapshot;
 struct ucl_object_s;
 struct cplug_waiter;
@@ -150,6 +151,7 @@ struct http_request {
 	struct run_read		*run_read;	/* workflow run snapshot */
 	struct transfer_read	*transfer_read;	/* transfer history */
 	struct store_snapshot	*pfxlist_read;
+	struct feed_read	*feeds_read;
 	struct store_snapshot	*labels_read;
 	struct store_snapshot	*templates_read;
 	struct ucl_object_s	*template_input; /* while apply waits for disk */

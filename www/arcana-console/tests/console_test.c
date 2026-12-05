@@ -33983,6 +33983,163 @@ ATF_TC_BODY(cyang_settings_actions, tc)
 
 #define	CFL	"arcana-console:feed.0.last-fetch"
 
+static void
+feed_view_put(const char *path, const char *name)
+{
+	char	body[512];
+
+	snprintf(body, sizeof(body), "{\"feeds\":[{\"id\":\"lab-disabled\","
+	    "\"name\":\"%s\",\"enabled\":false,"
+	    "\"url\":\"https://unused.invalid/feed\",\"format\":\"plain\","
+	    "\"table\":\"lab_table\",\"interval\":24,\"hosts\":[]}]}", name);
+	put(path, body);
+}
+
+static int
+feed_view_start(const atf_tc_t *tc, struct authn *a)
+{
+	int	fd;
+
+	/* Read only the fixture files, without starting a feed scheduler. */
+	ATF_REQUIRE(mkdir("data", 0700) == 0);
+	ATF_REQUIRE((fd = open("data/feeds-run.lock", O_RDWR | O_CREAT |
+	    O_CLOEXEC, 0600)) != -1);
+	ATF_REQUIRE(flock(fd, LOCK_EX) == 0);
+	feed_view_put("data/feeds.json", "Saved lab feed");
+	put("data/feeds-state.json", "{\"lab-disabled\":{\"error\":"
+	    "\"Saved lab status\"}}");
+	ATF_REQUIRE(setenv("FAKE_CONFIG_DOC_READ", "1", 1) == 0);
+	start(tc, 0, NULL);
+	enrol(a);
+	return (fd);
+}
+
+CONSOLE_TC(feeds_reads_responsive, "Saved threat-feed definitions and "
+    "status wait for disk off the HTTP loop")
+ATF_TC_BODY(feeds_reads_responsive, tc)
+{
+	static const char collection[] = CC "threat-feeds";
+	static const char item[] = CF "lab-disabled";
+	struct authn	 a;
+	struct resp	 r;
+	char		 etag[64], hdr[96];
+	int		 fd;
+
+	fd = feed_view_start(tc, &a);
+	check_read_responsive("feed-definitions.hold", collection,
+	    "arcana-console:threat-feeds.feed.0.name", "Saved lab feed");
+	check_read_responsive("feed-state.hold", item,
+	    "arcana-console:feed.0.error", "Saved lab status");
+	check_read_responsive("feed-state.hold", "/restconf/data",
+	    "arcana-console:threat-feeds.feed.0.error", "Saved lab status");
+
+	http("GET", item, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE(resp_header(&r, "etag", etag, sizeof(etag)) != NULL);
+	resp_free(&r);
+	snprintf(hdr, sizeof(hdr), "If-None-Match: %s\r\n", etag);
+	http_with("GET", item, hdr, NULL, &r);
+	EXPECT(&r, 304);
+	resp_free(&r);
+
+	put("data/feeds-state.json", "[]");
+	http("GET", collection, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("lab-disabled", jstr(&r,
+	    "arcana-console:threat-feeds.feed.0.id"));
+	ATF_CHECK(jstr(&r, "arcana-console:threat-feeds.feed.0.error") == NULL);
+	resp_free(&r);
+	close(fd);
+}
+
+static pid_t
+feed_root_read(const char *name)
+{
+	struct resp	 r;
+	const char	*value;
+	pid_t		 pid;
+
+	ATF_REQUIRE((pid = fork()) != -1);
+	if (pid != 0)
+		return (pid);
+	http("GET", "/restconf/data", NULL, &r);
+	value = jstr(&r, "arcana-console:threat-feeds.feed.0.name");
+	if (r.status != 200 || value == NULL || strcmp(value, name) != 0) {
+		fprintf(stderr, "root expected %s, got %s (HTTP %d)\n", name,
+		    value != NULL ? value : "no feed", r.status);
+		_exit(1);
+	}
+	_exit(0);
+}
+
+static off_t
+feed_read_count(const char *path)
+{
+	struct stat sb;
+
+	return (stat(path, &sb) == 0 ? sb.st_size : 0);
+}
+
+CONSOLE_TC(feeds_reads_overlap, "Overlapping root reads leave a worker "
+    "available and later requests see the replaced feed document")
+ATF_TC_BODY(feeds_reads_overlap, tc)
+{
+	struct authn	 a;
+	struct resp	 r;
+	pid_t		 readers[4], probe;
+	int		 fd, status;
+	bool		 responsive;
+	const char	*expect;
+
+	fd = feed_view_start(tc, &a);
+	pfxlists_read_seed();
+	put("feed-overlap.hold", "");
+	readers[0] = feed_root_read("Saved lab feed");
+	wait_for("read.started");
+
+	/* The active read has already opened the old definitions. */
+	feed_view_put("data/replacement.json", "Later lab feed");
+	ATF_REQUIRE(rename("data/replacement.json", "data/feeds.json") == 0);
+	put("feed-roots.count", "");
+	for (size_t i = 1; i < nitems(readers); i++)
+		readers[i] = feed_root_read("Later lab feed");
+	for (int i = 0; i < 150 &&
+	    feed_read_count("feed-roots.count") < 3; i++)
+		usleep(20000);
+	ATF_CHECK_EQ(3, feed_read_count("feed-roots.count"));
+
+	/* For the unbounded control, prove all four workers are held. */
+	expect = getenv("ARCANA_FEEDS_EXPECT_WORKERS");
+	if (expect != NULL) {
+		for (int i = 0; i < 150 &&
+		    feed_read_count("read.started") < atoi(expect); i++)
+			usleep(20000);
+		ATF_CHECK_EQ(atoi(expect), feed_read_count("read.started"));
+	}
+
+	ATF_REQUIRE((probe = fork()) != -1);
+	if (probe == 0) {
+		http("GET", prefix_read_path, NULL, &r);
+		if (r.status != 200 || jstr(&r, prefix_read_field) == NULL)
+			_exit(1);
+		put("probe.replied", "");
+		_exit(0);
+	}
+	pstore_wait("probe.replied", &responsive);
+	ATF_CHECK_MSG(responsive, "a worker-backed Prefix Lists read waited "
+	    "for the shared feed file");
+	ATF_CHECK_EQ(1, feed_read_count("read.started"));
+	put("read.release", "");
+	ATF_REQUIRE(waitpid(probe, &status, 0) == probe);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	for (size_t i = 0; i < nitems(readers); i++) {
+		ATF_REQUIRE(waitpid(readers[i], &status, 0) == readers[i]);
+		ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		    "root reader %zu returned the wrong feed version", i);
+	}
+	close(fd);
+}
+
 CONSOLE_TC(feeds_store_unreadable, "Threat-feed edits and actions need "
     "readable definitions, state and pending requests")
 ATF_TC_BODY(feeds_store_unreadable, tc)
@@ -37988,6 +38145,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, authz_scope);
 	ATF_TP_ADD_TC(tp, cyang_push);
 	ATF_TP_ADD_TC(tp, cyang_settings_actions);
+	ATF_TP_ADD_TC(tp, feeds_reads_responsive);
+	ATF_TP_ADD_TC(tp, feeds_reads_overlap);
 	ATF_TP_ADD_TC(tp, feeds_store_unreadable);
 	ATF_TP_ADD_TC(tp, cyang_feeds);
 	ATF_TP_ADD_TC(tp, nacm_user);

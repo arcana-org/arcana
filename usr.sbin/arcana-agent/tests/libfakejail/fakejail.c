@@ -1999,6 +1999,26 @@ stat(const char *path, struct stat *sb)
 	if (base != NULL && getenv("FAKE_PREFIX_LIST_READ") != NULL &&
 	    strcmp(base + 1, "prefix-lists.json") == 0)
 		hold = "prefix-read.hold";
+	if (base != NULL && getenv("FAKE_CONFIG_DOC_READ") != NULL) {
+		if (strcmp(base + 1, "feeds.json") == 0)
+			hold = "feed-definitions.hold";
+		else if (strcmp(base + 1, "feeds-state.json") == 0) {
+			if (access("feed-overlap.hold", F_OK) == 0)
+				pause_reads();
+			else
+				hold = "feed-state.hold";
+		} else if (strcmp(base + 1, "templates.json") == 0 &&
+		    access("feed-roots.count", F_OK) == 0) {
+			int fd;
+
+			fd = open("feed-roots.count", O_WRONLY | O_APPEND |
+			    O_CLOEXEC);
+			if (fd != -1) {
+				(void)write(fd, "\n", 1);
+				close(fd);
+			}
+		}
+	}
 	if (base != NULL && getenv("FAKE_CONFIG_DOC_READ") != NULL &&
 	    strcmp(base + 1, "workflows.json") == 0) {
 		FILE *fp;

@@ -898,6 +898,9 @@ ucl_object_t	*pfxlists_yang(struct http_request *);
 ucl_object_t	*pfxlists_yang_changes(const ucl_object_t *,
 		    const ucl_object_t *);
 int		 pfxlists_save(const ucl_object_t *, char *, size_t);
+bool		 feeds_read(struct http_request *);
+void		 feeds_read_free(struct http_request *);
+const char	*feeds_read_tag(struct http_request *, time_t *);
 ucl_object_t	*feeds_yang(struct http_request *);
 int		 feeds_yang_changes(struct http_request *, const ucl_object_t *,
 		    const ucl_object_t *, ucl_object_t **, char *, size_t);

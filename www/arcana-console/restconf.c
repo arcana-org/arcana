@@ -686,6 +686,7 @@ api_restconf_data_free(struct http_request *req)
 		runs_read_free(req);
 		transfers_read_free(req);
 		cplugs_read_free(req);
+		feeds_read_free(req);
 		store_snapshot_free(&req->pfxlist_read);
 		store_snapshot_free(&req->labels_read);
 		store_snapshot_free(&req->templates_read);
@@ -4419,6 +4420,13 @@ restconf_run_own(struct rcreq *r, cbl_dtree *t, cbl_yarena *a,
 		*status = 500;
 		*json = restconf_errors(500, "out of memory");
 	}
+}
+
+bool
+restconf_own_tag(const char *uri, char *etag, size_t len, time_t *at)
+{
+
+	return (tag_now(uri, 0, etag, len, at));
 }
 
 /* The console's own datastore (uri, its entity-tags') changed: kept. */

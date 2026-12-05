@@ -98,6 +98,7 @@ struct rcreq	*restconf_parse_own(const char *path, const char *query,
 void		 restconf_run_own(struct rcreq *r, struct cbl_dtree *t,
 		    struct cbl_yarena *a, bool *changed, char **json,
 		    int *status);
+bool		 restconf_own_tag(const char *, char *, size_t, time_t *);
 void		 restconf_own_changed(const char *uri);
 /*
  * restconf_media(): the reply's media type as Accept says (RFC 9254's

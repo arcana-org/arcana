@@ -68,10 +68,12 @@
 
 #include "console.h"
 #include "console_version.h"
+#include "restconf.h"
 #include "ynet.h"
 
 #define	FEEDS_FILE	"feeds.json"
 #define	FEEDS_STATE	"feeds-state.json"
+#define	FEEDS_URI	"console:threat-feeds"
 #define	FEEDS_ASKS	"feeds-asks.json"
 #define	FEEDS_LOCK	"feeds.lock"
 #define	FEEDS_RUN	"feeds-run.lock"
@@ -2274,16 +2276,157 @@ feed_yang(const ucl_object_t *j)
 	return (o);
 }
 
+struct feed_read;
+TAILQ_HEAD(feed_readers, feed_read);
+
+struct feed_view {
+	struct task		 task;
+	struct feed_readers	 readers;
+	ucl_object_t		*definitions;
+	ucl_object_t		*state;
+	char			 tag[48];
+	time_t			 at;
+	size_t			 refs;
+};
+
+struct feed_read {
+	struct http_request	*req;
+	struct feed_readers	*waiting;
+	struct feed_view	*view;
+	TAILQ_ENTRY(feed_read)	 link;
+};
+
+static struct feed_view		*feed_observation;
+static struct feed_readers	 feed_pending =
+	TAILQ_HEAD_INITIALIZER(feed_pending);
+
+static void	feed_read_start(void);
+
+static void
+feed_view_drop(struct feed_view *view)
+{
+
+	if (--view->refs == 0) {
+		ucl_object_unref(view->definitions);
+		ucl_object_unref(view->state);
+		free(view);
+	}
+}
+
+void
+feeds_read_free(struct http_request *req)
+{
+	struct feed_read	*read = req->feeds_read;
+
+	if (read == NULL)
+		return;
+	if (read->waiting != NULL)
+		TAILQ_REMOVE(read->waiting, read, link);
+	if (read->view != NULL)
+		feed_view_drop(read->view);
+	req->feeds_read = NULL;
+	free(read);
+}
+
+/* Load saved data without looking at a reader's roles on the worker. */
+static int
+feed_read_run(struct task *task)
+{
+	struct feed_view	*view = (struct feed_view *)task;
+
+	(void)restconf_own_tag(FEEDS_URI, view->tag, sizeof(view->tag), &view->at);
+	view->definitions = store_load_list(FEEDS_FILE, "feeds");
+	view->state = store_load_map(FEEDS_STATE, NULL);
+	return (WEB_OK);
+}
+
+static void
+feed_read_done(struct task *task)
+{
+	struct feed_view	*view = (struct feed_view *)task;
+	struct feed_read	*read;
+
+	feed_observation = NULL;
+	task_destroy(task);
+	while ((read = TAILQ_FIRST(&view->readers)) != NULL) {
+		TAILQ_REMOVE(&view->readers, read, link);
+		read->waiting = NULL;
+		read->view = view;
+		view->refs++;
+		http_request_wakeup(read->req);
+	}
+	feed_view_drop(view);
+	feed_read_start();
+}
+
+/* Requests arriving after the task is submitted need a fresh observation. */
+static void
+feed_read_start(void)
+{
+	struct feed_view	*view;
+	struct feed_read	*read;
+
+	if (feed_observation != NULL || TAILQ_EMPTY(&feed_pending))
+		return;
+	view = xcalloc(1, sizeof(*view));
+	view->refs = 1;
+	TAILQ_INIT(&view->readers);
+	TAILQ_CONCAT(&view->readers, &feed_pending, link);
+	TAILQ_FOREACH(read, &view->readers, link)
+		read->waiting = &view->readers;
+	feed_observation = view;
+	task_create(&view->task, feed_read_run);
+	task_bind_callback(&view->task, feed_read_done);
+	task_run(&view->task);
+}
+
+const char *
+feeds_read_tag(struct http_request *req, time_t *at)
+{
+	const struct feed_view	*view = req->feeds_read->view;
+
+	*at = view->at;
+	return (view->tag[0] != '\0' ? view->tag : NULL);
+}
+
+bool
+feeds_read(struct http_request *req)
+{
+	struct feed_read	*read = req->feeds_read;
+	const char		*was;
+	char			 now[48];
+	time_t			 at;
+
+	if (read != NULL && read->view != NULL) {
+		/* The scheduler can publish state while the read is in flight. */
+		was = feeds_read_tag(req, &at);
+		if (was == NULL || !restconf_own_tag(FEEDS_URI, now, sizeof(now),
+		    &at) || strcmp(was, now) == 0)
+			return (true);
+		feeds_read_free(req);
+		read = NULL;
+	}
+	if (read == NULL) {
+		read = xcalloc(1, sizeof(*read));
+		read->req = req;
+		read->waiting = &feed_pending;
+		req->feeds_read = read;
+		TAILQ_INSERT_TAIL(&feed_pending, read, link);
+	}
+	http_request_sleep(req);
+	feed_read_start();
+	return (false);
+}
+
 /* arcana-console:threat-feeds's value, as the request may see it. */
 ucl_object_t *
 feeds_yang(struct http_request *req)
 {
-	ucl_object_t		*doc, *state, *out, *arr, *j, *p;
+	const struct feed_view	*view = req->feeds_read->view;
+	ucl_object_t		*out, *arr, *j, *p;
 	const ucl_object_t	*f, *e;
 	ucl_object_iter_t	 it;
 
-	doc = store_load_list(FEEDS_FILE, "feeds");
-	state = store_load_map(FEEDS_STATE, NULL);
 	out = ucl_object_typed_new(UCL_OBJECT);
 	put(out, "floor", I(FEED_FLOOR_H));
 	put(out, "max-entries", I(FEED_MAX));
@@ -2298,16 +2441,14 @@ feeds_yang(struct http_request *req)
 	put(out, "preset", arr);
 	arr = ucl_object_typed_new(UCL_ARRAY);
 	it = NULL;
-	while ((f = ucl_object_iterate(ucl_object_lookup(doc, "feeds"), &it,
-	    true)) != NULL) {
-		j = feed_json(req, f, ucl_object_lookup(state, str(f, "id")),
-		    true);
+	while ((f = ucl_object_iterate(ucl_object_lookup(view->definitions,
+	    "feeds"), &it, true)) != NULL) {
+		j = feed_json(req, f, ucl_object_lookup(view->state,
+		    str(f, "id")), true);
 		ucl_array_append(arr, feed_yang(j));
 		ucl_object_unref(j);
 	}
 	put(out, "feed", arr);
-	ucl_object_unref(doc);
-	ucl_object_unref(state);
 	return (out);
 }
 

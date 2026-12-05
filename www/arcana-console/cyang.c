@@ -626,6 +626,8 @@ cyang_into(struct http_request *req, ucl_object_t *top)
 		return (false);
 	if (may(req, CYANG_DATA "templates", false) && !templates_read(req))
 		return (false);
+	if (may(req, CYANG_DATA "threat-feeds", false) && !feeds_read(req))
+		return (false);
 	for (size_t i = 0; i < nitems(parts); i++) {
 		snprintf(path, sizeof(path), CYANG_DATA "%s", parts[i].name);
 		if (!may(req, path, false))
@@ -941,13 +943,16 @@ action(struct http_request *req, struct cyang_write *w)
 
 static int
 reply(struct http_request *req, struct rcreq *r, const char *uri,
-    int status, char *json)
+    int status, char *json, const char *etag, time_t at)
 {
 
 	http_response_header(req, "content-type", "application/yang-data+json");
 	http_response_header(req, "cache-control", "no-store");
 	http_response_header(req, "x-content-type-options", "nosniff");
-	restconf_headers(req, r, uri, status);
+	if (etag != NULL)
+		restconf_headers_at(req, r, status, etag, at);
+	else
+		restconf_headers(req, r, uri, status);
 	http_response(req, status, json, strlen(json));
 	free(json);
 	return (WEB_OK);
@@ -993,14 +998,20 @@ serve_data(struct http_request *req, const struct part *p,
 	ucl_object_t		*body = NULL, *doc, *was, *now;
 	cbl_dtree		*t;
 	cbl_yarena		*a;
-	const char		*why = NULL, *ctype = NULL, *e;
+	const char		*why = NULL, *ctype = NULL, *e, *etag = NULL;
 	char			 uri[64], err[256], *json = NULL;
+	time_t			 at = 0;
 	uint32_t		 one = 0;
 	bool			 changed;
 	int			 st, status;
 
 	if (p->writes == &workflow_writes && !workflows_read(req))
 		return (WEB_RETRY);
+	if (p->writes == &feeds_writes) {
+		if (!feeds_read(req))
+			return (WEB_RETRY);
+		etag = feeds_read_tag(req, &at);
+	}
 	if (!p->config && req->method != HTTP_METHOD_GET) {
 		http_response_header(req, "allow", "GET, OPTIONS");
 		return (restconf_error(req, 405, "it is read, and changed by "
@@ -1023,9 +1034,14 @@ serve_data(struct http_request *req, const struct part *p,
 	}
 	snprintf(uri, sizeof(uri), "console:%s", p->name);
 	if ((st = restconf_prepare(r, req->method, ctype, body, &why)) == 0)
-		st = restconf_precondition(req, r, uri);
+		st = etag != NULL ? restconf_precondition_at(req, r, etag, at) :
+		    restconf_precondition(req, r, uri);
 	if (st != 0) {
-		(void)restconf_refuse(req, r, uri, st, why);
+		if (st == 304 && etag != NULL) {
+			restconf_headers_at(req, r, st, etag, at);
+			http_response(req, st, NULL, 0);
+		} else
+			(void)restconf_refuse(req, r, uri, st, why);
 		restconf_free(r);
 		return (WEB_OK);
 	}
@@ -1107,7 +1123,7 @@ serve_data(struct http_request *req, const struct part *p,
 		w->status = status;
 		return (start_save(w));
 	}
-	st = reply(req, r, uri, status, json);
+	st = reply(req, r, uri, status, json, etag, at);
 	restconf_free(r);
 	return (st);
 }
@@ -1181,6 +1197,7 @@ api_cyang_free(struct http_request *req)
 	runs_read_free(req);
 	transfers_read_free(req);
 	cplugs_read_free(req);
+	feeds_read_free(req);
 	store_snapshot_free(&req->pfxlist_read);
 	store_snapshot_free(&req->labels_read);
 	store_snapshot_free(&req->templates_read);
@@ -1320,7 +1337,7 @@ serve_ordered(struct http_request *req, const struct part *p)
 			json = w->json;
 			w->json = NULL;
 		}
-		rc = reply(req, w->rc, uri, status, json);
+		rc = reply(req, w->rc, uri, status, json, NULL, 0);
 	}
 	if (rc != WEB_RETRY)
 		api_cyang_free(req);
