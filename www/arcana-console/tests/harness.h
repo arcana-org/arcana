@@ -78,6 +78,8 @@ pid_t		 spawn(char *const [], const char *);
 void		 devd_stand_in(const char *);
 pid_t		 spawn_server(char *const [], const char *);
 void		 harness_record(pid_t);
+void		 harness_record_at(const char *, pid_t);
+void		 harness_sweep(const char *);
 void		 wait_for(const char *);
 int		 harness_wait(void);
 int		 free_port(void);

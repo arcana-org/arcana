@@ -326,10 +326,15 @@ locate(const atf_tc_t *tc, const char *rel, const char *var, const char *def)
  * another process is not taken for it.
  */
 static void
-reg_path(char *buf, size_t len, pid_t pid)
+reg_path(char *buf, size_t len, const char *dir, pid_t pid)
 {
 
-	if (pid == 0)
+	if (dir != NULL) {
+		if (pid == 0)
+			strlcpy(buf, dir, len);
+		else
+			snprintf(buf, len, "%s/%d", dir, (int)pid);
+	} else if (pid == 0)
 		snprintf(buf, len, "%sarcana-tests.%u", _PATH_TMP,
 		    (unsigned int)getuid());
 	else
@@ -348,17 +353,17 @@ started_at(pid_t pid, struct kinfo_proc *kp)
 }
 
 void
-harness_record(pid_t pid)
+harness_record_at(const char *dir, pid_t pid)
 {
 	struct kinfo_proc	 kp;
 	char			 path[MAXPATHLEN];
 	FILE			*fp;
 
-	reg_path(path, sizeof(path), 0);
+	reg_path(path, sizeof(path), dir, 0);
 	if ((mkdir(path, 0700) == -1 && errno != EEXIST) ||
 	    !started_at(pid, &kp))
 		return;
-	reg_path(path, sizeof(path), pid);
+	reg_path(path, sizeof(path), dir, pid);
 	if ((fp = fopen(path, "w")) == NULL)
 		return;
 	fprintf(fp, "%jd %ld\n", (intmax_t)kp.ki_start.tv_sec,
@@ -366,12 +371,19 @@ harness_record(pid_t pid)
 	fclose(fp);
 }
 
+void
+harness_record(pid_t pid)
+{
+
+	harness_record_at(NULL, pid);
+}
+
 static void
 unrecord(pid_t pid)
 {
 	char	path[MAXPATHLEN];
 
-	reg_path(path, sizeof(path), pid);
+	reg_path(path, sizeof(path), NULL, pid);
 	(void)unlink(path);
 }
 
@@ -386,8 +398,8 @@ unrecord(pid_t pid)
  * hand was never recorded, and is left be; a test's own servers are its
  * children, so those of tests running now are too.
  */
-static void
-sweep_orphans(void)
+void
+harness_sweep(const char *dir)
 {
 	struct procctl_reaper_status	 rs;
 	struct kinfo_proc		 kp;
@@ -400,13 +412,13 @@ sweep_orphans(void)
 	pid_t				 pid;
 	bool				 same;
 
-	reg_path(path, sizeof(path), 0);
+	reg_path(path, sizeof(path), dir, 0);
 	if ((dp = opendir(path)) == NULL)
 		return;
 	while ((d = readdir(dp)) != NULL) {
 		if ((pid = (pid_t)atoi(d->d_name)) <= 0)
 			continue;
-		reg_path(path, sizeof(path), pid);
+		reg_path(path, sizeof(path), dir, pid);
 		same = false;
 		if ((fp = fopen(path, "r")) != NULL) {
 			same = fscanf(fp, "%jd %ld", &sec, &usec) == 2 &&
@@ -425,8 +437,8 @@ sweep_orphans(void)
 			rs.rs_reaper = 1;
 		if (kp.ki_ppid != 1 && kp.ki_ppid != rs.rs_reaper)
 			continue;
-		/* Its group too: a console's workers, the browsers. */
-		if (kp.ki_pgid != getpgrp())
+		/* A group the orphan leads: a console's workers, the browsers. */
+		if (kp.ki_pgid == pid && kp.ki_pgid != getpgrp())
 			(void)kill(-kp.ki_pgid, SIGTERM);
 		(void)kill(pid, SIGTERM);
 		(void)unlink(path);
@@ -482,7 +494,7 @@ start(const atf_tc_t *tc, int port, const char *webroot)
 		atexit(stop_at_exit);
 	}
 
-	sweep_orphans();
+	harness_sweep(NULL);
 	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
 	snprintf(jgd, sizeof(jgd), "%s", locate(tc,
 	    "../../../usr.sbin/arcana-agent/arcana-agent", "arcana-agent",

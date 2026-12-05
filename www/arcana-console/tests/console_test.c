@@ -19,6 +19,7 @@
 #include <sys/event.h>
 #include <sys/file.h>
 #include <sys/module.h>
+#include <sys/procctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -497,46 +498,92 @@ running(int pid)
 }
 
 /*
- * start() ends the servers an earlier case left, orphans now, and only
- * those: the suite recorded them (harness_record()).  One that looks
- * the same, its command line an agent's of the suite, but was started
- * by hand is left be.
+ * Two children of a short-lived owner, in a group of their own.  An
+ * open pipe keeps them waiting, and releases them if the case fails.
  */
-CONSOLE_TC(sweep_own, "Orphaned servers ended at start only when the "
-    "suite recorded them")
+static int
+sweep_group(pid_t child[2])
+{
+	pid_t	owner;
+	char	byte;
+	int	done[2], ids[2], status, i;
+
+	ATF_REQUIRE(pipe(done) == 0);
+	ATF_REQUIRE(pipe(ids) == 0);
+	ATF_REQUIRE((owner = fork()) != -1);
+	if (owner == 0) {
+		close(done[1]);
+		close(ids[0]);
+		for (i = 0; i < 2; i++) {
+			child[i] = fork();
+			if (child[i] == -1)
+				_exit(1);
+			if (child[i] == 0) {
+				close(ids[1]);
+				while (read(done[0], &byte, 1) == -1 &&
+				    errno == EINTR)
+					;
+				_exit(0);
+			}
+			if (setpgid(child[i], child[0]) == -1)
+				_exit(1);
+		}
+		_exit(write(ids[1], child, 2 * sizeof(*child)) ==
+		    2 * sizeof(*child) ? 0 : 1);
+	}
+	close(done[0]);
+	close(ids[1]);
+	ATF_REQUIRE(read(ids[0], child, 2 * sizeof(*child)) == 2 * sizeof(*child));
+	close(ids[0]);
+	ATF_REQUIRE(waitpid(owner, &status, 0) == owner && WIFEXITED(status) &&
+	    WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(child[0] > 1 && child[1] > 1 && child[0] != child[1] &&
+	    child[0] != getpgrp());
+	for (i = 0; i < 2; i++) {
+		ATF_REQUIRE(getpgid(child[i]) == child[0]);
+		/* The owner left, and the case is their reaper. */
+		ATF_REQUIRE(waitpid(child[i], NULL, WNOHANG) == 0);
+	}
+	return (done[1]);
+}
+
+static void
+sweep_recorded(const char *registry, int which)
+{
+	pid_t	child[2];
+	int	done, i, status;
+
+	done = sweep_group(child);
+	harness_record_at(registry, child[which]);
+	harness_sweep(registry);
+	for (i = 0; i < 100 && running(child[which]); i++)
+		usleep(20000);
+	ATF_CHECK_MSG(!running(child[which]), "the recorded orphan lives");
+	if (which == 1)
+		ATF_CHECK_MSG(running(child[0]), "the unrecorded leader died");
+	close(done);
+	for (i = 0; i < 2; i++) {
+		ATF_REQUIRE(waitpid(child[i], &status, 0) == child[i]);
+		if (which == 0 || i == which) {
+			ATF_CHECK_MSG(WIFSIGNALED(status) &&
+			    WTERMSIG(status) == SIGTERM,
+			    "the recorded orphan or its own group must get SIGTERM");
+		} else {
+			ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+			    "sweeping a nonleader signaled the other group member");
+		}
+	}
+}
+
+CONSOLE_TC(sweep_own, "Recorded orphans are ended, with their process group "
+    "only when they lead it")
 ATF_TC_BODY(sweep_own, tc)
 {
-	FILE	*fp;
-	int	 mine, hand, i;
 
-	ATF_REQUIRE(mkdir("mine", 0755) == 0 && mkdir("hand", 0755) == 0);
-	/* sh as an "arcana-agent" whose command line is one the suite's
-	 * would have, an orphan once the subshell is gone. */
-	ATF_REQUIRE(system("cp /bin/sh mine/arcana-agent && "
-	    "cp /bin/sh hand/arcana-agent && "
-	    "(cd mine; ./arcana-agent -c 'while :; do sleep 1; done' "
-	    "arcana-agent -F -l unix:$PWD/jgd.sock > /dev/null 2>&1 & "
-	    "echo $! > arcana-agent.pid) && "
-	    "(cd hand; ./arcana-agent -c 'while :; do sleep 1; done' "
-	    "arcana-agent -F -l unix:$PWD/jgd.sock > /dev/null 2>&1 & "
-	    "echo $! > ../hand-pid)") == 0);
-	ATF_REQUIRE((fp = fopen("mine/arcana-agent.pid", "r")) != NULL);
-	ATF_REQUIRE(fscanf(fp, "%d", &mine) == 1);
-	fclose(fp);
-	ATF_REQUIRE((fp = fopen("hand-pid", "r")) != NULL);
-	ATF_REQUIRE(fscanf(fp, "%d", &hand) == 1);
-	fclose(fp);
-	/* The suite's own recorded, as spawn_server() does; both orphans
-	 * now, their subshells gone: init's, or the reaper's this runs
-	 * under. */
-	harness_record(mine);
-	start(tc, 0, NULL);
-	for (i = 0; i < 100 && running(mine); i++)
-		usleep(20000);
-	ATF_CHECK_MSG(!running(mine), "the suite's orphan %d lives", mine);
-	ATF_CHECK_MSG(running(hand), "one started by hand, %d, ended", hand);
-	(void)kill(hand, SIGTERM);
-	(void)kill(mine, SIGKILL);
+	ATF_REQUIRE(procctl(P_PID, getpid(), PROC_REAP_ACQUIRE, NULL) == 0 ||
+	    errno == EBUSY);
+	sweep_recorded("nonleader-registry", 1);
+	sweep_recorded("leader-registry", 0);
 }
 
 CONSOLE_TC(stop_reaps, "Stopping a test server reaps an already exited child")
