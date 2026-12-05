@@ -825,8 +825,9 @@ Written and tested with stand-ins only:
   writes; the directory still outlives the build.
 - A security key is asked for its owner's presence, not for a PIN or a
   fingerprint: keys without either still work, and a key found works
-  for whoever found it. Sessions are not tied to the key they were made
-  with: one made with a key since removed lasts until it ends.
+  for whoever found it. Removing a registered key revokes sessions
+  opened with that key. Sessions opened with another key remain usable
+  (`console_test:key_removed`).
 - Somebody who can log in can make the console connect to port 443 of
   any host by naming it as a push service's address; the certificate
   must be valid for the name, and nothing of the answer is shown but a
