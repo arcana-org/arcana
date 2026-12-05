@@ -538,14 +538,23 @@ Written and tested with stand-ins only:
   users cannot read accounting for their own processes and have no
   visible child jail. The remaining check needs a lab Agent with
   permission to read counters for a disposable child jail.
-- SD-WAN: the steering by BFD on the lab, other resource faults; DNS sent to
-  the service's resolver by ipfw `fwd` (ipfw takes the rule; no query
-  has gone through it); DHCPv6 at a UNI (dnsmasq's enable-ra) and the
-  unmake of rtadvd and dnsmasq; SLAAC on a UCS, a UCS in a VRF, BGP
-  with the underlay.
+- SD-WAN still needs lab checks for BFD steering, native storage-fullness
+  faults, DHCPv6 at a UNI (dnsmasq's enable-ra), undoing
+  rtadvd and dnsmasq setup, SLAAC on a UCS, a UCS in a VRF, and BGP with
+  the underlay. The ipfw `fwd` rule for the service's resolver loads,
+  but no DNS query has gone through it.
   The aggregate CPU fault was raised and cleared in a disposable
   unprivileged Agent using native `kern.cp_time` samples at ambient
   load. The check changed and restored only the fixture's threshold.
+  A disposable Agent's swap sample matched the kernel's `vm.swap_info`
+  at 5.915% usage. Lowering its threshold to 2% raised one Major swap
+  fault. Restoring the threshold cleared the same fault once.
+  `agent_test:history_hold_mem` uses native active, wired, laundry
+  and total VM page counts. A crossing shorter than the three-second
+  hold raises no event. A sustained crossing raises one Major memory
+  fault. A sustained reading more than five percentage points below
+  the threshold clears it once.
+  The storage-fullness tests use a stand-in for `zpool list`.
 - The Security section (URL filters, Antivirus, IDS/IPS) without
   SD-WAN, with the real plugins; and in a real jail: Suricata in a vnet
   jail taking what its own ipfw diverts, by pcap in a jail of the
@@ -1036,11 +1045,12 @@ Written and tested with stand-ins only:
   release check, notifications) is the console's.  A plugin is still
   built into the agent and the page: what makes it one is that it is
   there only where its program is installed.
-- The agent runs no jls(8): a jail by name is read with jail_getv(3),
-  every jail with jailparam_get(3).  The unprivileged tests preload
-  libfakejail.so into the agent they start, whose jail_getv answers a
-  lookup by name or jid from a file of the test's; the list of every
-  jail is still the host's.
+- The Agent looks up jails with jail_getv(3) and lists them with
+  jailparam_get(3). The unprivileged tests preload libfakejail.so and
+  set `FAKEJAIL` to a fixture file. The shim answers lookups by name
+  or JID and enumerates the fixture in JID order on a `lastjid` walk.
+  When it cannot open the fixture file, a walk lists the jails visible
+  to the test process (`agent_test:list_names` covers a fixture jail).
 
 ## Authorization (console 0.429.0), left
 
