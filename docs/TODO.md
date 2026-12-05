@@ -1039,6 +1039,8 @@ Written and tested with stand-ins only:
   rollback. The safe_sysfile_conflict case covers later file edits,
   refused reloads and replacement jails. Securelevel rollback preserves
   a later override and restores inherited defaults independently.
+  The safe_sysfile_rc_original_expression and safe_sysfile_rc_later_expression
+  cases cover refusal before the first write and recovery after a partial write.
 - Safe sysctl rollback checks the applied kernel value and the saved
   assignment independently. The safe_sysctl case covers normalized
   live values, later edits, unreadable files and failed saves in jails.

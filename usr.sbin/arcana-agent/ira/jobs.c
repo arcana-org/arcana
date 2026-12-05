@@ -1092,9 +1092,12 @@ undo_sysfile_rc_prepare(struct qjob *j)
 	for (i = 0; i < j->spec.names.n; i++) {
 		assignment = j->spec.names.v[i];
 		name = wstrndup(w, assignment, strcspn(assignment, "="));
-		if (rc_read_override(w, name, &value, &override, &e) != 0)
+		if (rc_read_raw_override(w, name, &value, &override, &e) != 0)
 			return (wfmt(w, "not changed: %s could not be read: %s",
 			    name, e));
+		if (!rc_value_ok(override))
+			return (wfmt(w, "not changed: %s cannot be put back "
+			    "through sysrc", name));
 		j->undo_vars[i].key = name;
 		j->undo_vars[i].value = override;
 	}
@@ -1122,8 +1125,7 @@ static int
 undo_sysfile_rc(struct qjob *j, struct work *w, const char **errp)
 {
 	const struct arc_variable	*saved;
-	struct arc_variable		 earlier = { 0 }, *previous;
-	const char			*assigned, *e;
+	const char			*assigned, *previous, *e;
 	size_t				 i, k, n;
 
 	n = j->sysfile_change.attempted;
@@ -1141,12 +1143,11 @@ undo_sysfile_rc(struct qjob *j, struct work *w, const char **errp)
 			for (k = i; k > 0; k--) {
 				if (strcmp(saved->key, j->undo_vars[k - 1].key) != 0)
 					continue;
-				earlier.value = strchr(j->spec.names.v[k - 1], '=') + 1;
-				previous = &earlier;
+				previous = strchr(j->spec.names.v[k - 1], '=') + 1;
 				break;
 			}
 		}
-		if (rc_restore_override(w, saved, assigned, previous,
+		if (rc_restore_raw_override(w, saved, assigned, previous,
 		    "system-file edit", &e) != 0 && *errp == NULL)
 			*errp = e;
 	}

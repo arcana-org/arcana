@@ -13303,11 +13303,31 @@ if [ -f refuse-setting-read ] && [ "$*" = "-i -n kern_securelevel" ]; then
 	echo "refused setting read" >&2
 	exit 1
 fi
+# The shared fake reads literals. Model the effective value for these
+# two exact fixture expressions, leaving its -rn path intact.
+case "$*" in
+'-i -n kern_securelevel')
+	if grep -Fqx 'kern_securelevel="$site_level"' rc.conf; then
+		. ./rc.conf
+		printf '%s\n' "$kern_securelevel"
+		exit 0
+	fi ;;
+'-i -n kern_securelevel_enable')
+	if grep -Fqx 'kern_securelevel_enable="$site_enable"' rc.conf; then
+		. ./rc.conf
+		printf '%s\n' "$kern_securelevel_enable"
+		exit 0
+	fi ;;
+esac
 for arg; do
 	case "$arg" in
 	kern_securelevel=2|daily_status_disks_enable=NO)
 		if [ -f write-then-fail ]; then
 			./fake-sysrc.original "$@" || exit 1
+		fi
+		if [ -f keep-later-expression ]; then
+			./fake-sysrc.original 'kern_securelevel_enable=$site_enable' || exit 1
+			./fake-sysrc.original site_note=later || exit 1
 		fi
 		echo "refused second setting" >&2
 		exit 1 ;;
@@ -13345,6 +13365,70 @@ safe_sysfile_partial_rc_body()
 	done
 }
 safe_sysfile_partial_rc_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_sysfile_rc_original_expression cleanup
+safe_sysfile_rc_original_expression_head()
+{
+	atf_set descr "A safe boot edit refuses an expression it cannot restore"
+}
+safe_sysfile_rc_original_expression_body()
+{
+	safe_sysfile_partial_start
+	cat > rc.conf <<'EOF'
+site_level="1"
+kern_securelevel_enable="NO"
+kern_securelevel="$site_level"
+EOF
+	cp rc.conf before
+	touch write-then-fail
+	atf_check -s exit:1 -o match:'kern_securelevel cannot be put back' \
+	    "$JGC" -s -c "$SOCK" sysfile rc kern_securelevel_enable=YES \
+	    kern_securelevel=2
+	atf_check cmp before rc.conf
+	atf_check -o not-match:'^kern_securelevel(_enable)?=' cat sysrc.log
+
+	# A regular edit still replaces the expression as requested.
+	atf_check -o match:'done' "$JGC" -c "$SOCK" sysfile rc \
+	    kern_securelevel_enable=YES kern_securelevel=3
+	atf_check -o match:'^kern_securelevel_enable="YES"$' \
+	    -o match:'^kern_securelevel="3"$' cat rc.conf
+}
+safe_sysfile_rc_original_expression_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_sysfile_rc_later_expression cleanup
+safe_sysfile_rc_later_expression_head()
+{
+	atf_set descr "Failed boot edits preserve a later expression and recover other keys"
+}
+safe_sysfile_rc_later_expression_body()
+{
+	safe_sysfile_partial_start
+	cat > rc.conf <<'EOF'
+site_enable="YES"
+kern_securelevel_enable="NO"
+kern_securelevel="1"
+EOF
+	touch write-then-fail keep-later-expression
+	atf_check -s exit:1 -o match:'refused second setting' \
+	    -o match:'kern_securelevel_enable changed since the system-file edit' \
+	    "$JGC" -s -c "$SOCK" sysfile rc kern_securelevel_enable=YES \
+	    kern_securelevel=2
+	cat > expected <<'EOF'
+kern_securelevel="1"
+kern_securelevel_enable="$site_enable"
+site_enable="YES"
+site_note="later"
+EOF
+	LC_ALL=C sort rc.conf > after
+	atf_check cmp expected after
+}
+safe_sysfile_rc_later_expression_cleanup()
 {
 	stop_daemon
 }
@@ -35800,6 +35884,8 @@ atf_init_test_cases()
 	atf_add_test_case ipsec_remove_retained_backup
 	atf_add_test_case safe_sysfile
 	atf_add_test_case safe_sysfile_partial_rc
+	atf_add_test_case safe_sysfile_rc_original_expression
+	atf_add_test_case safe_sysfile_rc_later_expression
 	atf_add_test_case safe_sysfile_partial_periodic
 	atf_add_test_case safe_sysfile_read_failure
 	atf_add_test_case sysfile_reload_new_failure
