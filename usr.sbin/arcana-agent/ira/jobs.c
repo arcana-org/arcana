@@ -1079,31 +1079,6 @@ undo_wg_prepare(struct qjob *j)
 	return (NULL);
 }
 
-/* Keep the original values in assignment order for partial rollback. */
-static const char *
-undo_sysfile_rc_prepare(struct qjob *j)
-{
-	struct work	*w = &j->w;
-	const char	*assignment, *value, *override, *e;
-	char		*name;
-	size_t		 i;
-
-	j->undo_vars = wcalloc(w, j->spec.names.n, sizeof(*j->undo_vars));
-	for (i = 0; i < j->spec.names.n; i++) {
-		assignment = j->spec.names.v[i];
-		name = wstrndup(w, assignment, strcspn(assignment, "="));
-		if (rc_read_raw_override(w, name, &value, &override, &e) != 0)
-			return (wfmt(w, "not changed: %s could not be read: %s",
-			    name, e));
-		if (!rc_value_ok(override))
-			return (wfmt(w, "not changed: %s cannot be put back "
-			    "through sysrc", name));
-		j->undo_vars[i].key = name;
-		j->undo_vars[i].value = override;
-	}
-	return (NULL);
-}
-
 static int
 undo_destroy_rc_vars(struct work *w, const struct if_destroy_change *change,
     const char **errp)
@@ -1120,37 +1095,19 @@ undo_destroy_rc_vars(struct work *w, const struct if_destroy_change *change,
 	return (*errp == NULL ? 0 : -1);
 }
 
-/* Compare each override with the last assignment that actually ran. */
+/* Try each changed boot file even if one assignment cannot be restored. */
 static int
-undo_sysfile_rc(struct qjob *j, struct work *w, const char **errp)
+undo_sysfile_rc(struct sysfile_change *change, struct work *w,
+    const char **errp)
 {
-	const struct arc_variable	*saved;
-	const char			*assigned, *previous, *e;
-	size_t				 i, k, n;
+	const char	*e;
+	size_t		 i;
 
-	n = j->sysfile_change.attempted;
 	*errp = NULL;
-	for (i = 0; i < n; i++) {
-		saved = &j->undo_vars[i];
-		for (k = i + 1; k < n; k++)
-			if (strcmp(saved->key, j->undo_vars[k].key) == 0)
-				break;
-		if (k != n)
-			continue;
-		assigned = strchr(j->spec.names.v[i], '=') + 1;
-		previous = NULL;
-		if (i >= j->sysfile_change.writes) {
-			for (k = i; k > 0; k--) {
-				if (strcmp(saved->key, j->undo_vars[k - 1].key) != 0)
-					continue;
-				previous = strchr(j->spec.names.v[k - 1], '=') + 1;
-				break;
-			}
-		}
-		if (rc_restore_raw_override(w, saved, assigned, previous,
-		    "system-file edit", &e) != 0 && *errp == NULL)
+	for (i = 0; i < change->nboot; i++)
+		if (rc_boot_restore(w, &change->boot[i], "system-file edit", &e)
+		    != 0 && *errp == NULL)
 			*errp = e;
-	}
 	return (*errp == NULL ? 0 : -1);
 }
 
@@ -1159,7 +1116,7 @@ undo_sysfile(struct qjob *j, struct work *w, const char **errp)
 {
 
 	if (strcmp(j->spec.verb, "rc") == 0)
-		return (undo_sysfile_rc(j, w, errp));
+		return (undo_sysfile_rc(&j->sysfile_change, w, errp));
 	if (j->sysfile_change.writes == 0 && !j->sysfile_change.wrote_file)
 		return (0);
 	if (undo_jail_scope(w, "system-file job", errp) != 0)
@@ -1255,7 +1212,8 @@ undo_prepare(struct qjob *j)
 	case ARC_JOB_KIND_SYSFILE:
 		/* The file as it is, or rc.conf's variables as they are. */
 		if (strcmp(sp->verb, "rc") == 0)
-			return (undo_sysfile_rc_prepare(j));
+			return (sysfile_rc_prepare(&j->w, sp, &j->sysfile_change,
+			    &e) == 0 ? NULL : wfmt(&j->w, "not changed: %s", e));
 		if (!undo_snap_file(j, sysfile_path(&j->w, sp->verb)))
 			return (wfmt(&j->w, "not changed: %s could not be read, "
 			    "so it could not be put back: %s", sysfile_path(&j->w,
@@ -1896,8 +1854,9 @@ undo_ipfw_boot(struct qjob *j, struct work *w, const char **errp)
 	const char			*e;
 
 	*errp = NULL;
-	(void)rc_boot_restore(w, &change->boot_enable, errp);
-	if (rc_boot_restore(w, &change->boot_type, &e) != 0 && *errp == NULL)
+	(void)rc_boot_restore(w, &change->boot_enable, "firewall switch", errp);
+	if (rc_boot_restore(w, &change->boot_type, "firewall switch", &e) != 0 &&
+	    *errp == NULL)
 		*errp = e;
 	return (*errp == NULL ? 0 : -1);
 }

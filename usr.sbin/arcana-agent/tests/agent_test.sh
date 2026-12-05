@@ -121,8 +121,15 @@ if [ "\$1" = -j ]; then
 fi
 # -f: beneath the jail's root, with -j.
 [ "\$1" = -f ] && { conf=\$jr\$2; shift 2; }
-[ -n "\$jr" ] && [ "\$*" = '-i -n rc_conf_files' ] &&
-    { echo '/etc/rc.conf'; exit; }
+if [ "\$*" = '-i -n rc_conf_files' ]; then
+	if [ -n "\$jr" ]; then
+		echo '/etc/rc.conf'
+		exit
+	elif ! grep -qs '^rc_conf_files=' "\$conf"; then
+		printf '%s\n' "\$conf"
+		exit
+	fi
+fi
 ign=no
 [ "\$1" = -i ] && { ign=yes; shift; }
 if [ "\$*" = '-n ifconfig_lo0_alias0' ] && [ -f $(pwd)/fail-carp-read ]; then
@@ -13352,8 +13359,8 @@ safe_sysfile_partial_rc_body()
 	sort rc.conf > before
 	atf_check -s exit:1 -o match:'refused second setting' "$JGC" -s \
 	    -c "$SOCK" sysfile rc kern_securelevel_enable=YES kern_securelevel=2
-	atf_check -o match:'^kern_securelevel_enable=YES$' \
-	    -o not-match:'^kern_securelevel=1$' cat sysrc.log
+	atf_check -o match:'(^| )kern_securelevel_enable=YES$' \
+	    -o not-match:'(^| )kern_securelevel=1$' cat sysrc.log
 	sort rc.conf > after
 	atf_check cmp before after
 	touch write-then-fail
@@ -13388,7 +13395,7 @@ EOF
 	    "$JGC" -s -c "$SOCK" sysfile rc kern_securelevel_enable=YES \
 	    kern_securelevel=2
 	atf_check cmp before rc.conf
-	atf_check -o not-match:'^kern_securelevel(_enable)?=' cat sysrc.log
+	atf_check -o not-match:'(^| )kern_securelevel(_enable)?=' cat sysrc.log
 
 	# A regular edit still replaces the expression as requested.
 	atf_check -o match:'done' "$JGC" -c "$SOCK" sysfile rc \
@@ -13429,6 +13436,138 @@ EOF
 	atf_check cmp expected after
 }
 safe_sysfile_rc_later_expression_cleanup()
+{
+	stop_daemon
+}
+
+# Use native sysrc's matching and editing against only the two test files.
+safe_sysfile_layers_start()
+{
+	safe_mode_start
+	mv fake-sysrc fake-sysrc.original
+	printf 'kern_securelevel_enable="NO"\nkern_securelevel="-1"\n' \
+	    > rc.layer-defaults
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+case "$*" in
+'-i -n rc_conf_files') printf '%s/rc.conf %s/rc.conf.local\n' "$PWD" "$PWD"; exit ;;
+*kern_securelevel*) ;;
+*) exec ./fake-sysrc.original "$@" ;;
+esac
+files=
+if [ "$1" = -f ]; then
+	case "$2" in
+	"$PWD/rc.conf"|"$PWD/rc.conf.local") files=$2; shift 2 ;;
+	*) exit 2 ;;
+	esac
+fi
+layer_sysrc()
+{
+	if [ -n "$files" ]; then
+		set -- -f "$files" "$@"
+	else
+		set -- -f "$PWD/rc.conf" -f "$PWD/rc.conf.local" "$@"
+	fi
+	env -u RC_CONFS RC_DEFAULTS="$PWD/rc.layer-defaults" /usr/sbin/sysrc "$@"
+}
+case "$*" in
+'-i -F -n '*|'-i -Fn '*)
+	origin=$(layer_sysrc "$@") || exit $?
+	[ "$origin" != "$PWD/rc.layer-defaults" ] || origin=/etc/defaults/rc.conf
+	printf '%s\n' "$origin"
+	;;
+kern_securelevel=2)
+	if [ -f reject-last-write ]; then
+		mode=$(cat reject-last-write)
+		if [ "$mode" = after ]; then
+			layer_sysrc "$@" || exit $?
+			later=2
+		else
+			later=0
+		fi
+		printf 'kern_securelevel="%s"\n' "$later" > rc.conf.local
+		echo 'last securelevel write refused' >&2
+		exit 1
+	fi
+	layer_sysrc "$@"
+	;;
+*) layer_sysrc "$@" ;;
+esac
+EOF
+	chmod +x fake-sysrc
+}
+
+atf_test_case safe_sysfile_rc_layers cleanup
+safe_sysfile_rc_layers_head()
+{
+	atf_set descr "Cancel restores only the boot file written by the job"
+}
+safe_sysfile_rc_layers_body()
+{
+	local key id
+
+	safe_sysfile_layers_start
+	for key in inherited explicit higher; do
+		printf '# primary fixture\n' > rc.conf
+		printf '# secondary fixture\n' > rc.conf.local
+		case "$key" in
+		explicit|higher) printf 'kern_securelevel="1"\n' >> rc.conf ;;
+		esac
+		if [ "$key" = higher ]; then
+			printf 'kern_securelevel="3"\n' >> rc.conf.local
+		fi
+		cp rc.conf primary.before
+		cp rc.conf.local secondary.before
+		atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" \
+		    sysfile rc kern_securelevel=0 kern_securelevel=2
+		id=$(queued_id q.out)
+		wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+		    atf_fail "the layered securelevel edit did not reach confirmation"
+		if [ "$key" = higher ]; then
+			atf_check cmp primary.before rc.conf
+			atf_check -o match:'^kern_securelevel="2"$' cat rc.conf.local
+		else
+			atf_check -o match:'^kern_securelevel="2"$' cat rc.conf
+			printf 'kern_securelevel="2"\n' >> rc.conf.local
+			cp rc.conf.local secondary.before
+		fi
+		atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+		atf_check -s exit:1 -o match:'cancelled by the client while it waited: undone$' \
+		    "$JGC" -c "$SOCK" job "$(safe_settled)"
+		atf_check cmp primary.before rc.conf
+		atf_check cmp secondary.before rc.conf.local
+	done
+}
+safe_sysfile_rc_layers_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_sysfile_rc_layer_failure cleanup
+safe_sysfile_rc_layer_failure_head()
+{
+	atf_set descr "A repeated boot assignment can fail before or after writing"
+}
+safe_sysfile_rc_layer_failure_body()
+{
+	local mode later
+
+	safe_sysfile_layers_start
+	for mode in before after; do
+		printf 'kern_securelevel="1"\n' > rc.conf
+		: > rc.conf.local
+		cp rc.conf primary.before
+		echo "$mode" > reject-last-write
+		atf_check -s exit:1 -o match:'last securelevel write refused: undone' \
+		    "$JGC" -s -c "$SOCK" sysfile rc kern_securelevel=0 kern_securelevel=2
+		atf_check cmp primary.before rc.conf
+		later=0
+		[ "$mode" = before ] || later=2
+		printf 'kern_securelevel="%s"\n' "$later" > secondary.before
+		atf_check cmp secondary.before rc.conf.local
+	done
+}
+safe_sysfile_rc_layer_failure_cleanup()
 {
 	stop_daemon
 }
@@ -36274,6 +36413,8 @@ atf_init_test_cases()
 	atf_add_test_case safe_sysfile_partial_rc
 	atf_add_test_case safe_sysfile_rc_original_expression
 	atf_add_test_case safe_sysfile_rc_later_expression
+	atf_add_test_case safe_sysfile_rc_layers
+	atf_add_test_case safe_sysfile_rc_layer_failure
 	atf_add_test_case safe_sysfile_partial_periodic
 	atf_add_test_case safe_sysfile_read_failure
 	atf_add_test_case sysfile_reload_new_failure

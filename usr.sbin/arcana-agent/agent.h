@@ -1036,13 +1036,14 @@ struct rc_boot_setting {
 	const char *file;
 	const char *before;
 	const char *assigned;
+	const char *prior;	/* still possible after a reported write failure */
 };
 int		 rc_boot_prepare(struct work *, struct rc_boot_setting *,
 		    const char *, const char **);
 int		 rc_boot_write(struct work *, struct rc_boot_setting *,
-		    const char *, const char *, const char **);
+		    const char *, const char *, const char *, const char **);
 int		 rc_boot_restore(struct work *, const struct rc_boot_setting *,
-		    const char **);
+		    const char *, const char **);
 bool		 rc_name_ok(const char *);
 bool		 rc_value_ok(const char *);
 const char	*rc_ifname(struct work *, const char *);
@@ -1605,6 +1606,8 @@ void		 do_system(struct work *, const char *const *, size_t,
 const char	*sysfile_check(const struct arc_job_spec *);
 char		*sysfile_title(const struct arc_job_spec *);
 struct sysfile_change {
+	struct rc_boot_setting *boot;
+	size_t			 nboot;
 	const char	*periodic_before;
 	size_t		 before_len;
 	char		*periodic_after;
@@ -1612,6 +1615,8 @@ struct sysfile_change {
 	mode_t		 mode;
 	bool		 wrote_file;
 };
+int		 sysfile_rc_prepare(struct work *, const struct arc_job_spec *,
+		    struct sysfile_change *, const char **);
 int		 do_sysfile_job(struct work *, const struct arc_job_spec *,
 		    struct sysfile_change *, const char **);
 const char	*sysfile_path(struct work *, const char *);

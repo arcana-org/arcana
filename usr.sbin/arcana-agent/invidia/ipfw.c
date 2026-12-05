@@ -4041,11 +4041,11 @@ do_ipfw_job(struct work *w, const struct arc_job_spec *sp,
 		change->live = on != change->was_on;
 	if (sp->persist && rc_boot_write(w, change != NULL ?
 	    &change->boot_enable : NULL, "firewall_enable", on ? "YES" : "NO",
-	    errp) != 0)
+	    "firewall switch", errp) != 0)
 		return (-1);
 	if (sp->persist && on && rc_boot_write(w, change != NULL ?
 	    &change->boot_type : NULL, "firewall_type", opts.ipfw_rules,
-	    errp) != 0)
+	    "firewall switch", errp) != 0)
 		return (-1);
 	return (0);
 }

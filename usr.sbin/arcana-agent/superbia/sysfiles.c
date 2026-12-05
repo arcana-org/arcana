@@ -1439,6 +1439,47 @@ out:
 	return (rc);
 }
 
+static struct rc_boot_setting *
+sysfile_boot(struct sysfile_change *change, const char *key)
+{
+	size_t	i;
+
+	for (i = 0; i < change->nboot; i++)
+		if (strcmp(change->boot[i].key, key) == 0)
+			return (&change->boot[i]);
+	return (NULL);
+}
+
+int
+sysfile_rc_prepare(struct work *w, const struct arc_job_spec *sp,
+    struct sysfile_change *change, const char **errp)
+{
+	struct rc_boot_setting	*saved;
+	const char		*assignment, *key, *value, *raw, *e;
+	size_t			 i;
+
+	change->boot = wcalloc(w, sp->names.n, sizeof(*change->boot));
+	for (i = 0; i < sp->names.n; i++) {
+		assignment = sp->names.v[i];
+		key = wstrndup(w, assignment, strcspn(assignment, "="));
+		if (sysfile_boot(change, key) != NULL)
+			continue;
+		if (rc_read_raw_override(w, key, &value, &raw, &e) != 0) {
+			*errp = wfmt(w, "%s could not be read: %s", key, e);
+			return (-1);
+		}
+		saved = &change->boot[change->nboot];
+		if (rc_boot_prepare(w, saved, key, errp) != 0)
+			return (-1);
+		if (!rc_same(raw, saved->before)) {
+			*errp = wfmt(w, "%s changed while reading its boot file", key);
+			return (-1);
+		}
+		change->nboot++;
+	}
+	return (0);
+}
+
 int
 do_sysfile_job(struct work *w, const struct arc_job_spec *sp,
     struct sysfile_change *change, const char **errp)
@@ -1459,7 +1500,8 @@ do_sysfile_job(struct work *w, const struct arc_job_spec *sp,
 			*eq = '\0';
 			if (!w->dry)
 				change->attempted = i + 1;
-			if (rc_set(w, name, "=", eq + 1, errp) != 0)
+			if (rc_boot_write(w, w->dry ? NULL : sysfile_boot(change,
+			    name), name, eq + 1, "system-file edit", errp) != 0)
 				return (-1);
 			if (!w->dry)
 				change->writes++;

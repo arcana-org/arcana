@@ -386,10 +386,11 @@ unknown:
 
 int
 rc_boot_write(struct work *w, struct rc_boot_setting *s, const char *key,
-    const char *value, const char **errp)
+    const char *value, const char *edit, const char **errp)
 {
 	struct rc_boot_setting	 now;
 	struct execres		 res;
+	const char		*before;
 
 	if (s == NULL)
 		return (rc_set(w, key, "=", value, errp));
@@ -399,22 +400,25 @@ rc_boot_write(struct work *w, struct rc_boot_setting *s, const char *key,
 	}
 	if (rc_boot_prepare(w, &now, key, errp) != 0)
 		return (-1);
-	if (!rc_same(s->file, now.file) || !rc_same(s->before, now.before)) {
-		*errp = wfmt(w, "%s or its boot file changed before the firewall "
-		    "switch could save it", key);
+	before = s->assigned != NULL ? s->assigned : s->before;
+	if (!rc_same(s->file, now.file) || !rc_same(before, now.before)) {
+		*errp = wfmt(w, "%s or its boot file changed before the %s "
+		    "could save it", key, edit);
 		return (-1);
 	}
 	s->assigned = value;
+	s->prior = NULL;
 	if (rc_boot_run(w, s->file, NULL, wfmt(w, "%s=%s", key, value),
 	    false, &res) == 0)
 		return (0);
+	s->prior = before;
 	*errp = wtext(w, wmask(w, exec_error(w, &res, "sysrc")));
 	return (-1);
 }
 
 int
 rc_boot_restore(struct work *w, const struct rc_boot_setting *s,
-    const char **errp)
+    const char *edit, const char **errp)
 {
 	struct execres	 res;
 	const char	*raw, *arg, *opt;
@@ -427,8 +431,9 @@ rc_boot_restore(struct work *w, const struct rc_boot_setting *s,
 	}
 	if (rc_same(raw, s->before))
 		return (0);
-	if (!rc_same(raw, s->assigned)) {
-		*errp = wfmt(w, "%s changed since the firewall switch", s->key);
+	if (!rc_same(raw, s->assigned) &&
+	    (s->prior == NULL || !rc_same(raw, s->prior))) {
+		*errp = wfmt(w, "%s changed since the %s", s->key, edit);
 		return (-1);
 	}
 	opt = s->before == NULL ? "-x" : NULL;
