@@ -820,7 +820,9 @@ bool		 cyang_into(struct http_request *, ucl_object_t *);
 void		 cyang_changed(const char *);
 ucl_object_t	*yang_time(double);
 int		 settings_save(const ucl_object_t *, char *, size_t);
-void		 settings_saved(void);
+struct settings_observation;
+bool		 settings_saved(struct http_request *,
+		    struct settings_observation **);
 ucl_object_t	*settings_yang(void);
 int		 settings_yang_changes(struct http_request *,
 		    const ucl_object_t *, const ucl_object_t *, ucl_object_t **,

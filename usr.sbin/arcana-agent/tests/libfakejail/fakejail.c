@@ -2028,6 +2028,20 @@ stat(const char *path, struct stat *sb)
 		else if (strcmp(base + 1, "templates.json") == 0)
 			hold = "templates-read.hold";
 	}
+	if (base != NULL && getenv("FAKE_CONFIG_DOC_READ") != NULL &&
+	    strcmp(base + 1, "settings.json") == 0) {
+		FILE		*fp;
+		struct stat	 saved;
+		uintmax_t	 inode;
+
+		if ((fp = fopen("settings-publish.hold", "r")) != NULL) {
+			if (fscanf(fp, "%ju", &inode) == 1 &&
+			    getstat(path, &saved) == 0 &&
+			    (uintmax_t)saved.st_ino != inode)
+				hold = "settings-publish.hold";
+			fclose(fp);
+		}
+	}
 	if ((plugin = getenv("FAKE_CPLUG_READ")) != NULL) {
 		if (strcmp(path, plugin) == 0) {
 			if (access("plugin-overlap.hold", F_OK) == 0)

@@ -32647,6 +32647,170 @@ check_held_document(const char *hold, const char *collection, const char *path,
 	resp_free(&r);
 }
 
+/* HSTS on a route that does not refresh settings. */
+static bool
+settings_hsts(unsigned int days)
+{
+	char	cmd[384];
+
+	snprintf(cmd, sizeof(cmd), "curl -fsS --max-time 2 --cacert ca.pem "
+	    "-D - -o /dev/null https://127.0.0.1:%d/api/auth/status 2>/dev/null "
+	    "| grep -qi '^strict-transport-security: max-age=%u[[:space:]]*$'",
+	    harness_tls_port, days * 86400);
+	return (system(cmd) == 0);
+}
+
+static bool
+settings_wait_hsts(unsigned int days)
+{
+	struct timespec	deadline, now;
+
+	ATF_REQUIRE(clock_gettime(CLOCK_MONOTONIC, &deadline) == 0);
+	deadline.tv_sec += 3;
+	do {
+		if (settings_hsts(days))
+			return (true);
+		usleep(50000);
+		ATF_REQUIRE(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+	} while (now.tv_sec < deadline.tv_sec || (now.tv_sec ==
+	    deadline.tv_sec && now.tv_nsec < deadline.tv_nsec));
+	return (false);
+}
+
+/* Pause the first settings lookup after the saved file was replaced. */
+static void
+hold_settings_publication(void)
+{
+	struct stat	st;
+	char		marker[48];
+
+	ATF_REQUIRE(stat("data/settings.json", &st) == 0);
+	snprintf(marker, sizeof(marker), "%ju", (uintmax_t)st.st_ino);
+	put("settings-publish.hold", marker);
+}
+
+#define	SET_HSTS	CC "settings/hsts-days"
+
+static pid_t
+settings_writer(const char *body)
+{
+	struct resp	r;
+	pid_t		writer;
+
+	ATF_REQUIRE((writer = fork()) != -1);
+	if (writer == 0) {
+		http("PUT", SET_HSTS, body, &r);
+		put("read.replied", "");
+		_exit(r.status == 204 ? 0 : 1);
+	}
+	return (writer);
+}
+
+CONSOLE_TC(settings_publish_responsive, "A committed Settings edit publishes "
+    "off the request loop and keeps its place after a disconnect")
+ATF_TC_BODY(settings_publish_responsive, tc)
+{
+	static const char seven[] = "{\"arcana-console:hsts-days\":7}";
+	static const char nine[] = "{\"arcana-console:hsts-days\":9}";
+	static const char eleven[] = "{\"arcana-console:hsts-days\":11}";
+	struct authn	a;
+	struct pollfd	peer;
+	struct resp	r;
+	char		*request, byte;
+	pid_t		writer, reader;
+	int		status;
+	bool		closed, responsive;
+
+	if (system("command -v curl >/dev/null 2>&1") != 0)
+		atf_tc_skip("curl is needed for the HTTPS response header");
+	ATF_REQUIRE(mkdir("data", 0700) == 0);
+	put("data/settings.json", "{\"hsts_days\":\"365\"}");
+	ATF_REQUIRE(setenv("FAKE_CONFIG_DOC_READ", "1", 1) == 0);
+	harness_tls_port = free_port();
+	start(tc, 0, NULL);
+	enrol(&a);
+	ATF_REQUIRE(settings_wait_hsts(365));
+
+	hold_settings_publication();
+	writer = settings_writer(seven);
+	wait_for("read.started");
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		if (!settings_hsts(365))
+			_exit(1);
+		put("read.checked", "");
+		_exit(0);
+	}
+	for (int i = 0; i < 150 && access("read.checked", F_OK) == -1; i++)
+		usleep(20000);
+	responsive = access("read.checked", F_OK) == 0;
+	ATF_CHECK(access("read.replied", F_OK) == -1);
+	put("read.release", "");
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+	ATF_REQUIRE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE_MSG(responsive, "an independent response waited for "
+	    "publication of the saved setting");
+	ATF_CHECK_MSG(settings_hsts(7), "the successful edit replied before "
+	    "publishing the new header");
+	held_read_clear();
+
+	/* Finish a durable edit after the web loop has seen its client leave. */
+	hold_settings_publication();
+	peer.fd = console_socket();
+	peer.events = POLLIN;
+	ATF_REQUIRE(asprintf(&request, "PUT %s HTTP/1.1\r\nHost: localhost:"
+	    "8443\r\nOrigin: %s\r\nCookie: %s\r\nX-Arcana: 1\r\n"
+	    "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+	    SET_HSTS, harness_origin, cookie, strlen(nine), nine) != -1);
+	ATF_REQUIRE(write(peer.fd, request, strlen(request)) ==
+	    (ssize_t)strlen(request));
+	free(request);
+	wait_for("read.started");
+	ATF_REQUIRE(shutdown(peer.fd, SHUT_WR) == 0);
+	closed = poll(&peer, 1, 3000) == 1 && read(peer.fd, &byte, 1) == 0;
+	close(peer.fd);
+	put("read.release", "");
+	ATF_REQUIRE_MSG(closed, "the server did not close the abandoned edit");
+	ATF_REQUIRE_MSG(settings_wait_hsts(9), "the abandoned edit did not "
+	    "publish to the running Console");
+	wait_for("read.finished");
+	held_read_clear();
+
+	/* A replacement published by an ordinary request while the save
+	 * waits stays current. The Settings read itself waits in the queue. */
+	hold_settings_publication();
+	writer = settings_writer(eleven);
+	wait_for("read.started");
+	put("data/settings.peer", "{\"hsts_days\":\"13\"}");
+	ATF_REQUIRE(rename("data/settings.peer", "data/settings.json") == 0);
+	ATF_REQUIRE((reader = fork()) != -1);
+	if (reader == 0) {
+		const char *value;
+
+		http("GET", SET_HSTS, NULL, &r);
+		put("read.checked", "");
+		value = jstr(&r, "arcana-console:hsts-days");
+		_exit(r.status == 200 && value != NULL &&
+		    strcmp(value, "13") == 0 ? 0 : 1);
+	}
+	ATF_CHECK_MSG(settings_wait_hsts(13), "the request did not observe "
+	    "the replacement settings while the original save waited");
+	ATF_CHECK_MSG(access("read.checked", F_OK) == -1,
+	    "the next Settings request skipped its queue");
+	ATF_CHECK(access("read.replied", F_OK) == -1);
+	put("read.release", "");
+	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE(waitpid(reader, &status, 0) == reader);
+	ATF_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_CHECK_MSG(settings_hsts(13), "publication restored an older setting "
+	    "over the observed replacement");
+	held_read_clear();
+}
+
+#undef SET_HSTS
+
 CONSOLE_TC(workflow_reads_responsive, "Saved Workflow definition reads and "
     "client disconnects leave HTTP health responsive")
 ATF_TC_BODY(workflow_reads_responsive, tc)
@@ -37638,6 +37802,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, cyang_template_batch);
 	ATF_TP_ADD_TC(tp, cyang_labels);
 	ATF_TP_ADD_TC(tp, workflow_reads_responsive);
+	ATF_TP_ADD_TC(tp, settings_publish_responsive);
 	ATF_TP_ADD_TC(tp, label_template_reads_responsive);
 	ATF_TP_ADD_TC(tp, label_template_read_access);
 	ATF_TP_ADD_TC(tp, template_apply_read_responsive);

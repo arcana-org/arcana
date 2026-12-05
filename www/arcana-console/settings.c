@@ -253,6 +253,7 @@ static struct setting {
 };
 
 static struct timespec	loaded;		/* settings.json's mtime when read */
+static uint64_t		loaded_revision;	/* publications on the loop */
 
 static const char *
 v_name(const char *s)
@@ -908,30 +909,47 @@ apply(void)
 	/* The mail's are read where they are used: settings_peek(). */
 }
 
-static void
-load(void)
+static ucl_object_t *
+read_overrides(struct timespec *mtime)
 {
-	ucl_object_t		*o;
-	struct stat		 sb;
-	const char		*why;
-	char			 path[1024];
-	size_t			 i;
+	struct stat	sb;
+	char		path[1024];
 
 	snprintf(path, sizeof(path), "%s/%s", cfg.datadir, SETTINGS_FILE);
-	memset(&loaded, 0, sizeof(loaded));
+	memset(mtime, 0, sizeof(*mtime));
 	if (stat(path, &sb) == 0)
-		loaded = sb.st_mtim;
-	o = store_load(SETTINGS_FILE);
+		*mtime = sb.st_mtim;
+	return (store_load(SETTINGS_FILE));
+}
+
+static void
+publish_overrides(const ucl_object_t *o, struct timespec mtime)
+{
+	const char	*why;
+	size_t		 i;
+
+	loaded = mtime;
 	for (i = 0; i < nitems(settings); i++) {
 		settings[i].over = override_text(&settings[i], ucl_object_lookup(
 		    o, settings[i].key), false, &why);
 		if (why != NULL)
-			log_msg(LOG_WARNING, "%s: %s: not %s; ignored", path,
-			    settings[i].key, why);
+			log_msg(LOG_WARNING, "%s/%s: %s: not %s; ignored",
+			    cfg.datadir, SETTINGS_FILE, settings[i].key, why);
 	}
+	apply();
+	loaded_revision++;
+}
+
+static void
+load(void)
+{
+	ucl_object_t	*o;
+	struct timespec	 mtime;
+
+	o = read_overrides(&mtime);
+	publish_overrides(o, mtime);
 	if (o != NULL)
 		ucl_object_unref(o);
-	apply();
 }
 
 /*
@@ -1056,14 +1074,56 @@ settings_save(const ucl_object_t *set, char *why, size_t len)
 	return (rc);
 }
 
-/* Publish the running configuration from the loop after the save. */
-void
-settings_saved(void)
-{
+struct settings_observation {
+	struct task	 task;
+	ucl_object_t	*overrides;
+	struct timespec	 mtime;
+	uint64_t	 revision;
+};
 
-	log_msg(LOG_NOTICE, "settings changed from the console");
-	load();
-	cyang_changed("settings");
+static int
+settings_observe(struct task *task)
+{
+	struct settings_observation *o = (struct settings_observation *)task;
+
+	o->overrides = read_overrides(&o->mtime);
+	return (0);
+}
+
+/* Keep the write's place until its saved settings have been published. */
+bool
+settings_saved(struct http_request *req, struct settings_observation **slot)
+{
+	struct settings_observation	*o = *slot;
+	bool				 current;
+
+	if (o != NULL && task_finished(&o->task)) {
+		/* A request-time refresh may have applied a newer file. */
+		current = o->revision == loaded_revision;
+		if (current) {
+			log_msg(LOG_NOTICE, "settings changed from the console");
+			publish_overrides(o->overrides, o->mtime);
+			cyang_changed("settings");
+		}
+		task_destroy(&o->task);
+		if (o->overrides != NULL)
+			ucl_object_unref(o->overrides);
+		free(o);
+		*slot = NULL;
+		o = NULL;
+		if (current)
+			return (true);
+	}
+	http_request_sleep(req);
+	if (o == NULL) {
+		o = xcalloc(1, sizeof(*o));
+		o->revision = loaded_revision;
+		*slot = o;
+		task_create(&o->task, settings_observe);
+		task_bind_request(&o->task, req);
+		task_run(&o->task);
+	}
+	return (false);
 }
 
 /* ---- arcana-console's settings (cyang.c) ----------------------------- */

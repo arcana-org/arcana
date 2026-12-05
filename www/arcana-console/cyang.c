@@ -90,6 +90,7 @@ struct cyang_write {
 	struct http_request	*req;
 	struct rcreq		*rc;
 	struct workflow_observation *workflow;
+	struct settings_observation *settings;
 	ucl_object_t		*changes;
 	ucl_object_t		*output;
 	char			*json;
@@ -115,7 +116,7 @@ static int	start_save(struct cyang_write *);
 
 static struct cyang_writes settings_writes = {
 	TAILQ_HEAD_INITIALIZER(settings_writes.pending), settings_yang_changes,
-	settings_save, settings_saved, NULL
+	settings_save, NULL, NULL
 };
 static struct cyang_writes template_writes = {
 	TAILQ_HEAD_INITIALIZER(template_writes.pending), templates_yang_changes,
@@ -1121,6 +1122,9 @@ publish_write(struct cyang_write *w)
 	if (w->queue == &workflow_writes && !w->action &&
 	    w->task.result == 0 && !workflows_saved(w->req, &w->workflow))
 		return (false);
+	if (w->queue == &settings_writes && !w->action &&
+	    w->task.result == 0 && !settings_saved(w->req, &w->settings))
+		return (false);
 	w->published = true;
 	if (w->queue == &users_writes)
 		users_saved(w->changes, w->task.result == 0);
@@ -1326,6 +1330,7 @@ serve_ordered(struct http_request *req, const struct part *p)
 int
 api_cyang(struct http_request *req)
 {
+	struct cyang_write	*w;
 	const struct part	*p;
 	int			 st;
 	bool			 write;
@@ -1341,6 +1346,10 @@ api_cyang(struct http_request *req)
 	    (st = action(req, NULL)) != -1)
 		return (st);
 	if (!servers_dns_resume(req))
+		return (WEB_RETRY);
+	/* Install the completed settings before guard revalidates the file. */
+	if (p->writes == &settings_writes && (w = req->hdlr_extra) != NULL &&
+	    w->rc != NULL && task_finished(&w->task) && !publish_write(w))
 		return (WEB_RETRY);
 	write = req->method != HTTP_METHOD_GET;
 	if (!guard(req, write))
