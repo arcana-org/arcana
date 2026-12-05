@@ -93,6 +93,16 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.29
+
+- Mail and Relay keep an unsaved form open when a job finishes in a
+  different jail on the same host. A job for the jail being edited
+  still refreshes its configuration when it finishes.
+- Both tabs now use the full jail name for reads and submitted changes,
+  including names up to 255 bytes that differ only at the end.
+- Job completion messages retain the submitted title when the Console
+  starts background reads to refresh the host.
+
 ### Console 0.495.28
 
 - Reading and saving Workflow definitions leaves the Console responsive
