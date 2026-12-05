@@ -4172,8 +4172,14 @@ part_dma(void)
 static void
 part_relay(void)
 {
+	static const char key_set[] =
+	    "[...document.querySelectorAll('.relayview dl.kv dt')].some("
+	    "t => t.textContent === 'Key' && t.nextElementSibling?.textContent "
+	    "=== 'set (not shown)')";
+	static const char key_absent[] =
+	    "!document.body.innerHTML.includes('pwasecret')";
 	FILE	*fp;
-	int	 i;
+	int	 i, tries;
 
 	host_tab("relay");
 	wait_js("document.querySelector('section.relayview form[data-form="
@@ -4193,9 +4199,13 @@ part_relay(void)
 	    "t => t.textContent === '50.0 %') && document.querySelector("
 	    "'table.relay-groups') && document.querySelector('form[data-form="
 	    "rl-fec]')", 20);
-	ATF_CHECK(js_true("!document.body.innerHTML.includes('pwasecret') && "
-	    "document.querySelector('.relayview dl.kv').textContent.includes("
-	    "'set (not shown)')"));
+	/* The file changes before the page reads and draws the new status. */
+	ATF_CHECK_MSG(js_true(key_absent), "the relay key appeared in the page");
+	tries = busy_secs(20) * 10;
+	for (i = 0; i < tries && !js_true(key_set); i++)
+		usleep(100000);
+	ATF_CHECK_MSG(i < tries, "the relay key was not marked set after refresh");
+	ATF_CHECK_MSG(js_true(key_absent), "the relay key appeared after refresh");
 	run("const d = document.querySelector('.dock.open > header'); "
 	    "if (d) d.click();");
 	wait_js("!document.querySelector('.dock.open')", 5);
@@ -13800,11 +13810,11 @@ part_scale(const atf_tc_t *tc)
 }
 
 /*
- * A safe change the console cannot confirm, on the map: its socket moved
- * away, the host is still talked to over the connection kept open but
- * not dialled anew, which is the console's proof; the change waits, and
- * the host's box burns down a fuse (the WebGL layer's) with what happens
- * under it.  The socket back, the next read confirms it, and both go.
+ * A safe change the console cannot confirm, on the map.  Hold the
+ * browser's confirmation until the job is pending.  Move the socket
+ * for that fresh dial alone, so sending the job and reading it do not
+ * depend on an idle pooled connection.  Let confirmation resume only
+ * after the dock and map have shown the fuse.
  */
 static void
 part_safefuse(void)
@@ -13816,11 +13826,28 @@ part_safefuse(void)
 	host_tab("relay");
 	wait_js("document.querySelector('section.relayview form[data-form="
 	    "rl-conf]')", 20);
-	ATF_REQUIRE(rename("jgd.sock", "jgd.sock.away") == 0);
+	run("window.fuse = {gate: null, probe: null, allow: false, "
+	    "refused: false, confirmed: false}; const realFetch = window.fetch; "
+	    "window.fetch = (u, o) => { const p = new URL(String(u.url || u), "
+	    "location.href).pathname; if (!p.includes('/arcana-jobs:jobs/job=') "
+	    "|| !p.endsWith('/confirm')) return realFetch(u, o); "
+	    "const send = () => realFetch(u, o).then(r => { "
+	    "if (r.ok) fuse.confirmed = true; else if (r.status === 502) "
+	    "r.clone().text().then(t => { fuse.refused = t.includes('jgd.sock') "
+	    "&& t.includes('No such file or directory'); }); return r; }); "
+	    "if (fuse.allow) return send(); if (fuse.gate === null) "
+	    "fuse.gate = new Promise((resolve, reject) => { fuse.probe = () "
+	    "=> send().then(resolve, reject); }); "
+	    "return fuse.gate.then(r => r.clone()); };");
 	run("const f = document.querySelector('form[data-form=rl-conf]'); "
 	    "f.listen.value = '127.0.0.1:51821'; f.remote.value = "
 	    "'192.0.2.1:14350'; f.requestSubmit();");
 	queued_run();
+	wait_js("window.fuse.probe !== null", 30);
+	ATF_REQUIRE(rename("jgd.sock", "jgd.sock.away") == 0);
+	run("fuse.probe()");
+	wait_js("window.fuse.refused", 20);
+	ATF_REQUIRE(rename("jgd.sock.away", "jgd.sock") == 0);
 	wait_js("[...document.querySelectorAll('.dock .op')].some(o => o."
 	    "textContent.includes('unless confirmed'))", 30);
 	run("const d = document.querySelector('.dock.open > header'); "
@@ -13831,7 +13858,8 @@ part_safefuse(void)
 	    "'unless confirmed') && (!window.arcGl.ok || window.arcGl.points "
 	    ">= 120)", 20);
 	shot("8-network-safe");
-	ATF_REQUIRE(rename("jgd.sock.away", "jgd.sock") == 0);
+	run("fuse.allow = true");
+	wait_js("window.fuse.confirmed", 30);
 	wait_js("!document.querySelector('svg.topo text.tsafe')", 60);
 }
 
