@@ -821,7 +821,7 @@ job_finished(struct op *op, bool ok, const char *err)
 	case JOB_MAIL:
 		/* Installed, the host's plugins say so too. */
 		refresh_jails(s, false);
-		mail_refresh();
+		mail_job_done(s->id);
 		break;
 	case JOB_RELAY:
 		refresh_jails(s, false);

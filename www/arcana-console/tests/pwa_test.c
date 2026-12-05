@@ -17457,6 +17457,111 @@ ATF_TC_CLEANUP(pwa_forms_mail, tc)
 	browser_stop();
 }
 
+ATF_TC_WITH_CLEANUP(pwa_mail_host_scope);
+ATF_TC_HEAD(pwa_mail_host_scope, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "A Mail job refreshes its own host, "
+	    "keeping drafts and focus on another host");
+	atf_tc_set_md_var(tc, "timeout", "120");
+}
+ATF_TC_BODY(pwa_mail_host_scope, tc)
+{
+
+	prologue(tc, 2);
+	run("const send = window.fetch; "
+	    "const s = window.mailScope = {hosts:{}, finish:{}, jobs:{}, "
+	    "reads:0, domain:'lab2.example.test'}; "
+	    "s.field = () => document.querySelector('form[data-form=ml-conf] "
+	    "[name=domains]'); s.summary = () => document.querySelector("
+	    "'.mailview dl.kv')?.textContent || ''; "
+	    "fetch('/restconf/data/arcana-console:hosts').then(r => r.json())"
+	    ".then(j => { for (const h of j['arcana-console:hosts'].host) "
+	    "s.hosts[h.id] = h.name; }); "
+	    "const json = (body, status = 200) => new Response("
+	    "JSON.stringify(body), {status, headers:"
+	    "{'Content-Type':'application/yang-data+json'}}); "
+	    "window.fetch = (u, o) => { const p = new URL(u.url || u, "
+	    "location.href).pathname; const id = p.match(/host=([^/]+)/)?.[1]; "
+	    "const host = s.hosts[id]; "
+	    "if (p.endsWith('/arcana-smtpd:smtpd/read')) { "
+	    "if (host === 'lab2') { s.reads++; "
+	    "if (s.hold) return new Promise(() => {}); "
+	    "if (s.fail) return Promise.resolve(json({'ietf-restconf:errors': "
+	    "{error:[{'error-tag':'operation-failed', "
+	    "'error-message':'fixture Mail read failed'}]}}, 503)); } "
+	    "return Promise.resolve(json({'arcana-smtpd:output': "
+	    "{installed:true, running:true, enabled:true, queue_max:10, "
+	    "spec:JSON.stringify({listeners:[{on:'localhost'}], "
+	    "domains:[host === 'lab2' ? s.domain : 'lab.example.test']})}})); } "
+	    "if (p.endsWith('/arcana-jobs:submit')) { "
+	    "s.jobs[host] = JSON.parse(o.body)['arcana-jobs:input'].change[0]; "
+	    "return Promise.resolve(json({'arcana-jobs:output':"
+	    "{id:[host === 'lab' ? '4242' : '4243']}})); } "
+	    "if (p.endsWith('/arcana-jobs:jobs/job=4242/read') || "
+	    "p.endsWith('/arcana-jobs:jobs/job=4243/read')) "
+	    "return new Promise(resolve => { s.finish[host] = () => resolve("
+	    "json({'arcana-jobs:output':{state:'done', ok:true}})); }); "
+	    "return send(u, o); };");
+	wait_js("Object.values(mailScope.hosts).includes('lab') && "
+	    "Object.values(mailScope.hosts).includes('lab2')", 10);
+	host_open("lab");
+	host_tab("mail");
+	wait_js("mailScope.summary().includes('lab.example.test')", 10);
+	run("const f = document.querySelector('form[data-form=ml-watch]'); "
+	    "f.max.value = '15'; f.requestSubmit()");
+	queued_run();
+	wait_js("mailScope.finish.lab", 10);
+	ATF_REQUIRE(js_true("mailScope.jobs.lab.smtpd.verb === 'watch'"));
+
+	host_open("lab2");
+	host_tab("mail");
+	wait_js("mailScope.summary().includes('lab2.example.test')", 10);
+	click_when("button[data-act=ml-conf]", 10);
+	run("const s = mailScope; s.editor = s.field(); "
+	    "s.editor.value = 'draft.example.test'; s.editor.focus(); "
+	    "s.editor.setSelectionRange(3, 3); s.before = s.reads; "
+	    "s.hold = true; "
+	    "document.querySelector('.dock:not(.open) > header')?.click(); "
+	    "s.editor.focus(); s.finish.lab();");
+	wait_js("[...document.querySelectorAll('.dock .op.o-ok')].some(o => "
+	    "o.querySelector('.s')?.textContent === 'lab' && "
+	    "o.querySelector('.t')?.textContent.endsWith('limit set'))",
+	    10);
+	ATF_REQUIRE_MSG(js_true("mailScope.reads === mailScope.before && "
+	    "mailScope.field() === mailScope.editor && document.activeElement "
+	    "=== mailScope.editor && mailScope.editor.selectionStart === 3 && "
+	    "mailScope.editor.value === 'draft.example.test'"),
+	    "another host's Mail completion discarded the draft or focus");
+
+	/* A job on the selected host sends the draft and rereads the Mail view. */
+	run("mailScope.hold = false; mailScope.editor.form.requestSubmit()");
+	queued_run();
+	wait_js("mailScope.finish.lab2", 10);
+	ATF_REQUIRE(js_true("mailScope.jobs.lab2.smtpd.verb === 'conf' && "
+	    "JSON.parse(mailScope.jobs.lab2.smtpd.text).domains[0] === "
+	    "'draft.example.test'"));
+	run("mailScope.domain = 'draft.example.test'; mailScope.finish.lab2()");
+	wait_js("mailScope.reads > mailScope.before && "
+	    "mailScope.summary().includes('draft.example.test')", 10);
+
+	/* Refresh and the retry after a failed read both use the selected host. */
+	run("mailScope.fail = true; "
+	    "document.querySelector('.hostbar button[data-act=refresh]').click()");
+	wait_js("document.querySelector('button[data-act=ml-retry]') && "
+	    "document.querySelector('main').textContent.includes("
+	    "'fixture Mail read failed')", 10);
+	run("mailScope.fail = false; mailScope.domain = 'retry.example.test'; "
+	    "document.querySelector('button[data-act=ml-retry]').click()");
+	wait_js("!document.querySelector('button[data-act=ml-retry]') && "
+	    "mailScope.summary().includes('retry.example.test')", 10);
+}
+ATF_TC_CLEANUP(pwa_mail_host_scope, tc)
+{
+
+	browser_stop();
+}
+
 /*
  * BIRD's whole file from its box: a line more, parsed by bird and put
  * in place, the file before kept beside.
@@ -19869,6 +19974,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pwa_forms_storage);
 	ATF_TP_ADD_TC(tp, pwa_forms_system);
 	ATF_TP_ADD_TC(tp, pwa_forms_mail);
+	ATF_TP_ADD_TC(tp, pwa_mail_host_scope);
 	ATF_TP_ADD_TC(tp, pwa_forms_bird);
 	ATF_TP_ADD_TC(tp, pwa_forms_nacm);
 	ATF_TP_ADD_TC(tp, pwa_forms_ca);

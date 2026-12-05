@@ -32,6 +32,15 @@ mail_refresh(void)
 	res_drop(&ml.r);
 }
 
+/* A completed job invalidates the Mail view of its own host. */
+void
+mail_job_done(const char *sid)
+{
+
+	if (strcmp(ml.r.sid, sid) == 0)
+		mail_refresh();
+}
+
 /* Where OpenSMTPD is looked for: the place picked in the tab, else
  * where the host says the plugin is ("" the host itself, a jail's
  * name), else the host. */
