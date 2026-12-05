@@ -609,6 +609,18 @@ task_finished(struct task *t)
 	return (task_state(t) == TASK_STATE_FINISHED);
 }
 
+/* A completion queued during on_free must call the route again. */
+static bool
+task_drained(struct task *t)
+{
+	bool drained;
+
+	pthread_mutex_lock(&ready_lock);
+	drained = !t->queued && task_finished(t);
+	pthread_mutex_unlock(&ready_lock);
+	return (drained);
+}
+
 /* Once it is finished; again is nothing. */
 void
 task_destroy(struct task *t)
@@ -787,7 +799,7 @@ req_free(struct http_request *req)
 	if (req->reply_pending != 0)
 		return;
 	LIST_FOREACH(t, &req->tasks, rlist)
-		if (!task_finished(t))
+		if (!task_drained(t))
 			return;
 	for (t = LIST_FIRST(&req->tasks); t != NULL; t = nt) {
 		nt = LIST_NEXT(t, rlist);
