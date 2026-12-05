@@ -10675,6 +10675,110 @@ ATF_TC_CLEANUP(pwa_notify_inventory_removed, tc)
 	browser_stop();
 }
 
+/* Late settings failures must leave the visible editor and its draft intact. */
+ATF_TC_WITH_CLEANUP(pwa_settings_failed_draft);
+ATF_TC_HEAD(pwa_settings_failed_draft, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "Failed Settings writes preserve the "
+	    "active draft for retry and preserve drafts on another Settings tab");
+	atf_tc_set_md_var(tc, "timeout", "120");
+}
+ATF_TC_BODY(pwa_settings_failed_draft, tc)
+{
+
+	prologue(tc, 1);
+	run("window.draftTest = { hold: true, calls: [], reply: null }; "
+	    "const fetch0 = window.fetch; window.fetch = (u, o) => { "
+	    "const path = new URL(String(u.url || u), location.href).pathname; "
+	    "if (path.endsWith('/alarm-inventory')) return Promise.resolve("
+	    "new Response(JSON.stringify({'ietf-alarms:alarm-inventory': "
+	    "{'alarm-type': []}}), {headers: {'Content-Type': "
+	    "'application/yang-data+json'}})); "
+	    "if (path.endsWith('arcana-console:settings') && "
+	    "o?.method === 'PATCH') { draftTest.calls.push(JSON.parse(o.body)); "
+	    "if (draftTest.hold) return new Promise(resolve => { "
+	    "draftTest.reply = () => resolve(new Response(JSON.stringify("
+	    "{'ietf-restconf:errors': {error: [{'error-message': "
+	    "'Synthetic Settings retry failure'}]}}), {status:503, "
+	    "headers:{'Content-Type':'application/yang-data+json'}})); "
+	    "}); } const pending = fetch0(u, o); if ("
+	    "path.endsWith('arcana-console:settings') && "
+	    "(!o?.method || o.method === 'GET')) "
+	    "return pending.then(r => { const text = r.text.bind(r); "
+	    "r.text = () => text().then(t => { "
+	    "setTimeout(() => draftTest.readDone = true, 0); return t; }); "
+	    "return r; }); return pending; }; "
+	    "draftTest.field = name => document.querySelector("
+	    "'.set-body input[name=' + name + ']'); "
+	    "draftTest.mail = () => document.querySelector("
+	    "'form[data-form=settings-mail]'); "
+	    "draftTest.to = () => draftTest.field('mail_to'); "
+	    "draftTest.chat = () => draftTest.field('telegram_sen'); "
+	    "draftTest.error = () => [...document.querySelectorAll("
+	    "'.set-body .notice.bad')].some(e => e.textContent.includes("
+	    "'Synthetic Settings retry failure')); "
+	    "draftTest.notice = () => document.getElementById('settings-error'); "
+	    "draftTest.hidden = () => { const e = draftTest.notice(); "
+	    "return e?.hidden && e.textContent === '' && "
+	    "getComputedStyle(e).display === 'none'; };");
+	click_when(".rail-foot button[data-act=settings]", 10);
+	click_when("button[data-act=set-tab][data-arg=notify]", 10);
+	wait_js("draftTest.readDone && draftTest.to() && draftTest.chat()", 10);
+	ATF_CHECK_MSG(js_true("draftTest.hidden()"),
+	    "an empty Settings alert must stay hidden");
+	run("draftTest.to().value = 'draft@example.test'; "
+	    "draftTest.mail().requestSubmit();");
+	wait_js("draftTest.calls.length === 1 && draftTest.reply", 10);
+	ATF_REQUIRE(js_true("draftTest.to().value === 'draft@example.test'"));
+	/* While mail's save waits, keep editing the separate Telegram form. */
+	run("draftTest.chat().value = '-941'; draftTest.chat().focus();");
+	ATF_REQUIRE(js_true("draftTest.chat().value === '-941' && "
+	    "document.activeElement === draftTest.chat()"));
+	run("draftTest.reply()");
+	wait_js("draftTest.error() && !draftTest.mail().querySelector("
+	    "'button.primary').disabled", 10);
+	ATF_CHECK_MSG(js_true("draftTest.notice()?.getAttribute('role') === "
+	    "'alert' && !draftTest.notice().hidden && "
+	    "getComputedStyle(draftTest.notice()).display !== 'none'"),
+	    "a failed save must expose the visible Settings error as an alert");
+	ATF_CHECK_MSG(js_true("draftTest.to().value === 'draft@example.test'"),
+	    "the failed mail save discarded its recipient draft");
+	ATF_CHECK_MSG(js_true("draftTest.chat().value === '-941' && "
+	    "document.activeElement === draftTest.chat()"),
+	    "the failed mail save discarded another form's draft or focus");
+
+	run("draftTest.hold = false; draftTest.mail().requestSubmit();");
+	wait_js("!draftTest.error() && !draftTest.mail().querySelector("
+	    "'button.primary').disabled", 10);
+	ATF_CHECK_MSG(js_true("JSON.stringify(draftTest.calls[1]) === "
+	    "JSON.stringify(draftTest.calls[0]) && "
+	    "draftTest.calls[1]?.['ietf-yang-patch:yang-patch']"
+	    ".edit.some(e => e.target === '/mail-to' && "
+	    "e.value['arcana-console:mail-to'] === 'draft@example.test')"),
+	    "retry did not send the original mail recipient");
+	ATF_CHECK_MSG(js_true("draftTest.hidden()"),
+	    "successful retry must clear and hide its Settings alert");
+
+	run("draftTest.reply = null; draftTest.hold = true; "
+	    "draftTest.to().value = 'late@example.test'; "
+	    "draftTest.mail().requestSubmit();");
+	wait_js("draftTest.reply", 10);
+	click_when("button[data-act=set-tab][data-arg=console]", 10);
+	wait_js("draftTest.field('safe_wait')", 10);
+	run("const f = draftTest.field('safe_wait'); f.value = '73'; "
+	    "f.focus(); draftTest.reply();");
+	wait_js("draftTest.error()", 10);
+	ATF_CHECK_MSG(js_true("draftTest.field('safe_wait').value === '73' && "
+	    "document.activeElement === draftTest.field('safe_wait')"),
+	    "the late Notifications failure discarded a draft on Console");
+}
+ATF_TC_CLEANUP(pwa_settings_failed_draft, tc)
+{
+
+	browser_stop();
+}
+
 /*
  * What the page is told is text, however hostile: an alarm's type that
  * holds markup, quotes, an ampersand and a newline (the console's
@@ -19568,6 +19672,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pwa_notify_cases);
 	ATF_TP_ADD_TC(tp, pwa_notify_inventory);
 	ATF_TP_ADD_TC(tp, pwa_notify_inventory_removed);
+	ATF_TP_ADD_TC(tp, pwa_settings_failed_draft);
 	ATF_TP_ADD_TC(tp, pwa_hostile);
 	ATF_TP_ADD_TC(tp, pwa_route_late);
 	ATF_TP_ADD_TC(tp, pwa_flows_wf);

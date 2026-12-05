@@ -2538,6 +2538,7 @@ static void
 view_settings(struct html *h)
 {
 	size_t	i;
+	bool	error;
 
 	h_raw(h, "<section class=\"setsect\"><div class=\"set-head\"><h2>"
 	    "Settings</h2><span class=\"versions dim\">Arcana console ");
@@ -2578,11 +2579,13 @@ view_settings(struct html *h)
 		    "yours.</div>", strcmp(app.console_role, "operator") == 0 ?
 		    "an operator" : "a member");
 	}
-	if (app.modal_error[0] != '\0' && app.modal == MODAL_NONE) {
-		h_raw(h, "<div class=\"notice bad\">");
+	/* Keep the editor in place when an asynchronous error appears. */
+	error = app.modal_error[0] != '\0' && app.modal == MODAL_NONE;
+	h_raw(h, "<div id=\"settings-error\" role=\"alert\"");
+	h_raw(h, error ? " class=\"notice bad\">" : " hidden>");
+	if (error)
 		h_txt(h, app.modal_error);
-		h_raw(h, "</div>");
-	}
+	h_raw(h, "</div>");
 	switch (app.settab) {
 	case SET_NOTIFY:
 		set_notify(h);
