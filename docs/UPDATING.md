@@ -93,6 +93,16 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.33 and Agent 0.352.37
+
+- RESTCONF host reads now check for Settings file changes in a worker.
+  A slow file lookup leaves the HTTP loop and other workers available
+  for unrelated requests. Each read checks the current session and host
+  permissions after the Settings check finishes.
+- A bridge or Geneve change now restores the boot settings it wrote if
+  sysrc reports failure after writing them. Rollback also restores the
+  live bridge membership or removes a newly created tunnel as appropriate.
+
 ### Agent 0.352.36
 
 - A failed storage inventory now keeps existing fullness alarms open.

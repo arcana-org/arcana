@@ -900,6 +900,9 @@ Written and tested with stand-ins only:
   `bridge_recovery_*` cases check the live and saved state in a vnet
   jail fixture. `agent_test:geneve_recovery_partial` checks that a
   failed tunnel configuration removes the clone the job created.
+  The bridge_recovery_boot_write and geneve_recovery_boot_write cases cover
+  sysrc failing before or after it changes the boot file, including a later
+  edit to that file.
   The `bridge_noop_*` cases check that timeout leaves VLAN filtering
   and STP as they were when they already match the request.
 - The `safe_sysfile_partial_*` cases check that a refused second write
