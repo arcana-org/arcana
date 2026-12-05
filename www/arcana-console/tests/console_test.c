@@ -8763,7 +8763,7 @@ workflow_sensor_lines(const char *text, int count)
 	ATF_REQUIRE(fclose(fp) == 0);
 }
 
-/* Wait for the Agent's retained log to contain a fixture line. */
+/* Wait for the Agent's event history, with a fixture line if given. */
 static uint64_t
 workflow_sensor_event(const char *sid, const char *text)
 {
@@ -8777,7 +8777,7 @@ workflow_sensor_event(const char *sid, const char *text)
 	for (i = 0; i < 100; i++) {
 		rc_act(path, NULL, &r);
 		if (r.status == 200 && r.body != NULL &&
-		    strstr(r.body, text) != NULL &&
+		    (text == NULL || strstr(r.body, text) != NULL) &&
 		    (head = jstr(&r, "last")) != NULL) {
 			last = strtoull(head, NULL, 10);
 			resp_free(&r);
@@ -8786,6 +8786,8 @@ workflow_sensor_event(const char *sid, const char *text)
 		resp_free(&r);
 		usleep(100000);
 	}
+	if (text == NULL)
+		atf_tc_fail("the restarted Agent did not answer an event read");
 	atf_tc_fail("the Agent never recorded '%s'", text);
 }
 
@@ -8836,6 +8838,9 @@ workflow_sensor_restart(const atf_tc_t *tc, bool overlap)
 	ATF_REQUIRE(write(relay, "-", 1) == 1);
 	workflow_sensor_wait("went down", 3);
 	agent_restart();
+	/* The listener is bound before the kernel watcher reads its baseline.
+	 * The restarted Agent serves requests after that read. */
+	(void)workflow_sensor_event(direct, NULL);
 	/* The message buffer turns at most 20 lines into events per read. */
 	if (overlap)
 		for (i = 0; i < 6; i++) {
@@ -26027,7 +26032,7 @@ ATF_TC_BODY(cluster_rekey_lock, tc)
 	char		cwd[MAXPATHLEN], sa[16], sb[16], doc[8192];
 	char		owner[sizeof(cookie)];
 	pid_t		agent, writer, reader;
-	int		status;
+	int		fd, status, result, reply[2];
 	bool		responsive;
 
 	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
@@ -26057,6 +26062,8 @@ ATF_TC_BODY(cluster_rekey_lock, tc)
 	if (writer == 0) {
 		rc_act(CC "sdwan/rekey", tunnel, &r);
 		put("state-lease.replied", "");
+		if (r.status != 200)
+			dprintf(STDERR_FILENO, "initial rotation HTTP %d\n", r.status);
 		_exit(r.status == 200 ? 0 : 1);
 	}
 	wait_for("state-lease.started");
@@ -26093,29 +26100,51 @@ ATF_TC_BODY(cluster_rekey_lock, tc)
 	resp_free(&r);
 
 	ATF_REQUIRE(chdir(cwd) == 0);
-	ATF_CHECK(cl_until(cwd, 0, CC "sdwan/rekeys", "\"state\":\"done\""));
-	ATF_CHECK(cl_until(cwd, 1, CC "sdwan/rekeys", "\"state\":\"done\""));
+	ATF_REQUIRE(cl_until(cwd, 0, CC "sdwan/rekeys",
+	    "\"state\":\"done\""));
+	ATF_REQUIRE(cl_until(cwd, 1, CC "sdwan/rekeys",
+	    "\"state\":\"done\""));
+
+	ATF_REQUIRE(chdir(cl_nodes[1]) == 0);
+	/* The worker reports "done" before returning the cluster lease
+	 * and closing its local lock. Wait to acquire that lock. */
+	ATF_REQUIRE((fd = open("data/sdwan.lock", O_RDONLY | O_CLOEXEC)) != -1);
+	for (int i = 0; flock(fd, LOCK_EX | LOCK_NB) == -1; i++) {
+		ATF_REQUIRE_MSG(errno == EWOULDBLOCK && i < 150,
+		    "previous rotation did not release its local lease: %s",
+		    strerror(errno));
+		usleep(100000);
+	}
+	ATF_REQUIRE(close(fd) == 0);
 
 	/* Revoke host operation access while an authorized request waits. */
-	ATF_REQUIRE(chdir(cl_nodes[1]) == 0);
 	strlcpy(owner, cookie, sizeof(owner));
 	r1_role("rotator", "operator", "operator");
 	cc_user(&delegate, "delegate", "\"role\":[\"rotator\"]", -7);
 	ATF_REQUIRE(unlink("state-lease.started") == 0);
 	ATF_REQUIRE(unlink("state-lease.release") == 0);
 	put("state-lease.hold", "");
+	ATF_REQUIRE(pipe(reply) == 0);
 	ATF_REQUIRE((writer = fork()) != -1);
 	if (writer == 0) {
+		close(reply[0]);
 		rc_act(CC "sdwan/rekey", tunnel, &r);
-		_exit(r.status == 403 ? 0 : 1);
+		_exit(write(reply[1], &r.status, sizeof(r.status)) ==
+		    sizeof(r.status) ? 0 : 1);
 	}
+	close(reply[1]);
 	wait_for("state-lease.started");
 	strlcpy(cookie, owner, sizeof(cookie));
 	r1_role("rotator", "operator", "viewer");
 	put("state-lease.release", "");
 	ATF_REQUIRE(waitpid(writer, &status, 0) == writer);
-	ATF_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
-	    "the queued rotation kept its revoked host access");
+	ATF_REQUIRE_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "the queued rotation writer did not report HTTP status (wait %#x)",
+	    status);
+	ATF_REQUIRE(read(reply[0], &result, sizeof(result)) == sizeof(result));
+	close(reply[0]);
+	ATF_CHECK_MSG(result == 403,
+	    "the queued rotation must deny revoked host access: HTTP %d", result);
 	r3_sdwan("rekeys", &r);
 	EXPECT(&r, 200);
 	ATF_CHECK_STREQ("false", jstr(&r, "rekeying"));
@@ -26138,6 +26167,7 @@ ATF_TC_BODY(cluster_snapshot_lease, tc)
 	bool		caught_up;
 
 	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
+	ATF_REQUIRE(setenv("FAKE_SDWAN_REKEY_PAIR", "1", 1) == 0);
 	cl_boot(tc, cwd, 2);
 	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
 	enrol(&a);
@@ -26156,8 +26186,10 @@ ATF_TC_BODY(cluster_snapshot_lease, tc)
 	ATF_REQUIRE(cl_until(cwd, 1, CC "sdwan/apply-state", "\"state\":\"done\""));
 	agent = cl_pid(cwd, 0, "arcana-agent.pid");
 	follower = cl_pid(cwd, 1, "console.pid");
+	/* Keep the Agent running until the rotation owns its lease and asks
+	 * to turn a key. Steering may need it before the rotation can start. */
+	put("na/rekey-pair.hold", "");
 	ATF_REQUIRE(chdir(cl_nodes[1]) == 0);
-	ATF_REQUIRE(killpg(agent, SIGSTOP) == 0);
 	/* The apply document can arrive before the cluster publishes the
 	 * lease release. Retry only pre-start refusals during setup. */
 	for (int i = 0; ; i++) {
@@ -26172,6 +26204,8 @@ ATF_TC_BODY(cluster_snapshot_lease, tc)
 	EXPECT(&r, 200);
 	resp_free(&r);
 	ATF_REQUIRE(chdir(cwd) == 0);
+	wait_for("na/rekey-pair.started");
+	ATF_REQUIRE(killpg(agent, SIGSTOP) == 0);
 	ATF_REQUIRE(cl_until(cwd, 0, CC "sdwan/rekeys", "\"state\":\"running\""));
 	strlcpy(session, cookie, sizeof(session));
 	cl_node(tc, cwd, 2);
@@ -26207,6 +26241,7 @@ ATF_TC_BODY(cluster_snapshot_lease, tc)
 	ATF_REQUIRE(cl_until(cwd, 2, CC "cluster", "\"role\":\"leader\""));
 	ATF_REQUIRE(chdir(cl_nodes[2]) == 0);
 	rc_act(CC "sdwan/rekey", tunnel, &r);
+	put("../na/rekey-pair.release", "");
 	ATF_REQUIRE(killpg(agent, SIGCONT) == 0);
 	ATF_CHECK_MSG(r.status == 409 && strstr(r.body, "another node of the "
 	    "cluster") != NULL, "%d %s", r.status, r.body);

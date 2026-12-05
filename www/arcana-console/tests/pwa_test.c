@@ -562,10 +562,12 @@ prologue_at(const atf_tc_t *tc, int nservers, bool copy)
 		    "localhost')", 20);
 	}
 
-	/* Enrol: the setup token and the (virtual) security key. */
+	/* The enrolment page's CSP must allow the effects script in its head. */
 	go("/");
-	wait_js("document.querySelector('form[data-form=enrol]')", 20);
+	wait_js("document.querySelector('form[data-form=enrol]') && "
+	    "document.documentElement.classList.contains('fx')", 20);
 	ATF_CHECK(!js_true("document.querySelector('.err.origin')"));
+	/* Enrol: the setup token and the (virtual) security key. */
 	ATF_REQUIRE((fp = fopen("data/setup-token", "r")) != NULL);
 	ATF_REQUIRE((token = calloc(1, 128)) != NULL);
 	ATF_REQUIRE(fgets(token, 128, fp) != NULL);
@@ -577,9 +579,6 @@ prologue_at(const atf_tc_t *tc, int nservers, bool copy)
 	free(token);
 	run(script);
 	wait_js("document.querySelector('.shell')", 20);
-	/* The effects class comes from a script in the head: the page's
-	 * Content-Security-Policy must let it run. */
-	ATF_CHECK(js_true("document.documentElement.classList.contains('fx')"));
 	/* A repository to build the agent from, so the hosts offer the
 	 * build; no key for it here: the builds use the host's own. */
 	run("window.unset = false; fetch('/restconf/data/arcana-console:"

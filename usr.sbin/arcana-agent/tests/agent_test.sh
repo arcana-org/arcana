@@ -5891,12 +5891,14 @@ n = sum(len(samples) for samples in rows.values())
 worst = min(100, min((r[1] for samples in rows.values() for r in samples),
                      default=100))
 print("windows %d, the fewest sent %d" % (n, worst))
-# The engine logs cumulative counts when its late count grows.
-late, sent = 0, 0
+# The engine logs when its late count grows. A quiet finish can leave
+# the send count in the last log line many seconds behind the final read.
+late = 0
+sent = sum(t["sent"] for t in d["targets"])
 for line in open("daemon.out"):
-    m = re.search(r'probe: engine: (\d+) of (\d+) probes sent', line)
+    m = re.search(r'probe: engine: (\d+) of \d+ probes sent', line)
     if m:
-        late, sent = int(m.group(1)), int(m.group(2))
+        late = int(m.group(1))
 print("late %d of %d" % (late, sent))
 if n < 8 or worst < 90 or late * 100 > sent:
     for name, samples in sorted(rows.items()):
@@ -23487,10 +23489,12 @@ EOS
 	# Its rates in the history from the jail's log, beneath its root,
 	# by the jail's name and its tag.
 	sleep 1.5
+	report_at=$(date +%s)
+	log_stamp=$(date -r "$report_at" '+%b %e %T')
 	printf '%s w arcana_relay[9]: [%s][INFO][report]client-->server:(original:10 pkt;10000 byte) (fec:15 pkt,15000 byte)  server-->client:(original:5 pkt;5000 byte) (fec:6 pkt;6000 byte)\n' \
-	    "$(date '+%b %e %T')" "$(date -v-10S '+%Y-%m-%d %H:%M:%S')" >> "jroot$(pwd)/messages"
+	    "$log_stamp" "$(date -r "$((report_at - 10))" '+%Y-%m-%d %H:%M:%S')" >> "jroot$(pwd)/messages"
 	printf '%s w arcana_relay[9]: [%s][INFO][report]client-->server:(original:30 pkt;30000 byte) (fec:45 pkt,45000 byte)  server-->client:(original:15 pkt;15000 byte) (fec:18 pkt;18000 byte)\n' \
-	    "$(date '+%b %e %T')" "$(date '+%Y-%m-%d %H:%M:%S')" >> "jroot$(pwd)/messages"
+	    "$log_stamp" "$(date -r "$report_at" '+%Y-%m-%d %H:%M:%S')" >> "jroot$(pwd)/messages"
 	for i in $(seq 1 100); do
 		"$JGC" -c "$SOCK" history > h.json
 		grep -q ',3000,1200\]\]' h.json && break

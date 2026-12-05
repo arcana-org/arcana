@@ -2076,6 +2076,31 @@ fchown(int fd, uid_t owner, gid_t group)
 	return (chown_fd(fd, owner, group));
 }
 
+/* Pause the fixture Agent after the rotation starts turning its keys. */
+int
+rename(const char *from, const char *to)
+{
+	int		(*rename_file)(const char *, const char *);
+	const char	*base;
+	size_t		 len;
+
+	rename_file = (int (*)(const char *, const char *))real("rename");
+	if (rename_file == NULL)
+		return (-1);
+	if (getenv("FAKE_SDWAN_REKEY_PAIR") != NULL &&
+	    access("rekey-pair.hold", F_OK) == 0) {
+		base = strrchr(to, '/');
+		base = base != NULL ? base + 1 : to;
+		len = strlen(base);
+		if (strncmp(base, "sdwan-key-", sizeof("sdwan-key-") - 1) == 0 &&
+		    len >= sizeof("-prev.pem") - 1 && strcmp(base + len -
+		    (sizeof("-prev.pem") - 1), "-prev.pem") == 0)
+			pause_once("rekey-pair.hold", "rekey-pair.started",
+			    "rekey-pair.release");
+	}
+	return (rename_file(from, to));
+}
+
 /* A sparse rc.conf replacement may be published even if it reports EIO. */
 int
 renameat(int fromdir, const char *from, int todir, const char *to)
