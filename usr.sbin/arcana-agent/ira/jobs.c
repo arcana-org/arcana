@@ -1932,19 +1932,22 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 	case ARC_JOB_KIND_BRIDGE:
 	case ARC_JOB_KIND_GENEVE: {
 		const struct l2_change	*change;
-		const char		*ce;
+		const char		*ce, *edit;
+		size_t			 i;
 
 		change = &j->l2_change;
-		if (l2_changed(change) && (rc = undo_jail_scope(w,
-		    sp->kind == ARC_JOB_KIND_BRIDGE ? "bridge change" :
-		    "Geneve creation", &e)) != 0)
+		edit = sp->kind == ARC_JOB_KIND_BRIDGE ? "bridge change" :
+		    "Geneve creation";
+		if (l2_changed(change) && (rc = undo_jail_scope(w, edit, &e)) != 0)
 			break;
 		rc = l2_undo_live(w, sp, change, &e);
-		if (rc_restore_vars(w, change->saved, change->nsaved, &ce) != 0) {
-			if (rc == 0)
-				e = ce;
-			rc = -1;
-		}
+		for (i = change->nsaved; i > 0; i--)
+			if (rc_boot_restore(w, &change->saved[i - 1], edit, &ce)
+			    != 0) {
+				if (e == NULL)
+					e = ce;
+				rc = -1;
+			}
 		break;
 	}
 	case ARC_JOB_KIND_SYSFILE:

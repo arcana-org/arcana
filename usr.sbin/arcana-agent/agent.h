@@ -1046,6 +1046,7 @@ int		 rc_boot_restore(struct work *, const struct rc_boot_setting *,
 		    const char *, const char **);
 bool		 rc_name_ok(const char *);
 bool		 rc_value_ok(const char *);
+const char	*rc_list_append(struct work *, const char *, const char *);
 const char	*rc_ifname(struct work *, const char *);
 const char	*rc_get(struct work *, const char *);
 int		 rc_read(struct work *, const char *, const char **,
@@ -1945,7 +1946,7 @@ int		 do_l2(struct work *, bool, struct net_rsp *);
 const char	*bridge_holding(struct work *, const char *);
 const char	*l2_check(const struct arc_job_spec *);
 struct l2_change {
-	struct arc_variable	 saved[3];
+	struct rc_boot_setting	 saved[3];
 	const char		*created;
 	size_t			 nsaved;
 	bool			 bridge_live;

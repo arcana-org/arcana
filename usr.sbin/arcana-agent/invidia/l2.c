@@ -842,26 +842,42 @@ static int
 l2_rc_set(struct work *w, const char *name, const char *op, const char *value,
     const char *before, struct l2_change *change, const char **errp)
 {
-	struct arc_variable	*saved;
-	const char		*ignored;
+	struct rc_boot_setting	*saved;
+	const char		*raw, *ignored;
 
-	if (change != NULL) {
-		if (strcmp(op, "=") == 0 && before != NULL &&
-		    strcmp(before, value) == 0)
-			return (0);
-		if (change->nsaved == nitems(change->saved)) {
-			*errp = "too many bridge or tunnel boot settings";
+	if (change == NULL) {
+		(void)rc_set(w, name, op, value, &ignored);
+		return (0);
+	}
+	if (strcmp(op, "=") == 0 && rc_same(before, value))
+		return (0);
+	if (w->dry)
+		return (rc_set(w, name, op, value, errp));
+	if (change->nsaved == nitems(change->saved)) {
+		*errp = "too many bridge or tunnel boot settings";
+		return (-1);
+	}
+	saved = &change->saved[change->nsaved];
+	if (rc_boot_prepare(w, saved, name, errp) != 0)
+		return (-1);
+	if (saved->before != NULL && !rc_same(saved->before, before)) {
+		*errp = wfmt(w, "%s changed before the boot setting was saved",
+		    name);
+		return (-1);
+	}
+	if (strcmp(op, "+=") == 0) {
+		if (rc_read_raw(w, name, &raw, errp) != 0)
+			return (-1);
+		if (!rc_same(raw, before) || !rc_value_ok(raw)) {
+			*errp = wfmt(w, "%s cannot be put back through sysrc "
+			    "after appending", name);
 			return (-1);
 		}
+		value = rc_list_append(w, raw, value);
 	}
-	if (rc_set(w, name, op, value, change != NULL ? errp : &ignored) != 0)
-		return (change != NULL ? -1 : 0);
-	if (change != NULL && !w->dry) {
-		saved = &change->saved[change->nsaved++];
-		saved->key = (char *)(uintptr_t)name;
-		saved->value = (char *)(uintptr_t)before;
-	}
-	return (0);
+	change->nsaved++;
+	return (rc_boot_write(w, saved, name, value, "bridge or tunnel change",
+	    errp));
 }
 
 /*

@@ -14474,6 +14474,7 @@ case "$*" in
 		if [ -f successor-jails ]; then
 			mv successor-jails jails || exit 1
 		fi
+		[ ! -f allow-tunnel-configuration ] || exit 0
 		echo 'refused to configure the tunnel' >&2
 		exit 1 ;;
 	'geneve7 destroy') rm -f tunnel-exists ;;
@@ -14485,7 +14486,11 @@ EOF
 	mv fake-sysrc fake-sysrc.original
 	cat > fake-sysrc <<'EOF'
 #!/bin/sh
-if [ "$*" = '-j 4 ifconfig_bridge7=up addm tap9' ]; then
+request=$*
+if [ "$1 $2 $3" = '-j 4 -f' ] && [ "$4" = /etc/rc.conf ]; then
+	request="-j 4 $5"
+fi
+if [ "$request" = '-j 4 ifconfig_bridge7=up addm tap9' ]; then
 	if [ -f refuse-save ]; then
 		echo 'refused to save bridge members' >&2
 		exit 1
@@ -14494,6 +14499,56 @@ if [ "$*" = '-j 4 ifconfig_bridge7=up addm tap9' ]; then
 		./fake-sysrc.original "$@" || exit 1
 		exec mv successor-jails jails
 	fi
+fi
+if [ -f l2-fail-write ] && [ "$1 $2" = '-j 4' ]; then
+	shift 2
+	if [ "$1" = -f ]; then
+		[ "$2" = /etc/rc.conf ] || exit 2
+		shift 2
+	fi
+	# Feed native sysrc the fixture path only. It preserves the order of
+	# existing assignments, so the tests can compare the exact bytes.
+	layer_sysrc()
+	{
+		env -u RC_CONFS RC_DEFAULTS="$PWD/l2-test-defaults" \
+		    /usr/sbin/sysrc -f "$PWD/edge-root/etc/rc.conf" "$@"
+	}
+	case "$*" in
+	'-i -Fn '*|'-i -F -n '*)
+		origin=$(layer_sysrc "$@") || exit $?
+		case "$origin" in
+		"$PWD/l2-test-defaults") echo /etc/defaults/rc.conf ;;
+		"$PWD/edge-root/etc/rc.conf") echo /etc/rc.conf ;;
+		*) exit 1 ;;
+		esac
+		exit ;;
+	'-i -n rc_conf_files') echo /etc/rc.conf; exit ;;
+	esac
+	case "${1%%=*}" in
+	cloned_interfaces+|cloned_interfaces|ifconfig_bridge7|ifconfig_tap9|\
+	create_args_geneve7|ifconfig_geneve7)
+		printf '%s\n' "$1" >> l2-boot-commands
+		read field mode < l2-fail-write
+		if [ "${1%%[+=]*}" = "$field" ] && [ ! -f l2-did-fail ]; then
+			: > l2-did-fail
+			if [ "$mode" != before ]; then
+				layer_sysrc "$@" || exit $?
+			fi
+			if [ "$mode" = conflict ]; then
+				case "$field" in
+				ifconfig_bridge7)
+					layer_sysrc 'ifconfig_tap9=mtu 1450 down' || exit $? ;;
+				cloned_interfaces)
+					layer_sysrc 'cloned_interfaces=bridge7 geneve7 gif9' || exit $? ;;
+				esac
+			fi
+			echo 'fixture sysrc write refused' >&2
+			exit 1
+		fi
+		;;
+	esac
+	layer_sysrc "$@"
+	exit $?
 fi
 exec ./fake-sysrc.original "$@"
 EOF
@@ -14662,6 +14717,108 @@ geneve_recovery_partial_body()
 	atf_check test -f replacement-root/tunnel-exists
 }
 geneve_recovery_partial_cleanup()
+{
+	stop_daemon
+}
+
+l2_test_defaults()
+{
+	cat > l2-test-defaults <<'EOF'
+source_rc_confs()
+{
+	for file in $rc_conf_files; do
+		[ ! -r "$file" ] || . "$file"
+	done
+}
+EOF
+	printf '%s\n' "$@" >> l2-test-defaults
+}
+
+atf_test_case bridge_recovery_boot_write cleanup
+bridge_recovery_boot_write_head()
+{
+	atf_set descr 'Safe bridge rollback guards writes that report failure'
+}
+bridge_recovery_boot_write_body()
+{
+	local boot mode
+
+	bridge_recovery_start
+	boot=edge-root/etc/rc.conf
+	cp "$boot" boot.original
+	l2_test_defaults
+	for mode in before after conflict; do
+		cp boot.original "$boot"
+		rm -f l2-did-fail
+		printf 'ifconfig_bridge7 %s\n' "$mode" > l2-fail-write
+		atf_check -s exit:1 -o save:result \
+		    "$JGC" -s -p -j edge -c "$SOCK" bridge bridge7 addm tap9
+		atf_check -o match:'fixture sysrc write refused' cat result
+		atf_check -s exit:1 test -f member-attached
+		atf_check -o inline:'down\n' cat member-state
+		if [ "$mode" = conflict ]; then
+			atf_check -o match:'ifconfig_tap9 changed since the bridge change' \
+			    cat result
+			sed 's/mtu 1400 down/mtu 1450 down/' boot.original > boot.expected
+		else
+			atf_check -o match:'undone$' cat result
+			cp boot.original boot.expected
+		fi
+		atf_check cmp boot.expected "$boot"
+	done
+}
+bridge_recovery_boot_write_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case geneve_recovery_boot_write cleanup
+geneve_recovery_boot_write_head()
+{
+	atf_set descr 'Safe Geneve rollback restores failed boot writes and preserves conflicts'
+}
+geneve_recovery_boot_write_body()
+{
+	local boot mode source
+
+	bridge_recovery_start
+	boot=edge-root/etc/rc.conf
+	: > allow-tunnel-configuration
+	cat > boot.base <<'EOF'
+create_args_geneve7="genevemode l2"
+ifconfig_geneve7="geneveid 6"
+EOF
+	for source in local inherited; do
+		cp boot.base boot.original
+		if [ "$source" = local ]; then
+			printf 'cloned_interfaces="bridge7"\n' >> boot.original
+			l2_test_defaults
+		else
+			l2_test_defaults 'cloned_interfaces="bridge7"'
+		fi
+		for mode in before after conflict; do
+			cp boot.original "$boot"
+			rm -f l2-did-fail
+			printf 'cloned_interfaces %s\n' "$mode" > l2-fail-write
+			atf_check -s exit:1 -o save:result "$JGC" -s -p -j edge \
+			    -c "$SOCK" geneve geneve7 create mode l3 id 7 \
+			    local 192.0.2.1 remote 192.0.2.2
+			atf_check -o match:'fixture sysrc write refused' cat result
+			atf_check -s exit:1 test -f tunnel-exists
+			if [ "$mode" = conflict ]; then
+				atf_check -o match:'cloned_interfaces changed since the Geneve creation' \
+				    cat result
+				cp boot.base boot.expected
+				printf 'cloned_interfaces="bridge7 geneve7 gif9"\n' >> boot.expected
+			else
+				atf_check -o match:'undone$' cat result
+				cp boot.original boot.expected
+			fi
+			atf_check cmp boot.expected "$boot"
+		done
+	done
+}
+geneve_recovery_boot_write_cleanup()
 {
 	stop_daemon
 }
@@ -36429,6 +36586,8 @@ atf_init_test_cases()
 	atf_add_test_case bridge_noop_vlanfilter
 	atf_add_test_case bridge_noop_flag
 	atf_add_test_case geneve_recovery_partial
+	atf_add_test_case bridge_recovery_boot_write
+	atf_add_test_case geneve_recovery_boot_write
 	atf_add_test_case agent_update
 	atf_add_test_case agent_update_gzip
 	atf_add_test_case agent_update_old

@@ -210,6 +210,28 @@ rc_get(struct work *w, const char *name)
 	return (v);
 }
 
+/*
+ * The value of sysrc's += for one word. Keep existing spaces
+ * and duplicates as sysrc does, stripping one leading separator.
+ */
+const char *
+rc_list_append(struct work *w, const char *list, const char *name)
+{
+	const char	*p;
+	size_t		 len, n;
+
+	if (list == NULL || *list == '\0')
+		return (name);
+	len = strlen(name);
+	for (p = list + strspn(list, " "); *p != '\0';
+	    p += n + strspn(p + n, " ")) {
+		n = strcspn(p, " ");
+		if (n == len && memcmp(p, name, n) == 0)
+			return (list + (*list == ' '));
+	}
+	return (wfmt(w, "%s %s", list + (*list == ' '), name));
+}
+
 /* name=value, or with op "+=" and "-=" an item on or off its list. */
 int
 rc_set(struct work *w, const char *name, const char *op, const char *value,

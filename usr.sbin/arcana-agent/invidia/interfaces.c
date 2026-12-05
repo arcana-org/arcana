@@ -1465,28 +1465,6 @@ struct clone_setting {
 	const char	*value;
 };
 
-/*
- * The value of sysrc's += for one interface name. Keep existing spaces
- * and duplicates as sysrc does, stripping one leading separator.
- */
-static const char *
-clone_list_after(struct work *w, const char *list, const char *name)
-{
-	const char	*p;
-	size_t		 len, n;
-
-	if (list == NULL || *list == '\0')
-		return (name);
-	len = strlen(name);
-	for (p = list + strspn(list, " "); *p != '\0';
-	    p += n + strspn(p + n, " ")) {
-		n = strcspn(p, " ");
-		if (n == len && memcmp(p, name, n) == 0)
-			return (list + (*list == ' '));
-	}
-	return (wfmt(w, "%s %s", list + (*list == ' '), name));
-}
-
 /* Read every override first and record which writes were attempted. */
 static int
 clone_keep(struct work *w, const struct clone_setting *settings, size_t n,
@@ -1520,7 +1498,7 @@ clone_keep(struct work *w, const struct clone_setting *settings, size_t n,
 				    "sysrc after appending", s->name);
 				return (-1);
 			}
-			assigned = clone_list_after(w, raw, s->value);
+			assigned = rc_list_append(w, raw, s->value);
 		}
 		change->boot[k].saved.key = (char *)(uintptr_t)s->name;
 		change->boot[k].saved.value = (char *)(uintptr_t)before;
