@@ -2,6 +2,11 @@
 
 ## To do
 
+- Verify the unified WebAuthn sign-in on physical devices: a discoverable
+  YubiKey, a phone passkey used locally and from a nearby computer, and
+  a non-discoverable security key with an explicitly entered username.
+  The PWA now offers one submit button for all of these flows.
+
 - cron, jail-aware (2026-11-20; agent_test:cron_entries, cron_crontab,
   cron_jail; pwa_test:pwa_cron_jail): arcana-cron's read (/etc/crontab,
   the cron.d files, the users' crontabs by crontab -l -u, the host's or

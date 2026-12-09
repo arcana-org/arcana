@@ -260,11 +260,11 @@ offer in that browser.
 A phone's passkey works as a second key: open the console on the phone,
 log in once with the security key (Chrome can use it over USB or NFC, or
 the passkey of another device nearby), and register from **Keys**;
-Android stores a synced passkey. From then on **Use a passkey** on the
+Android stores a synced passkey. From then on **Sign in with a passkey or security key** on the
 login screen logs in with it, on the phone or, through the phone, on
 any browser. Registration asks for a discoverable credential where the
-authenticator offers one; a security key that offers none still
-works.
+authenticator offers one; for an older, non-discoverable key, open **Older security key?**, enter
+the account name, and use the same sign-in button.
 
 An Android app can log in with the same keys once `web.conf` names it
 in an `android { }` block, its package and the SHA-256 fingerprints of

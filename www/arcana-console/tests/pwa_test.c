@@ -1077,7 +1077,10 @@ part_shell(void)
 	    "[data-act=password]')", 5);
 	run("document.querySelector('header .acct-btn').click()");
 	run("document.querySelector('button[data-act=logout]').click()");
-	click_when("button[data-act=login]", 10);
+	wait_js("document.querySelector('form[data-form=login-key]')", 10);
+	run("const f = document.querySelector('form[data-form=login-key]'); "
+	    "f.querySelector('details').open = true; f.user.value = 'admin'; "
+	    "f.querySelector('button').click()");
 	wait_js("document.querySelector('.shell')", 20);
 	go("/#/settings/aaa/keys");
 	wait_js("document.querySelector('form[data-form=add-key] ul.keys li "
@@ -1149,16 +1152,19 @@ part_shell(void)
 	    "setup token not consumed");
 
 	/* Log out, and in again with the key: one that keeps no passkey,
-	 * found by the name this browser remembers. */
+	 * found by its explicitly supplied account name. */
 	run("document.querySelector('button[data-act=logout]').click()");
-	click_when("button[data-act=login]", 10);
+	wait_js("document.querySelector('form[data-form=login-key]')", 10);
+	run("const f = document.querySelector('form[data-form=login-key]'); "
+	    "f.querySelector('details').open = true; f.user.value = 'admin'; "
+	    "f.querySelector('button').click()");
 	wait_js("document.querySelector('.shell')", 20);
 	/* The same key by the name typed, nothing remembered. */
-	run("localStorage.removeItem('arc_signin_user'); document."
+	run("localStorage.setItem('arc_signin_user','stale-user'); document."
 	    "querySelector('button[data-act=logout]').click()");
-	wait_js("document.querySelector('form[data-form=login-named]')", 10);
+	wait_js("document.querySelector('form[data-form=login-key]')", 10);
 	run("document.querySelector('details.login-named').open = true; "
-	    "const f = document.querySelector('form[data-form=login-named]'); "
+	    "const f = document.querySelector('form[data-form=login-key]'); "
 	    "f.user.value = 'admin'; f.requestSubmit();");
 	wait_js("document.querySelector('.shell')", 20);
 	/* A passkey (an authenticator that keeps one): signed in with no
@@ -1189,9 +1195,11 @@ part_shell(void)
 	    "f.requestSubmit();");
 	wait_js("[...document.querySelectorAll('form[data-form=add-key] ul.keys "
 	    "li .name')].some(n => n.textContent.includes('passkey'))", 20);
-	run("localStorage.removeItem('arc_signin_user'); document."
+	run("localStorage.setItem('arc_signin_user','stale-user'); document."
 	    "querySelector('button[data-act=logout]').click()");
-	click_when("button[data-act=login-passkey]", 10);
+	wait_js("document.querySelector('form[data-form=login-key]')", 10);
+	ATF_CHECK(js_true("document.querySelectorAll('form[data-form=login-key] button').length === 1"));
+	click_when("form[data-form=login-key] button", 10);
 	wait_js("document.querySelector('.shell')", 20);
 	ATF_CHECK(system("grep -q '\"sign_count\"' data/credentials.json") == 0);
 
@@ -10867,7 +10875,7 @@ ATF_TC_BODY(pwa_hostile, tc)
 	/* Signed out: the page loaded anew, nothing of the session's. */
 	run("window.mark = 1; document.querySelector('button[data-act=logout]')"
 	    ".click()");
-	click_when("button[data-act=login]", 20);
+	click_when("form[data-form=login-key] button", 20);
 	ATF_CHECK(js_true("window.mark === undefined && "
 	    "window.sent === undefined"));
 }
