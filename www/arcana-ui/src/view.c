@@ -2151,6 +2151,41 @@ safe_hosts(struct html *h)
 }
 
 static void
+developer_hosts(struct html *h)
+{
+	const ucl_object_t *mode;
+	bool enabled, owner;
+
+	if (app.nservers == 0)
+		return;
+	owner = !app.by_token && strcmp(app.console_role, "owner") == 0;
+	h_raw(h, "<h4>Developer Mode</h4><p class=\"dim\">Allow configured "
+	    "test profiles to run in jails on a host.</p>"
+	    "<table class=\"net\"><thead><tr><th>Host</th><th>Status</th>"
+	    "<th></th></tr></thead><tbody>");
+	for (int i = 0; i < app.nservers; i++) {
+		const struct server *s = &app.servers[i];
+
+		mode = s->failed ? NULL : jget(s->list, "host.developer_mode");
+		enabled = mode != NULL && ucl_object_toboolean(mode);
+		h_raw(h, "<tr><td>");
+		h_txt(h, s->name);
+		h_raw(h, "</td><td>");
+		h_txt(h, mode == NULL ? "Unavailable" : enabled ? "On" : "Off");
+		h_raw(h, "</td><td>");
+		if (owner && mode != NULL) {
+			h_raw(h, "<button class=\"ghost small\" data-act=\"developer-mode\"");
+			h_attr(h, "data-arg", s->id);
+			h_raw(h, ">");
+			h_txt(h, enabled ? "Disable" : "Enable");
+			h_raw(h, "</button>");
+		}
+		h_raw(h, "</td></tr>");
+	}
+	h_raw(h, "</tbody></table>");
+}
+
+static void
 set_console(struct html *h)
 {
 
@@ -2168,6 +2203,7 @@ set_console(struct html *h)
 	h_fmt(h, "<div class=\"actions\"><button class=\"primary\"%s>Save"
 	    "</button></div></form>", app.modal_busy ? " disabled" : "");
 	safe_hosts(h);
+	developer_hosts(h);
 }
 
 /* The editable settings, the mail's or the others, as fields. */

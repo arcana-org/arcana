@@ -2,7 +2,7 @@
   "ietf-sid-file:sid-file": {
     "module-name": "arcana-jobs",
     "module-revision": "2026-10-14",
-    "sid-file-version": 38,
+    "sid-file-version": 39,
     "description": "RFC 9595's experimental range, for now (share/yang/SIDS.md): 62 400, 1 000.",
     "dependency-revision": [
       {
@@ -3876,6 +3876,36 @@
         "namespace": "data",
         "identifier": "/arcana-jobs:jobs/job/steps-total",
         "sid": "63162"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:dry-run/input/change/run-test-profile",
+        "sid": "63163"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:dry-run/input/change/run-test-profile/jail",
+        "sid": "63164"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:dry-run/input/change/run-test-profile/profile",
+        "sid": "63165"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:submit/input/change/run-test-profile",
+        "sid": "63166"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:submit/input/change/run-test-profile/jail",
+        "sid": "63167"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:submit/input/change/run-test-profile/profile",
+        "sid": "63168"
       },
       {
         "namespace": "data",

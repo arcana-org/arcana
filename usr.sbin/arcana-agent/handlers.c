@@ -416,6 +416,18 @@ check_spec(const struct arc_job_spec *sp)
 		if (sp->names.n > 0)
 			return ("pkg audit -F takes no names");
 		break;
+	case ARC_JOB_KIND_RUN_TEST_PROFILE:
+		if (!developer_mode_enabled())
+			return ("Developer Mode is disabled on this agent");
+		if (!has_feature(TESTPROFILE_FEATURE))
+			return ("test profiles are unavailable on this agent");
+		if (sp->jail == NULL || !valid_jail(sp->jail))
+			return ("a test profile requires a named jail");
+		if (sp->profile == NULL || !testprofile_id_valid(sp->profile))
+			return ("invalid test profile identifier");
+		if (sp->safe || sp->has_safe_wait)
+			return ("test profiles do not support confirmed rollback");
+		break;
 	case ARC_JOB_KIND_PKG_BOOTSTRAP:
 		if (sp->safe)
 			return ("pkg bootstrapped is not taken back by itself");

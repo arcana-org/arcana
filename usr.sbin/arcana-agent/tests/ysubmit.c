@@ -13,6 +13,8 @@
  *	ysubmit uri interface ...
  *	ysubmit uri --if-set interface mtu description [jail]
  *		submit one safe, persistent interface change
+ *	ysubmit uri --run-test-profile jail profile
+ *		submit one provisioned test case in a named jail
  */
 
 #include <err.h>
@@ -60,6 +62,7 @@ int
 main(int argc, char **argv)
 {
 	struct arcana_jobs_submit_input_change_if_state *st;
+	struct arcana_jobs_submit_input_change_run_test_profile profile = { 0 };
 	struct arcana_jobs_submit_input_change_if_set set = { 0 };
 	struct arcana_jobs_submit_input	 in;
 	struct arcana_jobs_submit_output out;
@@ -72,21 +75,29 @@ main(int argc, char **argv)
 	char				 why[256];
 	const char			*bad;
 	int				 i, error, count;
-	bool				 ifset;
+	bool				 ifset, runprofile;
 
 	if (argc < 3)
 		errx(2, "usage: ysubmit uri interface ...");
 	ifset = strcmp(argv[2], "--if-set") == 0;
+	runprofile = strcmp(argv[2], "--run-test-profile") == 0;
+	if (runprofile && argc != 5)
+		errx(2, "usage: ysubmit uri --run-test-profile jail profile");
 	if (ifset && argc != 6 && argc != 7)
 		errx(2, "usage: ysubmit uri --if-set interface mtu description [jail]");
-	count = ifset ? 1 : argc - 2;
+	count = ifset || runprofile ? 1 : argc - 2;
 	if ((n = rpc_node("submit", &nin, &nout)) == NULL || nin == NULL ||
 	    nout == NULL)
 		errx(1, "no arcana-jobs:submit in the tables");
 	if ((v = calloc((size_t)count, sizeof(*v))) == NULL ||
 	    (st = calloc((size_t)count, sizeof(*st))) == NULL)
 		err(1, NULL);
-	if (ifset) {
+	if (runprofile) {
+		profile.jail = argv[3];
+		profile.profile = argv[4];
+		v[0].kind = ARCANA_JOBS_SUBMIT_INPUT_CHANGE_KIND_RUN_TEST_PROFILE;
+		v[0].run_test_profile = &profile;
+	} else if (ifset) {
 		set.interface = argv[3];
 		set.has_mtu = true;
 		set.mtu = (uint32_t)strtonum(argv[4], 0, UINT32_MAX, &bad);

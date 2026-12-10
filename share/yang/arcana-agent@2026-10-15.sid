@@ -1385,6 +1385,31 @@
         "namespace": "data",
         "identifier": "/arcana-agent:agent/update/input/program-size",
         "sid": "83107"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-agent:agent/set-developer-mode",
+        "sid": "83108"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-agent:agent/set-developer-mode/input",
+        "sid": "83109"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-agent:agent/set-developer-mode/input/enabled",
+        "sid": "83110"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-agent:agent/set-developer-mode/output",
+        "sid": "83111"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-agent:agent/set-developer-mode/output/enabled",
+        "sid": "83112"
       }
     ]
   }

@@ -585,6 +585,34 @@ arcana_agent_agent_config_export_action(cbl_req *req,
 }
 
 int
+arcana_agent_agent_set_developer_mode_action(cbl_req *req,
+    const struct cbl_bytes *target __unused,
+    const struct arcana_agent_agent_set_developer_mode_input *in,
+    struct arcana_agent_agent_set_developer_mode_output *out,
+    cbl_yarena *a __unused)
+{
+	enum peer_kind peer;
+	int error;
+
+	peer = peer_kind(cbl_req_peer(req), NULL);
+	/* The socket group is the local Console connection. NACM still
+	 * decides whether the principal may invoke this action. */
+	if (peer != PEER_ROOT && peer != PEER_CONSOLE && peer != PEER_GROUP) {
+		(void)cbl_req_set_yerr(req,
+		    "Developer Mode requires an administrator", 0);
+		return (EACCES);
+	}
+	error = developer_mode_set(in->enabled);
+	if (error != 0)
+		return (said(req, strerror(error)));
+	logmsg(LOG_NOTICE, "Developer Mode %s", in->enabled ? "enabled" :
+	    "disabled");
+	out->has_enabled = true;
+	out->enabled = in->enabled;
+	return (0);
+}
+
+int
 arcana_agent_agent_console_update_action(cbl_req *req,
     const struct cbl_bytes *target,
     const struct arcana_agent_agent_console_update_input *in,

@@ -3,6 +3,7 @@
 TESTSDIR=	${TESTSBASE}/arcana/console
 ATF_TESTS_C=	pwa_test \
 		console_test \
+		profile_test \
 		yaml_test \
 		altmark_test
 
@@ -21,6 +22,7 @@ CFLAGS.console_test.c+=	${CONSOLE_TEST_OPT:U}
 # The permits nacm-sync writes with deny, as the console's build made
 # them (nacmallow.h).
 CFLAGS.console_test.c+=	-I${.OBJDIR}/..
+SRCS.profile_test=	profile_test.c harness.c
 SRCS.pwa_test=		pwa_test.c harness.c
 # The cluster's Raft (craft.c), built WITH_CLUSTER alone: without it the
 # cluster's cases skip, and arcana-console:cluster says the build has

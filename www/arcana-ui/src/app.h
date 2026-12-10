@@ -833,6 +833,7 @@ void		 queue_run(void);
 void		 queue_clear(void);
 void		 jobs_poll(void);
 void		 refresh_jails(struct server *, bool);
+void developer_mode_change(const char *);
 void		 jail_action(const char *, const char *);
 void		 refresh_services(struct server *, bool);
 void		 service_jail_config(struct server *, const char *,

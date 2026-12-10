@@ -529,6 +529,22 @@ module arcana-agent {
         }
       }
     }
+    action set-developer-mode {
+      nacm:default-deny-all;
+      description
+        "Permit or refuse jail test-profile jobs on this Agent.";
+      input {
+        leaf enabled {
+          type boolean;
+          mandatory true;
+        }
+      }
+      output {
+        leaf enabled {
+          type boolean;
+        }
+      }
+    }
     action update {
       nacm:default-deny-all;
       description

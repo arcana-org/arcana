@@ -256,6 +256,11 @@ fields:
     label: Warnings accepted
     help: rc-conf-files to name Arcana's rc.conf file in rc_conf_files once, rc-conf-conflict to comment out a line of yours it takes; ipfw-set1 for Apply to delete what of yours is in set 1, its staging set; a space between them.
 
+  - field: profile
+    type: text
+    label: Test profile
+    help: The identifier of a test profile installed by the host administrator.
+
 kinds:
   - kind: jail-action
     title: A jail started, stopped, restarted or killed, or started at boot or not
@@ -525,3 +530,6 @@ kinds:
     title: pkg bootstrapped in a jail that has none (pkg -j bootstrap)
     needs: jail
     uses: pkg_ip
+  - kind: run-test-profile
+    title: Run a provisioned Kyua test profile in its jail
+    needs: jail profile

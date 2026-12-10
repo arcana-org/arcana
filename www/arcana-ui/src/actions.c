@@ -1905,6 +1905,7 @@ host_row(const ucl_object_t *h)
 	    "ip6-redirect", "ip6_redirect",
 	    "agent.version", "version", "agent.build", "build",
 	    "agent.safe-wait", "safe_wait", "agent.feature", "features",
+	    "agent.developer-mode", "developer_mode",
 	    "agent.tls-not-after", "tls_not_after", "agent.tls-days-left",
 	    "tls_days_left", NULL };
 	const ucl_object_t	*p;
@@ -2050,6 +2051,42 @@ refresh_jails(struct server *s, bool user)
 {
 
 	jails_read(s, user, false);
+}
+
+static void
+developer_mode_cb(int status, const ucl_object_t *o __unused, const char *err,
+    void *arg)
+{
+	struct ctx *c = arg;
+	struct server *s;
+
+	if (status >= 200 && status < 300) {
+		if ((s = server_by_id(c->sid)) != NULL)
+			refresh_jails(s, false);
+		toast(false, "Developer Mode saved");
+	} else
+		toast(true, "%s", err != NULL ? err : "Could not save Developer Mode");
+	free(c);
+}
+
+void
+developer_mode_change(const char *id)
+{
+	struct server *s;
+	struct ctx *c;
+	const ucl_object_t *mode;
+	char url[512], body[80];
+
+	if (app.by_token || strcmp(app.console_role, "owner") != 0 ||
+	    id == NULL || (s = server_by_id(id)) == NULL || s->failed ||
+	    (mode = jget(s->list, "host.developer_mode")) == NULL)
+		return;
+	c = ctx_new();
+	snprintf(c->sid, sizeof(c->sid), "%s", id);
+	rc_h(url, sizeof(url), id, "arcana-agent:agent/set-developer-mode");
+	snprintf(body, sizeof(body), "{\"enabled\":%s}",
+	    ucl_object_toboolean(mode) ? "false" : "true");
+	rc_action(url, body, NULL, developer_mode_cb, c);
 }
 
 struct hrc {

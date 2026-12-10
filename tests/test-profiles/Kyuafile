@@ -1,0 +1,4 @@
+syntax(2)
+
+test_suite("arcana_mcp")
+atf_test_program{name = "smoke_test"}

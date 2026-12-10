@@ -369,6 +369,15 @@ bool		 work_oom_seen(void);
 void		 work_oom_clear(void);
 void		 work_fault(struct work *, const char *);
 
+#define	TESTPROFILE_FEATURE	"run-test-profile"
+#define	TESTPROFILE_OUTPUT_MAX	(16 * 1024)
+bool		 developer_mode_enabled(void);
+int		 developer_mode_set(bool);
+bool		 testprofile_id_valid(const char *);
+int		 testprofile_run(const char *, const char *, char *, size_t,
+		    size_t *, int *, bool *, bool *, char *, size_t);
+int		 testprofile_child(const char *, const char *, const char *);
+
 int		 step_begin(struct work *, uint8_t, const char *,
 		    const char *, ...) __printflike(4, 5);
 void		 step_end(struct work *, int, bool, const char *, ...)
@@ -535,6 +544,7 @@ struct host_facts {
 		size_t		 n;
 		const char	*const *v;
 	}		 plugins;
+	bool		 developer_mode;
 	bool		 has_safe_wait;
 	uint32_t	 safe_wait;
 	struct {

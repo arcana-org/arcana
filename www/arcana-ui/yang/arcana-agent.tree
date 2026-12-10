@@ -113,6 +113,11 @@ module: arcana-agent
      |     |     +---w value       string
      |     +--ro output
      |        +--ro resolved?   uint32
+     +---x set-developer-mode
+     |  +---w input
+     |  |  +---w enabled    boolean
+     |  +--ro output
+     |     +--ro enabled?   boolean
      +---x update
      |  +---w input
      |  |  +---w binary          binary

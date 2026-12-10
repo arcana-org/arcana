@@ -627,6 +627,8 @@ main(int argc, char *argv[])
 	 * word no one gives as an option (-Q is sysctl's). */
 	if (argc >= 2 && strcmp(argv[1], "--scope-helper") == 0)
 		return (scope_helper(argc - 2, argv + 2));
+	if (argc == 5 && strcmp(argv[1], "--test-profile-child") == 0)
+		return (testprofile_child(argv[2], argv[3], argv[4]));
 	/* The letters are all taken: what comes after has a name. */
 	while ((ch = getopt_long(argc, argv, "A:a:B:b:C:c:D:dE:e:Ff:G:g:H:h:I:J:j:K:k:l:M:N:n:O:o:P:p:Q:R:r:s:i:m:q:S:T:t:u:U:Vv:w:W:X:0:1:2:3:4:5:6:7:8:x:Y:y:Z:z:", longopts, NULL)) != -1) {
 		switch (ch) {

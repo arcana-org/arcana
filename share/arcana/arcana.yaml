@@ -615,6 +615,10 @@ definitions:
           that takes -j (FreeBSD main from cad99ff75342, 2026-11-19)
           does; with an older one it is refused.  Pressed by the
           admin, never queued by Arcana itself.  Never in safe mode.
+      - name: run-test-profile
+        doc: |
+          Run a host-provisioned Kyua profile inside its named jail.
+          The caller selects the jail and profile, never a command.
   - name: job-state
     type: enum
     entries:
@@ -1341,6 +1345,11 @@ attribute-sets:
           pkg runs (the jail's network); without it the job fails at
           once, saying what was tried, when the repository does not
           answer within a few seconds.
+      - name: profile
+        type: text
+        doc: The host-provisioned test profile identifier.
+        checks:
+          max-len: 40
   - name: job
     doc: |
       A job, as the agent's queue keeps it; arcana-jobs has it now:

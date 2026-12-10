@@ -1,0 +1,60 @@
+name: FreeBSD 16 native integration
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: &native_paths
+      - 'share/**'
+      - 'usr.sbin/arcana-agent/**'
+      - 'usr.sbin/arcanactl/**'
+      - 'www/arcana-console/**'
+      - 'www/arcana-ui/yang/**'
+      - 'tests/test-profiles/**'
+      - '.github/ci/jail-profiles.sh'
+      - '.github/workflows/jail-profiles.yml'
+  pull_request:
+    paths: *native_paths
+
+permissions:
+  contents: read
+
+jobs:
+  agent-and-console:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Prepare the FreeBSD guest input
+        run: |
+          mkdir "$RUNNER_TEMP/meta"
+          cp .github/ci/jail-profiles.sh "$RUNNER_TEMP/meta/run.sh"
+          tar --exclude=.git -czf "$RUNNER_TEMP/meta/arcana.tgz" .
+          touch "$RUNNER_TEMP/meta/auto-shutdown"
+          tar --format=ustar -C "$RUNNER_TEMP/meta" -cf "$RUNNER_TEMP/meta.img" .
+          truncate -s 128M "$RUNNER_TEMP/meta.img"
+      - name: Boot FreeBSD and run native checks
+        env:
+          # A mirror can preserve the same image when FreeBSD CI prunes its artifacts.
+          IMAGE_MIRROR: ${{ vars.ARCANA_FREEBSD_IMAGE_URL }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 zstd acl
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          cd "$RUNNER_TEMP"
+          base=https://artifact.ci.freebsd.org/snapshot/16.0-CURRENT/7d5c3cf5c4aada6bf80b8f9c1416bb7036f2212f/amd64/amd64
+          curl --fail --location --retry 3 "${IMAGE_MIRROR:-$base/disk-test.img.zst}" -o disk.img.zst
+          echo 'fa41663f47a9ae871ec4d2fc8027e3b72e6dbffb8cba2774688670bd71566b6d  disk.img.zst' | sha256sum -c -
+          zstd --sparse -d --rm disk.img.zst -o disk.img
+          timeout 75m qemu-system-x86_64 -accel kvm -cpu host -smp 4 -m 5G \
+            -display none -serial stdio -monitor none -no-reboot \
+            -drive if=virtio,format=raw,file=disk.img \
+            -drive if=virtio,format=raw,file=meta.img \
+            -nic user,model=virtio-net-pci
+          # QEMU also exits on a guest shutdown after a failed test. Check the
+          # marker written by the guest and returned on FreeBSD CI's tar disk.
+          test "$(tar -xOf meta.img ./result)" = passed

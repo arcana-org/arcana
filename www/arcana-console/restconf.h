@@ -124,6 +124,7 @@ const struct cbl_ysids *restconf_agent_sids(void);
 enum { RC_ACT_NONE, RC_ACT_READ, RC_ACT_CHANGE, RC_ACT_ADMIN };
 
 int		 restconf_act_role(const struct rcreq *r);
+bool		 restconf_owner_action(const struct rcreq *r);
 ucl_object_t	*restconf_act_input(const struct rcreq *r,
 		    const struct cbl_ysids *s, const void *cbor, size_t len);
 /* establish-subscription POSTed under host sid's entry, or under the fleet

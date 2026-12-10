@@ -17,6 +17,7 @@ module: arcana-host
      |  +--ro version?          string
      |  +--ro build?            string
      |  +--ro feature*          string
+     |  +--ro developer-mode?   boolean
      |  +--ro safe-wait?        uint32
      |  +--ro terminal-users?   boolean
      |  +--ro tls-not-after?    yang:date-and-time

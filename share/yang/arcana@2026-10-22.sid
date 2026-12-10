@@ -2,7 +2,7 @@
   "ietf-sid-file:sid-file": {
     "module-name": "arcana",
     "module-revision": "2026-10-22",
-    "sid-file-version": 17,
+    "sid-file-version": 18,
     "description": "Arcana's SIDs for arcana (RFC 9595's experimental range; share/yang/SIDS.md).",
     "dependency-revision": [
       {
@@ -10989,6 +10989,11 @@
         "namespace": "data",
         "identifier": "/arcana:job/steps-total",
         "sid": "74848"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana:job-spec/profile",
+        "sid": "74849"
       }
     ]
   }

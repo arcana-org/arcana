@@ -440,9 +440,13 @@ module: arcana-jobs
     |  |     |  |     +---w verb       enumeration
     |  |     |  |     +---w service    string
     |  |     |  +--:(pkg-bootstrap)
-    |  |     |     +---w pkg-bootstrap!
-    |  |     |        +---w jail      string
-    |  |     |        +---w pkg-ip?   uint32
+    |  |     |  |  +---w pkg-bootstrap!
+    |  |     |  |     +---w jail      string
+    |  |     |  |     +---w pkg-ip?   uint32
+    |  |     |  +--:(run-test-profile)
+    |  |     |     +---w run-test-profile!
+    |  |     |        +---w jail       string
+    |  |     |        +---w profile    string
     |  |     +---w safe?        boolean
     |  |     +---w safe-wait?   uint32
     |  +--ro output
@@ -831,9 +835,13 @@ module: arcana-jobs
        |  |  |  |     +---w verb       enumeration
        |  |  |  |     +---w service    string
        |  |  |  +--:(pkg-bootstrap)
-       |  |  |     +---w pkg-bootstrap!
-       |  |  |        +---w jail      string
-       |  |  |        +---w pkg-ip?   uint32
+       |  |  |  |  +---w pkg-bootstrap!
+       |  |  |  |     +---w jail      string
+       |  |  |  |     +---w pkg-ip?   uint32
+       |  |  |  +--:(run-test-profile)
+       |  |  |     +---w run-test-profile!
+       |  |  |        +---w jail       string
+       |  |  |        +---w profile    string
        |  |  +---w safe?        boolean
        |  |  +---w safe-wait?   uint32
        |  +---w undo?     uint64

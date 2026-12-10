@@ -22,6 +22,7 @@
 static const char *const features[] = {
 	ZPROG_FEATURE,		/* agent-update's program compressed */
 	SIGNED_UPDATE_FEATURE,	/* its signature of its statement */
+	TESTPROFILE_FEATURE,	/* jail-only administrator-defined test profiles */
 };
 
 /*
@@ -152,6 +153,7 @@ host_info(struct work *w, struct host_facts *h)
 	h->time = time(NULL);
 	h->has_privileged = true;
 	h->privileged = geteuid() == 0;
+	h->developer_mode = developer_mode_enabled();
 	h->has_safe_wait = true;
 	h->safe_wait = (uint32_t)opts.safe_wait;
 	h->terminal_users = terminal_users_usable();

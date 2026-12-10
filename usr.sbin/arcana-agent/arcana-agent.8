@@ -2153,6 +2153,51 @@ Given a job waiting to be confirmed instead, it says what undoing it
 would do now, the job held while it does and left as it was, neither
 confirmed nor cancelled.
 Its rights are submit's.
+.Sh JAIL TEST PROFILES
+The
+.Li run-test-profile
+job takes a jail name and a profile identifier.
+The agent advertises
+.Li run-test-profile
+in the
+.Li arcana-host:host/agent/feature
+list.
+The host administrator installs a root-owned regular file
+.Pa /usr/local/etc/arcana/test-profiles/<jail>/<profile>.conf
+under root-owned directories without group or other write permission.
+Developer Mode is off by default.
+An administrator can enable it for this agent using
+.Li arcana-agent:agent/set-developer-mode
+or the Console settings.
+The setting persists in
+.Pa /usr/local/etc/arcana/developer-mode ,
+an empty root-owned regular file with mode 0600.
+Turning Developer Mode off prevents new submissions and stops queued
+profiles from starting.
+A test already running is allowed to finish.
+It contains two lines, for example:
+.Bd -literal -offset indent
+kyuafile=/usr/local/tests/arcana-mcp/Kyuafile
+case=smoke_test:smoke
+.Ed
+.Pp
+Install the suite separately in the named jail.
+The agent attaches to that running jail, drops to UID and GID 65534,
+and runs the selected case with
+.Xr kyua 1 .
+The job's read action returns a
+.Li run-test-profile
+trace step with the exit status and up to 16 KiB of combined output.
+The step detail distinguishes
+.Li exited ,
+.Li timed-out
+and
+.Li runner-error
+and records when output was truncated.
+The time limit is 60 seconds.
+Kyua reports individual test outcomes, including skips, in its output.
+A dry run records the intended jail and profile without opening the
+profile or starting the test.
 .Sh BUILDS
 A client may ask for
 .Nm

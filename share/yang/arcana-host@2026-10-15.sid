@@ -696,6 +696,11 @@
         "namespace": "identity",
         "identifier": "sslproxy",
         "sid": "95940"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-host:host/agent/developer-mode",
+        "sid": "95949"
       }
     ]
   }

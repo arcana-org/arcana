@@ -420,6 +420,10 @@ title_words(const struct arc_job_spec *sp)
 		    "fetched%s%s", sp->jail != NULL && sp->jail[0] != '\0' ?
 		    " in " : "", sp->jail != NULL ? sp->jail : "");
 		break;
+	case ARC_JOB_KIND_RUN_TEST_PROFILE:
+		rc = asprintf(&t, "test profile %s in jail %s", sp->profile,
+		    sp->jail);
+		break;
 	case ARC_JOB_KIND_PKG_BOOTSTRAP:
 		rc = asprintf(&t, "pkg bootstrapped in %s", sp->jail != NULL ?
 		    sp->jail : "?");
@@ -563,6 +567,7 @@ spec_copy(struct arc_job_spec *d, const struct arc_job_spec *s)
 	d->lladdr = xdup(s->lladdr, &bad);
 	d->user = xdup(s->user, &bad);
 	d->release = xdup(s->release, &bad);
+	d->profile = xdup(s->profile, &bad);
 	d->variables.v = NULL;
 	d->names.v = NULL;
 	d->accept.v = NULL;
@@ -614,6 +619,7 @@ job_free(struct qjob *j)
 		free((char *)(uintptr_t)j->spec.accept.v[i]);
 	free((void *)(uintptr_t)j->spec.accept.v);
 	free((char *)(uintptr_t)j->spec.jail);
+	free((char *)(uintptr_t)j->spec.profile);
 	free((char *)(uintptr_t)j->spec.address);
 	free((char *)(uintptr_t)j->spec.interface);
 	free((char *)(uintptr_t)j->spec.service);
@@ -2430,6 +2436,37 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 		error = NULL;
 		ok = do_pkg_audit_fetch(w, sp->jail, &error) == 0;
 		break;
+	case ARC_JOB_KIND_RUN_TEST_PROFILE: {
+		size_t nbytes = 0;
+		int code = -1, step, rc;
+		bool timeout = false, truncated = false;
+		char why[256] = "", *out, *av[] = { NULL };
+
+		step = step_begin(w, STEP_EXEC, "run-test-profile", "%s in %s",
+		    sp->profile, sp->jail);
+		if (w->dry) {
+			step_notrun(w, step, av);
+			step_end(w, step, true, "not run: a dry run");
+			ok = true;
+			break;
+		}
+		out = wmalloc(w, TESTPROFILE_OUTPUT_MAX);
+		rc = testprofile_run(sp->jail, sp->profile, out,
+		    TESTPROFILE_OUTPUT_MAX, &nbytes, &code, &timeout,
+		    &truncated, why, sizeof(why));
+		ok = rc == 0 && !timeout && code == 0;
+		if (rc != 0)
+			error = wstrdup(w, why[0] != '\0' ? why : strerror(rc));
+		else if (timeout)
+			error = "test profile timed out";
+		else if (code != 0)
+			error = wfmt(w, "test profile exited with status %d", code);
+		step_exec(w, step, av, code, out, nbytes, NULL, 0);
+		step_end(w, step, ok, "%s%s", rc != 0 ? "runner-error" :
+		    timeout ? "timed-out" : "exited",
+		    truncated ? "; output-truncated" : "");
+		break;
+	}
 	case ARC_JOB_KIND_PKG_BOOTSTRAP:
 		error = NULL;
 		ok = do_pkg_bootstrap(w, sp->jail, sp->has_pkg_ip ? sp->pkg_ip :
@@ -3342,6 +3379,7 @@ dry_refusal(struct work *w, const struct arc_job_spec *sp, bool undo)
 	switch (sp->kind) {
 	case ARC_JOB_KIND_JAIL_ACTION:
 	case ARC_JOB_KIND_REBOOT:
+	case ARC_JOB_KIND_RUN_TEST_PROFILE:
 		if (undo)
 			break;
 		return (NULL);

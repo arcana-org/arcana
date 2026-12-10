@@ -2504,6 +2504,16 @@ restconf_safe_wait(struct rcreq *r, int wait, const char **why)
 	return (0);
 }
 
+/* Developer Mode is managed through an interactive owner session. */
+bool
+restconf_owner_action(const struct rcreq *r)
+{
+
+	return (r != NULL && r->act != NULL &&
+	    strcmp(r->act->module->name, "arcana-agent") == 0 &&
+	    strcmp(r->act->name, "set-developer-mode") == 0);
+}
+
 /*
  * The role on its host r's action needs (PLAN-SDN-YANG 4.3.4): a
  * viewer's what only reads; an admin's the
@@ -2519,7 +2529,8 @@ restconf_act_role(const struct rcreq *r)
 	    "arcana-troubleshoot:traceroute", "arcana-builder:port-options",
 	    "arcana-packages:refresh", "ietf-routing:active-route" };
 	static const char *const admins[] = { "arcana-agent:update",
-	    "arcana-agent:build", "arcana-agent:console-update" };
+	    "arcana-agent:build", "arcana-agent:console-update",
+	    "arcana-agent:set-developer-mode" };
 	const char	*mod, *name;
 	char		 key[160];
 

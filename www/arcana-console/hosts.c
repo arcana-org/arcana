@@ -4265,6 +4265,12 @@ api_restconf_host(struct http_request *req)
 	/* An action's role is its own: one that reads a viewer's, a
 	 * token's that reads, but every POST of a browser's checked. */
 	rc = restconf_parse(req->path, req->query_string, &why);
+	if (restconf_owner_action(rc) &&
+	    (!session_valid(req) || req_console(req) != CROLE_OWNER)) {
+		restconf_free(rc);
+		return (restconf_error(req, 403,
+		    "Developer Mode requires an owner session"));
+	}
 	if ((role = restconf_act_role(rc)) == RC_ACT_NONE && !get)
 		c = call_new(req, OP_RESTCONF);
 	else if (role == RC_ACT_NONE)

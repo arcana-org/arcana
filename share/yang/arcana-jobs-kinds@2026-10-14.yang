@@ -190,6 +190,9 @@ submodule arcana-jobs-kinds {
       enum pkg-bootstrap {
         value 55;
       }
+      enum run-test-profile {
+        value 56;
+      }
     }
     description
       "A kind of job, by its number in arcana.yaml's job-kind.";
@@ -2307,6 +2310,26 @@ submodule arcana-jobs-kinds {
             type uint32;
             description
               "pkg's network";
+          }
+        }
+      }
+      case run-test-profile {
+        container run-test-profile {
+          presence
+            "This kind of job.";
+          description
+            "Run a provisioned Kyua test profile in its jail";
+          leaf jail {
+            type string;
+            mandatory true;
+            description
+              "Jail";
+          }
+          leaf profile {
+            type string;
+            mandatory true;
+            description
+              "Test profile";
           }
         }
       }

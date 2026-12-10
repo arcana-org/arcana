@@ -166,6 +166,8 @@ yhost_from(const struct host_facts *h, const struct host_stats *st,
 	ag->build = h->build;
 	ag->feature.n = h->features.n;
 	ag->feature.v = h->features.v;
+	ag->has_developer_mode = true;
+	ag->developer_mode = h->developer_mode;
 	ag->has_safe_wait = h->has_safe_wait;
 	ag->safe_wait = h->safe_wait;
 	ag->has_terminal_users = true;

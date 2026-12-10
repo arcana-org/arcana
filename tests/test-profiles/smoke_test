@@ -1,0 +1,31 @@
+#!/usr/libexec/atf-sh
+
+atf_test_case smoke
+smoke_head()
+{
+	atf_set descr "Run the native Arcana test as uid and gid 65534 in a FreeBSD jail"
+}
+smoke_body()
+{
+	atf_check -o inline:"FreeBSD\n" /usr/bin/uname -s
+	atf_check -o inline:"1\n" /sbin/sysctl -n security.jail.jailed
+	atf_check -o inline:"65534\n" /usr/bin/id -u
+	atf_check -o inline:"65534\n" /usr/bin/id -g
+}
+
+atf_test_case hold
+hold_body()
+{
+	touch /tmp/arcana-profile-started
+	for i in $(seq 1 40); do
+		[ ! -f /tmp/arcana-profile-release ] || return 0
+		sleep 1
+	done
+	atf_fail "the harness did not release this job"
+}
+
+atf_init_test_cases()
+{
+	atf_add_test_case smoke
+	atf_add_test_case hold
+}

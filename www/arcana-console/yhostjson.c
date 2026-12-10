@@ -114,6 +114,9 @@ yh_hello(cbl_conn *conn, ucl_object_t **data, char *err, size_t errlen)
 	if (h->agent != NULL) {
 		put_str(o, "version", h->agent->version);
 		put_str(o, "build", h->agent->build);
+		if (h->agent->has_developer_mode)
+			put(o, "developer_mode", ucl_object_frombool(
+			    h->agent->developer_mode));
 		if (h->agent->has_safe_wait)
 			put(o, "safe_wait", ucl_object_fromint(
 			    h->agent->safe_wait));
