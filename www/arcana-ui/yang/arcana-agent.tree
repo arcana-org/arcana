@@ -118,6 +118,12 @@ module: arcana-agent
      |  |  +---w enabled    boolean
      |  +--ro output
      |     +--ro enabled?   boolean
+     +---x kyua-settings
+     |  +---w input
+     |  |  +---w save?     boolean
+     |  |  +---w option*   string
+     |  +--ro output
+     |     +--ro option*   string
      +---x update
      |  +---w input
      |  |  +---w binary          binary

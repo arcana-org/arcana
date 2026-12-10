@@ -19,6 +19,8 @@ ctl="$src/obj/usr.sbin/arcanactl/arcanactl"
 submit="$src/obj/usr.sbin/arcana-agent/tests/ysubmit"
 console_test="$src/obj/www/arcana-console/tests/profile_test"
 mode=/usr/local/etc/arcana/developer-mode
+options=/usr/local/etc/arcana/kyua-options
+[ ! -e "$options" ] && [ ! -L "$options" ] || fail "Kyua options already exist"
 [ ! -e "$mode" ] && [ ! -L "$mode" ] || fail "Developer Mode marker already exists"
 for program in "$agent" "$ctl" "$submit" /usr/bin/kyua /usr/libexec/atf-sh; do
 	[ -x "$program" ] || fail "missing executable $program"
@@ -32,6 +34,9 @@ work=$(mktemp -d /tmp/arcana-smoke.XXXXXXXX)
 root="$work/root"
 jname=arcsmoke_$$
 profile=smoke
+host_suite="/usr/tests/$jname"
+host_profiles=/usr/local/etc/arcana/test-profiles/@host
+host_installed=no
 profiles=/usr/local/etc/arcana/test-profiles/$jname
 mounted=''
 created_dirs=''
@@ -63,7 +68,11 @@ cleanup()
 		    "$profiles/configurable.conf" || status=1
 	fi
 	[ -z "${staged_profile:-}" ] || rm -f "$staged_profile"
-	rm -f "$mode" || status=1
+	if [ "$host_installed" = yes ]; then
+		rm -f "$host_suite/Kyuafile" "$host_suite/smoke_test" \
+		    "$host_profiles/$jname.conf" || status=1
+	fi
+	rm -f "$mode" "$options" || status=1
 	for d in $created_dirs; do
 		rmdir "$d" 2>/dev/null || :
 	done
@@ -171,6 +180,31 @@ grep -Eq '[|] smoke_test:smoke[[:space:]]+->[[:space:]]+passed[[:space:]]*$' job
 [ -z "$(ls -A "$root/tmp")" ] || fail "runner left files in the jail's tmp"
 echo "Arcana job $id passed its in-jail UID, GID and jail assertions."
 
+# Execute a single trusted host case that requires root.
+[ -d /usr/tests ] || fail "the base test suite is missing"
+mkdir -m 0755 "$host_suite"
+created_dirs="$host_suite $created_dirs"
+if [ ! -d "$host_profiles" ]; then
+	mkdir -m 0755 "$host_profiles"
+	created_dirs="$host_profiles $created_dirs"
+fi
+host_installed=yes
+install -m 0444 "$example/Kyuafile" "$host_suite/Kyuafile"
+sed -e 's/65534/0/g' -e 's/inline:"1/inline:"0/' \
+    -e '/atf_set descr/c\
+	atf_set require.user root
+' "$example/smoke_test" > "$host_suite/smoke_test"
+chmod 0555 "$host_suite/smoke_test"
+printf 'kyuafile=%s/Kyuafile\ncase=smoke_test:smoke\n' "$host_suite" \
+    > "$host_profiles/$jname.conf"
+id=$(timeout 15 "$submit" "$sock" --kyua @host "$jname" debug)
+if ! timeout 100 "$ctl" -c "$sock" job -w "$id" >host.log; then
+	cat host.log agent.log >&2
+	fail "host profile job failed or timed out"
+fi
+grep -E '[|] smoke_test:smoke[[:space:]]+->[[:space:]]+passed[[:space:]]*$' host.log
+echo "Arcana job $id passed its host root and jail assertions."
+
 # Run the same case through the suite and report entry points.
 id=$(timeout 15 "$submit" "$sock" --kyua "$jname" smoke list)
 timeout 100 "$ctl" -c "$sock" job -w "$id" >list.log
@@ -225,4 +259,8 @@ if [ -x "$console_test" ]; then
 		ARCANA_PROFILE_TEST_AGENT="$sock" ARCANA_PROFILE_TEST_JAIL="$jname" \
 		    "$console_test" developer_mode
 	)
+	install -m 0600 /dev/null "$mode"
+	id=$(timeout 15 "$submit" "$sock" --kyua @host base config)
+	timeout 100 "$ctl" -c "$sock" job -w "$id" >host-config.log
+	grep -F 'parallelism = 4' host-config.log
 fi

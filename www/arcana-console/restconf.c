@@ -2530,7 +2530,7 @@ restconf_act_role(const struct rcreq *r)
 	    "arcana-packages:refresh", "ietf-routing:active-route" };
 	static const char *const admins[] = { "arcana-agent:update",
 	    "arcana-agent:build", "arcana-agent:console-update",
-	    "arcana-agent:set-developer-mode" };
+	    "arcana-agent:set-developer-mode", "arcana-agent:kyua-settings" };
 	const char	*mod, *name;
 	char		 key[160];
 

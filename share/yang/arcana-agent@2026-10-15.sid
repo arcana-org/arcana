@@ -1420,6 +1420,36 @@
         "namespace": "data",
         "identifier": "/arcana-agent:agent/console-update/input/expected-commit",
         "sid": "83114"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-agent:agent/kyua-settings",
+        "sid": "83115"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-agent:agent/kyua-settings/input",
+        "sid": "83116"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-agent:agent/kyua-settings/input/save",
+        "sid": "83117"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-agent:agent/kyua-settings/input/option",
+        "sid": "83118"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-agent:agent/kyua-settings/output",
+        "sid": "83119"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-agent:agent/kyua-settings/output/option",
+        "sid": "83120"
       }
     ]
   }

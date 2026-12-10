@@ -1,9 +1,27 @@
-# Jail test profiles
+# Kyua test profiles
 
-Arcana can run a provisioned Kyua case in a named FreeBSD jail. The Agent
+Arcana can run the base suite on a FreeBSD host or a provisioned Kyua test
+profile in a running jail. The Agent
 starts with Developer Mode off. A Console owner with administrator
 access to the host can enable it for that host in **Settings → Console
 → Developer Mode**. The setting persists on the Agent.
+
+**Developer → Kyua** defaults to **Host system** on Agents that advertise
+`kyua-host`. The built-in `base` profile uses `/usr/tests/Kyuafile`. Runs
+require a host administrator and Kyua runs as root there, so FreeBSD tests
+can create their own jails and select an unprivileged user when needed.
+Use a named profile in `test-profiles/@host/` for a particular case or a
+subset. Host profiles use a Kyuafile under the root-owned `/usr/tests`
+tree. For a debug job, specify a single `program:case` in that profile.
+
+**Save host defaults** stores the settings on the Agent in
+`/usr/local/etc/arcana/kyua-options`, including parallelism and the
+FreeBSD suite options shown in the form. Per-run overrides take precedence
+on host profiles that allow them. For `base`, Kyua uses `nobody` as its
+unprivileged test user by default. The RESTCONF `arcana-agent:agent/kyua-settings`
+action reads the options with an empty input, or replaces them with
+`{"arcana-agent:input":{"save":true,"option":["parallelism=4"]}}`.
+In a `run-test-profile` job, `"jail":"@host"` selects the host.
 
 Install Kyua and the suite in the jail. On the host, create
 `/usr/local/etc/arcana/test-profiles/<jail>/<profile>.conf` as a root-owned
@@ -37,8 +55,8 @@ Parallelism can be set per job from 1 to 32. Add `allow-overrides=yes`
 to a trusted profile to allow per-job architecture, platform,
 unprivileged-user, or FreeBSD suite overrides. These include network
 access, devfs and sysctl side effects, disposable disks, and test FIBs.
-The options select tests whose requirements are met by the jail. The
-test process always runs as UID and GID 65534. A configuration option
+The options select tests whose requirements are met by the jail. Jail
+tests run as UID and GID 65534. A configuration option
 does not change jail permissions, expose a device, or grant access to
 the host's network.
 

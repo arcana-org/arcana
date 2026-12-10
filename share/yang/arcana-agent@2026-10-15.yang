@@ -545,6 +545,33 @@ module arcana-agent {
         }
       }
     }
+    action kyua-settings {
+      nacm:default-deny-all;
+      description
+        "Read or replace the configured defaults for host Kyua runs.";
+      input {
+        leaf save {
+          type boolean;
+          default "false";
+          description
+            "Replace the stored options, clearing them when none are supplied.";
+        }
+        leaf-list option {
+          type string;
+          ordered-by user;
+          description
+            "One supported Kyua option encoded as name=value.";
+        }
+      }
+      output {
+        leaf-list option {
+          type string;
+          ordered-by user;
+          description
+            "The options saved on the Agent.";
+        }
+      }
+    }
     action update {
       nacm:default-deny-all;
       description

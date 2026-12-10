@@ -141,6 +141,15 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.40 and Agent 0.352.40
+
+- **Dashboard → Configure widgets** controls the summary, cards and
+  topology and adds optional link quality and routing neighbor widgets.
+- **Developer → Kyua** defaults to the host's FreeBSD test suite. Host
+  administrators can save Kyua defaults on the Agent.
+- **Poudriere Builder** has separate **Configuration** and **Repositories**
+  tabs. Repository jobs can preview and apply package cleanup.
+
 ### Console 0.495.39
 
 - **Dashboard** lists network-connected Agents and summarizes reachability,

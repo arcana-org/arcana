@@ -62,6 +62,10 @@ ATF_TC_BODY(developer_mode, tc)
 	char body[MAXPATHLEN + 160], write_token[128], read_token[128], job[192];
 	struct resp r;
 	static const char *const mode = HOST "/arcana-agent:agent/set-developer-mode";
+	static const char *const settings = HOST "/arcana-agent:agent/kyua-settings";
+	static const char *const save = "{\"arcana-agent:input\":{\"save\":true,"
+	    "\"option\":[\"parallelism=4\"]}}";
+	static const char *const read = "{\"arcana-agent:input\":{\"save\":false}}";
 	static const char *const status = HOST "/arcana-host:host/agent";
 	static const char *const jobs = HOST "/arcana-jobs:jobs?fields=job(id)";
 	static const char *const submit = HOST "/arcana-jobs:submit";
@@ -93,6 +97,18 @@ ATF_TC_BODY(developer_mode, tc)
 	http("POST", mode, enable, &r);
 	EXPECT(&r, 200);
 	ATF_CHECK_STREQ("true", jstr(&r, "arcana-agent:output.enabled"));
+	resp_free(&r);
+	http_bearer("POST", settings, read_token, save, &r);
+	ATF_CHECK_MSG(r.status == 401 || r.status == 403, "%d %s", r.status,
+	    r.body);
+	resp_free(&r);
+	http("POST", settings, save, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("parallelism=4", jstr(&r, "arcana-agent:output.option.0"));
+	resp_free(&r);
+	http("POST", settings, read, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("parallelism=4", jstr(&r, "arcana-agent:output.option.0"));
 	resp_free(&r);
 	http_bearer("GET", status, write_token, NULL, &r);
 	EXPECT(&r, 200);

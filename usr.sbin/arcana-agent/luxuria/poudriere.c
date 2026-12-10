@@ -608,6 +608,30 @@ poudriere_check(const struct arc_job_spec *sp)
 		}
 		return (NULL);
 	}
+	if (strcmp(verb, "repo-edit") == 0 || strcmp(verb, "repo-remove") == 0) {
+		const char *jail = arg(sp, "jail", 0), *ports = arg(sp, "ports", 0);
+		const char *set = arg(sp, "set", 0), *name = arg(sp, "name", 0);
+		char expected[3 * 64 + 3];
+
+		if (name == NULL || !pd_name_ok(jail) || !pd_name_ok(ports) ||
+		    (set != NULL && !pd_name_ok(set)))
+			return ("choose the build jail, ports tree and optional set");
+		snprintf(expected, sizeof(expected), "%s-%s%s%s", jail, ports,
+		    set != NULL ? "-" : "", set != NULL ? set : "");
+		if (strcmp(expected, name) != 0)
+			return ("the jail, ports tree and set do not name that repository");
+		v = arg(sp, "preview", 0);
+		if (v != NULL && strcmp(v, "yes") != 0)
+			return ("preview must be yes when supplied");
+		if (strcmp(verb, "repo-edit") == 0) {
+			for (i = 0; (v = arg(sp, "origin", i)) != NULL; i++)
+				if (i >= 64 || !origin_ok(v))
+					return ("list up to 64 ports as category/port");
+			if (i == 0)
+				return ("list the ports this repository should keep");
+		}
+		return (NULL);
+	}
 	return ("poudriere does jail-create, jail-update, jail-delete, "
 	    "ports-create, ports-update, ports-delete, bulk, stop, make-conf, "
 	    "conf or options");
@@ -1196,6 +1220,24 @@ do_poudriere_job(struct work *w, const struct arc_job_spec *sp,
 				ADD(v);
 			}
 		}
+	} else if (strcmp(verb, "repo-edit") == 0 ||
+	    strcmp(verb, "repo-remove") == 0) {
+		ADD("pkgclean");
+		ADD("-j");
+		ADD(arg(sp, "jail", 0));
+		ADD("-p");
+		ADD(arg(sp, "ports", 0));
+		if ((v = arg(sp, "set", 0)) != NULL) {
+			ADD("-z");
+			ADD(v);
+		}
+		ADD(arg(sp, "preview", 0) != NULL ? "-n" : "-y");
+		if (strcmp(verb, "repo-remove") == 0) {
+			ADD("-A");
+			ADD("-R");
+		} else
+			for (i = 0; (v = arg(sp, "origin", i)) != NULL; i++)
+				ADD(v);
 	} else {
 		ADD("bulk");
 		ADD("-j");

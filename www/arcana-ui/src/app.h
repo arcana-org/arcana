@@ -977,6 +977,8 @@ void		 net_base_nav(struct html *);
 void		 view_gauges(struct html *, struct server *);
 void		 view_packages(struct html *, struct server *);
 void		 view_fleet(struct html *);
+bool		 dashboard_form(const char *, const ucl_object_t *);
+void		 dashboard_tick(double);
 void		 view_devices(struct html *);
 int		 count_state(const struct server *, const char *);
 void		 view_summary(struct html *, struct server *);

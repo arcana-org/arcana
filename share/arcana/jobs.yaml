@@ -447,8 +447,8 @@ kinds:
     title: poudriere's build jails, ports trees and builds
     needs: verb
     uses: jail args text
-    values: verb=jail-create|jail-update|jail-delete|ports-create|ports-update|ports-delete|bulk|stop|make-conf|conf|options
-    destroys: verb=jail-delete|ports-delete
+    values: verb=jail-create|jail-update|jail-delete|ports-create|ports-update|ports-delete|bulk|stop|make-conf|conf|options|repo-edit|repo-remove
+    destroys: verb=jail-delete|ports-delete|repo-edit|repo-remove
   - kind: clamav
     title: freshclam's mirrors of ClamAV's signatures
     needs: verb
@@ -531,7 +531,7 @@ kinds:
     needs: jail
     uses: pkg_ip
   - kind: run-test-profile
-    title: Run a provisioned Kyua test profile in its jail
+    title: Run a Kyua test profile on the host or in a jail
     needs: jail profile
     uses: verb args
     values: verb=debug|list|config|test|prepare|report|report-junit

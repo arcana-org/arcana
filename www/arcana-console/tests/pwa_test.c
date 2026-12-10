@@ -17183,9 +17183,10 @@ part_builder(void)
 	run("const s = document.querySelector('select[data-input=bld-host]'); "
 	    "s.value = s.options[s.options.length - 1].value; s.dispatchEvent("
 	    "new Event('input', { bubbles: true }))");
-	wait_js("document.querySelector('.bldpage details.bldconf') && "
-	    "document.querySelector('table.bldconfkv').textContent.includes("
-	    "'tank') && document.querySelector('.bldpage .empty')", 20);
+	click_when("button[data-act=bld-tab][data-arg=config]", 10);
+	wait_js("document.querySelector('form.bldconf input[name=ZPOOL]')"
+	    "?.value === 'tank'", 20);
+	click_when("button[data-act=bld-tab][data-arg=jails]", 10);
 	click_when("button[data-act=bld-new][data-arg=jail]", 10);
 	wait_js("document.querySelector('form[data-form=bld-jail]')", 10);
 	run("const f = document.querySelector('form[data-form=bld-jail]'); "
@@ -19334,7 +19335,7 @@ part_forms_builder(void)
 	run("const s = document.querySelector('select[data-input=bld-host]'); "
 	    "s.value = s.options[s.options.length - 1].value; s.dispatchEvent("
 	    "new Event('input', { bubbles: true }))");
-	wait_js("document.querySelector('.bldpage details.bldconf')", 20);
+	wait_js("document.querySelector('.bldpage button[data-arg=config]')", 20);
 	click_when("button[data-act=bld-tab][data-arg=bulk]", 10);
 	click_when("button[data-act=bld-mc-new]", 10);
 	wait_js("document.querySelector('form[data-form=bld-makeconf] "

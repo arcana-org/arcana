@@ -613,6 +613,24 @@ arcana_agent_agent_set_developer_mode_action(cbl_req *req,
 }
 
 int
+arcana_agent_agent_kyua_settings_action(cbl_req *req,
+    const struct cbl_bytes *target __unused,
+    const struct arcana_agent_agent_kyua_settings_input *in,
+    struct arcana_agent_agent_kyua_settings_output *out, cbl_yarena *a)
+{
+	struct work *w;
+	int error;
+
+	if (clearance(req) < CLEAR_ADMIN)
+		return (EACCES);
+	if ((w = ywork(a)) == NULL)
+		return (ENOMEM);
+	error = testprofile_settings(w, in->save, in->option.v, in->option.n,
+	    &out->option.v, &out->option.n);
+	return (error == 0 ? 0 : said(req, strerror(error)));
+}
+
+int
 arcana_agent_agent_console_update_action(cbl_req *req,
     const struct cbl_bytes *target,
     const struct arcana_agent_agent_console_update_input *in,

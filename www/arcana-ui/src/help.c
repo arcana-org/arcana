@@ -134,6 +134,8 @@ help_path(void)
 		return ("sections/storage-services.html");
 	case NODE_BUILDER:
 		return ("sections/builder.html");
+	case NODE_DEVELOPER:
+		return ("sections/kyua.html");
 	case NODE_TROUBLE:
 		return ("sections/troubleshoot.html");
 	case NODE_SETTINGS:

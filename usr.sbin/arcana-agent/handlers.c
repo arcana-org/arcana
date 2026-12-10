@@ -285,7 +285,9 @@ check_spec(const struct arc_job_spec *sp, int *error)
 		return ("a job needs a kind");
 	/* For what changes a network, jail is the jail whose it is. */
 	if (sp->kind >= ARC_JOB_KIND_IF_ADDRESS && sp->jail != NULL &&
-	    sp->jail[0] != '\0' && !valid_jail(sp->jail))
+	    sp->jail[0] != '\0' && !valid_jail(sp->jail) &&
+	    !(sp->kind == ARC_JOB_KIND_RUN_TEST_PROFILE &&
+	    testprofile_on_host(sp->jail)))
 		return ("invalid jail name");
 	switch (sp->kind) {
 	case ARC_JOB_KIND_JAIL_ACTION:
@@ -423,8 +425,11 @@ check_spec(const struct arc_job_spec *sp, int *error)
 		}
 		if (!has_feature(TESTPROFILE_FEATURE))
 			return ("test profiles are unavailable on this agent");
-		if (sp->jail == NULL || !valid_jail(sp->jail))
-			return ("a test profile requires a named jail");
+		if (testprofile_on_host(sp->jail)) {
+			if (!has_feature(TESTPROFILE_HOST_FEATURE))
+				return ("host test profiles are unavailable on this Agent");
+		} else if (sp->jail == NULL || !valid_jail(sp->jail))
+			return ("choose the host or a named jail");
 		if (sp->profile == NULL || !testprofile_id_valid(sp->profile))
 			return ("invalid test profile identifier");
 		if (!testprofile_operation_valid(sp->verb))
@@ -813,6 +818,18 @@ cuts_off(cbl_req *req, const struct arc_job_spec *sp)
  * arcana-jobs' submit's
  * (yarcana.c).
  */
+static const char *
+host_test_refusal(cbl_req *req, const struct arc_job_spec *spec, int *error)
+{
+
+	if (spec->kind == ARC_JOB_KIND_RUN_TEST_PROFILE &&
+	    testprofile_on_host(spec->jail) && clearance(req) < CLEAR_ADMIN) {
+		*error = EACCES;
+		return ("host Kyua tests require a host administrator");
+	}
+	return (NULL);
+}
+
 int
 jobs_submit_checked(cbl_req *req, const struct arc_job_spec *specs, size_t n,
     struct work *w, const struct arc_job **v, size_t *nv, const char **errp)
@@ -822,7 +839,8 @@ jobs_submit_checked(cbl_req *req, const struct arc_job_spec *specs, size_t n,
 	int	 error = EIO;
 
 	for (i = 0; i < n; i++)
-		if ((*errp = check_spec(&specs[i], &error)) != NULL ||
+		if ((*errp = host_test_refusal(req, &specs[i], &error)) != NULL ||
+		    (*errp = check_spec(&specs[i], &error)) != NULL ||
 		    (*errp = cuts_off(req, &specs[i])) != NULL)
 			return (error);
 	if (jobs_waiting() + n > JOBS_WAITING_MAX) {
@@ -853,7 +871,8 @@ jobs_dry_checked(cbl_req *req, const struct arc_job_spec *specs, size_t n,
 	int	error = EIO;
 
 	for (i = 0; i < n; i++)
-		if ((*errp = check_spec(&specs[i], &error)) != NULL ||
+		if ((*errp = host_test_refusal(req, &specs[i], &error)) != NULL ||
+		    (*errp = check_spec(&specs[i], &error)) != NULL ||
 		    (*errp = cuts_off(req, &specs[i])) != NULL)
 			return (error);
 	return (jobs_dry_run(specs, n, w, notesp, nnotesp, errp));

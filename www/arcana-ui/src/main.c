@@ -615,6 +615,7 @@ tick(void *arg)
 			procs_tick(now);
 			logs_tick(now);
 			usage_tick(now);
+			dashboard_tick(now);
 			arch_tick(now);
 			ecmp_tick(now);
 			mtr_tick(now);
@@ -880,7 +881,7 @@ submit(const char *form, const ucl_object_t *f)
 	    workflows_form(form, f) || sdwan_form(form, f) ||
 	    trouble_form(form, f) || secpage_form(form, f) ||
 	    naspage_form(form, f) || sysview_form(form, f) || cron_form(form, f) || mail_form(form, f) || relay_form(form, f) || monitor_form(form, f) ||
-	    developer_form(form, f) || builder_form(form, f) ||
+	    developer_form(form, f) || builder_form(form, f) || dashboard_form(form, f) ||
 	    kernel_form(form, f) || storage_form(form, f) || cfg_form(form, f) ||
 	    sysctl_form(form, f) || term_form(form, f) || nacm_form(form, f) || ra_form(form, f) || procs_form(form, f) || logs_form(form, f) || usage_form(form, f) ||
 	    macdo_form(form, f) || yform_form(form, f) ||

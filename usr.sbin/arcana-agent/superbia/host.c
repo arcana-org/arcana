@@ -24,6 +24,7 @@ static const char *const features[] = {
 	SIGNED_UPDATE_FEATURE,	/* its signature of its statement */
 	"agent-source-install",
 	TESTPROFILE_SUITE_FEATURE,
+	TESTPROFILE_HOST_FEATURE,
 	TESTPROFILE_FEATURE,	/* jail-only administrator-defined test profiles */
 };
 

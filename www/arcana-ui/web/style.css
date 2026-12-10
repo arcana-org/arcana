@@ -1252,6 +1252,11 @@ form.settings dl.kv { font-size: .74rem; }
 	margin: 0 0 .5rem;
 }
 .fleet-host-facts span:first-child { color: var(--c); }
+.dashboard-widgets, .dashboard-widget { margin: 0 0 1rem; }
+.dashboard-widgets .actions { align-items: center; margin-top: .5rem; }
+.dashboard-widgets label { white-space: nowrap; }
+.dashboard-widget .table-scroll { overflow-x: auto; }
+.dashboard-widget .tiles { margin-bottom: 0; }
 .fleet-filter {
 	display: flex;
 	flex-wrap: wrap;

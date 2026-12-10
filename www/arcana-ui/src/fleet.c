@@ -216,6 +216,256 @@ topology(struct html *h, struct server *s, int col, int row, int parent_y,
 	return (rows);
 }
 
+#define DW_SUMMARY  0x01u
+#define DW_HOSTS    0x02u
+#define DW_TOPOLOGY 0x04u
+#define DW_QUALITY  0x08u
+#define DW_ROUTING  0x10u
+#define DW_ALL      0x1fu
+
+static const struct {
+	unsigned int bit;
+	const char *name, *label;
+} widgets[] = {
+	{ DW_SUMMARY, "summary", "Summary" },
+	{ DW_HOSTS, "hosts", "Host cards" },
+	{ DW_TOPOLOGY, "topology", "Topology" },
+	{ DW_QUALITY, "quality", "Link quality" },
+	{ DW_ROUTING, "routing", "BGP and OSPF neighbors" },
+};
+
+enum dashboard_source { DASH_QUALITY, DASH_ROUTING, DASH_SOURCES };
+static struct dashboard_host {
+	char sid[9];
+	ucl_object_t *data[DASH_SOURCES];
+	bool loading[DASH_SOURCES];
+} dashboard_hosts[MAX_SERVERS];
+
+struct dashboard_request {
+	char sid[9];
+	enum dashboard_source source;
+};
+
+static unsigned int widget_selection;
+static bool widgets_loaded;
+static double dashboard_fetched;
+
+static unsigned int
+widget_flags(void)
+{
+	char key[128], *s, *end;
+	unsigned long flags;
+
+	if (!widgets_loaded) {
+		widgets_loaded = true;
+		widget_selection = DW_SUMMARY | DW_HOSTS | DW_TOPOLOGY;
+		snprintf(key, sizeof(key), "arc_dashboard_widgets:%s", app.user);
+		if ((s = arc_store_get(key)) != NULL) {
+			flags = strtoul(s, &end, 10);
+			if (*end == '\0' && flags > 0 && flags <= DW_ALL)
+				widget_selection = (unsigned int)flags;
+			free(s);
+		}
+	}
+	return (widget_selection);
+}
+
+bool
+dashboard_form(const char *form, const ucl_object_t *f)
+{
+	char key[128], value[16];
+	unsigned int flags = 0;
+
+	if (strcmp(form, "dashboard-widgets") != 0)
+		return (false);
+	for (size_t i = 0; i < nitems(widgets); i++)
+		if (jbool(f, widgets[i].name))
+			flags |= widgets[i].bit;
+	if (flags == 0) {
+		toast(true, "Choose at least one dashboard widget");
+		return (true);
+	}
+	widget_selection = flags;
+	widgets_loaded = true;
+	snprintf(key, sizeof(key), "arc_dashboard_widgets:%s", app.user);
+	snprintf(value, sizeof(value), "%u", flags);
+	arc_store_set(key, value);
+	dashboard_fetched = 0;
+	dashboard_tick(arc_now());
+	return (true);
+}
+
+static struct dashboard_host *
+dashboard_host(const struct server *s)
+{
+	struct dashboard_host *host = &dashboard_hosts[s - app.servers];
+
+	if (strcmp(host->sid, s->id) != 0) {
+		for (size_t i = 0; i < DASH_SOURCES; i++)
+			ucl_object_unref(host->data[i]);
+		memset(host, 0, sizeof(*host));
+		snprintf(host->sid, sizeof(host->sid), "%s", s->id);
+	}
+	return (host);
+}
+
+static void
+dashboard_read(int status, const ucl_object_t *o, const char *err,
+    void *arg)
+{
+	struct dashboard_request *r = arg;
+	struct server *s = server_by_id(r->sid);
+	struct dashboard_host *host;
+	const ucl_object_t *data;
+
+	(void)err;
+	if (s != NULL && !s->local) {
+		host = dashboard_host(s);
+		host->loading[r->source] = false;
+		ucl_object_unref(host->data[r->source]);
+		data = status == 200 ? jget(o, "data") : NULL;
+		host->data[r->source] = data != NULL ? ucl_object_copy(data) : NULL;
+	}
+	free(r);
+}
+
+void
+dashboard_tick(double now)
+{
+	static const struct netq bird = { .kind = "bird" };
+	struct dashboard_request *r;
+	struct dashboard_host *host;
+	struct server *s;
+	unsigned int flags;
+
+	if (app.node != NODE_FLEET || !app.online || !app.visible ||
+	    (dashboard_fetched != 0 && now - dashboard_fetched < 15000))
+		return;
+	flags = widget_flags();
+	if ((flags & (DW_QUALITY | DW_ROUTING)) == 0)
+		return;
+	dashboard_fetched = now;
+	for (int i = 0; i < app.nservers; i++) {
+		s = &app.servers[i];
+		if (s->local || s->failed)
+			continue;
+		host = dashboard_host(s);
+		for (int k = 0; k < DASH_SOURCES; k++) {
+			if ((flags & (k == DASH_QUALITY ? DW_QUALITY : DW_ROUTING)) ==
+			    0 || host->loading[k])
+				continue;
+			if ((r = calloc(1, sizeof(*r))) == NULL)
+				abort();
+			snprintf(r->sid, sizeof(r->sid), "%s", s->id);
+			r->source = k;
+			host->loading[k] = true;
+			if (k == DASH_QUALITY)
+				monitors_yread(s->id, dashboard_read, r);
+			else
+				net_yread(s->id, &bird, false, dashboard_read, r);
+		}
+	}
+}
+
+static void
+widget_settings(struct html *h, unsigned int flags)
+{
+	h_raw(h, "<details class=\"dashboard-widgets\"><summary>Configure widgets"
+	    "</summary><form data-form=\"dashboard-widgets\"><div class=\"actions\">");
+	for (size_t i = 0; i < nitems(widgets); i++)
+		h_fmt(h, "<label><input type=\"checkbox\" name=\"%s\"%s> %s</label>",
+		    widgets[i].name, (flags & widgets[i].bit) != 0 ? " checked" : "",
+		    widgets[i].label);
+	h_raw(h, "<button class=\"primary small\" type=\"submit\">Save widgets"
+	    "</button></div></form></details>");
+}
+
+static void
+widget_quality(struct html *h)
+{
+	const ucl_object_t *node, *samples, *sample;
+	const struct dashboard_host *host;
+	struct server *s;
+	ucl_object_iter_t it;
+	int rows = 0;
+
+	h_raw(h, "<section class=\"pane dashboard-widget\"><h2>Link quality</h2>"
+	    "<div class=\"table-scroll\"><table class=\"net\"><thead><tr>"
+	    "<th>Host</th><th>Monitor</th><th>Delay</th><th>Jitter</th><th>Loss</th>"
+	    "</tr></thead><tbody>");
+	for (int i = 0; i < app.nservers; i++) {
+		s = &app.servers[i];
+		if (s->local || s->failed)
+			continue;
+		host = dashboard_host(s);
+		it = NULL;
+		while ((node = ucl_object_iterate(jget(host->data[DASH_QUALITY],
+		    "monitors"), &it, true)) != NULL) {
+			samples = jget(node, "samples");
+			if (ucl_array_size(samples) == 0)
+				continue;
+			sample = ucl_array_find_index(samples, ucl_array_size(samples) - 1);
+			if (ucl_array_size(sample) < 4)
+				continue;
+			rows++;
+			h_raw(h, "<tr><td>");
+			h_txt(h, s->name);
+			h_raw(h, "</td><td>");
+			h_txt(h, jstr(node, "id"));
+			h_fmt(h, "</td><td>%.1f ms</td><td>%.1f ms</td><td>%.1f%%</td></tr>",
+			    ucl_object_todouble(ucl_array_find_index(sample, 1)),
+			    ucl_object_todouble(ucl_array_find_index(sample, 2)),
+			    ucl_object_todouble(ucl_array_find_index(sample, 3)) * 100);
+		}
+	}
+	if (rows == 0)
+		h_raw(h, "<tr><td colspan=\"5\">No probe samples available.</td></tr>");
+	h_raw(h, "</tbody></table></div></section>");
+}
+
+static void
+widget_routing(struct html *h)
+{
+	const ucl_object_t *data, *neighbor;
+	ucl_object_iter_t it;
+	struct server *s;
+	char value[24];
+	int bgp = 0, ospf = 0, checked = 0;
+
+	for (int i = 0; i < app.nservers; i++) {
+		s = &app.servers[i];
+		if (s->local || s->failed)
+			continue;
+		data = dashboard_host(s)->data[DASH_ROUTING];
+		if (ucl_array_size(jget(data, "status")) == 0 &&
+		    ucl_array_size(jget(data, "protocols")) == 0 &&
+		    ucl_array_size(jget(data, "ospf")) == 0)
+			continue;
+		checked++;
+		it = NULL;
+		while ((neighbor = ucl_object_iterate(jget(data, "protocols"), &it,
+		    true)) != NULL)
+			if (jstr(neighbor, "neighbor") != NULL && jstr(neighbor, "proto") !=
+			    NULL && strcmp(jstr(neighbor, "proto"), "BGP") == 0)
+				bgp++;
+		ospf += (int)ucl_array_size(jget(data, "ospf"));
+	}
+	h_raw(h, "<section class=\"pane dashboard-widget\"><h2>Routing neighbors</h2>");
+	if (checked == 0)
+		h_raw(h, "<p>No BIRD neighbor data available.</p>");
+	else {
+		h_fmt(h, "<p class=\"dim\">Reported by %d BIRD host%s. Each host "
+		    "reports its own neighbors.</p><div class=\"tiles\">", checked,
+		    checked == 1 ? "" : "s");
+		snprintf(value, sizeof(value), "%d", bgp);
+		tile(h, value, "BGP neighbors", "");
+		snprintf(value, sizeof(value), "%d", ospf);
+		tile(h, value, "OSPF neighbors", "");
+		h_raw(h, "</div>");
+	}
+	h_raw(h, "</section>");
+}
+
 /* Network hosts at a glance and as a graph. */
 void
 view_fleet(struct html *h)
@@ -224,6 +474,7 @@ view_fleet(struct html *h)
 	char		 buf[64];
 	int		 i, row, rows, hosts, up, down, jails, running, behind, matches;
 	bool		 shown[MAX_SERVERS] = { false };
+	unsigned int flags = widget_flags();
 
 	hosts = up = down = jails = running = behind = matches = rows = 0;
 	for (i = 0; i < app.nservers; i++) {
@@ -264,18 +515,22 @@ view_fleet(struct html *h)
 		    "agent-update\" title=\"Send the console's arcana-agent to "
 		    "the network hosts with an update available\">Update %d agent%s"
 		    "</button>", behind, behind == 1 ? "" : "s");
-	h_raw(h, "</div></div></section><div class=\"tiles\">");
-	snprintf(buf, sizeof(buf), "%d/%d", up, hosts);
-	tile(h, buf, "hosts answering", up == hosts ? "ok" : "warn");
-	snprintf(buf, sizeof(buf), "%d", down);
-	tile(h, buf, "hosts unreachable", down > 0 ? "warn" : "");
-	snprintf(buf, sizeof(buf), "%d", behind);
-	tile(h, buf, "Agent updates available", behind > 0 ? "warn" : "");
-	snprintf(buf, sizeof(buf), "%d/%d", running, jails);
-	tile(h, buf, "jails running", "ok");
-	snprintf(buf, sizeof(buf), "%d", app.nops);
-	tile(h, buf, "tasks this session", "");
-	h_raw(h, "</div>");
+	h_raw(h, "</div></div></section>");
+	widget_settings(h, flags);
+	if ((flags & DW_SUMMARY) != 0) {
+		h_raw(h, "<div class=\"tiles\">");
+		snprintf(buf, sizeof(buf), "%d/%d", up, hosts);
+		tile(h, buf, "hosts answering", up == hosts ? "ok" : "warn");
+		snprintf(buf, sizeof(buf), "%d", down);
+		tile(h, buf, "hosts unreachable", down > 0 ? "warn" : "");
+		snprintf(buf, sizeof(buf), "%d", behind);
+		tile(h, buf, "Agent updates available", behind > 0 ? "warn" : "");
+		snprintf(buf, sizeof(buf), "%d/%d", running, jails);
+		tile(h, buf, "jails running", "ok");
+		snprintf(buf, sizeof(buf), "%d", app.nops);
+		tile(h, buf, "tasks this session", "");
+		h_raw(h, "</div>");
+	}
 	if (hosts == 0) {
 		h_raw(h, "<p>No network hosts on the dashboard.</p>"
 		    "<button class=\"primary\" data-act=\"enrol\">Enrol a host</button> "
@@ -283,6 +538,12 @@ view_fleet(struct html *h)
 		    "</button>");
 		return;
 	}
+	if ((flags & DW_QUALITY) != 0)
+		widget_quality(h);
+	if ((flags & DW_ROUTING) != 0)
+		widget_routing(h);
+	if ((flags & (DW_HOSTS | DW_TOPOLOGY)) == 0)
+		return;
 	h_raw(h, "<div class=\"fleet-filter\"><label for=\"fleet-filter\">"
 	    "Filter hosts</label><input id=\"fleet-filter\" type=\"search\" "
 	    "data-input=\"fleet-filter\" maxlength=\"127\" "
@@ -296,94 +557,99 @@ view_fleet(struct html *h)
 		h_raw(h, "<p>No hosts match the filter.</p>");
 		return;
 	}
-	h_raw(h, "<div class=\"hosts\">");
-	for (i = 0; i < app.nservers; i++) {
-		const char *version;
-		char	key[32];
-		bool	shut;
+	if ((flags & DW_HOSTS) != 0) {
+		h_raw(h, "<div class=\"hosts\">");
+		for (i = 0; i < app.nservers; i++) {
+			const char *version;
+			char	key[32];
+			bool	shut;
 
-		if (!shown[i])
-			continue;
-		s = &app.servers[i];
-		/* A host not sampled: a line, until it is unfolded. */
-		snprintf(key, sizeof(key), "card:%s", s->id);
-		shut = s->sampling_off && box_shut_def(key, true);
-		h_fmt(h, "<article class=\"hostcard %s%s\" data-act=\""
-		    "select-server\"", s->failed ? "down" : s->list != NULL ?
-		    "up" : "unknown", shut ? " folded" : "");
-		h_attr(h, "data-arg", s->id);
-		h_raw(h, "><header><i class=\"led\" aria-hidden=\"true\"></i><h3>"
-		    "<button class=\"fleet-host-link\" data-act=\"select-server\"");
-		h_attr(h, "data-arg", s->id);
-		h_raw(h, ">");
-		h_txt(h, s->name);
-		h_raw(h, "</button></h3><span class=\"dim\">");
-		h_txt(h, s->list != NULL && jstr(s->list, "host.release") !=
-		    NULL ? jstr(s->list, "host.release") : s->uri);
-		h_raw(h, "</span>");
-		if (s->sampling_off) {
-			h_fmt(h, "<span class=\"chip\" title=\"Its agent "
-			    "samples nothing\">not sampled</span><button "
-			    "class=\"ghost small fold\" data-act=\"fold\" "
-			    "data-arg=\"open:%s\" title=\"%s\" aria-expanded="
-			    "\"%s\">%s</button>", key, shut ? "Show its usage" :
-			    "Fold it to a line", shut ? "false" : "true",
-			    shut ? "▸" : "▾");
-		}
-		h_raw(h, "</header>");
-		if (shut) {
-			h_raw(h, "</article>");
-			continue;
-		}
-		h_fmt(h, "<p class=\"fleet-host-facts dim\"><span>%s</span>",
-		    s->failed ? "Unreachable" : s->list != NULL ? "Answering" :
-		    "Awaiting first response");
-		if ((version = jstr(s->list, "host.version")) != NULL) {
-			h_raw(h, "<span>Agent ");
-			h_txt(h, version);
+			if (!shown[i])
+				continue;
+			s = &app.servers[i];
+			/* A host not sampled: a line, until it is unfolded. */
+			snprintf(key, sizeof(key), "card:%s", s->id);
+			shut = s->sampling_off && box_shut_def(key, true);
+			h_fmt(h, "<article class=\"hostcard %s%s\" data-act=\""
+			    "select-server\"", s->failed ? "down" : s->list != NULL ?
+			    "up" : "unknown", shut ? " folded" : "");
+			h_attr(h, "data-arg", s->id);
+			h_raw(h, "><header><i class=\"led\" aria-hidden=\"true\"></i><h3>"
+			    "<button class=\"fleet-host-link\" data-act=\"select-server\"");
+			h_attr(h, "data-arg", s->id);
+			h_raw(h, ">");
+			h_txt(h, s->name);
+			h_raw(h, "</button></h3><span class=\"dim\">");
+			h_txt(h, s->list != NULL && jstr(s->list, "host.release") !=
+			    NULL ? jstr(s->list, "host.release") : s->uri);
 			h_raw(h, "</span>");
-		}
-		if (s->fetched > 0) {
-			fmt_age(buf, sizeof(buf), s->fetched);
-			h_raw(h, "<span>Last response ");
-			h_txt(h, buf);
-			h_raw(h, "</span>");
-		}
-		h_raw(h, "</p>");
-		if (s->failed) {
-			h_raw(h, "<p class=\"err\">");
-			h_txt(h, s->error);
-			h_raw(h, "</p>");
-		} else if (s->nhist > 0) {
-			bar(h, "CPU", s->hist[0][s->nhist - 1]);
-			bar(h, "RAM", s->hist[1][s->nhist - 1]);
-			bar(h, "ZFS", s->hist[2][s->nhist - 1]);
-		} else if (s->loading && arc_now() - s->loading_since > 15000)
-			/* Its agent took the connection and says nothing. */
-			h_fmt(h, "<p class=\"warn\" title=\"Asked, and no "
-			    "answer yet: the connection is up and the agent "
-			    "says nothing, or a proxy holds it\">no answer for "
-			    "%.0f s</p>", (arc_now() - s->loading_since) / 1000);
-		else
-			h_raw(h, "<p class=\"dim\">waiting for the host…</p>");
-		if (s->list != NULL) {
-			int r = 0, a = 0;
-			const ucl_object_t *j;
-			ucl_object_iter_t it = NULL;
-
-			while ((j = ucl_object_iterate(jget(s->list, "jails"),
-			    &it, true)) != NULL) {
-				a++;
-				if (jstr(j, "state") != NULL &&
-				    strcmp(jstr(j, "state"), "running") == 0)
-					r++;
+			if (s->sampling_off) {
+				h_fmt(h, "<span class=\"chip\" title=\"Its agent "
+				    "samples nothing\">not sampled</span><button "
+				    "class=\"ghost small fold\" data-act=\"fold\" "
+				    "data-arg=\"open:%s\" title=\"%s\" aria-expanded="
+				    "\"%s\">%s</button>", key, shut ? "Show its usage" :
+				    "Fold it to a line", shut ? "false" : "true",
+				    shut ? "▸" : "▾");
 			}
-			h_fmt(h, "<footer><b>%d</b>/%d jails running</footer>", r,
-			    a);
+			h_raw(h, "</header>");
+			if (shut) {
+				h_raw(h, "</article>");
+				continue;
+			}
+			h_fmt(h, "<p class=\"fleet-host-facts dim\"><span>%s</span>",
+			    s->failed ? "Unreachable" : s->list != NULL ? "Answering" :
+			    "Awaiting first response");
+			if ((version = jstr(s->list, "host.version")) != NULL) {
+				h_raw(h, "<span>Agent ");
+				h_txt(h, version);
+				h_raw(h, "</span>");
+			}
+			if (s->fetched > 0) {
+				fmt_age(buf, sizeof(buf), s->fetched);
+				h_raw(h, "<span>Last response ");
+				h_txt(h, buf);
+				h_raw(h, "</span>");
+			}
+			h_raw(h, "</p>");
+			if (s->failed) {
+				h_raw(h, "<p class=\"err\">");
+				h_txt(h, s->error);
+				h_raw(h, "</p>");
+			} else if (s->nhist > 0) {
+				bar(h, "CPU", s->hist[0][s->nhist - 1]);
+				bar(h, "RAM", s->hist[1][s->nhist - 1]);
+				bar(h, "ZFS", s->hist[2][s->nhist - 1]);
+			} else if (s->loading && arc_now() - s->loading_since > 15000)
+				/* Its agent took the connection and says nothing. */
+				h_fmt(h, "<p class=\"warn\" title=\"Asked, and no "
+				    "answer yet: the connection is up and the agent "
+				    "says nothing, or a proxy holds it\">no answer for "
+				    "%.0f s</p>", (arc_now() - s->loading_since) / 1000);
+			else
+				h_raw(h, "<p class=\"dim\">waiting for the host…</p>");
+			if (s->list != NULL) {
+				int r = 0, a = 0;
+				const ucl_object_t *j;
+				ucl_object_iter_t it = NULL;
+
+				while ((j = ucl_object_iterate(jget(s->list, "jails"),
+				    &it, true)) != NULL) {
+					a++;
+					if (jstr(j, "state") != NULL &&
+					    strcmp(jstr(j, "state"), "running") == 0)
+						r++;
+				}
+				h_fmt(h, "<footer><b>%d</b>/%d jails running</footer>", r,
+				    a);
+			}
+			h_raw(h, "</article>");
 		}
-		h_raw(h, "</article>");
+		h_raw(h, "</div>");
 	}
-	h_raw(h, "</div><h4>Topology</h4>");
+	if ((flags & DW_TOPOLOGY) == 0)
+		return;
+	h_raw(h, "<h4>Topology</h4>");
 	{
 		int	w, wmax;
 

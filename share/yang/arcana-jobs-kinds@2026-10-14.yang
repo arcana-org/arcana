@@ -1745,7 +1745,7 @@ submodule arcana-jobs-kinds {
           presence
             "This kind of job.";
           description
-            "poudriere's build jails, ports trees and builds (destroys: verb=jail-delete|ports-delete)";
+            "poudriere's build jails, ports trees and builds (destroys: verb=jail-delete|ports-delete|repo-edit|repo-remove)";
           leaf verb {
             type enumeration {
               enum jail-create;
@@ -1759,6 +1759,8 @@ submodule arcana-jobs-kinds {
               enum make-conf;
               enum conf;
               enum options;
+              enum repo-edit;
+              enum repo-remove;
             }
             mandatory true;
             description
@@ -2318,7 +2320,7 @@ submodule arcana-jobs-kinds {
           presence
             "This kind of job.";
           description
-            "Run a provisioned Kyua test profile in its jail";
+            "Run a Kyua test profile on the host or in a jail";
           leaf jail {
             type string;
             mandatory true;

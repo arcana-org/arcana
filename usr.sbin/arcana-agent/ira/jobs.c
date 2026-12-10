@@ -421,8 +421,8 @@ title_words(const struct arc_job_spec *sp)
 		    " in " : "", sp->jail != NULL ? sp->jail : "");
 		break;
 	case ARC_JOB_KIND_RUN_TEST_PROFILE:
-		rc = asprintf(&t, "test profile %s in jail %s", sp->profile,
-		    sp->jail);
+		rc = asprintf(&t, "test profile %s on %s", sp->profile,
+		    testprofile_on_host(sp->jail) ? "the host" : sp->jail);
 		break;
 	case ARC_JOB_KIND_PKG_BOOTSTRAP:
 		rc = asprintf(&t, "pkg bootstrapped in %s", sp->jail != NULL ?
@@ -2442,8 +2442,8 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 		bool timeout = false, truncated = false;
 		char why[256] = "", *out, *av[] = { NULL };
 
-		step = step_begin(w, STEP_EXEC, "run-test-profile", "%s in %s",
-		    sp->profile, sp->jail);
+		step = step_begin(w, STEP_EXEC, "run-test-profile", "%s on %s",
+		    sp->profile, testprofile_on_host(sp->jail) ? "the host" : sp->jail);
 		if (w->dry) {
 			step_notrun(w, step, av);
 			step_end(w, step, true, "not run: a dry run");

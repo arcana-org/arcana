@@ -2156,7 +2156,20 @@ Its rights are submit's.
 .Sh JAIL TEST PROFILES
 The
 .Li run-test-profile
-job takes a jail name and a profile identifier.
+job takes a jail name or
+.Li @host
+and a profile identifier.
+Host tests require a host administrator and run with Kyua's root privileges.
+The host's
+.Li base
+profile uses
+.Pa /usr/tests/Kyuafile .
+Other host profiles are provisioned under
+.Pa /usr/local/etc/arcana/test-profiles/@host/ .
+Host defaults are stored through the
+.Li arcana-agent:agent/kyua-settings
+action in
+.Pa /usr/local/etc/arcana/kyua-options .
 The agent advertises
 .Li run-test-profile
 in the

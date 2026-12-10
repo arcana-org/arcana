@@ -35,8 +35,8 @@
 
 #include "app.h"
 
-enum bldtab { BLD_JAILS, BLD_PORTS, BLD_BULK };
-enum bldform { BF_NONE, BF_JAIL, BF_PORTS, BF_CONF, BF_MAKECONF,
+enum bldtab { BLD_JAILS, BLD_PORTS, BLD_BULK, BLD_CONFIG, BLD_REPOS };
+enum bldform { BF_NONE, BF_JAIL, BF_PORTS, BF_MAKECONF,
     BF_JUPDATE };
 
 static struct {
@@ -59,7 +59,21 @@ static struct {
 	char		 where[64];	/* the host's jail it runs in; "" the host */
 } bld;
 
-static const char *const tabs[] = { "jails", "ports", "bulk" };
+static const char *const tabs[] = { "jails", "ports", "bulk", "config",
+    "repositories" };
+
+static char repo_name[3 * 64 + 3];
+static bool repo_remove;
+
+static const char *const conf_keys[] = {
+	"ZPOOL", "ZROOTFS", "NO_ZFS", "BASEFS", "POUDRIERE_DATA",
+	"FREEBSD_HOST", "DISTFILES_CACHE", "USE_TMPFS", "TMPFS_LIMIT",
+	"MAX_MEMORY", "PARALLEL_JOBS", "PREPARE_PARALLEL_JOBS",
+	"ALLOW_MAKE_JOBS", "ALLOW_MAKE_JOBS_PACKAGES", "CCACHE_DIR",
+	"USE_PORTLINT", "CHECK_CHANGED_OPTIONS", "CHECK_CHANGED_DEPS",
+	"KEEP_OLD_PACKAGES", "KEEP_OLD_PACKAGES_COUNT", "PKG_REPO_SIGNING_KEY",
+	"URL_BASE", "BUILDER_HOSTNAME", "TIMESTAMP_LOGS", "NOLINUX", "RESOLV_CONF",
+};
 
 static struct server	*bld_server(void);
 
@@ -665,8 +679,8 @@ runs(struct html *h, const char *kind, const char *what)
 
 /* A select of the jails' or trees' names. */
 static void
-name_select(struct html *h, const char *field, const char *list,
-    bool optional)
+name_select_value(struct html *h, const char *field, const char *list,
+    bool optional, const char *selected)
 {
 	const ucl_object_t	*e;
 	ucl_object_iter_t	 it;
@@ -679,11 +693,22 @@ name_select(struct html *h, const char *field, const char *list,
 	    NULL) {
 		h_raw(h, "<option");
 		h_attr(h, "value", jstr(e, "name"));
+		if (selected != NULL && jstr(e, "name") != NULL &&
+		    strcmp(selected, jstr(e, "name")) == 0)
+			h_raw(h, " selected");
 		h_raw(h, ">");
 		h_txt(h, jstr(e, "name"));
 		h_raw(h, "</option>");
 	}
 	h_raw(h, "</select>");
+}
+
+static void
+name_select(struct html *h, const char *field, const char *list,
+    bool optional)
+{
+
+	name_select_value(h, field, list, optional, NULL);
 }
 
 /* ---- Jails --------------------------------------------------------- */
@@ -793,62 +818,32 @@ jail_form(struct html *h)
 	h_raw(h, ">Create</button></div></form>");
 }
 
-/* poudriere.conf: what it says, and the variables a first set-up
- * needs. */
+/* Edit the assignments accepted by the Agent's poudriere conf job. */
 static void
 conf_view(struct html *h)
 {
-	const ucl_object_t	*conf, *e;
-	ucl_object_iter_t	 it;
-	const char		*z;
+	const ucl_object_t *conf;
+	const char *value;
 
 	conf = jget(bld.state, "conf");
-	z = jstr(conf, "ZPOOL");
-	h_raw(h, "<details class=\"bldconf\"");
-	if (!jbool(bld.state, "configured") || (z == NULL &&
-	    jstr(conf, "NO_ZFS") == NULL) || bld.form == BF_CONF)
-		h_raw(h, " open");
-	h_raw(h, "><summary>poudriere.conf <span class=\"dim mono\">");
+	h_raw(h, "<h3>poudriere.conf</h3><p class=\"mono dim\">");
 	h_txt(h, jstr(bld.state, "conf_file"));
-	h_raw(h, "</span></summary>");
-	if (z == NULL && jstr(conf, "NO_ZFS") == NULL)
-		h_raw(h, "<div class=\"notice\">Neither ZPOOL nor NO_ZFS is set: "
-		    "poudriere refuses to make a jail until one is. ZFS gives "
-		    "each jail a dataset it clones for every builder.</div>");
-	h_raw(h, "<table class=\"net bldconfkv\"><tbody>");
-	it = NULL;
-	while ((e = ucl_object_iterate(conf, &it, true)) != NULL) {
-		h_raw(h, "<tr><th class=\"mono\">");
-		h_txt(h, ucl_object_key(e));
-		h_raw(h, "</th><td class=\"mono\">");
-		h_txt(h, ucl_object_tostring_forced(e));
-		h_raw(h, "</td></tr>");
+	h_raw(h, "</p><form class=\"secform bldconf\" data-form=\"bld-conf\">");
+	for (size_t i = 0; i < nitems(conf_keys); i++) {
+		value = jstr(conf, conf_keys[i]);
+		h_raw(h, "<label><span class=\"mono\">");
+		h_txt(h, conf_keys[i]);
+		h_raw(h, "</span><input maxlength=\"256\" spellcheck=\"false\"");
+		h_attr(h, "name", conf_keys[i]);
+		h_attr(h, "value", value != NULL ? value : "");
+		h_raw(h, "></label>");
 	}
-	h_raw(h, "</tbody></table><form class=\"secform\" data-form=\""
-	    "bld-conf\"><h4>Set</h4>");
-#define	CONF_IN(k, ph, help) do {					\
-	h_raw(h, "<label>" k " <input name=\"" k "\" spellcheck=\"false\" "	\
-	    "placeholder=\"" ph "\"");						\
-	h_attr(h, "value", jstr(conf, k) != NULL ? jstr(conf, k) : "");		\
-	h_raw(h, "><small class=\"help\">" help "</small></label>");		\
-} while (0)
-	CONF_IN("ZPOOL", "zroot", "the pool its datasets are made in");
-	CONF_IN("BASEFS", "/usr/local/poudriere", "where its jails, trees and "
-	    "data are");
-	CONF_IN("DISTFILES_CACHE", "/usr/ports/distfiles", "the sources "
-	    "fetched, kept between builds");
-	CONF_IN("PARALLEL_JOBS", "the CPUs", "how many ports at once");
-	CONF_IN("USE_TMPFS", "yes", "wrkdir, data, all or no: builds in "
-	    "memory");
-	CONF_IN("CCACHE_DIR", "/var/cache/ccache", "a compiler cache, kept");
-	CONF_IN("ALLOW_MAKE_JOBS", "yes", "make -j inside each build");
-#undef	CONF_IN
-	h_raw(h, "<div class=\"actions\"><small class=\"help\">An empty field "
-	    "unsets it (sysrc -x); the rest are left as they are.</small>"
+	h_raw(h, "<div class=\"actions\"><small class=\"help\">Clear a field to "
+	    "unset the variable.</small>"
 	    "<button type=\"submit\" class=\"primary\"");
 	if (bld.busy)
 		h_raw(h, " disabled");
-	h_raw(h, ">Save</button></div></form></details>");
+	h_raw(h, ">Save configuration</button></div></form>");
 }
 
 static void
@@ -860,7 +855,12 @@ view_jails(struct html *h)
 	h_raw(h, "<p class=\"lead\">The FreeBSD each package is built in: a "
 	    "jail of poudriere's own, cloned for every builder, as old as the "
 	    "oldest host the packages are for.</p>");
-	conf_view(h);
+	if (jstr(bld.state, "conf.ZPOOL") == NULL &&
+	    jstr(bld.state, "conf.NO_ZFS") == NULL)
+		h_raw(h, "<div class=\"notice\">Set ZPOOL or NO_ZFS before "
+		    "creating a build jail. <button type=\"button\" class=\"ghost\" "
+		    "data-act=\"bld-tab\" data-arg=\"config\">Configuration</button>"
+		    "</div>");
 	h_raw(h, "<div class=\"toolbar\"><button class=\"primary\" "
 	    "data-act=\"bld-new\" data-arg=\"jail\">New jail</button></div>");
 	if (bld.form == BF_JAIL)
@@ -1006,7 +1006,7 @@ static const struct tcol bcols[] = {
 
 static const struct tcol rcols[] = {
 	{ "Repository", "name", false }, { "Packages", "packages", true },
-	{ "Path", "path", false },
+	{ "Path", "path", false }, { "", NULL, false },
 };
 
 static void
@@ -1357,18 +1357,90 @@ view_bulk(struct html *h)
 		free(rows);
 		h_raw(h, "</tbody></table>");
 	}
-	h_raw(h, "<h3 class=\"bldh\">Repositories <small class=\"dim\">what "
-	    "the builds filled: a host's pkg(8) takes one as a repository "
-	    "whose url is file:// it, or it served by a web server</small>"
-	    "</h3>");
+}
+
+/* Recover the build target when the names give one unambiguous match. */
+static void
+repo_target(const char **jail, const char **ports, const char **set)
+{
+	const ucl_object_t *j, *p;
+	ucl_object_iter_t ji = NULL, pi;
+	const char *jn, *pn, *end;
+	char prefix[132];
+	size_t len;
+
+	*jail = *ports = *set = NULL;
+	while ((j = ucl_object_iterate(jget(bld.state, "jails"), &ji, true)) != NULL) {
+		if ((jn = jstr(j, "name")) == NULL)
+			continue;
+		pi = NULL;
+		while ((p = ucl_object_iterate(jget(bld.state, "ports"), &pi,
+		    true)) != NULL) {
+			if ((pn = jstr(p, "name")) == NULL)
+				continue;
+			snprintf(prefix, sizeof(prefix), "%s-%s", jn, pn);
+			len = strlen(prefix);
+			if (strncmp(repo_name, prefix, len) != 0)
+				continue;
+			end = repo_name + len;
+			if (*end != '\0' && *end != '-')
+				continue;
+			if (*jail != NULL) {
+				*jail = *ports = *set = NULL;
+				return;
+			}
+			*jail = jn;
+			*ports = pn;
+			*set = *end == '-' ? end + 1 : "";
+		}
+	}
+}
+
+static void
+view_repositories(struct html *h)
+{
+	const ucl_object_t **rows, *e;
+	const char *jail, *ports, *set;
+	int r;
+
+	h_raw(h, "<h3>Package repositories</h3>");
+	runs(h, "pkgclean", "a package cleanup");
+	if (repo_name[0] != '\0') {
+		repo_target(&jail, &ports, &set);
+		h_raw(h, "<form class=\"secform\" data-form=\"bld-repository\"><h4>");
+		h_raw(h, repo_remove ? "Clear " : "Edit packages in ");
+		h_txt(h, repo_name);
+		h_raw(h, "</h4><label>Build jail ");
+		name_select_value(h, "jail", "jails", false, jail);
+		h_raw(h, "</label><label>Ports tree ");
+		name_select_value(h, "ports", "ports", false, ports);
+		h_raw(h, "</label><label>Set <input name=\"set\" maxlength=\"64\"");
+		h_attr(h, "value", set != NULL ? set : "");
+		h_raw(h, "></label>");
+		if (!repo_remove)
+			h_raw(h, "<label>Ports to keep <textarea name=\"origins\" "
+			    "rows=\"5\" required placeholder=\"category/port\"></textarea>"
+			    "<small>Poudriere keeps these ports and their dependencies. "
+			    "Preview lists other packages it would remove.</small></label>");
+		else
+			h_raw(h, "<p>Clearing removes all packages from this generated "
+			    "repository. A later bulk build can populate it again.</p>");
+		h_raw(h, "<label>Type the repository name to apply<input name=\"confirm\" "
+		    "spellcheck=\"false\"></label><div class=\"actions\">"
+		    "<button type=\"button\" class=\"ghost\" data-act=\"bld-cancel\">Cancel"
+		    "</button><button name=\"mode\" value=\"preview\" class=\"ghost\">"
+		    "Preview</button><button name=\"mode\" value=\"apply\" class=\"danger\">");
+		h_raw(h, repo_remove ? "Clear repository" : "Apply package selection");
+		h_raw(h, "</button></div></form>");
+	}
 	if (ucl_array_size(jget(bld.state, "repos")) == 0) {
 		h_raw(h, "<p class=\"dim\">None yet.</p>");
 		return;
 	}
 	h_raw(h, "<table class=\"net bldrepos\">");
-	tbl_head(h, "bldrepos", rcols, 3, 0);
+	tbl_head(h, "bldrepos", rcols, nitems(rcols), 0);
 	h_raw(h, "<tbody>");
-	rows = tbl_rows("bldrepos", jget(bld.state, "repos"), rcols, 3,
+	rows = tbl_rows("bldrepos", jget(bld.state, "repos"), rcols, nitems(rcols),
 	    app.filter);
 	for (r = 0; (e = rows[r]) != NULL; r++) {
 		h_raw(h, "<tr><td><b>");
@@ -1376,7 +1448,13 @@ view_bulk(struct html *h)
 		h_fmt(h, "</b></td><td>%lld</td><td class=\"mono dim\">",
 		    (long long)jint(e, "packages", 0));
 		h_txt(h, jstr(e, "path"));
-		h_raw(h, "</td></tr>");
+		h_raw(h, "</td><td class=\"acts\"><button class=\"ghost small\" "
+		    "data-act=\"bld-repo-edit\"");
+		h_attr(h, "data-arg", jstr(e, "name"));
+		h_raw(h, ">Edit packages</button> <button class=\"ghost small\" "
+		    "data-act=\"bld-repo-remove\"");
+		h_attr(h, "data-arg", jstr(e, "name"));
+		h_raw(h, ">Clear</button></td></tr>");
 	}
 	free(rows);
 	h_raw(h, "</tbody></table>");
@@ -1387,11 +1465,14 @@ view_bulk(struct html *h)
 void
 view_builder(struct html *h)
 {
-	static const char *const names[] = { "Jails", "Ports", "Bulk" };
+	static const char *const names[] = { "Jails", "Ports", "Bulk",
+	    "Configuration", "Repositories" };
 	static const char *const titles[] = {
 	    "poudriere jail: the FreeBSD packages are built in",
 	    "poudriere ports: the trees they are built from",
-	    "poudriere bulk: packages built, with their make.conf" };
+	    "poudriere bulk: packages built, with their make.conf",
+	    "Edit poudriere.conf for this host or jail",
+	    "Manage generated package repositories" };
 	size_t	i;
 
 	h_raw(h, "<section class=\"secpage bldpage\"><div class=\"sechead\">");
@@ -1468,6 +1549,12 @@ view_builder(struct html *h)
 		break;
 	case BLD_BULK:
 		view_bulk(h);
+		break;
+	case BLD_CONFIG:
+		conf_view(h);
+		break;
+	case BLD_REPOS:
+		view_repositories(h);
 		break;
 	}
 	h_raw(h, "</section>");
@@ -1603,9 +1690,6 @@ builder_form(const char *form, const ucl_object_t *f)
 {
 	ucl_object_t	*args;
 	char		 title[160];
-	static const char *const keys[] = { "ZPOOL", "BASEFS",
-	    "DISTFILES_CACHE", "PARALLEL_JOBS", "USE_TMPFS", "CCACHE_DIR",
-	    "ALLOW_MAKE_JOBS" };
 	const ucl_object_t	*conf;
 	const char		*v, *was;
 	size_t			 i;
@@ -1613,6 +1697,44 @@ builder_form(const char *form, const ucl_object_t *f)
 
 	if (strncmp(form, "bld-", 4) != 0)
 		return (false);
+	if (strcmp(form, "bld-repository") == 0) {
+		char *rest, *origin, *origins;
+		bool preview;
+
+		if (bld.tab != BLD_REPOS || repo_name[0] == '\0' ||
+		    (v = jstr(f, "mode")) == NULL ||
+		    (strcmp(v, "preview") != 0 && strcmp(v, "apply") != 0))
+			return (true);
+		preview = strcmp(v, "preview") == 0;
+		if (!preview && ((v = jstr(f, "confirm")) == NULL ||
+		    strcmp(v, repo_name) != 0)) {
+			toast(true, "Type the repository name to apply the change");
+			return (true);
+		}
+		args = ucl_object_typed_new(UCL_ARRAY);
+		kv(args, "name", repo_name);
+		kv(args, "jail", jstr(f, "jail"));
+		kv(args, "ports", jstr(f, "ports"));
+		kv(args, "set", jstr(f, "set"));
+		if (preview)
+			kv(args, "preview", "yes");
+		if (!repo_remove) {
+			v = jstr(f, "origins");
+			origins = strdup(v != NULL ? v : "");
+			if (origins == NULL)
+				abort();
+			for (rest = origins; (origin = strsep(&rest, " \t\r\n")) != NULL; )
+				kv(args, "origin", origin);
+			free(origins);
+		}
+		snprintf(title, sizeof(title), "%s %.104s", preview ?
+		    "Preview package cleanup" : repo_remove ? "Clear repository" :
+		    "Edit repository packages", repo_name);
+		bld_send(repo_remove ? "repo-remove" : "repo-edit", args, NULL, title);
+		if (!preview)
+			repo_name[0] = '\0';
+		return (true);
+	}
 	if (strcmp(form, "bld-jail-update") == 0) {
 		args = ucl_object_typed_new(UCL_ARRAY);
 		kv(args, "name", jstr(f, "name"));
@@ -1660,13 +1782,13 @@ builder_form(const char *form, const ucl_object_t *f)
 		/* Only what changed: an emptied field unsets. */
 		conf = jget(bld.state, "conf");
 		args = ucl_object_typed_new(UCL_ARRAY);
-		for (i = 0; i < nitems(keys); i++) {
-			v = jstr(f, keys[i]) != NULL ? jstr(f, keys[i]) : "";
-			was = jstr(conf, keys[i]) != NULL ? jstr(conf, keys[i]) :
-			    "";
-			if (strcmp(v, was) == 0)
+		for (i = 0; i < nitems(conf_keys); i++) {
+			if ((v = jstr(f, conf_keys[i])) == NULL)
 				continue;
-			if (asprintf(&w, "%s=%s", keys[i], v) == -1)
+			was = jstr(conf, conf_keys[i]);
+			if (strcmp(v, was != NULL ? was : "") == 0)
+				continue;
+			if (asprintf(&w, "%s=%s", conf_keys[i], v) == -1)
 				abort();
 			ucl_array_append(args, ucl_object_fromstring(w));
 			free(w);
@@ -1787,6 +1909,7 @@ builder_open(const char *rest)
 			bld.tab = (enum bldtab)i;
 	rest += strcspn(rest, "/");
 	if (*rest == '/' && strcmp(rest + 1, bld.sid) != 0) {
+		repo_name[0] = '\0';
 		snprintf(bld.sid, sizeof(bld.sid), "%.15s", rest + 1);
 		if (bld.state != NULL)
 			ucl_object_unref(bld.state);
@@ -1819,6 +1942,7 @@ builder_action(const char *act, const char *arg, const char *value)
 	    strcmp(act, "input:bld-where") != 0)
 		return (false);
 	if (strcmp(act, "input:bld-where") == 0) {
+		repo_name[0] = '\0';
 		/* Another place: its own read, no form or options of the
 		 * last. */
 		bld.picked = true;
@@ -1841,6 +1965,7 @@ builder_action(const char *act, const char *arg, const char *value)
 			if (strcmp(arg, tabs[i]) == 0)
 				bld.tab = (enum bldtab)i;
 		bld.form = BF_NONE;
+		repo_name[0] = '\0';
 		app.filter[0] = '\0';
 		return (true);
 	}
@@ -1848,6 +1973,7 @@ builder_action(const char *act, const char *arg, const char *value)
 		if (value == NULL || strcmp(value, bld.sid) == 0)
 			return (true);
 		snprintf(bld.sid, sizeof(bld.sid), "%s", value);
+		repo_name[0] = '\0';
 		/* Another host: its own place. */
 		bld.picked = false;
 		bld.where[0] = '\0';
@@ -1869,7 +1995,13 @@ builder_action(const char *act, const char *arg, const char *value)
 	}
 	if (strcmp(act, "bld-cancel") == 0) {
 		bld.form = BF_NONE;
+		repo_name[0] = '\0';
 		bld.newmc = false;
+		return (true);
+	}
+	if (strcmp(act, "bld-repo-edit") == 0 || strcmp(act, "bld-repo-remove") == 0) {
+		snprintf(repo_name, sizeof(repo_name), "%s", arg);
+		repo_remove = strcmp(act, "bld-repo-remove") == 0;
 		return (true);
 	}
 	if (strcmp(act, "bld-mc") == 0) {

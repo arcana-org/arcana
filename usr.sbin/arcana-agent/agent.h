@@ -371,12 +371,18 @@ void		 work_fault(struct work *, const char *);
 
 #define	TESTPROFILE_FEATURE	"run-test-profile"
 #define	TESTPROFILE_SUITE_FEATURE "kyua-suite"
+#define	TESTPROFILE_HOST_FEATURE "kyua-host"
+#define	TESTPROFILE_HOST_TARGET "@host"
+#define	TESTPROFILE_SETTINGS_FILE "/usr/local/etc/arcana/kyua-options"
 #define	TESTPROFILE_OUTPUT_MAX	(16 * 1024)
 bool		 developer_mode_enabled(void);
 int		 developer_mode_set(bool);
 bool		 testprofile_id_valid(const char *);
 bool		 testprofile_operation_valid(const char *);
 bool		 testprofile_options_valid(const char *const *, size_t, bool);
+bool		 testprofile_on_host(const char *);
+int		 testprofile_settings(struct work *, bool, const char *const *,
+		    size_t, const char *const **, size_t *);
 int		 testprofile_run(const char *, const char *, const char *,
 		    const char *const *, size_t, char *, size_t,
 		    size_t *, int *, bool *, bool *, char *, size_t);

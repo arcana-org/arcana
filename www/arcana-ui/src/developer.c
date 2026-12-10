@@ -10,6 +10,13 @@
 #include "app.h"
 
 static char host_id[16];
+static char target[256] = "@host";
+static struct {
+	char sid[16];
+	ucl_object_t *values;
+	uintptr_t request;
+	bool ready;
+} saved;
 
 static const struct {
 	const char *field, *key, *label;
@@ -47,17 +54,79 @@ developer_visible(void)
 }
 
 static bool
-suite_capable(const struct server *s)
+has_kyua_feature(const struct server *s, const char *name)
 {
 	const ucl_object_t *feature;
 	ucl_object_iter_t it = NULL;
 
 	while ((feature = ucl_object_iterate(jget(s->list, "host.features"),
 	    &it, true)) != NULL) {
-		if (strcmp(ucl_object_tostring_forced(feature), "kyua-suite") == 0)
+		if (strcmp(ucl_object_tostring_forced(feature), name) == 0)
 			return (true);
 	}
 	return (false);
+}
+
+static void
+settings_cb(int status, const ucl_object_t *o, const char *err, void *arg)
+{
+	const ucl_object_t *option;
+	uintptr_t request = (uintptr_t)arg;
+
+	if ((request >> 1) != saved.request)
+		return;
+	saved.ready = true;
+	if (status != 200 && status != 204) {
+		toast(true, "%s", err != NULL ? err : "Could not read Kyua defaults");
+		return;
+	}
+	ucl_object_unref(saved.values);
+	option = jget(o, "option");
+	saved.values = option != NULL ? ucl_object_copy(option) : NULL;
+	if ((request & 1) != 0)
+		toast(false, "Kyua configuration saved");
+}
+
+static void
+settings_request(const struct server *s, const ucl_object_t *options)
+{
+	ucl_object_t *input;
+	char *json = NULL, url[256];
+	bool save = options != NULL;
+
+	if (save) {
+		input = ucl_object_typed_new(UCL_OBJECT);
+		ucl_object_insert_key(input, ucl_object_frombool(true), "save", 0,
+		    false);
+		ucl_object_insert_key(input, ucl_object_copy(options), "option", 0,
+		    false);
+		json = (char *)ucl_object_emit(input, UCL_EMIT_JSON_COMPACT);
+		ucl_object_unref(input);
+		if (json == NULL)
+			abort();
+	}
+	saved.ready = false;
+	rc_h(url, sizeof(url), s->id, "arcana-agent:agent/kyua-settings");
+	rc_action(url, json, NULL, settings_cb,
+	    (void *)((++saved.request << 1) | (uintptr_t)save));
+	free(json);
+}
+
+static const char *
+saved_value(const char *key)
+{
+	const ucl_object_t *node;
+	ucl_object_iter_t it = NULL;
+	const char *option;
+	size_t len = strlen(key);
+
+	while ((node = ucl_object_iterate(saved.values, &it, true)) != NULL) {
+		option = ucl_object_tostring(node);
+		if (option != NULL && strncmp(option, key, len) == 0 &&
+		    option[len] == '=')
+			return (option + len + 1);
+	}
+	return ("");
 }
 
 static void
@@ -99,11 +168,16 @@ developer_action(const char *action, const char *value)
 		app.jail[0] = '\0';
 		return (true);
 	}
+	if (strcmp(action, "input:kyua-target") == 0) {
+		snprintf(target, sizeof(target), "%s", value != NULL ? value : "@host");
+		return (true);
+	}
 	if (strcmp(action, "input:kyua-host") != 0)
 		return (false);
 	s = value != NULL ? server_by_id(value) : NULL;
 	if (developer_host(s)) {
 		snprintf(host_id, sizeof(host_id), "%s", s->id);
+		strcpy(target, "@host");
 		refresh_jails(s, false);
 	}
 	return (true);
@@ -113,11 +187,11 @@ void
 view_developer(struct html *h)
 {
 	const ucl_object_t *j;
-	const char *name, *state;
+	const char *name, *state, *value;
 	ucl_object_iter_t it = NULL;
 	struct server *s = server_by_id(host_id);
 	int i;
-	bool suite, jail = false;
+	bool suite, host, host_target, jail = false, can_save;
 
 	if (!developer_visible()) {
 		h_raw(h, "<section class=\"secpage\"><h2>Developer</h2>"
@@ -147,10 +221,20 @@ view_developer(struct html *h)
 				break;
 			}
 	}
-	suite = suite_capable(s);
-	h_fmt(h, "<form id=\"kyua-%s\" class=\"kyua-form pane\" data-form=\"kyua\">"
+	suite = has_kyua_feature(s, "kyua-suite");
+	host = has_kyua_feature(s, "kyua-host");
+	host_target = host && strcmp(target, "@host") == 0;
+	can_save = host && app.online && !app.by_token;
+	if (can_save && strcmp(saved.sid, s->id) != 0) {
+		snprintf(saved.sid, sizeof(saved.sid), "%s", s->id);
+		ucl_object_unref(saved.values);
+		saved.values = NULL;
+		settings_request(s, NULL);
+	}
+	h_fmt(h, "<form id=\"kyua-%s-%s\" class=\"kyua-form pane\" data-form=\"kyua\">"
 	    "<div class=\"kyua-fields\">"
-	    "<label>Host<select data-input=\"kyua-host\" name=\"host\">", s->id);
+	    "<label>Host<select data-input=\"kyua-host\" name=\"host\">", s->id,
+	    host_target ? "host" : "jail");
 	for (i = 0; i < app.nservers; i++) {
 		if (!developer_host(&app.servers[i]))
 			continue;
@@ -160,7 +244,11 @@ view_developer(struct html *h)
 		h_txt(h, app.servers[i].name);
 		h_raw(h, "</option>");
 	}
-	h_raw(h, "</select></label><label>Jail<select name=\"jail\" required>");
+	h_raw(h, "</select></label><label>Target<select name=\"jail\" "
+	    "data-input=\"kyua-target\" required>");
+	if (host)
+		h_fmt(h, "<option value=\"@host\"%s>Host system</option>",
+		    host_target ? " selected" : "");
 	while ((j = ucl_object_iterate(jget(s->list, "jails"), &it, true)) !=
 	    NULL) {
 		name = jstr(j, "name");
@@ -169,17 +257,21 @@ view_developer(struct html *h)
 			continue;
 		h_raw(h, "<option");
 		h_attr(h, "value", name);
-		h_raw(h, ">");
+		h_fmt(h, "%s>", strcmp(target, name) == 0 ? " selected" : "");
 		h_txt(h, name);
 		h_raw(h, "</option>");
 		jail = true;
 	}
 	h_raw(h, "</select></label><label>Test profile<input name=\"profile\" "
 	    "aria-describedby=\"kyua-profile-help\" required maxlength=\"40\" "
-	    "pattern=\"[a-z0-9][a-z0-9_\\-]*\" spellcheck=\"false\">"
-	    "<small id=\"kyua-profile-help\">Enter a profile provisioned for "
-	    "this jail.</small>"
-	    "</label><label>Operation<select name=\"operation\">");
+	    "pattern=\"[a-z0-9][a-z0-9_\\-]*\" spellcheck=\"false\"");
+	if (host_target)
+		h_attr(h, "value", "base");
+	h_raw(h, "><small id=\"kyua-profile-help\">");
+	h_raw(h, host_target ? "Base runs the FreeBSD suite as root on this "
+	    "host. Use a named profile to select a single debug case." :
+	    "Enter a profile provisioned for this jail.");
+	h_raw(h, "</small></label><label>Operation<select name=\"operation\">");
 	if (suite)
 		h_raw(h, "<option value=\"test\">Run tests</option>"
 		    "<option value=\"list\">List tests</option>"
@@ -194,7 +286,10 @@ view_developer(struct html *h)
 		    "<p>The host administrator must allow these overrides in "
 		    "the selected profile.</p><div class=\"kyua-fields\">"
 		    "<label>Parallelism<input type=\"number\" name=\"parallelism\" "
-		    "min=\"1\" max=\"32\" placeholder=\"Profile default\"></label>");
+		    "min=\"1\" max=\"32\" placeholder=\"Profile default\"");
+		if (host_target)
+			h_attr(h, "value", saved_value("parallelism"));
+		h_raw(h, "></label>");
 		for (size_t j = 0; j < nitems(options); j++) {
 			h_raw(h, "<label>");
 			h_txt(h, options[j].label);
@@ -207,17 +302,27 @@ view_developer(struct html *h)
 				h_raw(h, " placeholder=\"1 2\"");
 			else if (!options[j].flag)
 				h_raw(h, " placeholder=\"Profile default\"");
-			h_raw(h, options[j].flag ?
-			    "><option value=\"\">Profile default</option>"
-			    "<option value=\"true\">Allow</option>"
-			    "<option value=\"false\">Deny</option></select></label>" :
-			    "></label>");
+			value = host_target ? saved_value(options[j].key) : "";
+			if (options[j].flag)
+				h_fmt(h, "><option value=\"\">Profile default</option>"
+				    "<option value=\"true\"%s>Allow</option>"
+				    "<option value=\"false\"%s>Deny</option></select></label>",
+				    strcmp(value, "true") == 0 ? " selected" : "",
+				    strcmp(value, "false") == 0 ? " selected" : "");
+			else {
+				h_attr(h, "value", value);
+				h_raw(h, "></label>");
+			}
 		}
 		h_raw(h, "</div></details>");
 	}
 	h_fmt(h, "<button type=\"submit\" class=\"primary\"%s>Start Kyua job</button>",
-	    jail && app.online ? "" : " disabled");
-	if (!jail)
+	    (host_target || jail) && app.online ? "" : " disabled");
+	if (host_target && can_save)
+		h_fmt(h, " <button type=\"submit\" class=\"ghost\" name=\"intent\" "
+		    "value=\"save\" formnovalidate%s>Save host defaults</button>",
+		    saved.ready ? "" : " disabled");
+	if (!host && !jail)
 		h_raw(h, "<p role=\"status\">Start a jail on this host before "
 		    "submitting a job.</p>");
 	else if (!app.online)
@@ -236,7 +341,7 @@ developer_form(const char *form, const ucl_object_t *f)
 	const char *host, *jail, *profile, *operation, *parallel, *state, *v;
 	char *json, *end, argument[320], title[96];
 	long n;
-	bool suite;
+	bool suite, host_target;
 
 	if (strcmp(form, "kyua") != 0)
 		return (false);
@@ -245,13 +350,15 @@ developer_form(const char *form, const ucl_object_t *f)
 	jail = jstr(f, "jail");
 	profile = jstr(f, "profile");
 	operation = jstr(f, "operation");
+	host_target = jail != NULL && strcmp(jail, "@host") == 0;
 	if (!developer_host(s) || jail == NULL || profile == NULL ||
-	    operation == NULL || (j = find_jail(s, jail)) == NULL ||
-	    (state = jstr(j, "state")) == NULL || strcmp(state, "running") != 0) {
-		toast(true, "Choose an enabled host, running jail and test profile");
+	    operation == NULL || (host_target ? !has_kyua_feature(s, "kyua-host") :
+	    (j = find_jail(s, jail)) == NULL || (state = jstr(j, "state")) == NULL ||
+	    strcmp(state, "running") != 0)) {
+		toast(true, "Choose an enabled host, a target and a test profile");
 		return (true);
 	}
-	suite = suite_capable(s);
+	suite = has_kyua_feature(s, "kyua-suite");
 	n = 0;
 	if (suite && (parallel = jstr(f, "parallelism")) != NULL &&
 	    parallel[0] != '\0') {
@@ -283,6 +390,13 @@ developer_form(const char *form, const ucl_object_t *f)
 			    v);
 			ucl_array_append(args, ucl_object_fromstring(argument));
 		}
+		if (host_target && (v = jstr(f, "intent")) != NULL &&
+		    strcmp(v, "save") == 0) {
+			settings_request(s, args);
+			ucl_object_unref(job);
+			ucl_object_unref(args);
+			return (true);
+		}
 		if (ucl_array_size(args) > 0)
 			ucl_object_insert_key(job, args, "args", 0, false);
 		else
@@ -292,7 +406,8 @@ developer_form(const char *form, const ucl_object_t *f)
 	ucl_object_unref(job);
 	if (json == NULL)
 		abort();
-	snprintf(title, sizeof(title), "Kyua %s in %s", operation, jail);
-	job_send_host(s, json, title, JOB_KYUA, jail);
+	snprintf(title, sizeof(title), "Kyua %s on %s", operation,
+	    host_target ? "host" : jail);
+	job_send_host(s, json, title, JOB_KYUA, host_target ? "" : jail);
 	return (true);
 }

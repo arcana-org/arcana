@@ -4,7 +4,7 @@
 
 /*
  * An operator on the host selects the test program and case. A request
- * supplies only a profile identifier and the name of a running jail.
+ * selects the host or a profile in a running jail.
  * A fresh image of the agent resolves and attaches by non-owning jail
  * descriptor. A disappearing jail cannot redirect the run to a reused JID.
  */
@@ -38,6 +38,7 @@
 #define PROFILE_USER    65534
 #define PROFILE_TIMEOUT 124
 #define PROFILE_ERROR   125
+#define PROFILE_OPTIONS_MAX 4096
 
 static bool
 letter_or_digit(char c)
@@ -57,6 +58,13 @@ testprofile_id_valid(const char *s)
 		    s[i] != '-'))
 			return (false);
 	return (true);
+}
+
+bool
+testprofile_on_host(const char *s)
+{
+
+	return (s != NULL && strcmp(s, TESTPROFILE_HOST_TARGET) == 0);
 }
 
 bool
@@ -245,6 +253,29 @@ config_dir(int *result)
 	return (0);
 }
 
+/* Walk a fixed or previously validated path, with no writable components. */
+static int
+trusted_host_file(const char *path)
+{
+	char buf[PATH_MAX], *name, *rest;
+	int dir, fd, error;
+
+	if (path[0] != '/' || strlcpy(buf, path + 1, sizeof(buf)) >= sizeof(buf))
+		return (EINVAL);
+	if ((error = trusted_open(AT_FDCWD, "/", true, &dir)) != 0)
+		return (error);
+	rest = buf;
+	while ((name = strsep(&rest, "/")) != NULL) {
+		error = trusted_open(dir, name, rest != NULL, &fd);
+		close(dir);
+		if (error != 0)
+			return (error);
+		dir = fd;
+	}
+	close(dir);
+	return (0);
+}
+
 static bool
 mode_at(int dir)
 {
@@ -253,6 +284,91 @@ mode_at(int dir)
 	return (fstatat(dir, DEVELOPER_MODE_FILE, &sb, AT_SYMLINK_NOFOLLOW) == 0 &&
 	    S_ISREG(sb.st_mode) && sb.st_uid == 0 && (sb.st_mode & ALLPERMS) ==
 	    0600 && sb.st_size == 0);
+}
+
+static int
+options_read(char text[PROFILE_OPTIONS_MAX], const char *values[], size_t *count)
+{
+	char *line, *rest;
+	size_t used = 0;
+	ssize_t n;
+	int dir, fd, error;
+
+	*count = 0;
+	if ((error = config_dir(&dir)) != 0)
+		return (error);
+	error = trusted_open(dir, "kyua-options", false, &fd);
+	close(dir);
+	if (error != 0)
+		return (error == ENOENT ? 0 : error);
+	while (used < PROFILE_OPTIONS_MAX - 1) {
+		n = read(fd, text + used, PROFILE_OPTIONS_MAX - 1 - used);
+		if (n == -1 && errno == EINTR)
+			continue;
+		if (n <= 0) {
+			if (n == -1)
+				error = errno;
+			break;
+		}
+		used += (size_t)n;
+	}
+	close(fd);
+	if (error != 0)
+		return (error);
+	if (used == PROFILE_OPTIONS_MAX - 1 || memchr(text, '\0', used) != NULL)
+		return (EINVAL);
+	text[used] = '\0';
+	rest = text;
+	while ((line = strsep(&rest, "\n")) != NULL && line[0] != '\0') {
+		if (*count >= nitems(config_keys))
+			return (EINVAL);
+		values[(*count)++] = line;
+	}
+	return ((rest == NULL && testprofile_options_valid(values, *count, true)) ?
+	    0 : EINVAL);
+}
+
+int
+testprofile_settings(struct work *w, bool save, const char *const input[],
+    size_t ninput, const char *const **values, size_t *count)
+{
+	char text[PROFILE_OPTIONS_MAX];
+	const char *settings[nitems(config_keys)], **out;
+	size_t n, used = 0, len;
+	int dir, error;
+
+	if (save && !testprofile_options_valid(input, ninput, true))
+		return (EINVAL);
+	if (save) {
+		for (size_t i = 0; i < ninput; i++) {
+			len = strlen(input[i]);
+			if (used + len + 1 >= sizeof(text))
+				return (E2BIG);
+			memcpy(text + used, input[i], len);
+			text[used + len] = '\n';
+			used += len + 1;
+		}
+		pthread_mutex_lock(&mode_lock);
+		if ((error = config_dir(&dir)) == 0) {
+			if (!mode_at(dir))
+				error = EPERM;
+			else if (scope_replace(w, TESTPROFILE_SETTINGS_FILE, text,
+			    used, 0600, NULL) != 0)
+				error = errno;
+			close(dir);
+		}
+		pthread_mutex_unlock(&mode_lock);
+		if (error != 0)
+			return (error);
+	}
+	if ((error = options_read(text, settings, &n)) != 0)
+		return (error);
+	out = wcalloc(w, n + 1, sizeof(*out));
+	for (size_t i = 0; i < n; i++)
+		out[i] = wstrdup(w, settings[i]);
+	*values = out;
+	*count = n;
+	return (0);
 }
 
 bool
@@ -603,8 +719,9 @@ testprofile_child(const char *jail, const char *file, const char *test,
 	    "LC_ALL=C", home, temp, NULL };
 	struct rlimit core = { 0, 0 }, fsize = { 16 * 1024 * 1024, 16 * 1024 * 1024 };
 	int nnp = PROC_NO_NEW_PRIVS_ENABLE, error, code = PROFILE_ERROR;
+	bool host = testprofile_on_host(jail);
 
-	if (!valid_jail(jail) || !selection_valid(file, test) ||
+	if ((!host && !valid_jail(jail)) || !selection_valid(file, test) ||
 	    !testprofile_operation_valid(operation) ||
 	    (strcmp(operation, "debug") == 0 && strchr(test, ':') == NULL) ||
 	    (strcmp(config, "none") != 0 &&
@@ -613,17 +730,29 @@ testprofile_child(const char *jail, const char *file, const char *test,
 	if (!testprofile_options_valid(options, count, true))
 		return (PROFILE_ERROR);
 	closefrom(3);
-	if ((error = attach_named(jail)) != 0) {
+	if (host) {
+		if (geteuid() != 0 || strncmp(file, "/usr/tests/", 11) != 0)
+			return (PROFILE_ERROR);
+		error = trusted_host_file(file);
+		if (error == 0 && strcmp(config, "none") != 0)
+			error = trusted_host_file(config);
+		if (error != 0) {
+			dprintf(2, "open trusted host test configuration: %s\n",
+			    strerror(error));
+			return (PROFILE_ERROR);
+		}
+	} else if ((error = attach_named(jail)) != 0) {
 		dprintf(2, "attach to running jail: %s\n", strerror(error));
 		return (PROFILE_ERROR);
 	}
-	if (chdir("/") != 0 || procctl(P_PID, getpid(), PROC_NO_NEW_PRIVS_CTL,
-	    &nnp) != 0 || setgroups(0, NULL) != 0 || setresgid(PROFILE_USER,
-	    PROFILE_USER, PROFILE_USER) != 0 || setresuid(PROFILE_USER,
-	    PROFILE_USER, PROFILE_USER) != 0 ||
-	    setrlimit(RLIMIT_CORE, &core) != 0 || setrlimit(RLIMIT_FSIZE, &fsize) != 0 ||
+	if (chdir("/") != 0 || setgroups(0, NULL) != 0 || (!host &&
+	    (procctl(P_PID, getpid(), PROC_NO_NEW_PRIVS_CTL, &nnp) != 0 ||
+	    setresgid(PROFILE_USER, PROFILE_USER, PROFILE_USER) != 0 ||
+	    setresuid(PROFILE_USER, PROFILE_USER, PROFILE_USER) != 0)) ||
+	    setrlimit(RLIMIT_CORE, &core) != 0 ||
+	    (!host && setrlimit(RLIMIT_FSIZE, &fsize) != 0) ||
 	    procctl(P_PID, getpid(), PROC_REAP_ACQUIRE, NULL) != 0) {
-		dprintf(2, "prepare unprivileged test: %s\n", strerror(errno));
+		dprintf(2, "prepare Kyua runner: %s\n", strerror(errno));
 		return (PROFILE_ERROR);
 	}
 	umask(077);
@@ -679,8 +808,10 @@ testprofile_run(const char *jail, const char *profile, const char *operation,
     size_t *used, int *code,
     bool *timed_out, bool *truncated, char *err, size_t errlen)
 {
-	char buf[1024], *file, *test;
-	bool overrides;
+	char buf[1024], *file, *test, saved[PROFILE_OPTIONS_MAX];
+	const char *merged[nitems(config_keys)];
+	size_t nmerged = 0, keylen, j;
+	bool overrides, host = testprofile_on_host(jail);
 	const char *config;
 	struct pollfd pfd;
 	int pipes[2], flags, status, error = 0;
@@ -690,8 +821,9 @@ testprofile_run(const char *jail, const char *profile, const char *operation,
 	*used = 0;
 	*code = -1;
 	*timed_out = *truncated = false;
-	if (jail == NULL || !valid_jail(jail) || !testprofile_id_valid(profile)) {
-		snprintf(err, errlen, "a running jail name and valid profile ID are required");
+	if ((!host && (jail == NULL || !valid_jail(jail))) ||
+	    !testprofile_id_valid(profile)) {
+		snprintf(err, errlen, "choose the host or a running jail and a valid profile");
 		return (EINVAL);
 	}
 	if (!testprofile_operation_valid(operation))
@@ -700,7 +832,12 @@ testprofile_run(const char *jail, const char *profile, const char *operation,
 		operation = "debug";
 	if (!developer_mode_enabled())
 		goto disabled;
-	if ((error = profile_read(jail, profile, buf, sizeof(buf), &file,
+	if (host && strcmp(profile, "base") == 0) {
+		file = __DECONST(char *, "/usr/tests/Kyuafile");
+		test = __DECONST(char *, "");
+		config = "none";
+		overrides = true;
+	} else if ((error = profile_read(jail, profile, buf, sizeof(buf), &file,
 	    &test, &config, &overrides)) != 0) {
 		snprintf(err, errlen, "cannot load test profile %s: %s", profile,
 		    strerror(error));
@@ -709,6 +846,30 @@ testprofile_run(const char *jail, const char *profile, const char *operation,
 	if (!testprofile_options_valid(options, count, overrides)) {
 		snprintf(err, errlen, "this profile does not permit the requested Kyua overrides");
 		return (EPERM);
+	}
+	if (host && overrides) {
+		if ((error = options_read(saved, merged, &nmerged)) != 0) {
+			snprintf(err, errlen, "read saved Kyua options: %s", strerror(error));
+			return (error);
+		}
+		for (size_t i = 0; i < count; i++) {
+			keylen = (size_t)(strchr(options[i], '=') - options[i]) + 1;
+			for (j = 0; j < nmerged; j++)
+				if (strncmp(merged[j], options[i], keylen) == 0)
+					break;
+			if (j == nmerged)
+				nmerged++;
+			merged[j] = options[i];
+		}
+		if (strcmp(config, "none") == 0) {
+			for (j = 0; j < nmerged; j++)
+				if (strncmp(merged[j], "unprivileged_user=", 18) == 0)
+					break;
+			if (j == nmerged)
+				merged[nmerged++] = "unprivileged_user=nobody";
+		}
+		options = merged;
+		count = nmerged;
 	}
 	if (strcmp(operation, "debug") == 0 && strchr(test, ':') == NULL) {
 		snprintf(err, errlen, "debug requires a single program:case profile");
@@ -779,7 +940,8 @@ testprofile_run(const char *jail, const char *profile, const char *operation,
 	if (*timed_out)
 		return (0);
 fail:
-	snprintf(err, errlen, "run test in jail %s: %s", jail, strerror(error));
+	snprintf(err, errlen, "run test on %s: %s", host ? "the host" : jail,
+	    strerror(error));
 	return (error);
 disabled:
 	snprintf(err, errlen, "Developer Mode is disabled on this agent");
