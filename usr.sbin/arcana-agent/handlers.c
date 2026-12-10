@@ -44,7 +44,7 @@ static time_t		note_since;
 static bool		stopping;
 
 static char	*peer_name(cbl_req *);
-static const char *check_spec(const struct arc_job_spec *);
+static const char *check_spec(const struct arc_job_spec *, int *);
 static const char *cuts_off(cbl_req *, const struct arc_job_spec *);
 
 /*
@@ -275,7 +275,7 @@ restart_after(bool console, bool agent)
 
 /* Is the spec complete and are its names fit?  NULL, or what is wrong. */
 static const char *
-check_spec(const struct arc_job_spec *sp)
+check_spec(const struct arc_job_spec *sp, int *error)
 {
 	struct work	 cw;
 	const char	*e;
@@ -417,8 +417,10 @@ check_spec(const struct arc_job_spec *sp)
 			return ("pkg audit -F takes no names");
 		break;
 	case ARC_JOB_KIND_RUN_TEST_PROFILE:
-		if (!developer_mode_enabled())
+		if (!developer_mode_enabled()) {
+			*error = EPERM;
 			return ("Developer Mode is disabled on this agent");
+		}
 		if (!has_feature(TESTPROFILE_FEATURE))
 			return ("test profiles are unavailable on this agent");
 		if (sp->jail == NULL || !valid_jail(sp->jail))
@@ -803,7 +805,8 @@ cuts_off(cbl_req *req, const struct arc_job_spec *sp)
 /*
  * A batch of jobs req asks for, checked and queued: each spec's own
  * checks, what would cut its sender off, the queue's room; the jobs
- * into *v, *n, w's.  -1 and *errp: none queued.  arcana-jobs' submit's
+ * into *v, *n, w's. A nonzero result and *errp mean none queued.
+ * arcana-jobs' submit's
  * (yarcana.c).
  */
 int
@@ -812,11 +815,12 @@ jobs_submit_checked(cbl_req *req, const struct arc_job_spec *specs, size_t n,
 {
 	char	*peer;
 	size_t	 i;
+	int	 error = EIO;
 
 	for (i = 0; i < n; i++)
-		if ((*errp = check_spec(&specs[i])) != NULL ||
+		if ((*errp = check_spec(&specs[i], &error)) != NULL ||
 		    (*errp = cuts_off(req, &specs[i])) != NULL)
-			return (-1);
+			return (error);
 	if (jobs_waiting() + n > JOBS_WAITING_MAX) {
 		*errp = "too many jobs wait already: let some finish, or "
 		    "cancel them";
@@ -842,10 +846,11 @@ jobs_dry_checked(cbl_req *req, const struct arc_job_spec *specs, size_t n,
     struct work *w, const char ***notesp, size_t *nnotesp, const char **errp)
 {
 	size_t	i;
+	int	error = EIO;
 
 	for (i = 0; i < n; i++)
-		if ((*errp = check_spec(&specs[i])) != NULL ||
+		if ((*errp = check_spec(&specs[i], &error)) != NULL ||
 		    (*errp = cuts_off(req, &specs[i])) != NULL)
-			return (-1);
+			return (error);
 	return (jobs_dry_run(specs, n, w, notesp, nnotesp, errp));
 }

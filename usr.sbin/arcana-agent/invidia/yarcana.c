@@ -2529,8 +2529,11 @@ arcana_jobs_submit_rpc(cbl_req *req, const struct arcana_jobs_submit_input *in,
 	if ((w = ywork(a)) == NULL)
 		return (ENOMEM);
 	/* Each change checked, the queue's room. */
-	if (jobs_submit_checked(req, specs, n, w, &v, &nv, &e) != 0)
-		return (said(req, e));
+	if ((error = jobs_submit_checked(req, specs, n, w, &v, &nv,
+	    &e)) != 0) {
+		(void)said(req, e);
+		return (error > 0 ? error : EIO);
+	}
 	if ((ids = cbl_yarena_alloc(a, (nv > 0 ? nv : 1) * sizeof(*ids))) ==
 	    NULL)
 		return (ENOMEM);
@@ -2575,8 +2578,11 @@ arcana_jobs_dry_run_rpc(cbl_req *req,
 			return (said(req, error == ENOMEM ? "out of memory" :
 			    "a change is no kind of job, or not the one it "
 			    "names"));
-		if (jobs_dry_checked(req, specs, n, w, &notes, &nn, &e) != 0)
-			return (said(req, e));
+		if ((error = jobs_dry_checked(req, specs, n, w, &notes, &nn,
+		    &e)) != 0) {
+			(void)said(req, e);
+			return (error > 0 ? error : EIO);
+		}
 	}
 	trace_copy(w, w, &v, &n);
 	out->step.n = n;

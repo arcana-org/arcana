@@ -292,9 +292,9 @@ launch(const char *jail, const char *file, const char *test, int out, pid_t *pid
 	posix_spawnattr_t attrs;
 	sigset_t def, mask;
 	int error;
-	char *argv[] = { __DECONST(char *, opts.own_bin), "--test-profile-child",
-	    __DECONST(char *, jail), __DECONST(char *, file), __DECONST(char *, test), NULL };
-	char *env[] = { "PATH=/usr/bin:/bin", "LC_ALL=C", NULL };
+	const char *const argv[] = { opts.own_bin, "--test-profile-child",
+	    jail, file, test, NULL };
+	const char *const env[] = { "PATH=/usr/bin:/bin", "LC_ALL=C", NULL };
 
 	if ((error = posix_spawn_file_actions_init(&actions)) != 0)
 		return (error);
@@ -314,7 +314,8 @@ launch(const char *jail, const char *file, const char *test, int out, pid_t *pid
 	    O_RDONLY, 0)) != 0 ||
 	    (error = posix_spawn_file_actions_addclosefrom_np(&actions, 3)) != 0)
 		goto freeattrs;
-	error = posix_spawn(pid, opts.own_bin, &actions, &attrs, argv, env);
+	error = posix_spawn(pid, opts.own_bin, &actions, &attrs,
+	    __DECONST(char **, argv), __DECONST(char **, env));
 freeattrs:
 	posix_spawnattr_destroy(&attrs);
 freeactions:
@@ -379,10 +380,11 @@ int
 testprofile_child(const char *jail, const char *file, const char *test)
 {
 	char tmp[] = "/tmp/arcana-test.XXXXXXXX", home[96], temp[96];
-	char *env[] = { "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin",
+	const char *const env[] = {
+	    "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin",
 	    "LC_ALL=C", home, temp, NULL };
-	char *argv[] = { "kyua", "-c", "none", "--logfile=/dev/null", "debug",
-	    "-k", __DECONST(char *, file), __DECONST(char *, test), NULL };
+	const char *const argv[] = { "kyua", "-c", "none", "--logfile=/dev/null",
+	    "debug", "-k", file, test, NULL };
 	struct rlimit core = { 0, 0 }, fsize = { 16 * 1024 * 1024, 16 * 1024 * 1024 };
 	int nnp = PROC_NO_NEW_PRIVS_ENABLE, status, error, code = PROFILE_ERROR;
 	int64_t deadline;
@@ -416,7 +418,8 @@ testprofile_child(const char *jail, const char *file, const char *test)
 		goto cleanup;
 	}
 	if (child == 0) {
-		execve("/usr/bin/kyua", argv, env);
+		execve("/usr/bin/kyua", __DECONST(char **, argv),
+		    __DECONST(char **, env));
 		dprintf(2, "execute /usr/bin/kyua: %s\n", strerror(errno));
 		_exit(PROFILE_ERROR);
 	}

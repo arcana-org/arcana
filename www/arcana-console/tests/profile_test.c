@@ -25,7 +25,7 @@ sign_in(void)
 	fclose(fp);
 	token[strcspn(token, "\n")] = '\0';
 	snprintf(body, sizeof(body), "{\"setup_token\":\"%s\",\"user\":"
-	    "\"operator\",\"password\":\"correct horse battery\"}", token);
+	    "\"admin\",\"password\":\"correct horse battery\"}", token);
 	http("POST", "/api/auth/setup/password", body, &r);
 	EXPECT(&r, 200);
 	ATF_CHECK_STREQ("owner", jstr(&r, "console"));
@@ -101,7 +101,8 @@ ATF_TC_BODY(developer_mode, tc)
 	snprintf(body, sizeof(body), "{\"arcana-jobs:input\":{\"change\":["
 	    "{\"run-test-profile\":{\"jail\":\"%s\",\"profile\":\"smoke\"}}]}}", jail);
 	http_bearer("POST", submit, read_token, body, &r);
-	EXPECT(&r, 403);
+	EXPECT(&r, 401);
+	ATF_CHECK(strstr(r.body, "an API token reads only") != NULL);
 	resp_free(&r);
 	http_bearer("POST", submit, write_token, body, &r);
 	EXPECT(&r, 200);
@@ -139,9 +140,8 @@ ATF_TC_BODY(developer_mode, tc)
 	    "{\"if-state\":{\"interface\":\"profiletest0\",\"up\":true}},"
 	    "{\"run-test-profile\":{\"jail\":\"%s\",\"profile\":\"smoke\"}}]}}", jail);
 	http_bearer("POST", submit, write_token, body, &r);
-	ATF_REQUIRE_MSG(r.status >= 400 && r.status < 500 &&
-	    strstr(r.body, "Developer Mode is disabled") != NULL,
-	    "HTTP %d: %s", r.status, r.body);
+	EXPECT(&r, 403);
+	ATF_CHECK(strstr(r.body, "Developer Mode is disabled") != NULL);
 	resp_free(&r);
 	http_bearer("GET", jobs, write_token, NULL, &r);
 	EXPECT(&r, 200);
