@@ -23,6 +23,7 @@
 #include <arpa/inet.h>
 
 #include <atf-c.h>
+#include <openssl/ssl.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -44,6 +45,7 @@ bool		 send_xjg = true;
 const char	*origin_hdr = ORIGIN;
 char		 harness_origin[64] = ORIGIN;
 int		 harness_port;
+bool		 harness_https;
 int		 harness_task_threads = 4;
 char		 harness_webconf[1024];	/* appended to web.conf */
 char		 harness_server[1024];	/* and inside its server { } */
@@ -531,7 +533,7 @@ start(const atf_tc_t *tc, int port, const char *webroot)
 		    "https://localhost:%d", harness_tls_port);
 	else if (port != 0)
 		snprintf(harness_origin, sizeof(harness_origin),
-		    "http://localhost:%d", port);
+		    "https://localhost:%d", port);
 	else
 		snprintf(harness_origin, sizeof(harness_origin), "%s", ORIGIN);
 	put("etc/jail.conf", "path = \"/jails/$name\";\n"
@@ -1657,10 +1659,10 @@ start(const atf_tc_t *tc, int port, const char *webroot)
 	ATF_REQUIRE(mkdir("tools", 0755) == 0 || errno == EEXIST);
 	put("tools/sendmail", buf);
 	ATF_REQUIRE(chmod("tools/sendmail", 0755) == 0);
+	snprintf(listen, sizeof(listen), "unix:%s/k.sock", cwd);
 	if (port != 0)
-		snprintf(listen, sizeof(listen), "127.0.0.1:%d", port);
-	else
-		snprintf(listen, sizeof(listen), "unix:%s/k.sock", cwd);
+		snprintf(listen + strlen(listen), sizeof(listen) -
+		    strlen(listen), "\", \"127.0.0.1:%d", port);
 	/*
 	 * A TLS listener beside: a CA of the test's, the console's web
 	 * certificate and its own, and the agent's, as the console's PKI
@@ -1674,7 +1676,7 @@ start(const atf_tc_t *tc, int port, const char *webroot)
 		    "-out ca.pem -days 2 -subj /CN=test-ca -addext "
 		    "basicConstraints=critical,CA:TRUE -addext "
 		    "keyUsage=critical,keyCertSign >/dev/null 2>&1 && "
-		    "for c in 'web|IP:127.0.0.1|serverAuth' "
+		    "for c in 'web|IP:127.0.0.1,DNS:localhost|serverAuth' "
 		    "'console|URI:urn:arcana:role:console|clientAuth' "
 		    "'agent|DNS:localhost,URI:urn:arcana:role:agent|"
 		    "serverAuth,clientAuth'; do n=${c%%%%|*}; r=${c#*|}; "
@@ -1686,13 +1688,25 @@ start(const atf_tc_t *tc, int port, const char *webroot)
 		    "-CAcreateserial -days 2 -extfile $n.ext -out $n.pem "
 		    ">/dev/null 2>&1 || exit 1; done");
 		ATF_REQUIRE_MSG(system(buf) == 0, "openssl: no test certificates");
-		snprintf(listen + strlen(listen), sizeof(listen) -
-		    strlen(listen), "\", \"127.0.0.1:%d", harness_tls_port);
+		if (harness_tls_port != port)
+			snprintf(listen + strlen(listen), sizeof(listen) -
+			    strlen(listen), "\", \"127.0.0.1:%d",
+			    harness_tls_port);
 		snprintf(tls, sizeof(tls), "tls {\n\tca = \"%s/ca.pem\";\n"
 		    "\tca_key = \"%s/ca.key\";\n\tcert = \"%s/console.pem\";\n"
 		    "\tkey = \"%s/console.key\";\n}\n"
 		    "notif_base = \"https://127.0.0.1:%d\";\n", cwd, cwd, cwd,
 		    cwd, harness_tls_port);
+		snprintf(harness_server + strlen(harness_server),
+		    sizeof(harness_server) - strlen(harness_server),
+		    "\tcertfile = \"%s/web.pem\";\n\tcertkey = \"%s/web.key\";\n",
+		    cwd, cwd);
+	} else if (port != 0 && strstr(harness_server, "certfile") == NULL) {
+		ATF_REQUIRE_MSG(system("openssl req -x509 -newkey ec -pkeyopt "
+		    "ec_paramgen_curve:P-256 -nodes -keyout web.key -out web.pem "
+		    "-days 1 -subj /CN=localhost -addext "
+		    "subjectAltName=DNS:localhost,IP:127.0.0.1 "
+		    ">/dev/null 2>&1") == 0, "openssl: no test certificate");
 		snprintf(harness_server + strlen(harness_server),
 		    sizeof(harness_server) - strlen(harness_server),
 		    "\tcertfile = \"%s/web.pem\";\n\tcertkey = \"%s/web.key\";\n",
@@ -2043,8 +2057,7 @@ start(const atf_tc_t *tc, int port, const char *webroot)
 	fprintf(fp, "%d\n", (int)pid);
 	fclose(fp);
 	wait_for("jgd.sock");
-	if (port == 0)
-		wait_for("k.sock");
+	wait_for("k.sock");
 	/* A node of a cluster has the setup token when it leads (the
 	 * cluster's cases wait for the seed's). */
 	if (strstr(harness_webconf, "cluster {") == NULL)
@@ -2309,6 +2322,9 @@ resp_header(const struct resp *r, const char *name, char *buf, size_t len)
 	return (NULL);
 }
 
+static void	http_exchange(int, const char *, const char *, const char *,
+		    const char *, const char *, struct resp *, bool);
+
 /* One request to the console with headers of its own (each ending in
  * CRLF) beside the session's. */
 void
@@ -2324,19 +2340,18 @@ http_with(const char *method, const char *path, const char *extra,
 	    origin_hdr != NULL ? "\r\n" : "",
 	    cookie[0] != '\0' ? "Cookie: " : "", cookie,
 	    cookie[0] != '\0' ? "\r\n" : "", extra);
-	http_on(console_socket(), "localhost:8443", hdrs, method, path, body,
-	    r);
+	http_exchange(harness_https ? tcp_socket(harness_port) :
+	    console_socket(), "localhost:8443", hdrs, method, path, body,
+	    r, harness_https);
 }
 
-/* A connected socket to the console: ./k.sock, or its TCP port. */
+/* The harness's local connection to the console. */
 int
 console_socket(void)
 {
 	struct sockaddr_un	sun;
 	int			s;
 
-	if (harness_port != 0)
-		return (tcp_socket(harness_port));
 	ATF_REQUIRE((s = socket(AF_UNIX, SOCK_STREAM, 0)) != -1);
 	memset(&sun, 0, sizeof(sun));
 	sun.sun_family = AF_UNIX;
@@ -2647,8 +2662,9 @@ http(const char *method, const char *path, const char *body, struct resp *r)
 	    origin_hdr != NULL ? "\r\n" : "",
 	    cookie[0] != '\0' ? "Cookie: " : "", cookie,
 	    cookie[0] != '\0' ? "\r\n" : "");
-	http_on(console_socket(), "localhost:8443", hdrs, method, path, body,
-	    r);
+	http_exchange(harness_https ? tcp_socket(harness_port) :
+	    console_socket(), "localhost:8443", hdrs, method, path, body,
+	    r, harness_https);
 	if (strcmp(method, "PUT") == 0 && strcmp(path, SDWAN_DOC) == 0 &&
 	    r->status == 204 && body != NULL)
 		sdwan_kept(hdrs, body);
@@ -2788,9 +2804,19 @@ void
 http_on(int s, const char *host, const char *hdrs, const char *method,
     const char *path, const char *body, struct resp *r)
 {
+
+	http_exchange(s, host, hdrs, method, path, body, r, false);
+}
+
+static void
+http_exchange(int s, const char *host, const char *hdrs, const char *method,
+    const char *path, const char *body, struct resp *r, bool tls)
+{
 	struct ucl_parser	*p;
+	SSL_CTX			*tlsctx;
+	SSL			*ssl;
 	char			*req, *buf, *hdr, *b, *c, *e;
-	size_t			 len, cap, need;
+	size_t			 len, cap, need, amount;
 	ssize_t			 n;
 
 	int			 attempt;
@@ -2804,7 +2830,20 @@ http_on(int s, const char *host, const char *hdrs, const char *method,
 	    0, body != NULL ? body : "") != -1);
 	attempt = 0;
 again:
-	ATF_REQUIRE(write(s, req, strlen(req)) == (ssize_t)strlen(req));
+	ssl = NULL;
+	if (tls) {
+		ATF_REQUIRE((tlsctx = SSL_CTX_new(TLS_client_method())) != NULL);
+		SSL_CTX_set_verify(tlsctx, SSL_VERIFY_PEER, NULL);
+		ATF_REQUIRE(SSL_CTX_load_verify_locations(tlsctx, "web.pem",
+		    NULL) == 1);
+		ATF_REQUIRE((ssl = SSL_new(tlsctx)) != NULL);
+		SSL_CTX_free(tlsctx);
+		ATF_REQUIRE(SSL_set1_host(ssl, "localhost") == 1);
+		ATF_REQUIRE(SSL_set_fd(ssl, s) == 1 && SSL_connect(ssl) == 1);
+		ATF_REQUIRE(SSL_write_ex(ssl, req, strlen(req), &amount) == 1 &&
+		    amount == strlen(req));
+	} else
+		ATF_REQUIRE(write(s, req, strlen(req)) == (ssize_t)strlen(req));
 
 	cap = 65536;
 	ATF_REQUIRE((buf = malloc(cap + 1)) != NULL);
@@ -2815,9 +2854,15 @@ again:
 			cap *= 2;
 			ATF_REQUIRE((buf = realloc(buf, cap + 1)) != NULL);
 		}
-		if ((n = read(s, buf + len, cap - len)) <= 0)
-			break;
-		len += (size_t)n;
+		if (ssl != NULL) {
+			if (SSL_read_ex(ssl, buf + len, cap - len, &amount) != 1)
+				break;
+		} else {
+			if ((n = read(s, buf + len, cap - len)) <= 0)
+				break;
+			amount = (size_t)n;
+		}
+		len += amount;
 		buf[len] = '\0';
 		/* Stop at the end of the body: the server may keep the socket. */
 		if ((b = strstr(buf, "\r\n\r\n")) != NULL && need == 0) {
@@ -2829,6 +2874,7 @@ again:
 		if (need != 0 && len >= need)
 			break;
 	}
+	SSL_free(ssl);
 	close(s);
 	buf[len] = '\0';
 	/*
@@ -2839,7 +2885,7 @@ again:
 	if (len == 0 && attempt++ < 2 && strcmp(host, "localhost:8443") == 0) {
 		fprintf(stderr, "%s %s: no answer, asked again\n", method, path);
 		free(buf);
-		s = console_socket();
+		s = tls ? tcp_socket(harness_port) : console_socket();
 		goto again;
 	}
 	free(req);

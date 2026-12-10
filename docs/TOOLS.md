@@ -214,11 +214,10 @@ as the image's unprivileged user.
 | Variable | Meaning |
 |---|---|
 | `ARCANA_RP_ID` | The console's host name. Required without a mounted `web.conf`. |
-| `ARCANA_ORIGIN` | Default `https://` and the RP ID. |
+| `ARCANA_ORIGIN` | The HTTPS origin. Defaults to `https://` and the RP ID. |
 | `ARCANA_PORT` | Default 8443. |
-| `ARCANA_ALLOW_REMOTE_HTTP=yes` | Allow a trusted HTTPS reverse proxy to use private HTTP between the proxy and Console. |
 | `ARCANA_AGENT_SOURCE`, `ARCANA_AGENT_REF` | A git repository, and a branch or tag, a host can be asked to build `arcana-agent` from. |
 
-With `console.pem` and `console.key` (RSA or EC) mounted it serves HTTPS,
-or plain HTTP for a trusted reverse proxy with the explicit opt-in. The console's CA and data
-live in the volume at `/var/db/arcana`.
+Mount `console.pem` and `console.key` (RSA or EC) to serve HTTPS. A reverse
+proxy connecting over TCP uses HTTPS upstream, including on loopback. The
+console's CA and data live in the volume at `/var/db/arcana`.

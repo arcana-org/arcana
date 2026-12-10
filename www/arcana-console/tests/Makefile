@@ -47,7 +47,7 @@ CFLAGS+=	${UCL_CFLAGS} ${SSL_CFLAGS} ${CBLINK_CFLAGS} -DTESTSRC='"${.CURDIR}"'
 .if ${MK_WEBGPU} != "no"
 CFLAGS.pwa_test.c+=	-DARC_WEBGPU
 .endif
-LDADD+=		${UCL_LIBS} ${SSL_LDFLAGS} -lcrypto -lm
+LDADD+=		${UCL_LIBS} ${SSL_LDFLAGS} -lssl -lcrypto -lm
 
 # No mtree(8) hierarchy outside the tree: create the directory first.
 beforeinstall: .PHONY

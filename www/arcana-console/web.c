@@ -110,7 +110,6 @@ static struct {
 	int	 lfd[LISTEN_MAX];	/* the supervisor's, every worker's */
 	int	 nlisten;
 	char	*certfile;
-	bool	 allow_remote_http;
 	char	*certkey;
 	char	*webroot;
 	char	*user;
@@ -2254,18 +2253,15 @@ conf_read(void)
 	if ((srv.certfile == NULL) != (srv.certkey == NULL))
 		errx(EX_CONFIG, "%s: server: certfile and certkey go together",
 		    web_conf_path);
-	if ((e = ucl_object_lookup(s, "allow_remote_http")) != NULL) {
-		if (ucl_object_type(e) != UCL_BOOLEAN)
-			errx(EX_CONFIG, "%s: allow_remote_http must be boolean",
-			    web_conf_path);
-		srv.allow_remote_http = ucl_object_toboolean(e);
-	}
 	if (srv.nlisten == 0) {
-		srv.listen[srv.nlisten++] = xstrdup(srv.certfile != NULL ?
-		    "0.0.0.0:443" : "127.0.0.1:443");
-		srv.listen[srv.nlisten++] = xstrdup(srv.certfile != NULL ?
-		    "[::]:443" : "[::1]:443");
+		srv.listen[srv.nlisten++] = xstrdup("0.0.0.0:443");
+		srv.listen[srv.nlisten++] = xstrdup("[::]:443");
 	}
+	for (int i = 0; srv.certfile == NULL && i < srv.nlisten; i++)
+		if (strncmp(srv.listen[i], "unix:", 5) != 0)
+			errx(EX_CONFIG, "%s: listen %s: TLS is required for "
+			    "all TCP listeners; configure certfile and certkey",
+			    web_conf_path, srv.listen[i]);
 	srv.webroot = xstrdup(conf_str(s, "webroot", ARCW_WEBROOT));
 	srv.user = xstrdup(conf_str(s, "user", "arcana"));
 	srv.pidfile = xstrdup(conf_str(s, "pidfile",
@@ -2436,15 +2432,6 @@ listen_open(void)
 				    srv.listen[k]);
 			sl = sizeof(*sin6);
 		}
-		if (srv.certfile == NULL && !srv.allow_remote_http &&
-		    ((fam == AF_INET &&
-		    (ntohl(((struct sockaddr_in *)&ss)->sin_addr.s_addr) >> 24) != 127) ||
-		    (fam == AF_INET6 &&
-		    !IN6_IS_ADDR_LOOPBACK(&((struct sockaddr_in6 *)&ss)->sin6_addr))))
-			errx(EX_CONFIG, "listen %s: TLS is required for "
-			    "non-loopback HTTP; configure certfile and certkey "
-			    "or explicitly allow a private reverse proxy",
-			    srv.listen[k]);
 		if ((fd = socket(fam, SOCK_STREAM, 0)) == -1)
 			err(EX_OSERR, "listen %s", srv.listen[k]);
 		on = 1;
@@ -2491,8 +2478,8 @@ vhost_new(int k)
 	info.protocols = protocols;
 	info.max_http_header_data = HDR_MAX;
 	/*
-	 * HTTP/2 over TLS (no browser speaks it plain), HTTP/1.1 beside it
-	 * and on plain connections.  libwebsockets 5.0 drops, over HTTP/2,
+	 * HTTP/2 and HTTP/1.1 over TLS, HTTP/1.1 on Unix sockets.
+	 * libwebsockets 5.0 drops, over HTTP/2,
 	 * a header it has no name for (X-Arcana) when the client sends it
 	 * as an index into HPACK's dynamic table, as browsers do from its
 	 * second use on a connection: the console judges a browser's
@@ -2514,8 +2501,6 @@ vhost_new(int k)
 		info.port = port;
 		if (fam == AF_INET)
 			info.options |= LWS_SERVER_OPTION_DISABLE_IPV6;
-		/* TLS is the vhost's own choice in libwebsockets: without
-		 * the option here too it speaks plain HTTP. */
 		/*
 		 * The vhost's SSL_CTX made empty, its certificate and the
 		 * key manager's key put on it by the callback
@@ -2523,32 +2508,29 @@ vhost_new(int k)
 		 * here.  TLS 1.2 and 1.3, 1.2's key exchange ECDHE alone:
 		 * the key manager signs, it decrypts nothing.
 		 */
-		if (srv.certfile != NULL) {
-			info.alpn = "h2,http/1.1";
-			info.options |= LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT |
-			    LWS_SERVER_OPTION_CREATE_VHOST_SSL_CTX;
+		info.alpn = "h2,http/1.1";
+		info.options |= LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT |
+		    LWS_SERVER_OPTION_CREATE_VHOST_SSL_CTX;
 #ifdef LWS_SERVER_OPTION_SNI_FALLBACK
-			/*
-			 * One vhost a port, named l<n>, not by the host's
-			 * names: libwebsockets 5.1 refuses an SNI name no
-			 * vhost has (unrecognized_name) unless one is the
-			 * port's fallback.  Every name the certificate is for
-			 * is this one's.
-			 */
-			info.options |= LWS_SERVER_OPTION_SNI_FALLBACK;
+		/*
+		 * One vhost a port, named l<n>, not by the host's
+		 * names: libwebsockets 5.1 refuses an SNI name no
+		 * vhost has (unrecognized_name) unless one is the
+		 * port's fallback.  Every name the certificate is for
+		 * is this one's.
+		 */
+		info.options |= LWS_SERVER_OPTION_SNI_FALLBACK;
 #endif
-			/* libwebsockets' own settings but the streams. */
-			info.http2_settings[0] = 1;
-			info.http2_settings[H2SET_HEADER_TABLE_SIZE] = 65536;
-			info.http2_settings[H2SET_ENABLE_PUSH] = 0;
-			info.http2_settings[H2SET_MAX_CONCURRENT_STREAMS] =
-			    (uint32_t)srv.h2_streams;
-			info.http2_settings[H2SET_INITIAL_WINDOW_SIZE] = 0;
-			info.http2_settings[H2SET_MAX_FRAME_SIZE] = 16384;
-			info.ssl_cipher_list = "ECDHE+AESGCM:ECDHE+CHACHA20";
-			info.ssl_options_set = SSL_OP_NO_TLSv1 |
-			    SSL_OP_NO_TLSv1_1;
-		}
+		/* libwebsockets' own settings but the streams. */
+		info.http2_settings[0] = 1;
+		info.http2_settings[H2SET_HEADER_TABLE_SIZE] = 65536;
+		info.http2_settings[H2SET_ENABLE_PUSH] = 0;
+		info.http2_settings[H2SET_MAX_CONCURRENT_STREAMS] =
+		    (uint32_t)srv.h2_streams;
+		info.http2_settings[H2SET_INITIAL_WINDOW_SIZE] = 0;
+		info.http2_settings[H2SET_MAX_FRAME_SIZE] = 16384;
+		info.ssl_cipher_list = "ECDHE+AESGCM:ECDHE+CHACHA20";
+		info.ssl_options_set = SSL_OP_NO_TLSv1 | SSL_OP_NO_TLSv1_1;
 	}
 	return (lws_create_vhost(ctx, &info));
 }

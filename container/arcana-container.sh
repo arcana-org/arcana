@@ -17,7 +17,6 @@
 # ARCANA_ORIGIN	The exact origin the browser uses.
 #			Default: https://${ARCANA_RP_ID}
 # ARCANA_PORT		The port to listen on.  Default: 8443
-# ARCANA_ALLOW_REMOTE_HTTP  Set to yes for a trusted HTTPS reverse proxy.
 # ARCANA_AGENT_SOURCE	A git repository a host can be asked to build
 #			arcana-agent from, and ARCANA_AGENT_REF, a
 #			branch or tag of it.  Default: none; the console
@@ -25,10 +24,7 @@
 #
 # and from the files in /usr/local/etc/arcana:
 #
-# console.pem, console.key	The console serves HTTPS with these, RSA
-#				or EC.  Without them, plain HTTP,
-#				for a reverse proxy that terminates TLS;
-#				WebAuthn needs HTTPS but on localhost.
+# console.pem, console.key	Required for HTTPS, RSA or EC.
 # ca.pem, client.pem,		The console's certificates for arcana-agent
 # client.key			over TCP (mutual TLS).
 #
@@ -54,11 +50,11 @@ if [ ! -f "${web}" ]; then
 	*[!A-Za-z0-9.-]*)	die "ARCANA_RP_ID: not a host name" ;;
 	esac
 	case "${origin}" in
-	http://*|https://*)	;;
-	*)			die "ARCANA_ORIGIN: not an http(s) origin" ;;
+	https://*)	;;
+	*)		die "ARCANA_ORIGIN must be an HTTPS origin" ;;
 	esac
 	case "${origin#*://}" in
-	*[!A-Za-z0-9.:\[\]-]*)	die "ARCANA_ORIGIN: not an http(s) origin" ;;
+	''|*[!A-Za-z0-9.:\[\]-]*)	die "ARCANA_ORIGIN must be an HTTPS origin" ;;
 	esac
 	case "${ARCANA_AGENT_SOURCE:-}${ARCANA_AGENT_REF:-}" in
 	*[!A-Za-z0-9._:/@~+-]*)	die "ARCANA_AGENT_SOURCE or ARCANA_AGENT_REF: "\
@@ -68,22 +64,16 @@ if [ ! -f "${web}" ]; then
 	case "${port}" in
 	''|*[!0-9]*)	die "ARCANA_PORT: not a port number" ;;
 	esac
+	[ -f "${etc}/console.pem" ] && [ -f "${etc}/console.key" ] ||
+	    die "mount console.pem and console.key for HTTPS"
 	web=${run}/web.conf
 	{
 		# The container runs as the console's user already.
 		printf 'server {\n'
 		printf '\tlisten = [ "0.0.0.0:%s", "[::]:%s" ];\n' \
 		    "${port}" "${port}"
-		if [ -f ${etc}/console.pem -a -f ${etc}/console.key ]; then
-			printf '\tcertfile = "%s/console.pem";\n' ${etc}
-			printf '\tcertkey = "%s/console.key";\n' ${etc}
-			tls=HTTPS
-		elif [ "${ARCANA_ALLOW_REMOTE_HTTP:-}" = yes ]; then
-			printf '\tallow_remote_http = true;\n'
-			tls=HTTP
-		else
-			die "mount console.pem and console.key, or opt in to a private HTTPS proxy with ARCANA_ALLOW_REMOTE_HTTP=yes"
-		fi
+		printf '\tcertfile = "%s/console.pem";\n' "${etc}"
+		printf '\tcertkey = "%s/console.key";\n' "${etc}"
 		printf '\tuser = "";\n\ttask_threads = 8;\n}\n'
 		printf 'rp_id = "%s";\n' "${ARCANA_RP_ID}"
 		printf 'origin = "%s";\n' "${origin}"
@@ -100,7 +90,7 @@ if [ ! -f "${web}" ]; then
 			printf '}\n'
 		fi
 	} > "${web}"
-	echo "arcana-container: serving ${tls} on port ${port}"
+	echo "arcana-container: serving HTTPS on port ${port}"
 fi
 
 exec /usr/local/sbin/arcana-console -c "${web}"

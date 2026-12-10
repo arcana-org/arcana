@@ -97,7 +97,8 @@
 .Sh DESCRIPTION
 .Nm
 serves this host's YANG models (RFC 7950) on cblink's YANG family,
-YANG-CBOR (RFC 9254) over TLS 1.3, DTLS on SCTP, or a local socket: it
+YANG-CBOR (RFC 9254) over mutual TLS 1.3 on TCP, mutual DTLS on SCTP,
+or a local socket: it
 reports the jails, the network, the storage, the services and the rest
 of this host and changes them for clients such as the arcana web
 console and

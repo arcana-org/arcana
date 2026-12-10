@@ -56,6 +56,7 @@ extern bool		 send_xjg;	/* send X-Arcana: 1 */
 extern const char	*origin_hdr;
 extern char		 harness_origin[64];
 extern int		 harness_port;
+extern bool		 harness_https;
 extern int		 harness_task_threads;
 extern char		 harness_webconf[1024];
 /* Appended inside web.conf's server { }. */

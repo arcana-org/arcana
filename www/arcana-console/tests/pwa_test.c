@@ -400,6 +400,7 @@ browser_start(const atf_tc_t *tc)
 	}
 	snprintf(body, sizeof(body), "{\"capabilities\":{\"alwaysMatch\":{"
 	    "\"browserName\":\"chrome\","
+	    "\"acceptInsecureCerts\":true,"
 	    "\"webauthn:virtualAuthenticators\":true,"
 	    "\"goog:chromeOptions\":{\"binary\":\"%s\",\"args\":["
 	    "\"--headless=new\",\"--no-sandbox\",\"--user-data-dir=%s/chrome\","
@@ -554,7 +555,7 @@ prologue_at(const atf_tc_t *tc, int nservers, bool copy)
 	/* Opened at an address it is not set up for, the console says so
 	 * before the browser can only say "SecurityError". */
 	if (!harness_origin_tls) {
-		snprintf(script, sizeof(script), "{\"url\":\"http://127.0.0.1:"
+		snprintf(script, sizeof(script), "{\"url\":\"https://127.0.0.1:"
 		    "%d/\"}", harness_port);
 		ucl_object_unref(wd("POST", "/session/url", script));
 		wait_js("document.querySelector('.err.origin') && document."
@@ -9314,7 +9315,6 @@ ATF_TC_BODY(pwa_tabs, tc)
 
 	harness_tls_port = browser_port();
 	harness_origin_tls = true;
-	browser_flags = ",\"--ignore-certificate-errors\"";
 	prologue(tc, 1);
 	ATF_REQUIRE(strncmp(harness_origin, "https:", 6) == 0);
 	/* The first tab the prologue's, on the fleet; two more, a host's
@@ -10262,7 +10262,6 @@ ATF_TC_BODY(pwa_transport_switch, tc)
 	close(fd);
 	harness_tls_port = browser_port();
 	harness_origin_tls = true;
-	browser_flags = ",\"--ignore-certificate-errors\"";
 	prologue(tc, 0);
 	port = free_port();
 	snprintf(uri, sizeof(uri), "tcp://127.0.0.1:%d", port);

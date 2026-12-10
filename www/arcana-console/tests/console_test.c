@@ -4438,8 +4438,10 @@ ATF_TC_BODY(signin_addresses, tc)
 	pid_t			 login, reader;
 	int			 fd, i, status;
 
+	harness_https = true;
 	start(tc, free_port(), NULL);
 	enrol(&a);
+	wait_for("data/signins.json");
 	p = ucl_parser_new(0);
 	ATF_REQUIRE(ucl_parser_add_file(p, "data/signins.json"));
 	doc = ucl_parser_get_object(p);
@@ -16217,7 +16219,7 @@ ATF_TC_BODY(enrol, tc)
 	 * SHA-256 of the CA's certificate in it, no -f in the command. */
 	ATF_CHECK_MSG(strncmp(tok, "arce1_", 6) == 0, "%s", tok);
 	ATF_CHECK_MSG(strstr(jstr(&r, "command"), "arcana-enrol -s "
-	    "http://localhost:") != NULL && strstr(jstr(&r, "command"),
+	    "https://localhost:") != NULL && strstr(jstr(&r, "command"),
 	    " -f ") == NULL && strstr(jstr(&r, "command"), tok) != NULL,
 	    "%s", jstr(&r, "command"));
 	resp_free(&r);
@@ -16278,6 +16280,9 @@ ATF_TC_BODY(enrol, tc)
 	ATF_CHECK(!run_prog(argv));
 	ATF_CHECK(system("grep -q 'not HTTPS' run.out") == 0);
 	ATF_CHECK(access("host/ca.pem", F_OK) != 0);
+	snprintf(url, sizeof(url), "https://127.0.0.1%s", strrchr(
+	    harness_origin, ':'));
+	ATF_REQUIRE(setenv("SSL_CA_CERT_FILE", "web.pem", 1) == 0);
 	ATF_REQUIRE((fp = fopen("none.tok", "r")) != NULL);
 	ATF_REQUIRE(fgets(bad, sizeof(bad), fp) != NULL);
 	fclose(fp);
@@ -16338,6 +16343,8 @@ ATF_TC_BODY(enrol, tc)
 	argv[i++] = pin;
 	argv[i++] = (char *)(uintptr_t)"-d";
 	argv[i++] = (char *)(uintptr_t)"host";
+	argv[i++] = (char *)(uintptr_t)"-n";
+	argv[i++] = (char *)(uintptr_t)"lab";
 	argv[i++] = url;
 	argv[i++] = tok;
 	argv[i] = NULL;

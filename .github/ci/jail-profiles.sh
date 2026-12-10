@@ -37,6 +37,7 @@ native_checks()
     make -C www/arcana-ui check-yang
     test -x obj/www/arcana-console/tests/profile_test
     sh tests/console-listeners.sh /var/tmp/arcana
+    sh tests/agent-listeners.sh /var/tmp/arcana
     sh tests/test-profiles/smoke-job.sh /var/tmp/arcana
     sh tests/wireguard-base.sh /var/tmp/arcana
 }

@@ -352,12 +352,14 @@ transport_add(const char *uri, cbl_listener *l)
 	nlst++;
 }
 
+static int	listener_up(const char *, cbl_listener **, char *, size_t);
+
 /* Start the SCTP listeners that are not up.  In the loop's thread. */
 static void
 sctp_start(void *arg __unused)
 {
 	struct tlisten	*t;
-	int		 i, error;
+	int		 i;
 
 	/* What the readers read under the lock, written under it. */
 	pthread_mutex_lock(&t_lock);
@@ -370,20 +372,7 @@ sctp_start(void *arg __unused)
 			t->l = NULL;
 		}
 		t->error[0] = '\0';
-		if ((error = cbl_listener_new(t_ctx, t->uri, 0, &t->l)) != 0) {
-			snprintf(t->error, sizeof(t->error), "%s", strerror(
-			    error));
-			t->l = NULL;
-			continue;
-		}
-		if ((error = cbl_listener_set_tls(t->l, t_tls)) != 0 ||
-		    (error = cbl_listener_start(t->l, t_loop)) != 0) {
-			snprintf(t->error, sizeof(t->error), "%s",
-			    cbl_listener_errstr(t->l) != NULL &&
-			    cbl_listener_errstr(t->l)[0] != '\0' ?
-			    cbl_listener_errstr(t->l) : strerror(error));
-			cbl_listener_free(t->l);
-			t->l = NULL;
+		if (listener_up(t->uri, &t->l, t->error, sizeof(t->error)) != 0) {
 			logmsg(LOG_WARNING, "%s: %s", t->uri, t->error);
 			continue;
 		}
@@ -508,6 +497,10 @@ listener_up(const char *uri, cbl_listener **lp, char *why, size_t len)
 	int		 error;
 
 	*lp = NULL;
+	if (t_tls == NULL) {
+		snprintf(why, len, "network listeners need -A, -C and -K");
+		return (-1);
+	}
 	if ((error = cbl_listener_new(t_ctx, uri, 0, &l)) != 0) {
 		snprintf(why, len, "%s", strerror(error));
 		return (-1);

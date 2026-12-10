@@ -224,9 +224,9 @@ it through a socket only its group can open.
 [spmzt/images](https://github.com/spmzt/images)) and ships it on the
 cblink image; the workflow in `.github/workflows` publishes it as
 `ghcr.io/arcana-org/arcana`. It runs the console unprivileged (uid 4310) on
-port 8443: HTTPS with a certificate (RSA or EC) mounted as `console.pem`
-and `console.key` in `/usr/local/etc/arcana`. For an HTTPS reverse
-proxy on a private network, explicitly set `ARCANA_ALLOW_REMOTE_HTTP=yes`.
+port 8443 with a certificate (RSA or EC) mounted as `console.pem`
+and `console.key` in `/usr/local/etc/arcana`. All TCP listeners require
+HTTPS, including loopback connections from a reverse proxy.
 
 ```sh
 podman run -d --name arcana -p 8443:8443 \

@@ -7,8 +7,6 @@ server {
 	listen = [ "0.0.0.0:443", "[::]:443" ];
 	certfile = "/usr/local/etc/arcana/console.pem";
 	certkey = "/usr/local/etc/arcana/console.key";
-	# Only for a trusted HTTPS proxy on a private backend network.
-	#allow_remote_http = true;
 	#webroot = "/usr/local/www/arcana-console";
 	#user = "arcana";
 	# One task thread per call to a host under way: more for a larger
@@ -26,7 +24,7 @@ server {
 }
 
 # WebAuthn relying party: the console's host name, and the exact origin
-# the browser uses.  WebAuthn needs HTTPS except on localhost.
+# the browser uses. Use its HTTPS origin.
 rp_id = "console.example";
 rp_name = "Arcana";
 origin = "https://console.example";
