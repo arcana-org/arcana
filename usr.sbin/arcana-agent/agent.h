@@ -2618,6 +2618,7 @@ struct agent_update {
 	bool		 local;		/* root on the local socket: unsigned */
 	bool		 downgrade;
 };
+void		 build_user_init(void);
 int		 do_agent_build(struct work *, const char *, const char *,
 		    const char *, const char *, struct build_rsp *);
 int		 do_source_head(struct work *, const char *, const char *,

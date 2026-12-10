@@ -2404,20 +2404,15 @@ signed. The console of 0.433.0 signs the new way.
 An agent builds (**Build agent here**, **Update console**, `arcanactl
 agent-build`) as `_arcanabuild`, a user of its own, no longer as
 `nobody`, whose processes are every daemon's; what it builds is signed
-by the console and run as root on every host. The agent makes no user:
-the package makes it (UID and GID 863); on a host whose arcana was
-installed before 0.284.0, or by `make install` from a tree, make it
-once, as root:
+by the console and run as root on every host. The package supplies the
+account. The current Agent also provisions the default account at startup
+when running as root, including on a host upgraded by **Update binary**.
+It uses UID and GID 863, with password login disabled and no home. A UID
+or GID conflict is reported in the Agent log. An administrator supplies an
+account explicitly named with `--build-user`.
 
-```
-pw groupadd _arcanabuild -g 863
-pw useradd _arcanabuild -u 863 -g _arcanabuild -c "Arcana agent builds" \
-    -d /nonexistent -s /usr/sbin/nologin
-```
-
-A build is refused until it exists, with that line. It is refused as
-well as `nobody` or root, as a user with a process of its own running,
-or with a home of its own (`--build-user` names another). The build
+A build requires a dedicated account with no running processes and no
+home of its own. `nobody` and root are rejected. The build
 directory, `/var/cache/arcana-build`, becomes `_arcanabuild`'s, mode
 0700, at the next build; the deploy key in it stays as it was (its
 public half needs no change on the repository's server). A key of your

@@ -36,6 +36,7 @@ native_checks()
     make check-wire check-nacm check-cnodes
     make -C www/arcana-ui check-yang
     test -x obj/www/arcana-console/tests/profile_test
+    sh tests/agent-build-account.sh /var/tmp/arcana
     sh tests/console-listeners.sh /var/tmp/arcana
     sh tests/agent-listeners.sh /var/tmp/arcana
     sh tests/test-profiles/smoke-job.sh /var/tmp/arcana

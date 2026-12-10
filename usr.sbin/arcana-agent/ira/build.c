@@ -18,8 +18,8 @@
  * signed by the console and run as root on every host: so it is a user
  * nothing else is (build_user_ok(): not root, not nobody, whose
  * processes are every daemon's, none of its own running, no home of
- * its own), which the agent never makes itself (the port does, and
- * docs/UPDATING.md says how on a host before it).  The build directory
+ * its own).  The port or the root daemon supplies the default
+ * account.  The build directory
  * is its alone, 0700, the deploy key in it; root opens nothing there by
  * name: the directory pinned (O_DIRECTORY | O_NOFOLLOW, owner and mode
  * checked), every name beneath it a component at a time with
@@ -48,6 +48,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <fts.h>
+#include <grp.h>
 #include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -66,6 +67,7 @@
 #define	VERSION_PREFIX	"arcana-agent "
 #define	MAX_ARGS	20
 #define	PUB_MAX		4096		/* a .pub's line, and more */
+#define	BUILD_USER_ID	863		/* the port's UID and GID */
 
 /* What fetching a tree came to, when it did not come to a tree. */
 /* How git reaches a repository over SSH; ssh false when it does not. */
@@ -117,20 +119,35 @@ valid_ref(const char *s)
 	return (true);
 }
 
-/* Run argv, through chroot(8) -u as the build user when unpriv is set. */
+/* Drop the Agent's user and group credentials before running build tools. */
 static int
 run_as(struct work *w, bool unpriv, const char *const *argv,
     struct execres *res)
 {
-	char	*full[MAX_ARGS + 5];
-
-	int	 n, i;
+	struct passwd	 pwd, *pw;
+	char		 buf[1024], gid[32], *full[MAX_ARGS + 9];
+	int		 n, i, error;
 
 	n = 0;
 	if (unpriv) {
+		error = getpwnam_r(opts.build_user, &pwd, buf, sizeof(buf), &pw);
+		if (error != 0 || pw == NULL || pw->pw_gid == 0) {
+			memset(res, 0, sizeof(*res));
+			res->status = -1;
+			res->err = wfmt(w, "cannot use the primary group of %s: %s",
+			    opts.build_user, error != 0 ? strerror(error) :
+			    pw == NULL ? "user missing" : "group is wheel");
+			res->errlen = strlen(res->err);
+			return (-1);
+		}
+		snprintf(gid, sizeof(gid), "%ju", (uintmax_t)pw->pw_gid);
 		full[n++] = (char *)(uintptr_t)"/usr/sbin/chroot";
 		full[n++] = (char *)(uintptr_t)"-u";
 		full[n++] = (char *)(uintptr_t)opts.build_user;
+		full[n++] = (char *)(uintptr_t)"-g";
+		full[n++] = gid;
+		full[n++] = (char *)(uintptr_t)"-G";
+		full[n++] = gid;
 		full[n++] = (char *)(uintptr_t)"/";
 	}
 	for (i = 0; argv[i] != NULL && i < MAX_ARGS; i++)
@@ -237,15 +254,6 @@ key_lines(struct work *w, const char *out, size_t len, const char *name)
 	return (buf);
 }
 
-/*
- * Is the build user one nothing else is?  Not root; not nobody, whose
- * processes are every daemon's that gives up root; no process of its
- * own running now (a user that runs something else can be reached by
- * it, and reach what it builds); no home of its own (nonexistent,
- * /var/empty or the build directory).  *pwp its entry; NULL and why,
- * with the line that makes it when there is none.  The agent never
- * makes a user itself.
- */
 /* Does a process of uid's run (the agent's own aside)?  NULL, or which. */
 static const char *
 user_procs(struct work *w, uid_t uid)
@@ -271,19 +279,76 @@ user_procs(struct work *w, uid_t uid)
 	return (NULL);
 }
 
+/* Install the same service account as the port on a source or binary upgrade. */
+static const char *
+create_build_user(struct work *w)
+{
+	struct passwd	 pwd, *pw;
+	struct group	 grp, *gr;
+	struct execres	 res;
+	char		 buf[1024];
+	const char	*user = opts.build_user;
+	const char	*id = wfmt(w, "%d", BUILD_USER_ID);
+	const char	*const add_group[] = { "/usr/sbin/pw", "groupadd", user,
+	    "-C", "/dev/null", "-g", id, NULL };
+	const char	*const add_user[] = { "/usr/sbin/pw", "useradd", user,
+	    "-C", "/dev/null", "-u", id, "-g", user, "-d", "/nonexistent",
+	    "-s", "/usr/sbin/nologin", "-c", "Arcana agent builds", "-w", "no",
+	    NULL };
+	int		 error;
+
+	if ((error = getpwnam_r(user, &pwd, buf, sizeof(buf), &pw)) != 0)
+		return (wfmt(w, "checking the build user: %s", strerror(error)));
+	if (pw != NULL)
+		return (NULL);
+	if ((error = getpwuid_r(BUILD_USER_ID, &pwd, buf, sizeof(buf), &pw)) != 0)
+		return (wfmt(w, "checking build UID %s: %s", id, strerror(error)));
+	if (pw != NULL)
+		return (wfmt(w, "build UID %s belongs to %s", id, pw->pw_name));
+	if ((error = getgrnam_r(user, &grp, buf, sizeof(buf), &gr)) != 0)
+		return (wfmt(w, "checking the build group: %s", strerror(error)));
+	if (gr != NULL && (gr->gr_gid != BUILD_USER_ID || gr->gr_mem[0] != NULL))
+		return (wfmt(w, "the existing %s group must have GID %s and no "
+		    "additional members", user, id));
+	if (gr == NULL && run_as(w, false, add_group, &res) != 0)
+		return (wtext(w, exec_error(w, &res, "pw groupadd")));
+	if (run_as(w, false, add_user, &res) != 0)
+		return (wtext(w, exec_error(w, &res, "pw useradd")));
+	logmsg(LOG_NOTICE, "created build account %s (UID and GID %s)", user,
+	    id);
+	return (NULL);
+}
+
+void
+build_user_init(void)
+{
+	struct work	 w;
+	const char	*why;
+
+	if (geteuid() != 0 || opts.build_user_set)
+		return;
+	work_init(&w);
+	if ((why = create_build_user(&w)) != NULL)
+		logmsg(LOG_WARNING, "cannot prepare the build account %s: %s",
+		    opts.build_user, why);
+	work_free(&w);
+}
+
+/* Return the dedicated build user's entry, or why it is unsuited. */
 static const char *
 build_user_ok(struct work *w, struct passwd *pwp, char *buf, size_t len)
 {
 	struct passwd		*pw;
 	const char		*why;
+	int			 error;
 
-	if (getpwnam_r(opts.build_user, pwp, buf, len, &pw) != 0 || pw ==
-	    NULL)
-		return (wfmt(w, "no user %s to build as: the agent makes no "
-		    "user itself; make it with: pw useradd %s -u 863 -c "
-		    "\"Arcana agent builds\" -d /nonexistent -s "
-		    "/usr/sbin/nologin (docs/UPDATING.md)", opts.build_user,
-		    opts.build_user));
+	if ((error = getpwnam_r(opts.build_user, pwp, buf, len, &pw)) != 0)
+		return (wfmt(w, "cannot look up build user %s: %s", opts.build_user,
+		    strerror(error)));
+	if (pw == NULL)
+		return (wfmt(w, "no user %s to build as: %s", opts.build_user,
+		    opts.build_user_set ? "the account named by --build-user is "
+		    "missing" : "see the Agent startup log for account setup"));
 	/* nobody by its name, or by its number (65534, the system's). */
 	if (pw->pw_uid == 0 || pw->pw_uid == 65534 ||
 	    strcmp(pw->pw_name, "nobody") == 0)
@@ -291,6 +356,9 @@ build_user_ok(struct work *w, struct passwd *pwp, char *buf, size_t len)
 		    "a user of their own (pw useradd _arcanabuild, "
 		    "docs/UPDATING.md)", opts.build_user, pw->pw_uid == 0 ?
 		    "it is root" : "nobody's processes are every daemon's"));
+	if (pw->pw_gid == 0)
+		return (wfmt(w, "%s has wheel as its primary group: builds use a "
+		    "dedicated group", opts.build_user));
 	if (strcmp(pw->pw_dir, "/nonexistent") != 0 && strcmp(pw->pw_dir,
 	    "/var/empty") != 0 && strcmp(pw->pw_dir, opts.build_dir) != 0)
 		return (wfmt(w, "%s has a home of its own, %s: a user that "

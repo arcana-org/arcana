@@ -27184,7 +27184,7 @@ agent_build_cleanup()
 }
 
 # Whom a build runs as, and what root takes of what it built: a user
-# nothing else is, or none (the line that makes it said); the program
+# nothing else is, or an explicitly named account that is missing; the program
 # beneath the build directory, no link, the directory its alone.
 atf_test_case agent_build_trust cleanup
 agent_build_trust_head()
@@ -27226,11 +27226,11 @@ EOS
 	    -o ignore "$JGC" -c "$SOCK" agent-build -o built https://example.org/arcana.git main
 	atf_check test ! -e built
 	stop_daemon
-	# None: refused with the line that makes it; the agent makes none.
+	# An explicitly named account must be provided by the administrator.
 	DAEMON_ARGS="--build-user _arcanabuild_nosuch"
 	start_daemon
 	atf_check -s exit:1 \
-	    -e match:'no user _arcanabuild_nosuch to build as: the agent makes no user itself; make it with: pw useradd _arcanabuild_nosuch -u 863 ' \
+	    -e match:'no user _arcanabuild_nosuch to build as: the account named by --build-user is missing' \
 	    -o ignore "$JGC" -c "$SOCK" agent-build -o built https://example.org/arcana.git main
 	stop_daemon
 	# This test's own user: it runs processes (this one), or has a home.

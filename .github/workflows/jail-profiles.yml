@@ -14,6 +14,7 @@ on:
       - 'tests/wireguard-base.sh'
       - 'tests/console-listeners.sh'
       - 'tests/agent-listeners.sh'
+      - 'tests/agent-build-account.sh'
       - '.github/ci/jail-profiles.sh'
       - '.github/workflows/jail-profiles.yml'
   pull_request:

@@ -1143,6 +1143,7 @@ main(int argc, char *argv[])
 	}
 	/* And on SCTP where it listens on TCP, if the kernel has it. */
 	transport_init(ctx, loop, tls);
+	build_user_init();
 	cf_load();
 	jobs_conf_load();
 	jobs_init();

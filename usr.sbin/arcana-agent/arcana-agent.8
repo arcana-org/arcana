@@ -775,6 +775,10 @@ Whom git, make and ssh-keygen run as for a build when the daemon is
 root.
 Default
 .Li _arcanabuild .
+At startup a root daemon creates the default account and its group if
+needed, using the port's UID and GID 863 and disabling login.
+An existing account or an account named with this option is managed
+locally.
 It must be a user nothing else is: not root, not
 .Li nobody ,
 with no process of its own running when a build starts and no home
@@ -783,13 +787,8 @@ of its own
 .Pa /nonexistent ,
 .Pa /var/empty
 or the build directory
-.Pc ;
-a build is refused otherwise, and when there is no such user, with
-the
-.Xr pw 8
-line that makes it.
-.Nm
-makes no user itself.
+.Pc .
+A build is refused if the account is missing or fails these checks.
 Named here, it is checked when the daemon is not root too.
 .It Fl c Ar config.mk
 This host's settings for a build, copied into the tree when the file
@@ -2220,7 +2219,7 @@ and
 are built there with
 .Xr make 1 .
 When the daemon is root, git, make and ssh-keygen run as the build
-user
+user and its primary group
 .Pq Fl -build-user .
 Root opens nothing in the build directory by name: the directory is
 opened once, not through a link, and checked to be the build user's
