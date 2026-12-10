@@ -242,7 +242,7 @@ topbar(struct html *h)
 		    "Storage" : (app.node == NODE_BUILDER ||
 		    app.node == NODE_DEVELOPER) ? "Developer" : app.node == NODE_SETTINGS ? "Settings" : app.node ==
 		    NODE_DEVICES ? "Devices" :
-		    "All hosts");
+		    "Dashboard");
 	else if (s != NULL) {
 		h_raw(h, "<span class=\"crumb\">");
 		h_txt(h, s->name);
@@ -264,8 +264,9 @@ topbar(struct html *h)
 	    "as it is documented: press");
 	host = s == NULL || (s->list == NULL && !s->failed) ? LINK_UNKNOWN :
 	    s->failed ? LINK_DOWN : LINK_UP;
-	link_led(h, "HOST", host, s == NULL ? "No server selected" :
-	    s->failed ? s->error : "arcana-agent answers");
+	if (app.node != NODE_FLEET)
+		link_led(h, "HOST", host, s == NULL ? "No server selected" :
+		    s->failed ? s->error : "arcana-agent answers");
 	h_fmt(h, "</div><button class=\"ghost more%s\" data-act=\"who-toggle\" "
 	    "title=\"Notifications, log out\" aria-label=\"Menu\"><svg class=\"ti\" viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M12 5h.01M12 12h.01M12 19h.01\"/></svg></button>"
 	    "<div class=\"who%s\">", app.who_open ? " on" : "", app.who_open ?
@@ -389,7 +390,7 @@ banner(struct html *h)
 
 /*
  * The side bar: the fleet's views and Settings.  The hosts themselves
- * are on Devices and All hosts, a host's jails on its Jails tab.
+ * are on Devices and the dashboard, a host's jails on its Jails tab.
  */
 /* A handle that drags the edge of a part of the page; bridge.js. */
 #define	RESIZER(axis, what)						\
@@ -416,6 +417,7 @@ static void
 rail(struct html *h)
 {
 	struct server		*s;
+	int			 i, hosts;
 
 	/* The firewall's parts are in the side bar while its tab is shown. */
 	if (firewall_rail(h))
@@ -437,7 +439,7 @@ rail(struct html *h)
 	    (app.node == NODE_BUILDER || app.node == NODE_DEVELOPER) ?
 	    "Developer" :
 	    app.node == NODE_SETTINGS ? "Settings" : app.node == NODE_DEVICES ?
-	    "Devices" : app.node == NODE_FLEET || s == NULL ? "All hosts" :
+	    "Devices" : app.node == NODE_FLEET || s == NULL ? "Dashboard" :
 	    s->name);
 	if (app.node == NODE_JAIL && app.jail[0] != '\0') {
 		h_raw(h, " / ");
@@ -451,9 +453,12 @@ rail(struct html *h)
 	    "title=\"Add a server\">");
 	h_raw(h, icon_plus);
 	h_raw(h, "</button></div><ul class=\"tree\">");
+	for (hosts = 0, i = 0; i < app.nservers; i++)
+		if (!app.servers[i].local)
+			hosts++;
 	rail_item(h, "", "select-fleet", app.node == NODE_FLEET, icon_hosts,
-	    "All hosts");
-	h_fmt(h, "<span class=\"count\">%d</span></button></li>", app.nservers);
+	    "Dashboard");
+	h_fmt(h, "<span class=\"count\">%d</span></button></li>", hosts);
 	rail_item(h, " devnode", "select-devices", app.node == NODE_DEVICES,
 	    icon_hosts, "Devices");
 	h_raw(h, "</button></li>");
@@ -2826,6 +2831,8 @@ modal(struct html *h)
 		h_attr(h, "aria-labelledby", "enrol-host-title");
 	else if (app.modal == MODAL_AGENT_DOWNGRADE)
 		h_attr(h, "aria-labelledby", "agent-downgrade-title");
+	else if (app.modal == MODAL_AGENT_REINSTALL)
+		h_attr(h, "aria-labelledby", "agent-reinstall-title");
 	h_raw(h, ">");
 	switch (app.modal) {
 	case MODAL_CONFIRM:
@@ -2846,8 +2853,8 @@ modal(struct html *h)
 		if (c->pkgnet)
 			pkg_net_select(h);
 		/* The console's update: what it brings. */
-		if (strcmp(c->act, "do-agent-build") == 0 && strcmp(c->value,
-		    "console") == 0 && strcmp(app.notes_for, "console") == 0)
+		if (strcmp(c->act, "do-console-update") == 0 &&
+		    strcmp(app.notes_for, "console") == 0)
 			notes_block(h, true);
 		break;
 	case MODAL_ADD_SERVER:
@@ -3306,6 +3313,25 @@ modal(struct html *h)
 		    "<em>a restart drops the jobs still queued on the host"
 		    "</em></span></label></fieldset>");
 		break;
+	case MODAL_AGENT_REINSTALL: {
+		struct server *s = server_by_id(app.confirm.arg);
+
+		h_raw(h, "<form data-form=\"agent-reinstall\"><h2 "
+		    "id=\"agent-reinstall-title\">Reinstall Agent</h2>");
+		if (s == NULL) {
+			h_raw(h, "<p>This host is no longer available.</p>");
+			break;
+		}
+		h_raw(h, "<p>Host <b>");
+		h_txt(h, s->name);
+		h_raw(h, "</b> builds from <code>");
+		h_txt(h, app.agent_source);
+		h_raw(h, "</code>.</p><p><b>Build only</b> saves the binary for "
+		    "the Console to distribute. <b>Install and restart</b> installs "
+		    "the Agent and its support files here, then restarts the "
+		    "Agent service.</p>");
+		break;
+	}
 	case MODAL_AGENT_UPDATE:
 		h_raw(h, "<form data-form=\"agent-update\"><h2>Update "
 		    "arcana-agent</h2><p>The console sends its arcana-agent");
@@ -3315,19 +3341,12 @@ modal(struct html *h)
 			h_raw(h, ")");
 		}
 		h_raw(h, " to ");
-		if (app.confirm.arg[0] != '\0') {
-			for (i = 0; i < app.nservers; i++)
-				if (strcmp(app.servers[i].id, app.confirm.arg) ==
-				    0)
-					h_txt(h, app.servers[i].name);
-		} else {
-			n = 0;
-			for (i = 0; i < app.nservers; i++)
-				if (agent_outdated(&app.servers[i])) {
-					h_raw(h, n++ > 0 ? ", " : "");
-					h_txt(h, app.servers[i].name);
-				}
-		}
+		n = 0;
+		for (i = 0; i < app.nservers; i++)
+			if (agent_update_target(&app.servers[i])) {
+				h_raw(h, n++ > 0 ? ", " : "");
+				h_txt(h, app.servers[i].name);
+			}
 		h_raw(h, ". Each host checks that the program runs there "
 		    "before it replaces the one installed, which it keeps "
 		    "beside it as <code>arcana-agent.old</code>.</p>");
@@ -3407,6 +3426,12 @@ modal(struct html *h)
 			break;
 		case MODAL_AGENT_UPDATE:
 			h_raw(h, "<button class=\"primary\">Update</button>");
+			break;
+		case MODAL_AGENT_REINSTALL:
+			if (server_by_id(app.confirm.arg) != NULL)
+				h_raw(h, "<button class=\"ghost\" name=\"mode\" value=\"build\">"
+				    "Build only</button><button class=\"primary\" "
+				    "name=\"mode\" value=\"install\">Install and restart</button>");
 			break;
 		case MODAL_IF_ADDRESS:
 			h_raw(h, app.confirm.value[0] != '\0' ? "<button class=\""

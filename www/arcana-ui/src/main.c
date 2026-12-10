@@ -637,7 +637,7 @@ tick(void *arg)
 		check_update();
 	}
 	/*
-	 * The fleet page watches every host, a host page its own: each
+	 * The dashboard watches network hosts, a host page its own: each
 	 * host's jails when its events say they changed, its stats as its
 	 * subscription pushes them, its jobs when they change (sse.c); on
 	 * a timer, every REFRESH_MS, only what nothing tells (the jails'
@@ -651,6 +651,8 @@ tick(void *arg)
 		    app.node == NODE_DEVELOPER || app.node == NODE_BUILDER;
 		for (i = 0; fleet && i < app.nservers; i++) {
 			s = &app.servers[i];
+			if (app.node == NODE_FLEET && s->local)
+				continue;
 			if (sse_due(s, SD_JAILS, now, REFRESH_MS, false))
 				refresh_jails(s, false);
 			if ((app.node == NODE_FLEET || app.node ==
@@ -1310,12 +1312,20 @@ submit_form(const char *form, const ucl_object_t *f)
 		save_settings(f, SETG_NACM);
 	} else if (strcmp(form, "settings-alerts") == 0) {
 		save_settings(f, SETG_ALERTS);
+	} else if (strcmp(form, "agent-reinstall") == 0) {
+		if (app.modal != MODAL_AGENT_REINSTALL ||
+		    (s2 = server_by_id(app.confirm.arg)) == NULL ||
+		    (s = jstr(f, "mode")) == NULL || (strcmp(s, "build") != 0 &&
+		    strcmp(s, "install") != 0))
+			return;
+		app.modal = MODAL_NONE;
+		agent_build(s2, NULL, strcmp(s, "install") == 0 ?
+		    ARC_INSTALL_AGENT : ARC_BUILD_AGENT);
 	} else if (strcmp(form, "agent-update") == 0) {
 		app.modal = MODAL_NONE;
 		for (i = 0; i < app.nservers; i++) {
 			s2 = &app.servers[i];
-			if (app.confirm.arg[0] != '\0' ? strcmp(s2->id,
-			    app.confirm.arg) == 0 : agent_outdated(s2))
+			if (agent_update_target(s2))
 				agent_update(s2, jbool(f, "restart"), false);
 		}
 	} else if (strcmp(form, "agent-downgrade") == 0) {
@@ -2137,6 +2147,8 @@ dispatch(const char *act, const char *arg, const char *value)
 		app.jail[0] = '\0';
 		close_service();
 		for (i = 0; i < app.nservers; i++) {
+			if (app.servers[i].local)
+				continue;
 			refresh_jails(&app.servers[i], false);
 			refresh_stats(&app.servers[i]);
 		}
@@ -2359,55 +2371,40 @@ dispatch(const char *act, const char *arg, const char *value)
 		    "do-delete-server", arg, "");
 	} else if (strcmp(act, "do-delete-server") == 0) {
 		delete_server(arg);
-	} else if ((strcmp(act, "agent-build") == 0 ||
-	    strcmp(act, "agent-install") == 0 ||
-	    strcmp(act, "console-update") == 0) && arg[0] != '\0' &&
-	    (s == NULL || strcmp(s->id, arg) != 0)) {
-		/* From Devices or Settings: the host named, not the one
-		 * selected. */
-		for (i = 0; i < app.nservers; i++)
-			if (strcmp(app.servers[i].id, arg) == 0) {
-				int keep = app.sel;
-
-				app.sel = i;
-				dispatch(act, arg, value);
-				app.sel = keep;
-			}
-	} else if (strcmp(act, "agent-build") == 0 && s != NULL) {
-		char body[512];
-
-		snprintf(body, sizeof(body), "%s clones %s and builds "
-		    "arcana-agent there, without installing it. The console "
-		    "keeps the program and offers it to the hosts that run "
-		    "another build. This can take a few minutes.", s->name,
-		    app.agent_source);
+	} else if (strcmp(act, "agent-reinstall") == 0) {
+		if ((s = server_by_id(arg)) == NULL)
+			return;
+		snprintf(app.confirm.arg, sizeof(app.confirm.arg), "%s", s->id);
+		app.modal = MODAL_AGENT_REINSTALL;
+		app.modal_error[0] = '\0';
+	} else if (strcmp(act, "agent-build") == 0) {
+		if ((s = server_by_id(arg)) == NULL)
+			return;
+		snprintf(body, sizeof(body), "%s builds arcana-agent from %s. "
+		    "The Console keeps the binary to distribute to other hosts.",
+		    s->name, app.agent_source);
 		confirm("Build arcana-agent", body, "Build", false, "",
 		    "do-agent-build", s->id, "");
-	} else if (strcmp(act, "agent-install") == 0 && s != NULL) {
-		snprintf(body, sizeof(body), "%s builds and installs the Agent "
-		    "and its support files from %s, then restarts the Agent.",
-		    s->name, app.agent_source);
-		confirm("Install Agent from repository", body, "Install", false,
-		    "", "do-agent-build", s->id, "agent");
-	} else if (strcmp(act, "console-update") == 0 && s != NULL) {
+	} else if (strcmp(act, "do-agent-build") == 0) {
+		if ((s = server_by_id(arg)) != NULL)
+			agent_build(s, NULL, ARC_BUILD_AGENT);
+	} else if (strcmp(act, "console-update") == 0) {
 		char body[640];
 
+		if ((s = server_by_id(arg)) == NULL)
+			return;
 		snprintf(body, sizeof(body), "%s clones %s, builds all of "
 		    "Arcana there and installs it over what is installed: the "
 		    "console, the page and the agent. The console's service "
 		    "is then restarted and this page reconnects. This can "
 		    "take several minutes.", s->name, app.agent_source);
 		confirm("Update the console", body, "Update", true, "",
-		    "do-agent-build", s->id, "console");
+		    "do-console-update", s->id, "");
 		/* What the update brings: the box reads it. */
 		notes_load("console", app.version, NULL, false);
-	} else if (strcmp(act, "do-agent-build") == 0) {
-		for (i = 0; i < app.nservers; i++)
-			if (strcmp(app.servers[i].id, arg) == 0)
-				agent_build(&app.servers[i], NULL,
-				    strcmp(value, "console") == 0 ? ARC_INSTALL_CONSOLE :
-				    strcmp(value, "agent") == 0 ? ARC_INSTALL_AGENT :
-				    ARC_BUILD_AGENT);
+	} else if (strcmp(act, "do-console-update") == 0) {
+		if ((s = server_by_id(arg)) != NULL)
+			agent_build(s, NULL, ARC_INSTALL_CONSOLE);
 	} else if (strcmp(act, "jail-sort") == 0) {
 		i = strcmp(arg, "name") == 0 ? JAIL_SORT_NAME :
 		    JAIL_SORT_RUNNING;
@@ -2430,8 +2427,9 @@ dispatch(const char *act, const char *arg, const char *value)
 		app.modal_error[0] = '\0';
 		app.modal = MODAL_AGENT_DOWNGRADE;
 	} else if (strcmp(act, "agent-update") == 0) {
-		/* arg: a host, or none for every host that is behind. */
+		/* An individual host, or the eligible hosts on this page. */
 		snprintf(app.confirm.arg, sizeof(app.confirm.arg), "%s", arg);
+		app.agent_update_network_only = app.node == NODE_FLEET;
 		app.modal = MODAL_AGENT_UPDATE;
 		app.modal_error[0] = '\0';
 		/* What the hosts get: from the oldest of theirs to the
@@ -2441,8 +2439,7 @@ dispatch(const char *act, const char *arg, const char *value)
 
 			from = NULL;
 			for (i = 0; i < app.nservers; i++) {
-				if (arg[0] != '\0' ? strcmp(app.servers[i].id, arg)
-				    != 0 : !agent_outdated(&app.servers[i]))
+				if (!agent_update_target(&app.servers[i]))
 					continue;
 				hv = jstr(app.servers[i].list, "host.version");
 				if (hv != NULL && (from == NULL || version_older(hv,

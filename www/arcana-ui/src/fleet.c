@@ -216,21 +216,27 @@ topology(struct html *h, struct server *s, int col, int row, int parent_y,
 	return (rows);
 }
 
-/* Every host at a glance, and the fleet as a graph. */
+/* Network hosts at a glance and as a graph. */
 void
 view_fleet(struct html *h)
 {
 	struct server	*s;
 	char		 buf[64];
-	int		 i, row, rows, up, jails, running, behind, matches;
-	bool		 shown[MAX_SERVERS];
+	int		 i, row, rows, hosts, up, down, jails, running, behind, matches;
+	bool		 shown[MAX_SERVERS] = { false };
 
-	up = jails = running = matches = 0;
-	rows = 0;
+	hosts = up = down = jails = running = behind = matches = rows = 0;
 	for (i = 0; i < app.nservers; i++) {
 		s = &app.servers[i];
-		if (s->list != NULL && !s->failed)
+		if (s->local)
+			continue;
+		hosts++;
+		if (s->failed)
+			down++;
+		else if (s->list != NULL)
 			up++;
+		if (agent_outdated(s))
+			behind++;
 		if (s->list != NULL) {
 			const ucl_object_t *j;
 			ucl_object_iter_t it = NULL;
@@ -251,28 +257,30 @@ view_fleet(struct html *h)
 			matches++;
 		}
 	}
-	h_raw(h, "<section class=\"hostbar\"><div class=\"host-id\"><h1>Fleet"
-	    "</h1><div class=\"facts\">");
-	behind = 0;
-	for (i = 0; i < app.nservers; i++)
-		if (agent_outdated(&app.servers[i]))
-			behind++;
+	h_raw(h, "<section class=\"hostbar\"><div class=\"host-id\">"
+	    "<h1>Dashboard</h1><div class=\"facts\">");
 	if (behind > 0)
 		h_fmt(h, "<button class=\"ghost small\" data-act=\""
 		    "agent-update\" title=\"Send the console's arcana-agent to "
-		    "the hosts that run another version\">Update %d agent%s"
+		    "the network hosts with an update available\">Update %d agent%s"
 		    "</button>", behind, behind == 1 ? "" : "s");
 	h_raw(h, "</div></div></section><div class=\"tiles\">");
-	snprintf(buf, sizeof(buf), "%d/%d", up, app.nservers);
-	tile(h, buf, "hosts answering", up == app.nservers ? "ok" : "warn");
+	snprintf(buf, sizeof(buf), "%d/%d", up, hosts);
+	tile(h, buf, "hosts answering", up == hosts ? "ok" : "warn");
+	snprintf(buf, sizeof(buf), "%d", down);
+	tile(h, buf, "hosts unreachable", down > 0 ? "warn" : "");
+	snprintf(buf, sizeof(buf), "%d", behind);
+	tile(h, buf, "Agent updates available", behind > 0 ? "warn" : "");
 	snprintf(buf, sizeof(buf), "%d/%d", running, jails);
 	tile(h, buf, "jails running", "ok");
 	snprintf(buf, sizeof(buf), "%d", app.nops);
 	tile(h, buf, "tasks this session", "");
 	h_raw(h, "</div>");
-	if (app.nservers == 0) {
-		h_raw(h, "<p>No hosts have been added.</p><button class=\"primary\" "
-		    "data-act=\"enrol\">Enrol a host</button>");
+	if (hosts == 0) {
+		h_raw(h, "<p>No network hosts on the dashboard.</p>"
+		    "<button class=\"primary\" data-act=\"enrol\">Enrol a host</button> "
+		    "<button class=\"ghost\" data-act=\"select-devices\">Open Devices"
+		    "</button>");
 		return;
 	}
 	h_raw(h, "<div class=\"fleet-filter\"><label for=\"fleet-filter\">"
@@ -283,13 +291,14 @@ view_fleet(struct html *h)
 	h_raw(h, "><button class=\"ghost small\" data-act=\"fleet-filter-clear\" "
 	    "type=\"button\">Clear</button>");
 	h_fmt(h, "<span class=\"dim\" role=\"status\">%d of %d hosts</span></div>",
-	    matches, app.nservers);
+	    matches, hosts);
 	if (matches == 0) {
 		h_raw(h, "<p>No hosts match the filter.</p>");
 		return;
 	}
 	h_raw(h, "<div class=\"hosts\">");
 	for (i = 0; i < app.nservers; i++) {
+		const char *version;
 		char	key[32];
 		bool	shut;
 
@@ -326,6 +335,21 @@ view_fleet(struct html *h)
 			h_raw(h, "</article>");
 			continue;
 		}
+		h_fmt(h, "<p class=\"fleet-host-facts dim\"><span>%s</span>",
+		    s->failed ? "Unreachable" : s->list != NULL ? "Answering" :
+		    "Awaiting first response");
+		if ((version = jstr(s->list, "host.version")) != NULL) {
+			h_raw(h, "<span>Agent ");
+			h_txt(h, version);
+			h_raw(h, "</span>");
+		}
+		if (s->fetched > 0) {
+			fmt_age(buf, sizeof(buf), s->fetched);
+			h_raw(h, "<span>Last response ");
+			h_txt(h, buf);
+			h_raw(h, "</span>");
+		}
+		h_raw(h, "</p>");
 		if (s->failed) {
 			h_raw(h, "<p class=\"err\">");
 			h_txt(h, s->error);
@@ -770,15 +794,10 @@ view_devices(struct html *h)
 		if (app.agent_source[0] != '\0' && strcmp(jstr(r, "state"),
 		    "up") == 0) {
 			h_raw(h, "<button class=\"ghost small\" data-act=\""
-			    "agent-build\" title=\"Build arcana-agent on this "
-			    "host from the repository, without installing it\"");
+			    "agent-reinstall\" title=\"Build or reinstall the "
+			    "Agent from the configured repository\"");
 			h_attr(h, "data-arg", jstr(r, "id"));
-			h_raw(h, ">Build</button>");
-			h_raw(h, " <button class=\"ghost small\" data-act=\""
-			    "agent-install\" title=\"Install the Agent and its "
-			    "support files from the repository\"");
-			h_attr(h, "data-arg", jstr(r, "id"));
-			h_raw(h, ">Install Agent</button>");
+			h_raw(h, ">Reinstall Agent</button>");
 		}
 		h_raw(h, "<button class=\"icon del\" "
 		    "data-act=\"delete-server\" title=\"Remove it from the "

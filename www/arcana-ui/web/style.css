@@ -1244,6 +1244,14 @@ form.settings dl.kv { font-size: .74rem; }
 .hostcard h3 { margin: 0; flex: 1; font-size: .92rem; }
 .hostcard footer { margin-top: .5rem; color: var(--dim); font-size: .74rem; }
 .hostcard footer b { color: var(--cyan); font-weight: 500; }
+.fleet-host-facts {
+	display: flex;
+	flex-wrap: wrap;
+	gap: .15rem .65rem;
+	font-size: .74rem;
+	margin: 0 0 .5rem;
+}
+.fleet-host-facts span:first-child { color: var(--c); }
 .fleet-filter {
 	display: flex;
 	flex-wrap: wrap;

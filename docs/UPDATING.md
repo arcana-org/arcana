@@ -58,7 +58,7 @@ deployment can use the image's existing Podman registry auto-update.
 
 ### Installing the complete Agent from source
 
-Use **Devices → Install Agent** to build and install the Agent on a host
+Use **Devices → Reinstall Agent → Install and restart** to build and install the Agent on a host
 from the configured repository. This installs the Agent's rc.d scripts
 and supporting components with the program and then restarts the Agent.
 The host's `rc.conf` and Arcana data remain local to the installation.
@@ -140,6 +140,14 @@ An agent with no features in arcana-host (0.236.0 and before) takes
 the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
+
+### Console 0.495.39
+
+- **Dashboard** lists network-connected Agents and summarizes reachability,
+  running jails and Agent updates. Host cards show the Agent version and
+  when it last answered. Unix-socket Agents are managed in **Devices**.
+- **Reinstall Agent** in **Devices** offers a build for distribution or a
+  complete installation followed by an Agent restart.
 
 ### Console 0.495.38 and Agent 0.352.39
 

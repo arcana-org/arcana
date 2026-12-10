@@ -111,7 +111,7 @@ help_path(void)
 
 	switch (app.node) {
 	case NODE_FLEET:
-		return ("sections/panel.html#all-hosts");
+		return ("sections/panel.html#dashboard");
 	case NODE_DEVICES:
 		return ("sections/panel.html#devices");
 	case NODE_NETWORK:

@@ -512,6 +512,7 @@ enum modal {
 	MODAL_KEYS,
 	MODAL_ADDRESS,
 	MODAL_AGENT_UPDATE,
+	MODAL_AGENT_REINSTALL,
 	MODAL_AGENT_DOWNGRADE,
 	MODAL_SETTINGS,
 	MODAL_HOST_KEY,
@@ -638,6 +639,7 @@ struct app {
 	char		 agent_build[65]; /* of the arcana-agent it sends */
 	bool		 no_cluster;	/* built without its cluster */
 	char		 agent_version[32]; /* and its version */
+	bool		 agent_update_network_only;
 	char		 agent_source[256]; /* repository a host builds it from */
 	ucl_object_t	*notes;		/* update-notes: what is new */
 	bool		 notes_busy;
@@ -881,6 +883,7 @@ void		 stats_take(struct server *, const ucl_object_t *);
 void		 jobs_changed(const char *);
 enum agent_age	 agent_age(const struct server *);
 bool		 agent_outdated(const struct server *);
+bool		 agent_update_target(const struct server *);
 bool		 agent_can_downgrade(const struct server *);
 void		 agent_update(struct server *, bool, bool);
 bool		 version_older(const char *, const char *);

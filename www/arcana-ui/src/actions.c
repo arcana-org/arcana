@@ -1710,7 +1710,8 @@ servers_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 			jails_read(&app.servers[i], false, true);
 		/* The fleet's cards and Devices show each host's use: read
 		 * now, not at the next tick, ten seconds on. */
-		if ((app.node == NODE_FLEET || app.node == NODE_DEVICES) &&
+		if ((app.node == NODE_DEVICES || (app.node == NODE_FLEET &&
+		    !app.servers[i].local)) &&
 		    app.servers[i].stats == NULL)
 			refresh_stats(&app.servers[i]);
 	}
@@ -4980,6 +4981,16 @@ agent_outdated(const struct server *s)
 		return (version_cmp(v, app.agent_version) < 0);
 	return ((b = jstr(s->list, "host.build")) == NULL ||
 	    strcmp(b, app.agent_build) != 0);
+}
+
+bool
+agent_update_target(const struct server *s)
+{
+
+	if (app.confirm.arg[0] != '\0')
+		return (strcmp(s->id, app.confirm.arg) == 0);
+	return ((!app.agent_update_network_only || !s->local) &&
+	    agent_outdated(s));
 }
 
 /* The host runs the very build the console sends: an update took. */

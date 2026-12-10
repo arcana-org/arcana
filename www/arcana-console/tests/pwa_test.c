@@ -1316,11 +1316,10 @@ part_hosts(void)
 	 * and the build goes on once it is.
 	 */
 	ATF_REQUIRE(system("ssh-keygen -q -t ed25519 -N '' -f hostkey") == 0);
-	click_when("table.devices td.acts button[data-act=agent-build]",
-	    5);
-	wait_js("document.querySelector('form[data-form=confirm]')", 5);
-	run("document.querySelector('form[data-form=confirm]')"
-	    ".requestSubmit()");
+	click_when("table.devices td.acts button[data-act=agent-reinstall]", 5);
+	wait_js("document.querySelector('form[data-form=agent-reinstall] "
+	    "button[value=install]')", 5);
+	click_when("form[data-form=agent-reinstall] button[value=build]", 5);
 	wait_js("document.querySelector('form[data-form=host-key] "
 	    ".fingerprints code') && document.querySelector('form[data-form="
 	    "host-key] .fingerprints code').textContent.includes('SHA256:') "
@@ -1377,15 +1376,11 @@ part_hosts(void)
 	    "window.listed++; return of2.call(this, u, o); };");
 	wait_js("window.listed >= 1", 15);
 
-	/* The fleet page lists it, and leads back to it. */
+	/* Local agents are managed in Devices. */
 	run("document.querySelector('.tree .titem.fleet').click()");
-	wait_js("document.querySelector('.hosts .hostcard')", 5);
-	/* The fleet's graph is of what runs: gw alone here, with a
-	 * network of its own; not the stopped ones. */
-	ATF_CHECK(js_true("document.querySelector('.topo .tnode.host') && "
-	    "document.querySelector('.topo .tnode[data-act=peek-jail]"
-	    "[data-arg=gw]') && !document.querySelector('.topo .tnode"
-	    "[data-act=peek-jail]:not([data-arg=gw])')"));
+	wait_js("document.querySelector('main h1').textContent === 'Dashboard' "
+	    "&& !document.querySelector('.hostcard, .topo .tnode.host') && "
+	    "document.querySelector('main button[data-act=select-devices]')", 5);
 	shot("2-fleet");
 	/* Devices: the hosts as a table, filtered; a row opens its host. */
 	run("document.querySelector('.tree .titem.devnode').click()");
@@ -1407,10 +1402,6 @@ part_hosts(void)
 	run("document.querySelector('table.devices tbody tr.pick').click()");
 	wait_js("document.querySelector('.hostbar[data-server]') && "
 	    "location.hash.startsWith('#/hosts/')", 10);
-	run("document.querySelector('.tree .titem.fleet[data-act=select-fleet]')"
-	    ".click()");
-	click_when(".hosts .hostcard", 10);
-	wait_js("document.querySelector('.hostbar[data-server]')", 5);
 	run("document.querySelector('button.tab[data-arg=jails]').click()");
 	wait_js("document.querySelector('#j-web.s-stopped')", 20);
 	ATF_CHECK(js_true("document.querySelector('#j-db')"));
@@ -2949,7 +2940,8 @@ part_nettab_phone(void)
 	shot("m5a-tree");
 	run("document.querySelector('.tree .titem.fleet').click()");
 	wait_js("getComputedStyle(document.querySelector('.tree')).display "
-	    "=== 'none' && document.querySelector('.hosts .hostcard')", 5);
+	    "=== 'none' && document.querySelector('main h1').textContent "
+	    "=== 'Dashboard'", 5);
 	usleep(500000);
 	shot("m6-fleet");
 	/* Every control of the top bar can be reached: what does not fit
@@ -3054,8 +3046,7 @@ part_nettab_phone(void)
 	    "'paper'"));
 	run("localStorage.removeItem('arc_theme')");
 	run("delete document.documentElement.dataset.theme");
-	run("document.querySelector('button[data-act=select-fleet]').click()");
-	click_when(".hosts .hostcard", 10);
+	host_open("lab");
 	phone(false);
 
 }
@@ -4904,7 +4895,7 @@ part_hosttabs(void)
 	wait_js("location.hash.endsWith('/system/sysctl') && history.length "
 	    "=== window.hl + 1", 10);
 
-	/* Sampling off: the host a line on the fleet's page. */
+	/* Sampling off: its Usage card is collapsed. */
 	host_tab("utilization");
 	wait_js("document.querySelector('section.usampling input[name="
 	    "enabled]:checked')", 20);
@@ -4916,18 +4907,6 @@ part_hosttabs(void)
 	wait_js("[...document.querySelectorAll('.dock .recent .last.o-ok')]"
 	    ".some(o => o.textContent.includes('set arcana-history:history'))",
 	    10);
-	run("window.fh = location.hash.split('/')[2]; document.querySelector("
-	    "'button[data-act=select-fleet]').click()");
-	wait_js("document.querySelector('article.hostcard.folded[data-arg=\"'"
-	    " + window.fh + '\"] button.fold') && !document.querySelector("
-	    "'article.hostcard.folded .bar')", 40);
-	shot("8h-fleet-folded");
-	run("document.querySelector('article.hostcard.folded[data-arg=\"' + "
-	    "window.fh + '\"] button.fold').click()");
-	wait_js("document.querySelector('article.hostcard:not(.folded)"
-	    "[data-arg=\"' + window.fh + '\"] .bar') && JSON.parse("
-	    "localStorage.getItem('arc_open')).includes('open:card:' + "
-	    "window.fh)", 10);
 	run("document.querySelector('button[data-act=select-usage]').click()");
 	wait_js("document.querySelector('section.ucard.uoff h4.boxhead."
 	    "shut')", 20);
@@ -4964,16 +4943,8 @@ part_hosttabs(void)
 	ATF_CHECK(ucl_object_toboolean(ucl_object_lookup(fold, "opened")));
 	ATF_CHECK(ucl_object_toboolean(ucl_object_lookup(fold, "closed")));
 	ucl_object_unref(fold);
-	run("document.querySelector('button[data-act=select-fleet]').click()");
-	wait_js("document.querySelector('article.hostcard:not(.folded)"
-	    "[data-arg=\"' + window.fh + '\"] button.fold')", 10);
-	run("document.querySelector('article.hostcard[data-arg=\"' + "
-	    "window.fh + '\"] button.fold').click()");
-	wait_js("document.querySelector('article.hostcard.folded[data-arg="
-	    "\"' + window.fh + '\"]')", 10);
 	/* Sampled again. */
-	run("document.querySelector('article.hostcard.folded[data-arg=\"' + "
-	    "window.fh + '\"]').click()");
+	host_open("lab");
 	host_tab("utilization");
 	wait_js("document.querySelector('section.usampling input[name="
 	    "enabled]')", 20);
@@ -8644,20 +8615,19 @@ part_netsect_paths(void)
 	click_when("button[data-act=refresh]", 10);
 	click_when("button.tab[data-arg=jails]", 10);
 	wait_js("document.querySelector('#j-gw.s-running')", 15);
-	/* In the fleet's graph the one that runs is there, and none of
-	 * the stopped; it opens over the page. */
-	run("document.querySelector('.tree .titem.fleet').click()");
+	/* The host's graph opens a jail over its Summary. */
+	host_tab("summary");
 	wait_js("document.querySelector('.topo .tnode.s-running[data-arg=gw]')",
 	    10);
-	ATF_CHECK(js_true("!document.querySelector('.topo .tnode.s-stopped')"));
-	run("document.querySelector('.topo .tnode[data-act=peek-jail]')"
+	run("document.querySelector('.topo .tnode[data-act=peek-jail]"
+	    "[data-arg=gw]')"
 	    ".click()");
 	wait_js("document.querySelector('.peek-box .jail-page') && "
-	    "document.querySelector('.hosts .hostcard')", 5);
+	    "document.querySelector('.hostbar[data-server]')", 5);
 	run("document.querySelector('.peek-box .close').click()");
 	wait_js("!document.querySelector('.peek-box') && "
-	    "document.querySelector('.hosts .hostcard')", 5);
-	shot("2a-fleet-running");
+	    "document.querySelector('.hostbar[data-server]')", 5);
+	shot("2a-host-running");
 	run("document.querySelector('button[data-act=select-network]').click()");
 	wait_js("document.querySelector('svg.topo .tnode.vjail.up') && "
 	    "document.querySelector('svg.topo .tlink.vnet')", 30);
@@ -10296,6 +10266,10 @@ ATF_TC_BODY(pwa_transport_switch, tc)
 			wait_js("document.querySelector('table.sessions "
 			    "td.paths .path.active')", 15);
 	}
+	click_when("button[data-act=select-fleet]", 10);
+	wait_js("document.querySelector('main h1').textContent === 'Dashboard' "
+	    "&& document.querySelector('.hostcard .fleet-host-link').textContent "
+	    "=== 'transport' && document.querySelector('.topo .tnode.host')", 10);
 }
 ATF_TC_CLEANUP(pwa_transport_switch, tc)
 {
@@ -13942,8 +13916,7 @@ static void
 part_safefuse(void)
 {
 
-	run("document.querySelector('.tree .titem.fleet').click()");
-	click_when(".hosts .hostcard", 10);
+	host_open("lab");
 	wait_js("document.querySelector('.hostbar[data-server]')", 10);
 	host_tab("relay");
 	wait_js("document.querySelector('section.relayview form[data-form="
