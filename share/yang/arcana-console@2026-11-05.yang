@@ -14,6 +14,10 @@ module arcana-console {
       "RFC 9911: Common YANG Data Types";
   }
 
+  import ietf-netconf-acm {
+    prefix nacm;
+  }
+
   organization
     "Arcana";
   contact
@@ -599,6 +603,44 @@ module arcana-console {
       "The console's users.  A user has roles, its own and its
        groups'; may belong to a tenant, which then limits it to that
        tenant's hosts.  The console keeps an owner.";
+    action create-organization {
+      nacm:default-deny-all;
+      description
+        "Create an organization with its first device administrator and
+         return that administrator's one-time invitation.";
+      input {
+        leaf name {
+          type name;
+          mandatory true;
+          description "The organization's name.";
+        }
+        leaf admin {
+          type name;
+          mandatory true;
+          description "The new administrator's username.";
+        }
+      }
+      output {
+        leaf token {
+          type string;
+          description "The administrator's one-time invitation.";
+        }
+        leaf expires {
+          type yang:date-and-time;
+          description "When the invitation expires.";
+        }
+      }
+    }
+    list organization {
+      key "name";
+      config false;
+      description
+        "Organizations registered on the console and existing tenant fleets.";
+      leaf name {
+        type name;
+        description "The organization's name.";
+      }
+    }
     list user {
       key "name";
       description
@@ -661,6 +703,12 @@ module arcana-console {
         config false;
         description
           "Whether it has a password of the console's (never read).";
+      }
+      leaf tenant-admin {
+        type boolean;
+        config false;
+        description
+          "Whether this user administers every device in their organization.";
       }
       leaf from-directory {
         type boolean;

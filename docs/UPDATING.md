@@ -12,6 +12,18 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Console 0.495.41 and Agent 0.352.41
+
+Console owners can create organizations, invite their initial device
+administrators, and assign devices under **Settings → Access →
+Organizations**. Existing tenant names appear in the list. The initial
+administrator receives access to every device in the organization.
+Console-local Agents stay in the platform fleet. Publishing shared Agent
+binaries with **Build only** requires a Console owner and a platform
+device. Organization administrators can install and restart their Agents.
+Poudriere repository cleanup removes the published catalog when clearing
+packages, including an empty repository left by an earlier cleanup.
+
 ## The page and the installed app
 
 The page keeps its files in the browser, through a service worker, so

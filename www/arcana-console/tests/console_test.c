@@ -4812,6 +4812,87 @@ ATF_TC_BODY(second_key, tc)
 	resp_free(&r);
 }
 
+CONSOLE_TC(organizations, "An owner provisions an organization and its "
+    "administrator, with device and shared artifact access kept in scope")
+ATF_TC_BODY(organizations, tc)
+{
+	struct authn owner, admin;
+	struct resp r;
+	char own[12], other[12], local[12], path[160], invite[80];
+	static const char create[] = CC "users/create-organization";
+	static const char acme[] = "\"name\":\"acme\",\"admin\":\"acme-admin\"";
+
+	strlcpy(harness_webconf, "agent_source = \"https://example.org/arcana.git\"\n",
+	    sizeof(harness_webconf));
+	start(tc, 0, NULL);
+	enrol(&owner);
+	host_add("a", "tcp://192.0.2.11:4310", own, sizeof(own));
+	host_new("\"name\":\"b\",\"uri\":\"tcp://192.0.2.12:4310\",\"tenant\":\"legacy\"",
+	    other, sizeof(other));
+	host_add("local", "unix:/tmp/arcana-organization-fixture.sock", local,
+	    sizeof(local));
+
+	rc_act(create, acme, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE(jstr(&r, "token") != NULL);
+	strlcpy(invite, jstr(&r, "token"), sizeof(invite));
+	resp_free(&r);
+	rc_act(create, acme, &r);
+	EXPECT(&r, 409);
+	resp_free(&r);
+	http("GET", CC "users", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("acme", jstr(&r, "arcana-console:users.organization.0.name"));
+	ATF_CHECK_STREQ("legacy", jstr(&r, "arcana-console:users.organization.1.name"));
+	ATF_CHECK_STREQ("true", jstr(&r, "arcana-console:users.user.1.tenant-admin"));
+	resp_free(&r);
+	snprintf(path, sizeof(path), CC "hosts/host=%s/tenant", local);
+	http("PUT", path, "{\"arcana-console:tenant\":\"acme\"}", &r);
+	EXPECT(&r, 403);
+	resp_free(&r);
+	snprintf(path, sizeof(path), CC "hosts/host=%s/tenant", own);
+	http("PUT", path, "{\"arcana-console:tenant\":\"acme\"}", &r);
+	ATF_REQUIRE_MSG(r.status == 201 || r.status == 204, "%d %s", r.status, r.body);
+	resp_free(&r);
+	snprintf(path, sizeof(path), CC "hosts/host=%s/agent-build", own);
+	rc_act(path, "", &r);
+	EXPECT(&r, 403);
+	resp_free(&r);
+
+	restart_console();
+	cookie[0] = '\0';
+	authn_new(&admin, -7);
+	do_register(&admin, invite, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("acme-admin", jstr(&r, "user"));
+	ATF_CHECK_STREQ("acme", jstr(&r, "tenant"));
+	resp_free(&r);
+	http("GET", CC "hosts", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ(own, jstr(&r, "arcana-console:hosts.host.0.id"));
+	ATF_CHECK_STREQ("admin", jstr(&r, "arcana-console:hosts.host.0.role"));
+	ATF_CHECK(jstr(&r, "arcana-console:hosts.host.1.id") == NULL);
+	resp_free(&r);
+	snprintf(path, sizeof(path), CC "hosts/host=%s/name", own);
+	http("PUT", path, "{\"arcana-console:name\":\"Changed in scope\"}", &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	snprintf(path, sizeof(path), CC "hosts/host=%s/tenant", own);
+	http("PUT", path, "{\"arcana-console:tenant\":\"legacy\"}", &r);
+	EXPECT(&r, 403);
+	resp_free(&r);
+	http("GET", CC "users", NULL, &r);
+	EXPECT(&r, 403);
+	resp_free(&r);
+	rc_act(create, "\"name\":\"third\",\"admin\":\"third-admin\"", &r);
+	EXPECT(&r, 403);
+	resp_free(&r);
+	snprintf(path, sizeof(path), CC "hosts/host=%s/agent-build", own);
+	rc_act(path, "", &r);
+	EXPECT(&r, 403);
+	resp_free(&r);
+}
+
 CONSOLE_TC(users, "Users with roles: a member sees the hosts they have a "
     "role on, a viewer reads them, an admin alone updates one; a tenant is "
     "a fleet of its own; the owner keeps the console")
@@ -38985,6 +39066,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, second_key);
 	ATF_TP_ADD_TC(tp, login_begin_names);
 	ATF_TP_ADD_TC(tp, users);
+	ATF_TP_ADD_TC(tp, organizations);
 	ATF_TP_ADD_TC(tp, csrf);
 	ATF_TP_ADD_TC(tp, console_plugins);
 	ATF_TP_ADD_TC(tp, console_plugins_data);

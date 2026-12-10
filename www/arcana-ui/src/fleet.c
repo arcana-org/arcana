@@ -925,11 +925,12 @@ view_devices(struct html *h)
 		{ "FreeBSD", "release", false }, { "Jails running", "running",
 		true }, { "Jails", "jails", true }, { "CPU %", "cpu", true },
 		{ "Memory %", "mem", true }, { "ZFS %", "zfs", true },
-		{ "", NULL, false },
+		{ "Organization", "tenant", false }, { "", NULL, false },
 	};
 	struct server		*s;
 	ucl_object_t		*arr, *o;
 	const ucl_object_t	**rows, *r;
+	const char		*tenant;
 	int			 i, k, behind = 0;
 
 	arr = ucl_object_typed_new(UCL_ARRAY);
@@ -940,6 +941,9 @@ view_devices(struct html *h)
 		    false);
 		ucl_object_insert_key(o, ucl_object_fromstring(s->name), "name",
 		    0, false);
+		tenant = s->local ? NULL : jstr(host_entry(s->id), "tenant");
+		ucl_object_insert_key(o, ucl_object_fromstring(tenant != NULL ?
+		    tenant : "Platform"), "tenant", 0, false);
 		ucl_object_insert_key(o, ucl_object_fromstring(s->uri), "uri", 0,
 		    false);
 		ucl_object_insert_key(o, ucl_object_fromstring(s->failed ? "down" :
@@ -1011,9 +1015,9 @@ view_devices(struct html *h)
 	    "autocomplete=\"off\" spellcheck=\"false\"");
 	h_attr(h, "value", app.filter);
 	h_raw(h, "></div><table class=\"net devices\">");
-	tbl_head(h, "devices", cols, 11, 0);
+	tbl_head(h, "devices", cols, nitems(cols), 0);
 	h_raw(h, "<tbody>");
-	rows = tbl_rows("devices", arr, cols, 11, app.filter);
+	rows = tbl_rows("devices", arr, cols, nitems(cols), app.filter);
 	for (k = 0; (r = rows[k]) != NULL; k++) {
 		h_raw(h, "<tr class=\"pick\" data-act=\"select-server\"");
 		h_attr(h, "data-arg", jstr(r, "id"));
@@ -1056,7 +1060,9 @@ view_devices(struct html *h)
 			    0), (long long)jint(r, "zfs", 0));
 		else
 			h_raw(h, "<td>—</td><td>—</td><td>—</td>");
-		h_raw(h, "<td class=\"acts\">");
+		h_raw(h, "<td>");
+		h_txt(h, jstr(r, "tenant"));
+		h_raw(h, "</td><td class=\"acts\">");
 		if (app.agent_source[0] != '\0' && strcmp(jstr(r, "state"),
 		    "up") == 0) {
 			h_raw(h, "<button class=\"ghost small\" data-act=\""
@@ -1072,8 +1078,8 @@ view_devices(struct html *h)
 		h_raw(h, ">×</button></td></tr>");
 	}
 	if (k == 0)
-		h_raw(h, "<tr><td colspan=\"11\" class=\"dim\">No host matches."
-		    "</td></tr>");
+		h_fmt(h, "<tr><td colspan=\"%zu\" class=\"dim\">No host matches."
+		    "</td></tr>", nitems(cols));
 	free(rows);
 	h_raw(h, "</tbody></table>");
 	ucl_object_unref(arr);

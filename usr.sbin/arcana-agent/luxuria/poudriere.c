@@ -1233,8 +1233,9 @@ do_poudriere_job(struct work *w, const struct arc_job_spec *sp,
 		}
 		ADD(arg(sp, "preview", 0) != NULL ? "-n" : "-y");
 		if (strcmp(verb, "repo-remove") == 0) {
+			/* Remove repository catalogs even if no packages remain. */
 			ADD("-A");
-			ADD("-R");
+			ADD("-u");
 		} else
 			for (i = 0; (v = arg(sp, "origin", i)) != NULL; i++)
 				ADD(v);

@@ -652,6 +652,9 @@ user_console(const char *name)
 	if ((u = by_name("users", name)) == NULL)
 		return (CROLE_NONE);
 	best = crole_roles(u);
+	if (ucl_flag(u, "tenant-admin") && best < CROLE_OPERATOR &&
+	    user_tenant(name)[0] != '\0')
+		best = CROLE_OPERATOR;
 	if (best == CROLE_OWNER && ucl_str(u, "tenant") != NULL &&
 	    ucl_str(u, "tenant")[0] != '\0')
 		best = CROLE_OPERATOR;
@@ -688,7 +691,8 @@ host_tenant(const char *sid, const char **tp)
 	}
 	if ((s = server_find(sid)) == NULL)
 		return (false);
-	*tp = s->tenant != NULL ? s->tenant : "";
+	*tp = s->tenant != NULL && strncmp(s->uri, "unix:", 5) != 0 ?
+	    s->tenant : "";
 	return (true);
 }
 
@@ -713,6 +717,8 @@ user_host(const char *name, const char *sid)
 	if (t != NULL && t[0] != '\0') {
 		if (!host_tenant(sid, &ht) || strcmp(ht, t) != 0)
 			return (ROLE_NONE);
+		if (ucl_flag(u, "tenant-admin"))
+			return (ROLE_ADMIN);
 	}
 	best = ROLE_NONE;
 	n = roles_of(u, v, ROLES_MAX);
@@ -1042,6 +1048,28 @@ principal_reach(const struct principal *p, const char *uri, enum role need,
 	return (ok);
 }
 
+/* Shared Agent builds are published only from platform devices. */
+bool
+principal_build_at(const struct principal *p, const char *uri)
+{
+	const ucl_object_t *snap;
+	const char *tenant;
+	char sid[16];
+	bool allowed;
+
+	if (p->kind != P_CONSOLE && principal_fleet_current(p, NULL) != CROLE_OWNER)
+		return (false);
+	if ((snap = acl_get()) == NULL)
+		return (false);
+	acl_in = snap;
+	allowed = acl_sid(snap, uri, sid, sizeof(sid)) &&
+	    host_tenant(sid, &tenant) && *tenant == '\0' &&
+	    principal_host(p, sid) == ROLE_ADMIN;
+	acl_in = NULL;
+	acl_put(snap);
+	return (allowed);
+}
+
 /* A host ID's permitted endpoint, copied from the same ACL snapshot. */
 bool
 principal_host_endpoint(const struct principal *p, const char *sid,
@@ -1267,7 +1295,8 @@ acl_refresh(void)
 	endpoints = ucl_object_typed_new(UCL_OBJECT);
 	for (i = 0; (s = server_at(i)) != NULL; i++) {
 		ucl_object_insert_key(t, ucl_object_fromstring(s->tenant !=
-		    NULL ? s->tenant : ""), s->id, 0, true);
+		    NULL && strncmp(s->uri, "unix:", 5) != 0 ? s->tenant : ""),
+		    s->id, 0, true);
 		ucl_object_insert_key(u, ucl_object_fromstring(s->id), s->uri,
 		    0, true);
 		endpoint = ucl_object_typed_new(UCL_OBJECT);
@@ -1486,7 +1515,7 @@ role_new(const char *name, const char *console, const char *all)
 }
 
 static const char *const users_lists[] = { "users", "roles", "groups",
-    "invites" };
+    "invites", "organizations" };
 
 static bool
 users_lists_valid(const ucl_object_t *doc)
@@ -2147,7 +2176,7 @@ role_check(const ucl_object_t *body)
 
 /* Is body a user that may be kept?  NULL, or what is wrong with it. */
 static const char *
-user_check(const ucl_object_t *body)
+user_check(const ucl_object_t *body, bool tenant_admin)
 {
 	const ucl_object_t	*v, *g, *e;
 	ucl_object_iter_t	 it;
@@ -2173,8 +2202,8 @@ user_check(const ucl_object_t *body)
 		if (ucl_object_type(e) != UCL_STRING || by_name("groups",
 		    ucl_object_tostring(e)) == NULL)
 			return ("a group named is one there is");
-	if ((v == NULL || ucl_array_size(v) == 0) && (g == NULL ||
-	    ucl_array_size(g) == 0))
+	if (!tenant_admin && (v == NULL || ucl_array_size(v) == 0) &&
+	    (g == NULL || ucl_array_size(g) == 0))
 		return ("a user has a role, or is in a group, one at least");
 	/* The console's own are every tenant's: no tenant's user owns it. */
 	if ((s = ucl_str(body, "tenant")) != NULL && s[0] != '\0' &&
@@ -2266,11 +2295,11 @@ role_keep(ucl_object_t *body, struct uerr *err)
 /* A user kept, added or in place of the one of the name; body is taken.
  * 0, or the status and why. */
 static int
-user_keep(ucl_object_t *body, struct uerr *err)
+user_keep(ucl_object_t *body, bool tenant_admin, struct uerr *err)
 {
 	ucl_object_t		*u;
 	const ucl_object_t	*old;
-	const char		*e, *name;
+	const char		*e, *name, *tenant;
 	char			 kept[USER_NAME_LEN];	/* the body's name */
 	char			 id[USER_ID_LEN];
 	bool			 was_owner;
@@ -2282,13 +2311,17 @@ user_keep(ucl_object_t *body, struct uerr *err)
 		return (refuse(err, 400, "invalid", "a user is named by "
 		    "letters, digits, _ . @ and -, 64 at most"));
 	}
-	if ((e = user_check(body)) != NULL) {
+	old = by_name("users", name);
+	tenant = ucl_str(body, "tenant");
+	if (old != NULL && ucl_flag(old, "tenant-admin") && tenant != NULL &&
+	    strcmp(tenant, user_tenant(name)) == 0)
+		tenant_admin = true;
+	if ((e = user_check(body, tenant_admin)) != NULL) {
 		refuse(err, 400, "invalid", "%s", e);
 		ucl_object_unref(body);
 		return (400);
 	}
 	strlcpy(kept, name, sizeof(kept));
-	old = by_name("users", name);
 	if (old == NULL && creds_user_pending(name)) {
 		ucl_object_unref(body);
 		return (refuse(err, 409, "store", "user %s's former keys are "
@@ -2332,6 +2365,8 @@ user_keep(ucl_object_t *body, struct uerr *err)
 	put(u, "id", ucl_object_fromstring(id));
 	if (ucl_str(body, "tenant") != NULL && ucl_str(body, "tenant")[0] != '\0')
 		put(u, "tenant", ucl_object_fromstring(ucl_str(body, "tenant")));
+	if (tenant_admin)
+		put(u, "tenant-admin", ucl_object_frombool(true));
 	put(u, "roles", ucl_object_lookup(body, "roles") != NULL ?
 	    ucl_object_copy(ucl_object_lookup(body, "roles")) :
 	    ucl_object_typed_new(UCL_ARRAY));
@@ -2575,14 +2610,31 @@ strings_into(ucl_object_t *o, const char *key, const ucl_object_t *a)
 		ucl_object_unref(l);
 }
 
+static void
+organization_add(ucl_object_t *list, ucl_object_t *seen, const char *name,
+    const char *tenant)
+{
+	ucl_object_t *entry;
+
+	if (name == NULL || *name == '\0' ||
+	    (tenant != NULL && *tenant != '\0' && strcmp(tenant, name) != 0) ||
+	    ucl_object_lookup(seen, name) != NULL)
+		return;
+	put(seen, name, ucl_object_frombool(true));
+	entry = ucl_object_typed_new(UCL_OBJECT);
+	put(entry, "name", ucl_object_fromstring(name));
+	ucl_array_append(list, entry);
+}
+
 /* arcana-console:users's value, as one of tenant (""  none: every
  * user) may see it: that tenant's users alone, their invitations
  * with them. */
 ucl_object_t *
 users_yang(const char *tenant)
 {
-	ucl_object_t		*o, *a, *e;
+	ucl_object_t		*o, *a, *e, *seen;
 	const ucl_object_t	*u, *inv, *v;
+	const struct server	*s;
 	ucl_object_iter_t	 it, iit;
 	const char		*name;
 	int			 n;
@@ -2619,6 +2671,8 @@ users_yang(const char *tenant)
 		put(e, "invitations", ucl_object_fromint(n));
 		put(e, "has-password", ucl_object_frombool(pw_of(name) !=
 		    NULL));
+		if (ucl_flag(u, "tenant-admin"))
+			put(e, "tenant-admin", ucl_object_frombool(true));
 		if (ucl_str(u, "source") != NULL && strcmp(ucl_str(u,
 		    "source"), "ldap") == 0)
 			put(e, "from-directory", ucl_object_frombool(true));
@@ -2626,6 +2680,18 @@ users_yang(const char *tenant)
 	}
 	o = ucl_object_typed_new(UCL_OBJECT);
 	put(o, "user", a);
+	a = ucl_object_typed_new(UCL_ARRAY);
+	seen = ucl_object_typed_new(UCL_OBJECT);
+	it = NULL;
+	while ((v = ucl_object_iterate(list_of("organizations"), &it, true)) != NULL)
+		organization_add(a, seen, ucl_str(v, "name"), tenant);
+	it = NULL;
+	while ((u = ucl_object_iterate(list_of("users"), &it, true)) != NULL)
+		organization_add(a, seen, ucl_str(u, "tenant"), tenant);
+	for (int i = 0; (s = server_at(i)) != NULL; i++)
+		organization_add(a, seen, s->tenant, tenant);
+	ucl_object_unref(seen);
+	put(o, "organization", a);
 	return (o);
 }
 
@@ -2905,7 +2971,7 @@ users_yang_changes(struct http_request *req, const ucl_object_t *was,
 			    "tenant")));
 		put(body, "roles", strings_of(e, "role"));
 		put(body, "groups", strings_of(e, "group"));
-		rc = user_keep(body, &err);
+		rc = user_keep(body, false, &err);
 	}
 	/* Then those left out: the users, the groups, the roles. */
 	it = NULL;
@@ -2955,6 +3021,56 @@ users_yang_invite(struct http_request *req, const char *name,
 	invite_make(name, token, sizeof(token));
 	*change = users_change(req);
 	put(*change, "invite", ucl_object_fromstring(name));
+	*out = ucl_object_typed_new(UCL_OBJECT);
+	put(*out, "token", ucl_object_fromstring(token));
+	put(*out, "expires", yang_time((double)(time(NULL) + INVITE_LIFE)));
+	explicit_bzero(token, sizeof(token));
+	return (0);
+}
+
+/* The organization, its first administrator and the invitation are one save. */
+int
+users_yang_organization(struct http_request *req, const ucl_object_t *in,
+    ucl_object_t **change, ucl_object_t **out, char *why, size_t len)
+{
+	const char *name = ucl_str(in, "name"), *admin = ucl_str(in, "admin");
+	ucl_object_t *body, *org;
+	struct uerr err;
+	char token[80];
+	int rc;
+
+	if (req_tenant(req)[0] != '\0') {
+		snprintf(why, len, "a console owner creates organizations");
+		return (403);
+	}
+	if (!user_name_ok(name) || !user_name_ok(admin)) {
+		snprintf(why, len, "give valid organization and administrator names");
+		return (400);
+	}
+	if (by_name("organizations", name) != NULL || user_exists(admin)) {
+		snprintf(why, len, "the organization or administrator already exists");
+		return (409);
+	}
+	if (ucl_array_size(list_of("organizations")) >= USERS_MAX) {
+		snprintf(why, len, "too many organizations");
+		return (409);
+	}
+	users_stage();
+	body = ucl_object_typed_new(UCL_OBJECT);
+	put(body, "name", ucl_object_fromstring(admin));
+	put(body, "tenant", ucl_object_fromstring(name));
+	if ((rc = user_keep(body, true, &err)) != 0) {
+		snprintf(why, len, "%s", err.why);
+		ucl_object_unref(users_take_draft());
+		return (rc);
+	}
+	org = ucl_object_typed_new(UCL_OBJECT);
+	put(org, "name", ucl_object_fromstring(name));
+	ucl_array_append(list_of("organizations"), org);
+	invites_drop(NULL);
+	invite_make(admin, token, sizeof(token));
+	*change = users_change(req);
+	put(*change, "invite", ucl_object_fromstring(admin));
 	*out = ucl_object_typed_new(UCL_OBJECT);
 	put(*out, "token", ucl_object_fromstring(token));
 	put(*out, "expires", yang_time((double)(time(NULL) + INVITE_LIFE)));

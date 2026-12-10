@@ -1288,7 +1288,8 @@ enum { SET_LOOK, SET_NOTIFY, SET_TOKENS, SET_KEYS, SET_CONSOLE,
     SET_CLUSTER, SET_PLUGINS };
 /* The AAA tab's own: who signs in (users, roles, keys, the directory),
  * and what programs use (tokens). */
-enum { AAA_USERS, AAA_ROLES, AAA_KEYS, AAA_LDAP, AAA_TOKENS, AAA_GROUPS };
+enum { AAA_USERS, AAA_ROLES, AAA_KEYS, AAA_LDAP, AAA_TOKENS, AAA_GROUPS,
+    AAA_ORGANIZATIONS };
 const char	*aaatab_arg(int);
 int		 aaatab_of(const char *);
 void		 set_keys(struct html *);

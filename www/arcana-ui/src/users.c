@@ -24,7 +24,7 @@
 
 static struct {
 	ucl_object_t	*all;		/* {"users", "roles", "groups"} */
-	bool		 loading;
+	bool		 loading, org_pending;
 	char		 edit[72];	/* the user or role edited, "" a new one */
 	char		 invite_user[72];
 	char		 invite[120];	/* the token issued, shown once */
@@ -42,6 +42,7 @@ static const struct {
 	const char	*arg, *title;
 } aaatabs[] = {
 	{ AAA_USERS, "users", "Users" },
+	{ AAA_ORGANIZATIONS, "organizations", "Organizations" },
 	{ AAA_ROLES, "roles", "Roles" },
 	{ AAA_GROUPS, "groups", "Groups" },
 	{ AAA_KEYS, "keys", "Sign-in keys" },
@@ -115,6 +116,8 @@ model(void)
 		if (jstr(e, "tenant") != NULL)
 			put(m, "tenant", ucl_object_fromstring(jstr(e,
 			    "tenant")));
+		if (jbool(e, "tenant-admin"))
+			put(m, "tenant-admin", ucl_object_frombool(true));
 		put(m, "roles", strs(jget(e, "role")));
 		put(m, "groups", strs(jget(e, "group")));
 		put(m, "console", ucl_object_fromstring(jstr(e,
@@ -295,6 +298,22 @@ host_label(const char *sid)
 	return (sid);
 }
 
+static void
+show_invitation(struct html *h)
+{
+	if (us.invite[0] != '\0') {
+		h_raw(h, "<div class=\"notice info\"><b>Give ");
+		h_txt(h, us.invite_user);
+		h_raw(h, " this link, once: it registers their first key and is "
+		    "good for a day.</b><pre class=\"out token\">");
+		h_txt(h, app.console_origin[0] != '\0' ? app.console_origin : "");
+		h_raw(h, "/#/invite/");
+		h_txt(h, us.invite);
+		h_raw(h, "</pre><button type=\"button\" class=\"small ghost\" "
+		    "data-act=\"user-invite-done\">Done, I have it</button></div>");
+	}
+}
+
 /* The users: who, their tenant, their roles and keys. */
 static void
 set_users(struct html *h)
@@ -309,19 +328,9 @@ set_users(struct html *h)
 	    "and may belong to a <b>tenant</b>, a fleet of its "
 	    "own: they then see that fleet's hosts alone. A user's first key is "
 	    "registered with an invitation, a one-time link.</p>");
-	if (us.invite[0] != '\0') {
-		h_raw(h, "<div class=\"notice info\"><b>Give ");
-		h_txt(h, us.invite_user);
-		h_raw(h, " this link, once: it registers their first key and is "
-		    "good for a day.</b><pre class=\"out token\">");
-		h_txt(h, app.console_origin[0] != '\0' ? app.console_origin : "");
-		h_raw(h, "/#/invite/");
-		h_txt(h, us.invite);
-		h_raw(h, "</pre><button type=\"button\" class=\"small ghost\" "
-		    "data-act=\"user-invite-done\">Done, I have it</button></div>");
-	}
+	show_invitation(h);
 	h_raw(h, "<table class=\"net users\"><thead><tr><th>User</th><th>Roles "
-	    "and groups</th><th>On the console</th><th>Tenant</th><th>Keys</th><th></th>"
+	    "and groups</th><th>On the console</th><th>Organization</th><th>Keys</th><th></th>"
 	    "</tr></thead><tbody>");
 	n = 0;
 	it = NULL;
@@ -331,6 +340,8 @@ set_users(struct html *h)
 		h_raw(h, "<tr><td><b>");
 		h_txt(h, jstr(u, "name"));
 		h_raw(h, "</b>");
+		if (jbool(u, "tenant-admin"))
+			h_raw(h, " <span class=\"chip\">Organization admin</span>");
 		if (app.user[0] != '\0' && jstr(u, "name") != NULL && strcmp(
 		    app.user, jstr(u, "name")) == 0)
 			h_raw(h, " <span class=\"dim\">you</span>");
@@ -597,6 +608,107 @@ checks(struct html *h, const char *legend, const char *list,
 	h_raw(h, "</fieldset>");
 }
 
+static void
+organization_picker(struct html *h, const char *selected)
+{
+	const ucl_object_t *entry;
+	const char *name;
+	ucl_object_iter_t it = NULL;
+
+	h_raw(h, "<select name=\"tenant\"><option value=\"\">Platform</option>");
+	while ((entry = ucl_object_iterate(jget(rd[0], "organization"), &it,
+	    true)) != NULL) {
+		if ((name = jstr(entry, "name")) == NULL)
+			continue;
+		h_raw(h, "<option");
+		h_attr(h, "value", name);
+		if (selected != NULL && strcmp(selected, name) == 0)
+			h_raw(h, " selected");
+		h_raw(h, ">");
+		h_txt(h, name);
+		h_raw(h, "</option>");
+	}
+	h_raw(h, "</select>");
+}
+
+static void
+set_organizations(struct html *h)
+{
+	const ucl_object_t *e, *u;
+	const char *name, *tenant;
+	ucl_object_iter_t it, uit;
+	unsigned int members, admins, devices;
+
+	show_invitation(h);
+	h_raw(h, "<form class=\"organization-form secform\" data-form=\"organization-create\">"
+	    "<h4>Create organization</h4><div class=\"wide two\">"
+	    "<label>Organization name<input name=\"name\" required maxlength=\"64\" "
+	    "autocomplete=\"off\" spellcheck=\"false\"></label>"
+	    "<label>Administrator username<input name=\"admin\" required maxlength=\"64\" "
+	    "autocomplete=\"off\" spellcheck=\"false\"></label></div>"
+	    "<div class=\"actions\"><button class=\"primary\"");
+	if (us.org_pending)
+		h_raw(h, " disabled");
+	h_raw(h, ">Create organization</button></div></form>");
+	if (ucl_array_size(jget(rd[0], "organization")) == 0) {
+		h_raw(h, "<p class=\"dim\">No organizations yet.</p>");
+		return;
+	}
+	h_raw(h, "<h3>Organizations</h3><div class=\"organization-table\"><table "
+	    "class=\"net\"><thead><tr><th>Organization</th><th>Devices</th>"
+	    "<th>Users</th><th>Administrators</th></tr></thead><tbody>");
+	it = NULL;
+	while ((e = ucl_object_iterate(jget(rd[0], "organization"), &it, true)) !=
+	    NULL) {
+		if ((name = jstr(e, "name")) == NULL)
+			continue;
+		admins = members = devices = 0;
+		uit = NULL;
+		while ((u = ucl_object_iterate(jget(us.all, "users"), &uit, true)) !=
+		    NULL)
+			if ((tenant = jstr(u, "tenant")) != NULL &&
+			    strcmp(tenant, name) == 0) {
+				members++;
+				admins += jbool(u, "tenant-admin");
+			}
+		for (int i = 0; i < app.nservers; i++)
+			if (!app.servers[i].local && (tenant = jstr(host_entry(
+			    app.servers[i].id), "tenant")) != NULL &&
+			    strcmp(tenant, name) == 0)
+				devices++;
+		h_raw(h, "<tr><td>");
+		h_txt(h, name);
+		h_fmt(h, "</td><td>%u</td><td>%u</td><td>%u</td></tr>", devices,
+		    members, admins);
+	}
+	h_raw(h, "</tbody></table></div>");
+	h_raw(h, "<form class=\"organization-form secform\" data-form=\"organization-device\">"
+	    "<h4>Assign device</h4><div class=\"wide two\"><label>Device "
+	    "<select name=\"host\" required><option value=\"\">Choose a device</option>");
+	for (int i = 0; i < app.nservers; i++) {
+		const struct server *server = &app.servers[i];
+
+		if (server->local)
+			continue;
+		h_raw(h, "<option");
+		h_attr(h, "value", server->id);
+		h_raw(h, ">");
+		h_txt(h, server->name);
+		if ((tenant = jstr(host_entry(server->id), "tenant")) != NULL) {
+			h_raw(h, " (");
+			h_txt(h, tenant);
+			h_raw(h, ")");
+		}
+		h_raw(h, "</option>");
+	}
+	h_raw(h, "</select></label><label>Organization ");
+	organization_picker(h, NULL);
+	h_raw(h, "</label></div><div class=\"actions\"><button class=\"primary\"");
+	if (us.org_pending)
+		h_raw(h, " disabled");
+	h_raw(h, ">Save assignment</button></div></form>");
+}
+
 /* Settings, AAA: the sub-tabs. */
 void
 set_aaa(struct html *h)
@@ -604,7 +716,8 @@ set_aaa(struct html *h)
 	size_t	i;
 
 	if (us.all == NULL && !us.loading && (app.aaatab == AAA_USERS ||
-	    app.aaatab == AAA_ROLES || app.aaatab == AAA_GROUPS))
+	    app.aaatab == AAA_ROLES || app.aaatab == AAA_GROUPS ||
+	    app.aaatab == AAA_ORGANIZATIONS))
 		users_load();
 	h_raw(h, "<nav class=\"tabs sub\">");
 	for (i = 0; i < sizeof(aaatabs) / sizeof(aaatabs[0]); i++)
@@ -613,6 +726,9 @@ set_aaa(struct html *h)
 		    " on" : "", aaatabs[i].arg, aaatabs[i].title);
 	h_raw(h, "</nav>");
 	switch (app.aaatab) {
+	case AAA_ORGANIZATIONS:
+		set_organizations(h);
+		break;
 	case AAA_ROLES:
 		set_roles(h);
 		break;
@@ -647,10 +763,8 @@ user_modal(struct html *h)
 
 	if (app.modal == MODAL_USER) {
 		u = us.edit[0] != '\0' ? find_in("users", us.edit) : NULL;
-		h_fmt(h, "<form data-form=\"user\"><h2>%s</h2><p>Their roles, one "
-		    "or more, say what they may; a tenant keeps them to one "
-		    "fleet's hosts.</p><input type=\"hidden\" name=\"was\"", u !=
-		    NULL ? "A user, changed" : "A user");
+		h_fmt(h, "<form data-form=\"user\"><h2>%s</h2><input type=\"hidden\" "
+		    "name=\"was\"", u != NULL ? "Edit user" : "Add user");
 		h_attr(h, "value", us.edit);
 		h_raw(h, "><div class=\"two\"><label>Name<input name=\"name\" "
 		    "required maxlength=\"64\" spellcheck=\"false\" autocomplete=\""
@@ -658,13 +772,9 @@ user_modal(struct html *h)
 		h_attr(h, "value", jstr(u, "name") != NULL ? jstr(u, "name") : "");
 		if (u != NULL)
 			h_raw(h, " readonly");
-		h_raw(h, "></label><label>Tenant <small class=\"dim\">a fleet of "
-		    "its own; empty: every fleet</small><input name=\"tenant\" "
-		    "maxlength=\"64\" spellcheck=\"false\" autocomplete=\"off\" "
-		    "placeholder=\"acme\"");
-		h_attr(h, "value", jstr(u, "tenant") != NULL ? jstr(u, "tenant") :
-		    "");
-		h_raw(h, "></label></div><fieldset class=\"toggles roles\"><legend>"
+		h_raw(h, "></label><label>Organization ");
+		organization_picker(h, jstr(u, "tenant"));
+		h_raw(h, "</label></div><fieldset class=\"toggles roles\"><legend>"
 		    "Roles</legend>");
 		it = NULL;
 		while (us.all != NULL && (r = ucl_object_iterate(jget(us.all,
@@ -891,6 +1001,29 @@ group_saved_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 	free(body);
 }
 
+static void
+organization_created(int status, const ucl_object_t *o, const char *err, void *arg)
+{
+	us.org_pending = false;
+	invited_cb(status, o, err, arg);
+}
+
+static void
+organization_assigned(int status, const ucl_object_t *o, const char *err,
+    void *arg)
+{
+	(void)o;
+	(void)arg;
+	us.org_pending = false;
+	if (status < 200 || status >= 300)
+		toast(true, "%s", err != NULL ? err : "Assignment failed");
+	else {
+		refresh_servers();
+		users_load();
+		toast(false, "Device assignment saved");
+	}
+}
+
 bool
 user_form(const char *form, const ucl_object_t *f)
 {
@@ -900,6 +1033,39 @@ user_form(const char *form, const ucl_object_t *f)
 	char			 url[200];
 	const char		*name;
 
+	if (strcmp(form, "organization-create") == 0) {
+		const char *admin = jstr(f, "admin");
+		unsigned char *json;
+
+		name = jstr(f, "name");
+		if (us.org_pending || name == NULL || admin == NULL)
+			return (true);
+		b = ucl_object_typed_new(UCL_OBJECT);
+		put(b, "name", ucl_object_fromstring(name));
+		put(b, "admin", ucl_object_fromstring(admin));
+		json = ucl_object_emit(b, UCL_EMIT_JSON_COMPACT);
+		ucl_object_unref(b);
+		us.org_pending = true;
+		rc_action(rc_c(url, sizeof(url), "users/create-organization"),
+		    (const char *)json, NULL, organization_created, strdup(admin));
+		free(json);
+		return (true);
+	}
+	if (strcmp(form, "organization-device") == 0) {
+		const char *sid = jstr(f, "host"), *tenant = jstr(f, "tenant");
+		const struct server *server = sid != NULL ? server_by_id(sid) : NULL;
+		const char *current = server != NULL ? jstr(host_entry(sid),
+		    "tenant") : NULL;
+
+		if (us.org_pending || server == NULL || server->local || tenant == NULL)
+			return (true);
+		if (strcmp(tenant, current != NULL ? current : "") == 0)
+			return (true);
+		us.org_pending = true;
+		host_leaf(sid, "tenant", *tenant != '\0' ?
+		    ucl_object_fromstring(tenant) : NULL, organization_assigned, NULL);
+		return (true);
+	}
 	if (strcmp(form, "password-set") == 0) {
 		if (jstr(f, "password") == NULL || jstr(f, "again") == NULL ||
 		    strcmp(jstr(f, "password"), jstr(f, "again")) != 0) {
@@ -923,6 +1089,11 @@ user_form(const char *form, const ucl_object_t *f)
 	b = ucl_object_typed_new(UCL_OBJECT);
 	put(b, "name", ucl_object_fromstring(name));
 	if (strcmp(form, "user") == 0) {
+		const ucl_object_t *old = find_in("users", name);
+		const char *tenant = jstr(f, "tenant"), *old_tenant = jstr(old, "tenant");
+		bool admin = jbool(old, "tenant-admin") && tenant != NULL &&
+		    old_tenant != NULL && strcmp(tenant, old_tenant) == 0;
+
 		if (jstr(f, "tenant") != NULL && jstr(f, "tenant")[0] != '\0')
 			put(b, "tenant", ucl_object_fromstring(jstr(f,
 			    "tenant")));
@@ -940,7 +1111,29 @@ user_form(const char *form, const ucl_object_t *f)
 			    ucl_object_key(v)))
 				ucl_array_append(groups, ucl_object_fromstring(
 				    ucl_object_key(v) + 2));
-		if (ucl_array_size(roles) == 0 && ucl_array_size(groups) == 0) {
+		if (old == NULL && (tenant == NULL || *tenant == '\0')) {
+			bool owner = false;
+
+			it = NULL;
+			while ((v = ucl_object_iterate(roles, &it, true)) != NULL) {
+				const char *role = jstr(find_in("roles",
+				    ucl_object_tostring(v)), "console");
+
+				if (role != NULL && strcmp(role, "owner") == 0) {
+					owner = true;
+					break;
+				}
+			}
+			if (!owner) {
+				ucl_object_unref(roles);
+				ucl_object_unref(groups);
+				ucl_object_unref(b);
+				snprintf(app.modal_error, sizeof(app.modal_error),
+				    "Choose an organization for this user");
+				return (true);
+			}
+		}
+		if (!admin && ucl_array_size(roles) == 0 && ucl_array_size(groups) == 0) {
 			ucl_object_unref(roles);
 			ucl_object_unref(groups);
 			ucl_object_unref(b);

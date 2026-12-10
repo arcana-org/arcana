@@ -882,7 +882,7 @@ part_shell(void)
 	/* The account: a button at the bar's end with the name and the
 	 * role; its menu says who is signed in and holds Log out. */
 	ATF_CHECK(js_true("document.querySelector('header .acct-btn .acct-id "
-	    "small')?.textContent === 'owner' && !document.querySelector("
+	    "small')?.textContent === 'Console owner' && !document.querySelector("
 	    "'.acct-menu.open')"));
 	shot("0a-account");
 	run("document.querySelector('header .acct-btn').click()");
@@ -938,7 +938,7 @@ part_shell(void)
 	    "'admin password set'))", 15);
 	run("document.querySelector('button[data-act=user-add]').click()");
 	wait_js("document.querySelector('.modal form[data-form=user] "
-	    "input[name=tenant]') !== null && document.querySelector('.modal "
+	    "select[name=tenant]') !== null && document.querySelector('.modal "
 	    "input[name=r_owner]') !== null", 5);
 	run("document.querySelector('.modal button[data-act=close]').click()");
 	run("document.querySelector('button[data-act=aaa-tab][data-arg=roles]')"
@@ -10449,7 +10449,7 @@ ATF_TC_BODY(pwa_notify_inventory, tc)
 	wait_js("document.querySelector('button.tab.on[data-arg=look]')", 25);
 	inventory_count("Look", 0);
 	click_when("button[data-act=set-tab][data-arg=aaa]", 10);
-	inventory_count("AAA", 0);
+	inventory_count("Access", 0);
 	click_when("button[data-act=set-tab][data-arg=console]", 10);
 	wait_js("document.querySelectorAll('table.safehosts tbody tr').length "
 	    "=== 2 && document.querySelector('table.safehosts').textContent."

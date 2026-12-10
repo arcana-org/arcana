@@ -796,6 +796,7 @@ action(struct http_request *req, struct cyang_write *w)
 	if (strcmp(req->path, CYANG_DATA "tokens/create") != 0 &&
 	    strcmp(req->path, CYANG_DATA "enrolment/create-token") != 0 &&
 	    strcmp(req->path, CYANG_DATA "runs/clear") != 0 &&
+	    strcmp(req->path, CYANG_DATA "users/create-organization") != 0 &&
 	    !action_at(req->path, "users", "user", "invite", key,
 	    sizeof(key)) &&
 	    !action_at(req->path, "workflows", "workflow", "run", key,
@@ -887,6 +888,13 @@ action(struct http_request *req, struct cyang_write *w)
 		w->action = true;
 		ucl_object_unref(body);
 		return (start_save(w));
+	} else if (strcmp(req->path, CYANG_DATA "users/create-organization") == 0) {
+		if ((rc = users_yang_organization(req, in, &w->changes, &w->output,
+		    why, sizeof(why))) == 0) {
+			w->action = true;
+			ucl_object_unref(body);
+			return (start_save(w));
+		}
 	} else if (action_at(req->path, "users", "user", "invite", key,
 	    sizeof(key))) {
 		if ((rc = users_yang_invite(req, key, &w->changes, &w->output,

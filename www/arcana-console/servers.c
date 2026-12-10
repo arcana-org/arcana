@@ -2470,6 +2470,18 @@ servers_yang_changes(struct http_request *req, const ucl_object_t *was,
 			return (403);
 		}
 		t = ucl_str(e, "tenant");
+		if (((t != NULL && *t != '\0') || *rt != '\0') &&
+		    strncmp(ucl_str(e, "uri"), "unix:", 5) == 0) {
+			snprintf(why, len, "host %s: a console-local agent cannot "
+			    "belong to an organization", id);
+			return (403);
+		}
+		if (*rt == '\0' && !same_str(t, ucl_str(o, "tenant")) &&
+		    !owner_asks(req)) {
+			snprintf(why, len, "host %s: a console owner assigns "
+			    "organizations", id);
+			return (403);
+		}
 		if (rt[0] != '\0' && t != NULL && strcmp(t, rt) != 0) {
 			snprintf(why, len, "host %s: a user of tenant %s keeps "
 			    "that tenant's hosts", id, rt);

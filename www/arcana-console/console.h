@@ -457,6 +457,7 @@ bool		 principal_may(const struct principal *, const char *,
 const char	*principal_who(const struct principal *, char *, size_t);
 bool		 principal_reach(const struct principal *, const char *,
 		    enum role, char *, size_t);
+bool		 principal_build_at(const struct principal *, const char *);
 bool		 principal_host_endpoint(const struct principal *, const char *,
 		    enum role, char **, char **);
 enum role	 principal_host_at(const struct principal *, const char *);
@@ -847,6 +848,8 @@ ucl_object_t	*roles_yang(void);
 ucl_object_t	*groups_yang(void);
 int		 users_yang_changes(struct http_request *, const ucl_object_t *,
 		    const ucl_object_t *, ucl_object_t **, char *, size_t);
+int		 users_yang_organization(struct http_request *, const ucl_object_t *,
+		    ucl_object_t **, ucl_object_t **, char *, size_t);
 int		 users_yang_invite(struct http_request *, const char *,
 		    ucl_object_t **, ucl_object_t **, char *, size_t);
 int		 users_save(const ucl_object_t *, char *, size_t);

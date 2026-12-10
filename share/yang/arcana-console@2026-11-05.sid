@@ -3480,6 +3480,56 @@
         "namespace": "data",
         "identifier": "/arcana-console:hosts/host/undo-commit/output",
         "sid": "97429"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-console:users/create-organization",
+        "sid": "96007"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-console:users/create-organization/input",
+        "sid": "96008"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-console:users/create-organization/input/name",
+        "sid": "96009"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-console:users/create-organization/input/admin",
+        "sid": "96010"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-console:users/create-organization/output",
+        "sid": "96011"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-console:users/create-organization/output/token",
+        "sid": "96012"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-console:users/create-organization/output/expires",
+        "sid": "96013"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-console:users/organization",
+        "sid": "96014"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-console:users/organization/name",
+        "sid": "96015"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-console:users/user/tenant-admin",
+        "sid": "96016"
       }
     ]
   }

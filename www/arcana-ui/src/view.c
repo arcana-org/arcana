@@ -289,7 +289,8 @@ topbar(struct html *h)
 		h_raw(h, "</b>");
 		if (app.console_role[0] != '\0') {
 			h_raw(h, "<small>");
-			h_txt(h, app.console_role);
+			h_txt(h, strcmp(app.console_role, "owner") == 0 ? "Console owner" :
+			    app.console_role);
 			h_raw(h, "</small>");
 		}
 		h_fmt(h, "</span></button><div class=\"acct-menu%s\" role=\"menu\">"
@@ -299,7 +300,13 @@ topbar(struct html *h)
 		h_raw(h, "</b>");
 		if (app.console_role[0] != '\0') {
 			h_raw(h, "<span>Role: ");
-			h_txt(h, app.console_role);
+			h_txt(h, strcmp(app.console_role, "owner") == 0 ? "Console owner" :
+			    app.console_role);
+			h_raw(h, "</span>");
+		}
+		if (app.tenant[0] != '\0') {
+			h_raw(h, "<span>Organization ");
+			h_txt(h, app.tenant);
 			h_raw(h, "</span>");
 		}
 		h_raw(h, "</div>");
@@ -1633,7 +1640,7 @@ static const struct {
 } settabs[] = {
 	{ SET_LOOK, "look", "Look" },
 	{ SET_NOTIFY, "notify", "Notifications" },
-	{ SET_AAA, "aaa", "AAA" },
+	{ SET_AAA, "aaa", "Access" },
 	{ SET_CONSOLE, "console", "Console" },
 	{ SET_UPDATE, "update", "Update" },
 	{ SET_CA, "ca", "Certificate authority" },
@@ -2814,6 +2821,15 @@ pkg_repo_select(struct html *h, const char *action)
 	h_raw(h, "</select></label>");
 }
 
+static bool
+shared_build_host(const char *id)
+{
+	const char *tenant = jstr(host_entry(id), "tenant");
+
+	return (strcmp(app.console_role, "owner") == 0 &&
+	    (tenant == NULL || *tenant == '\0'));
+}
+
 static void
 modal(struct html *h)
 {
@@ -3326,10 +3342,12 @@ modal(struct html *h)
 		h_txt(h, s->name);
 		h_raw(h, "</b> builds from <code>");
 		h_txt(h, app.agent_source);
-		h_raw(h, "</code>.</p><p><b>Build only</b> saves the binary for "
-		    "the Console to distribute. <b>Install and restart</b> installs "
-		    "the Agent and its support files here, then restarts the "
-		    "Agent service.</p>");
+		h_raw(h, "</code>.</p><p>");
+		if (shared_build_host(s->id))
+			h_raw(h, "<b>Build only</b> saves the binary for the Console "
+			    "to distribute. ");
+		h_raw(h, "<b>Install and restart</b> installs the Agent and its "
+		    "support files here, then restarts the Agent service.</p>");
 		break;
 	}
 	case MODAL_AGENT_UPDATE:
@@ -3428,10 +3446,13 @@ modal(struct html *h)
 			h_raw(h, "<button class=\"primary\">Update</button>");
 			break;
 		case MODAL_AGENT_REINSTALL:
-			if (server_by_id(app.confirm.arg) != NULL)
-				h_raw(h, "<button class=\"ghost\" name=\"mode\" value=\"build\">"
-				    "Build only</button><button class=\"primary\" "
-				    "name=\"mode\" value=\"install\">Install and restart</button>");
+			if (server_by_id(app.confirm.arg) != NULL) {
+				if (shared_build_host(app.confirm.arg))
+					h_raw(h, "<button class=\"ghost\" name=\"mode\" "
+					    "value=\"build\">Build only</button>");
+				h_raw(h, "<button class=\"primary\" name=\"mode\" "
+				    "value=\"install\">Install and restart</button>");
+			}
 			break;
 		case MODAL_IF_ADDRESS:
 			h_raw(h, app.confirm.value[0] != '\0' ? "<button class=\""

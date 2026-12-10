@@ -81,21 +81,31 @@ module: arcana-console
   |        +--ro id?      string
   |        +--ro token?   string
   +--rw users
+  |  +--ro organization* [name]
+  |  |  +--ro name    name
   |  +--rw user* [name]
-  |     +--rw name              name
-  |     +--rw tenant?           name
-  |     +--rw role*             -> /arcc:roles/arcc:role/arcc:name
-  |     +--rw group*            -> /arcc:groups/arcc:group/arcc:name
-  |     +--ro created?          yang:date-and-time
-  |     +--ro console-role?     enumeration
-  |     +--ro keys?             uint32
-  |     +--ro invitations?      uint32
-  |     +--ro has-password?     boolean
-  |     +--ro from-directory?   boolean
-  |     +---x invite
-  |        +--ro output
-  |           +--ro token?     string
-  |           +--ro expires?   yang:date-and-time
+  |  |  +--rw name              name
+  |  |  +--rw tenant?           name
+  |  |  +--rw role*             -> /arcc:roles/arcc:role/arcc:name
+  |  |  +--rw group*            -> /arcc:groups/arcc:group/arcc:name
+  |  |  +--ro created?          yang:date-and-time
+  |  |  +--ro console-role?     enumeration
+  |  |  +--ro keys?             uint32
+  |  |  +--ro invitations?      uint32
+  |  |  +--ro has-password?     boolean
+  |  |  +--ro tenant-admin?     boolean
+  |  |  +--ro from-directory?   boolean
+  |  |  +---x invite
+  |  |     +--ro output
+  |  |        +--ro token?     string
+  |  |        +--ro expires?   yang:date-and-time
+  |  +---x create-organization
+  |     +---w input
+  |     |  +---w name     name
+  |     |  +---w admin    name
+  |     +--ro output
+  |        +--ro token?     string
+  |        +--ro expires?   yang:date-and-time
   +--rw roles
   |  +--rw role* [name]
   |     +--rw name          name

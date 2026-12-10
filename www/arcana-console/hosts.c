@@ -2376,6 +2376,8 @@ call_access(struct call *c)
 {
 	char	*uri, *peer;
 
+	if (c->op == OP_AGENT_BUILD && !principal_build_at(&acting, c->uri))
+		return ("a Console owner publishes shared Agent builds from a platform device");
 	if (c->op != OP_TRANSPORT || !c->reads || c->sid[0] == '\0')
 		return (hosts_may(c->uri, call_need(c)));
 	/* A queued status read follows the host ID after a move publishes. */
@@ -3692,6 +3694,8 @@ connected:
 		if (ucl_str(top, "sha256") == NULL ||
 		    strcmp(sha, ucl_str(top, "sha256")) != 0)
 			msg = "the program does not match its SHA-256";
+		else if (!principal_build_at(&acting, c->uri))
+			msg = "shared Agent build permission changed during the build";
 		else
 			msg = agent_keep(bin, binlen, sha, ucl_str(top, "version"));
 		if (msg != NULL) {
