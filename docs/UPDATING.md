@@ -141,6 +141,16 @@ the program as it is, within its frame. Once the agent is bigger than
 that, such a host cannot be sent it, and the console says so; `pkg
 upgrade arcana` there updates it instead.
 
+### Console 0.495.38 and Agent 0.352.39
+
+- The root Agent provisions its dedicated `_arcanabuild` account on
+  startup if it is missing. Git and make run with the account's UID
+  and group credentials.
+- The Console requires HTTPS on every TCP listener, including loopback.
+  The Agent requires authenticated TLS on TCP and DTLS on SCTP.
+- The Console can schedule Agent and Console updates. A full Agent
+  installation includes the supporting files and rc.d scripts.
+
 ### Console 0.495.37
 
 - Mounted host requests and live host read streams leave one worker
