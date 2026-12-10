@@ -3368,6 +3368,11 @@
       },
       {
         "namespace": "data",
+        "identifier": "/arcana-console:hosts/host/console-update/input/agent-only",
+        "sid": "92465"
+      },
+      {
+        "namespace": "data",
         "identifier": "/arcana-console:hosts/host/inspection-ca",
         "sid": "95920"
       },

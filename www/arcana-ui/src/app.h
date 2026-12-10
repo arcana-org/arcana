@@ -707,7 +707,11 @@ struct app {
 	char		 token_value[80];	/* a new one's value, shown once */
 	ucl_object_t	*build_reply;	/* a build that needs the user: host keys */
 	char		 build_sid[9];	/* and the host it was asked of */
-	bool		 build_console;	/* it was the console's own update */
+	enum arc_build_mode {
+		ARC_BUILD_AGENT,
+		ARC_INSTALL_AGENT,
+		ARC_INSTALL_CONSOLE,
+	} build_mode;
 	ucl_object_t	*yang;		/* the operations' YANG, yang.json */
 	bool		 yang_loading;
 	bool		 yang_failed;
@@ -882,7 +886,7 @@ void		 agent_update(struct server *, bool, bool);
 bool		 version_older(const char *, const char *);
 void		 fmt_bytes(char *, size_t, int64_t);
 void		 notes_load(const char *, const char *, const char *, bool);
-void		 agent_build(struct server *, const char *, bool);
+void		 agent_build(struct server *, const char *, enum arc_build_mode);
 void		 agent_restarts(double);
 void		 op_cancel(struct op *);
 void		 op_done(struct op *, bool, const ucl_object_t *, const char *);

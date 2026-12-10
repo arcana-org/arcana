@@ -2646,9 +2646,11 @@ int		 do_source_log(struct work *, const char *, const char *,
 		    struct source_log_rsp *);
 
 int		 do_console_update(struct work *, const char *, const char *,
-		    const char *, const char *, struct build_rsp *);
+		    const char *, const char *, bool, const char *,
+		    struct build_rsp *);
 
 /* ira/update.c */
+int		 agent_version_cmp(const char *, const char *);
 int		 do_agent_update(struct work *, const uint8_t *, size_t,
 		    size_t, const struct agent_update *, struct build_rsp *);
 void		 service_restart(const char *);

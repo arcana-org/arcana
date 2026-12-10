@@ -494,7 +494,8 @@ module: arcana-console
   |     |     +--ro result?   anydata
   |     +---x console-update
   |     |  +---w input
-  |     |  |  +---w host-keys?   string
+  |     |  |  +---w host-keys?    string
+  |     |  |  +---w agent-only?   boolean
   |     |  +--ro output
   |     |     +--ro result?   anydata
   |     +---x export-configuration

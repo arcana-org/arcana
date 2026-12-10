@@ -91,8 +91,8 @@ update_statement(struct work *w, const char *version, const char *sha256,
  * a.b.c against x.y.z, as numbers: <0, 0 or >0; a version that is no
  * such triple is the oldest.
  */
-static int
-version_cmp(const char *a, const char *b)
+int
+agent_version_cmp(const char *a, const char *b)
 {
 	unsigned long	 x[3], y[3];
 	int		 i;
@@ -257,7 +257,7 @@ agent_install(struct work *w, const uint8_t *data, size_t len,
 		(void)unlink(new);
 		return (0);
 	}
-	if (version_cmp(rsp->agent_version, ARCANA_AGENT_VERSION) < 0 &&
+	if (agent_version_cmp(rsp->agent_version, ARCANA_AGENT_VERSION) < 0 &&
 	    !u->downgrade) {
 		step_end(w, s, false, "older");
 		rsp->error = wfmt(w, "the program is %s, older than the running "

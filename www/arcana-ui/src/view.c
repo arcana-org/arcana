@@ -2525,6 +2525,29 @@ set_update(struct html *h)
 		h_fmt(h, "<div class=\"actions\"><button class=\"primary\"%s>"
 		    "Save update settings</button></div></form>",
 		    app.modal_busy ? " disabled" : "");
+		h_raw(h, "<div class=\"upd\"><h3>Automatic updates</h3>");
+		if (app.nservers > 0 && app.agent_source[0] != '\0') {
+			h_raw(h, "<p>Review and save a workflow to check the "
+			    "repository on a schedule and install new commits.</p>"
+			    "<div class=\"actions\">"
+			    "<button class=\"ghost\" data-act=\"wf-schedule-updates\" "
+			    "data-arg=\"agents\">Schedule Agent updates</button>");
+			if (self != NULL)
+				h_raw(h, "<button class=\"ghost\" "
+				    "data-act=\"wf-schedule-updates\" data-arg=\"console\">"
+				    "Schedule Console updates</button><button class=\"ghost\" "
+				    "data-act=\"wf-schedule-updates\" data-arg=\"both\">"
+				    "Schedule both</button>");
+			h_raw(h, "</div>");
+			if (self == NULL)
+				h_raw(h, "<p>To schedule native Console updates, "
+				    "add its host through the local Agent socket.</p>");
+		} else {
+			h_raw(h, "<p>Set the repository and add an Agent to "
+			    "schedule updates.</p>");
+		}
+		h_raw(h, "<button class=\"ghost small\" data-act=\"select-workflows\">"
+		    "Manage workflows</button></div>");
 	}
 	h_raw(h, "<div class=\"upd\"><h3>Console</h3><p>Arcana console <b>");
 	h_txt(h, app.version[0] != '\0' ? app.version : "?");

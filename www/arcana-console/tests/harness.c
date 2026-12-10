@@ -870,8 +870,11 @@ start(const atf_tc_t *tc, int port, const char *webroot)
 	    "*\" showconfig \"*|*\" -V OPTIONS_FILE \"*) exec /usr/bin/make "
 	    "\"$@\" ;;\n"
 	    "*\" -V .OBJDIR \"*) echo \"$dir/obj\" ;;\n"
+	    "*\" WITHOUT_CONSOLE=yes install \"*) echo \"$*\" >> agent-installs ;;\n"
+	    "*\" WITHOUT_CONSOLE=yes -j\"*) dir=\"$dir/usr.sbin/arcana-agent\"; "
+	    "mkdir -p \"$dir/obj\" && cp '%s' \"$dir/obj/arcana-agent\" ;;\n"
 	    "*/usr.sbin/arcana-agent*) mkdir -p \"$dir/obj\" && "
-	    "cp '%s' \"$dir/obj/arcana-agent\" ;;\nesac\n", jgd);
+	    "cp '%s' \"$dir/obj/arcana-agent\" ;;\nesac\n", jgd, jgd);
 	/* ssh-keyscan: the key ./hostkey.pub, made by the test that asks. */
 	put("fake-keyscan", "#!/bin/sh\nfor a; do last=$a; done\n"
 	    "echo \"$last $(cut -d' ' -f1,2 hostkey.pub)\"\n");

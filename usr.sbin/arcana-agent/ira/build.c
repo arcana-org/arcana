@@ -60,6 +60,7 @@
 #include <ucl.h>
 
 #include "agent.h"
+#include "agent_version.h"
 #include "zprog.h"
 
 #define	VERSION_PREFIX	"arcana-agent "
@@ -986,6 +987,23 @@ cloned:
 	return (true);
 }
 
+static const char *
+built_agent_version(struct work *w, const char *prog, bool unpriv)
+{
+	struct execres res;
+	const char *const argv[] = { prog, "-V", NULL };
+	const char *nl;
+
+	if (run_as(w, unpriv, argv, &res) != 0 || res.outlen <=
+	    strlen(VERSION_PREFIX) || strncmp(res.out, VERSION_PREFIX,
+	    strlen(VERSION_PREFIX)) != 0)
+		return (NULL);
+	nl = memchr(res.out, '\n', res.outlen);
+	return (wstrndup(w, res.out + strlen(VERSION_PREFIX),
+	    (nl != NULL ? (size_t)(nl - res.out) : res.outlen) -
+	    strlen(VERSION_PREFIX)));
+}
+
 static int
 agent_build(struct work *w, const char *source, const char *ref,
     const char *accepted, const char *sshkey, struct build_rsp *rsp)
@@ -1130,19 +1148,10 @@ agent_build(struct work *w, const char *source, const char *ref,
 	logmsg(LOG_NOTICE, "built %s: %zu bytes, SHA-256 %s", prog, off, sha);
 
 	/* What it says it is. */
-	argv[0] = prog;
-	argv[1] = "-V";
-	argv[2] = NULL;
-	if (run_as(w, unpriv, argv, &res) != 0 || res.outlen <= strlen(
-	    VERSION_PREFIX) || strncmp(res.out, VERSION_PREFIX, strlen(
-	    VERSION_PREFIX)) != 0) {
+	if ((rsp->agent_version = built_agent_version(w, prog, unpriv)) == NULL) {
 		rsp->error = "what was built does not run as arcana-agent";
 		return (0);
 	}
-	nl = memchr(res.out, '\n', res.outlen);
-	rsp->agent_version = wstrndup(w, res.out + strlen(VERSION_PREFIX),
-	    (nl != NULL ? (size_t)(nl - res.out) : res.outlen) -
-	    strlen(VERSION_PREFIX));
 	s = step_begin(w, STEP_LIB, "deflate(3)", "%zu bytes to gzip", off);
 	if (zprog_deflate(bin, off, &z, &zlen) != 0) {
 		step_end(w, s, false, "failed");
@@ -1269,7 +1278,8 @@ console_build_jobs(void)
  */
 static int
 console_update(struct work *w, const char *source, const char *ref,
-    const char *accepted, const char *sshkey,
+    const char *accepted, const char *sshkey, bool agent_only,
+    const char *expected,
     struct build_rsp *rsp)
 {
 	struct fetched	 f;
@@ -1291,17 +1301,44 @@ console_update(struct work *w, const char *source, const char *ref,
 		rsp->fingerprints.n = f.fingerprints.n;
 		return (0);
 	}
+	if (expected != NULL && (f.commit == NULL ||
+	    strcmp(expected, f.commit) != 0)) {
+		rsp->error = "the checked commit changed before the build";
+		return (0);
+	}
 	(void)clock_gettime(CLOCK_REALTIME, &fetched);
 	n = 0;
 	argv[n++] = opts.make_bin;
 	argv[n++] = "-C";
 	argv[n++] = src;
 	argv[n++] = "MK_TESTS=no";
+	if (agent_only)
+		argv[n++] = "WITHOUT_CONSOLE=yes";
 	argv[n] = wfmt(w, "-j%u", console_build_jobs());
 	argv[n + 1] = NULL;
 	if (run_as(w, unpriv, argv, &res) != 0) {
 		rsp->error = wtext(w, exec_error(w, &res, "make"));
 		return (0);
+	}
+	if (agent_only) {
+		const char *const obj[] = { opts.make_bin, "-C",
+		    wfmt(w, "%s/usr.sbin/arcana-agent", src),
+		    "WITHOUT_CONSOLE=yes", "-V", ".OBJDIR", NULL };
+		const char *prog;
+
+		if (run_as(w, unpriv, obj, &res) != 0 || res.outlen < 2) {
+			rsp->error = wtext(w, exec_error(w, &res, "make -V .OBJDIR"));
+			return (0);
+		}
+		prog = wfmt(w, "%.*s/arcana-agent",
+		    (int)strcspn(res.out, "\n"), res.out);
+		rsp->agent_version = built_agent_version(w, prog, unpriv);
+		if (rsp->agent_version == NULL ||
+		    agent_version_cmp(rsp->agent_version, ARCANA_AGENT_VERSION) < 0) {
+			rsp->error = "the source did not build a supported Agent "
+			    "version at least as new as the running Agent";
+			return (0);
+		}
 	}
 	/* What root's make install reads: the commit's, as fetched. */
 	s = step_begin(w, STEP_FILE, "check", "%s at %s", src, f.commit !=
@@ -1608,13 +1645,15 @@ do_source_log(struct work *w, const char *source, const char *ref,
 
 int
 do_console_update(struct work *w, const char *source, const char *ref,
-    const char *accepted, const char *sshkey,
+    const char *accepted, const char *sshkey, bool agent_only,
+    const char *expected,
     struct build_rsp *rsp)
 {
 	int	rc;
 
 	exec_set_home(w, opts.build_dir);
-	rc = console_update(w, source, ref, accepted, sshkey, rsp);
+	rc = console_update(w, source, ref, accepted, sshkey, agent_only,
+	    expected, rsp);
 	exec_set_home(w, NULL);
 	return (rc);
 }

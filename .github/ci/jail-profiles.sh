@@ -40,6 +40,12 @@ native_checks()
     sh tests/agent-listeners.sh /var/tmp/arcana
     sh tests/test-profiles/smoke-job.sh /var/tmp/arcana
     sh tests/wireguard-base.sh /var/tmp/arcana
+    workflow_tests=$(mktemp -d)
+    chown nobody "$workflow_tests"
+    su -m nobody -c "cd '$workflow_tests' && HOME='$workflow_tests' kyua test \
+      -r '$workflow_tests/results.db' \
+      -k /var/tmp/arcana/obj/www/arcana-console/tests/Kyuafile \
+      console_test:workflows_agent_install"
 }
 
 # FreeBSD CI always packs /meta back into the second drive before shutdown.

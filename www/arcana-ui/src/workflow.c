@@ -858,6 +858,9 @@ static const struct {
 	{ "agents", "update every host's agent",
 	    "Sends the agent the console keeps to every host it has, each "
 	    "restarted with it, one after the other." },
+	{ "install-agents", "install Agents from the repository",
+	    "Builds and installs the Agent and its support files on each host "
+	    "from one checked commit." },
 	{ "console", "update the console",
 	    "Builds all of Arcana on the host the console runs on (a server "
 	    "added by its local socket) and installs it; the console "
@@ -877,12 +880,9 @@ static const struct {
 	    "\"hosts\": [\"${LOCAL}\"], \"steps\": ["
 	    "{\"id\": \"check\", \"name\": \"Is there a newer commit\", "
 	    "\"arcana\": \"check\"}, "
-	    "{\"id\": \"build\", \"name\": \"Build the agent\", "
-	    "\"arcana\": \"build\", \"when\": {\"step\": \"check\", "
-	    "\"path\": \"new\", \"op\": \"eq\", \"value\": \"true\"}}, "
-	    "{\"id\": \"agents\", \"name\": \"Every host's agent\", "
-	    "\"arcana\": \"agents\", \"when\": {\"step\": \"check\", "
-	    "\"path\": \"new_agents\", \"op\": \"eq\", \"value\": \"true\"}}, "
+	    "{\"id\": \"agents\", \"name\": \"Install Agents and support files\", "
+	    "\"arcana\": \"install-agents\", \"when\": {\"step\": \"check\", "
+	    "\"path\": \"new_install\", \"op\": \"eq\", \"value\": \"true\"}}, "
 	    "{\"id\": \"console\", \"name\": \"The console itself\", "
 	    "\"arcana\": \"console\", \"when\": {\"step\": \"check\", "
 	    "\"path\": \"new_console\", \"op\": \"eq\", \"value\": "
@@ -988,6 +988,37 @@ draft_template(const char *name)
 	wf.draft = o;
 	wf.nexpr = 0;	/* the fields' of another */
 	return (true);
+}
+
+static void
+draft_updates(const char *target)
+{
+	const ucl_object_t *step;
+	ucl_object_t *steps;
+	ucl_object_iter_t it = NULL;
+	const char *id;
+
+	if (!draft_template("arcana-update"))
+		return;
+	steps = ucl_object_typed_new(UCL_ARRAY);
+	while ((step = ucl_object_iterate(jget(wf.draft, "steps"), &it,
+	    true)) != NULL) {
+		id = jstr(step, "id");
+		if (strcmp(id, "check") == 0 || strcmp(target, "both") == 0 ||
+		    strcmp(id, target) == 0)
+			ucl_array_append(steps, ucl_object_copy(step));
+	}
+	ucl_object_insert_key(wf.draft, steps, "steps", 0, true);
+	if (strcmp(target, "agents") == 0)
+		ucl_object_insert_key(wf.draft, ucl_object_fromstring(
+		    "Automatic Agent updates"), "name", 0, true);
+	else if (strcmp(target, "console") == 0)
+		ucl_object_insert_key(wf.draft, ucl_object_fromstring(
+		    "Automatic Console updates"), "name", 0, true);
+	workflows_open();
+	wf.error[0] = '\0';
+	wf.mode = WM_EDIT;
+	wf.sel = -2;
 }
 
 /* A span of seconds in a few characters: 0.8 s, 42 s, 3 min, 2 h 5 min. */
@@ -3374,6 +3405,12 @@ workflows_action(const char *act, const char *arg, const char *value)
 	}
 	if (strcmp(act, "select-workflows") == 0) {
 		workflows_open();
+		return (true);
+	}
+	if (strcmp(act, "wf-schedule-updates") == 0) {
+		if (strcmp(arg, "agents") == 0 || strcmp(arg, "console") == 0 ||
+		    strcmp(arg, "both") == 0)
+			draft_updates(arg);
 		return (true);
 	}
 	if (strncmp(act, "wf-", 3) != 0 && strncmp(act, "input:wf", 8) != 0 &&

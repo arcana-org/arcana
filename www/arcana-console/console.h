@@ -604,7 +604,7 @@ char		*hosts_submit(const char *, const char *, const char *,
 char		*hosts_job(const char *, const char *, const char *, uint64_t,
 		    int *);
 char		*hosts_arcana(const char *, const char *, const char *,
-		    const char *, int *);
+		    const char *, const char *, int *);
 char		*hosts_read(const char *, const char *, const char *,
 		    const char *, int *);
 ucl_object_t	*sdwan_ready(const ucl_object_t *, ucl_object_t *);

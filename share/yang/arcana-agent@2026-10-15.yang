@@ -671,6 +671,17 @@ module arcana-agent {
          updates itself, through the agent of its host.";
       input {
         uses repository;
+        leaf agent-only {
+          type boolean;
+          description
+            "Install the Agent and its support files, then restart the
+             Agent service.";
+        }
+        leaf expected-commit {
+          type string;
+          description
+            "The checked source commit that must be installed.";
+        }
       }
       output {
         uses fetched;

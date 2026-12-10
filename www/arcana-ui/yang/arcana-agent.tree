@@ -148,10 +148,12 @@ module: arcana-agent
      |     +--ro program-size?   uint32
      +---x console-update
      |  +---w input
-     |  |  +---w source       string
-     |  |  +---w ref?         string
-     |  |  +---w host-keys?   string
-     |  |  +---w ssh-key?     string
+     |  |  +---w source             string
+     |  |  +---w ref?               string
+     |  |  +---w host-keys?         string
+     |  |  +---w ssh-key?           string
+     |  |  +---w agent-only?        boolean
+     |  |  +---w expected-commit?   string
      |  +--ro output
      |     +--ro host-keys?     string
      |     +--ro fingerprint*   string

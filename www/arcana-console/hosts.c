@@ -248,6 +248,8 @@ struct call {
 	uint64_t		 jobid;		/* job, job-cancel */
 	bool			 restart;	/* agent-update */
 	bool			 downgrade;	/* agent-update: an older one */
+	bool			 agent_only;	/* source installation */
+	char			 expected_commit[65];
 	char			*host_keys;	/* agent-build: confirmed */
 	char			*text;		/* bird-config: the new text */
 	struct rcreq		*rc;		/* restconf: what is asked */
@@ -3600,8 +3602,9 @@ connected:
 		/* arcana-agent's console-update (yhostjson.c). */
 		ysteps_begin(conn, c, &ys);
 		error = yh_console_update(conn, cfg.agent_source,
-		    cfg.agent_ref, c->host_keys, cfg.agent_ssh_key, &e, ywhy,
-		    sizeof(ywhy));
+		    cfg.agent_ref, c->host_keys, cfg.agent_ssh_key, c->agent_only,
+		    c->expected_commit[0] != '\0' ? c->expected_commit : NULL,
+		    &e, ywhy, sizeof(ywhy));
 		ysteps_end(conn, &ys, &steps, &nsteps);
 		if (!fetch_put(top, error, e, ywhy, &ok))
 			goto yfail;
@@ -4134,7 +4137,18 @@ api_agent_build(struct http_request *req)
 		return (reply_error(req, 409, "unconfigured", "agent_source "
 		    "in web.conf names no repository to build from"));
 	}
-	if (c->op == OP_CONSOLE_UPDATE && strncmp(c->uri, "unix:", 5) != 0) {
+	/* {"host_keys": "..."}: the lines the user confirmed. */
+	if ((body = read_json(req)) != NULL) {
+		if ((v = ucl_object_lookup(body, "host_keys")) != NULL &&
+		    ucl_object_type(v) == UCL_STRING)
+			c->host_keys = xstrdup(ucl_object_tostring(v));
+		c->agent_only = c->op == OP_CONSOLE_UPDATE &&
+		    ucl_flag(body, "agent_only");
+		ucl_object_unref(body);
+	}
+	if (c->op == OP_CONSOLE_UPDATE && !c->agent_only &&
+	    strncmp(c->uri, "unix:", 5) != 0) {
+		free(c->host_keys);
 		free(c->sname);
 		free(c->uri);
 		free(c->peer);
@@ -4142,13 +4156,6 @@ api_agent_build(struct http_request *req)
 		return (reply_error(req, 409, "remote", "the console is "
 		    "updated through the agent of the host it runs on: a "
 		    "server added by its local socket"));
-	}
-	/* {"host_keys": "..."}: the lines the user confirmed. */
-	if ((body = read_json(req)) != NULL) {
-		if ((v = ucl_object_lookup(body, "host_keys")) != NULL &&
-		    ucl_object_type(v) == UCL_STRING)
-			c->host_keys = xstrdup(ucl_object_tostring(v));
-		ucl_object_unref(body);
 	}
 	return (call_start(req, c));
 }
@@ -5433,7 +5440,7 @@ hosts_job(const char *uri, const char *peer, const char *name, uint64_t id,
  */
 char *
 hosts_arcana(const char *uri, const char *peer, const char *name,
-    const char *what, int *status)
+    const char *what, const char *expected, int *status)
 {
 	static const struct {
 		const char	*what;
@@ -5444,6 +5451,7 @@ hosts_arcana(const char *uri, const char *peer, const char *name,
 		{ "agent-build", OP_AGENT_BUILD },
 		{ "agent-update", OP_AGENT_UPDATE },
 		{ "console-update", OP_CONSOLE_UPDATE },
+		{ "agent-install", OP_CONSOLE_UPDATE },
 	};
 	struct call	*c;
 	size_t		 i;
@@ -5456,6 +5464,9 @@ hosts_arcana(const char *uri, const char *peer, const char *name,
 	c = xcalloc(1, sizeof(*c));
 	c->op = ops[i].op;
 	c->restart = ops[i].op == OP_AGENT_UPDATE;
+	c->agent_only = strcmp(what, "agent-install") == 0;
+	if (expected != NULL)
+		strlcpy(c->expected_commit, expected, sizeof(c->expected_commit));
 	c->reads = ops[i].op == OP_SOURCE_HEAD || ops[i].op == OP_SOURCE_LOG;
 	return (self_call(c, uri, peer, name, what, status));
 }

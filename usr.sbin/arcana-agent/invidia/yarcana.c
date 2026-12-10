@@ -625,13 +625,14 @@ arcana_agent_agent_console_update_action(cbl_req *req,
 	(void)target;
 	if (in->source == NULL)
 		return (said(req, "a repository is needed"));
-	if ((w = ywork_told(req, a, "console update", &root)) == NULL)
+	if ((w = ywork_told(req, a, in->agent_only ? "Agent installation" :
+	    "Console update", &root)) == NULL)
 		return (ENOMEM);
 	memset(&r, 0, sizeof(r));
 	pthread_mutex_lock(&build_lock);
 	(void)do_console_update(w, in->source, in->ref != NULL &&
 	    in->ref[0] != '\0' ? in->ref : NULL, in->host_keys, in->ssh_key,
-	    &r);
+	    in->agent_only, in->expected_commit, &r);
 	pthread_mutex_unlock(&build_lock);
 	step_end(w, root, r.ok, NULL);
 	if (!r.ok && (r.host_keys != NULL || r.deploy_key != NULL)) {
@@ -641,8 +642,7 @@ arcana_agent_agent_console_update_action(cbl_req *req,
 	if (!r.ok)
 		return (said(req, r.error));
 	out->commit = r.commit;
-	/* The tree installed has this daemon in it too: both restart. */
-	restart_later(true);
+	restart_later(!in->agent_only);
 	return (0);
 }
 

@@ -42,6 +42,36 @@ display name, notifications and other application settings. The Console
 reads its listener addresses, TLS key paths and sign-in origin at startup
 from `web.conf`.
 
+### Automatic updates
+
+In **Settings → Update**, choose Agent updates, Console updates, or both,
+then review and save the workflow. Set its interval in the workflow editor.
+The schedule runs as its author and records each run in **Workflows**. A
+source update runs when the configured repository has a different commit.
+
+The Agent step checks the source commit and builds and installs the Agent
+on each managed host that still needs that commit. A newly added host or
+a failed install is picked up on the next run. Hosts need the source build
+dependencies and the build user described below. The workflow updates
+Agents before restarting the Console when both are selected. A container
+deployment can use the image's existing Podman registry auto-update.
+
+### Installing the complete Agent from source
+
+Use **Devices → Install Agent** to build and install the Agent on a host
+from the configured repository. This installs the Agent's rc.d scripts
+and supporting components with the program and then restarts the Agent.
+The host's `rc.conf` and Arcana data remain local to the installation.
+**Update binary** sends the signed executable and can bootstrap an older
+Agent that does not yet support source installation.
+
+To request a complete Agent installation through RESTCONF, invoke the
+host's `arcana-console:console-update` action with
+`{"agent-only":true}` in its input. For private repositories, confirm
+the Git server's SSH key on the target host before scheduling an update.
+
+### Manual Console update
+
 With a repository set (`agent_source`, under **Settings → Update**), the header
 of the host the console runs on, the one added by its local socket
 (`unix:/var/run/arcana-agent.sock`), has **Update console**. The agent

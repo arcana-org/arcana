@@ -1115,21 +1115,37 @@ yh_source_head(cbl_conn *conn, const char *source, const char *ref,
 
 int
 yh_console_update(cbl_conn *conn, const char *source, const char *ref,
-    const char *host_keys, const char *ssh_key, ucl_object_t **data,
+    const char *host_keys, const char *ssh_key, bool agent_only,
+    const char *expected, ucl_object_t **data,
     char *err, size_t errlen)
 {
 	struct arcana_agent_agent_console_update_input	 in;
 	struct arcana_agent_agent_console_update_output	 out;
 	cbl_yarena					*a;
+	ucl_object_t					*hello;
 	int						 error;
 
 	*data = NULL;
 	err[0] = '\0';
+	if (agent_only || expected != NULL) {
+		if ((error = yh_hello(conn, &hello, err, errlen)) != 0)
+			return (error);
+		if (!takes(hello, "agent-source-install")) {
+			ucl_object_unref(hello);
+			snprintf(err, errlen, "update the Agent binary once to enable "
+			    "checked source installations");
+			return (ENOTSUP);
+		}
+		ucl_object_unref(hello);
+	}
 	memset(&in, 0, sizeof(in));
 	in.source = source;
 	in.ref = ref != NULL && ref[0] != '\0' ? ref : NULL;
 	in.host_keys = host_keys;
 	in.ssh_key = ssh_key;
+	in.has_agent_only = agent_only;
+	in.agent_only = agent_only;
+	in.expected_commit = expected;
 	if ((a = cbl_yarena_new()) == NULL)
 		return (ENOMEM);
 	memset(&out, 0, sizeof(out));

@@ -1103,6 +1103,7 @@ module arcana-console {
               enum build;
               enum agents;
               enum console;
+              enum install-agents;
             }
             description
               "What it does to Arcana itself.";
@@ -2854,6 +2855,11 @@ module arcana-console {
             type string;
             description
               "The SSH host keys the user confirmed.";
+          }
+          leaf agent-only {
+            type boolean;
+            description
+              "Install the Agent and its support files on this host.";
           }
         }
         output {

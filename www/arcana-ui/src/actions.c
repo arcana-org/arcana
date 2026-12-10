@@ -32,6 +32,7 @@ struct ctx {
 	char	jail[256];
 	char	name[128];
 	int	op;
+	enum arc_build_mode build_mode;
 	bool	user;
 	bool	prefetch;	/* initial jail and host reads after discovery */
 	bool	dry_run;
@@ -5108,9 +5109,12 @@ agent_build_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 	if (status == 200 && !ok)
 		err = jstr(o, "error");
 	op_done(op_find(c->op), ok, o, err);
-	if (ok && c->dry_run)
+	if (ok && c->build_mode == ARC_INSTALL_CONSOLE)
 		toast(false, "%s installed the console from the repository; "
 		    "it restarts, and this page reconnects", c->name);
+	else if (ok && c->build_mode == ARC_INSTALL_AGENT)
+		toast(false, "%s installed the Agent and its support files",
+		    c->name);
 	else if (ok)
 		toast(false, "%s built arcana-agent %s: the console sends it "
 		    "from now on", c->name, jstr(o, "version") != NULL ?
@@ -5125,12 +5129,13 @@ agent_build_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 			ucl_object_unref(app.build_reply);
 		app.build_reply = ucl_object_ref((ucl_object_t *)(uintptr_t)o);
 		snprintf(app.build_sid, sizeof(app.build_sid), "%s", c->sid);
-		app.build_console = c->dry_run;
+		app.build_mode = c->build_mode;
 		app.modal = MODAL_HOST_KEY;
 		app.modal_error[0] = '\0';
 	} else
-		toast(true, "%s: %s: %s", c->name, c->dry_run ? "console not "
-		    "updated" : "agent not built", err != NULL ? err :
+		toast(true, "%s: %s: %s", c->name, c->build_mode ==
+		    ARC_BUILD_AGENT ? "Agent build failed" : "installation failed",
+		    err != NULL ? err :
 		    "failed");
 	/* Which build the console has decides who is offered an update. */
 	check_health();
@@ -5188,30 +5193,35 @@ notes_load(const char *component, const char *from, const char *to,
 }
 
 void
-agent_build(struct server *s, const char *host_keys, bool console)
+agent_build(struct server *s, const char *host_keys, enum arc_build_mode mode)
 {
 	struct ctx	*c;
 	struct op	*op;
-	char		 url[200], *q, *body;
+	ucl_object_t	*input;
+	char		 url[200], *body;
 
 	c = ctx_new();
 	snprintf(c->sid, sizeof(c->sid), "%s", s->id);
 	snprintf(c->name, sizeof(c->name), "%s", s->name);
-	c->dry_run = console;		/* which of the two this is */
-	op = op_new(console ? "update console" : "build agent", s->name);
+	c->build_mode = mode;
+	op = op_new(mode == ARC_INSTALL_CONSOLE ? "update console" :
+	    mode == ARC_INSTALL_AGENT ? "install agent" : "build agent", s->name);
 	c->op = op->id;
 	app.trace_op = op->id;
 	app.dock_open = true;
-	rc_c(url, sizeof(url), "hosts/host=%s/%s", rc_key(s->id), console ?
-	    "console-update" : "agent-build");
-	if (host_keys == NULL) {
+	rc_c(url, sizeof(url), "hosts/host=%s/%s", rc_key(s->id),
+	    mode == ARC_BUILD_AGENT ? "agent-build" : "console-update");
+	if (host_keys == NULL && mode != ARC_INSTALL_AGENT) {
 		rc_verb(url, NULL, NULL, agent_build_cb, c);
 		return;
 	}
-	q = json_quote(host_keys);
-	if (asprintf(&body, "{\"host-keys\":%s}", q) == -1)
-		abort();
-	free(q);
+	input = ucl_object_typed_new(UCL_OBJECT);
+	if (host_keys != NULL)
+		kput(input, "host-keys", ucl_object_fromstring(host_keys));
+	if (mode == ARC_INSTALL_AGENT)
+		kput(input, "agent-only", ucl_object_frombool(true));
+	body = emit(input);
+	ucl_object_unref(input);
 	rc_verb(url, body, NULL, agent_build_cb, c);
 	free(body);
 }

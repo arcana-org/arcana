@@ -746,7 +746,7 @@ view_devices(struct html *h)
 			    "agent-update\" title=\"Send this host the "
 			    "console's arcana-agent\"");
 			h_attr(h, "data-arg", jstr(r, "id"));
-			h_raw(h, ">Update</button>");
+			h_raw(h, ">Update binary</button>");
 		} else if (jbool(r, "downgrade")) {
 			h_raw(h, " <button class=\"small ghost\" data-act=\""
 			    "agent-downgrade\"");
@@ -774,6 +774,11 @@ view_devices(struct html *h)
 			    "host from the repository, without installing it\"");
 			h_attr(h, "data-arg", jstr(r, "id"));
 			h_raw(h, ">Build</button>");
+			h_raw(h, " <button class=\"ghost small\" data-act=\""
+			    "agent-install\" title=\"Install the Agent and its "
+			    "support files from the repository\"");
+			h_attr(h, "data-arg", jstr(r, "id"));
+			h_raw(h, ">Install Agent</button>");
 		}
 		h_raw(h, "<button class=\"icon del\" "
 		    "data-act=\"delete-server\" title=\"Remove it from the "

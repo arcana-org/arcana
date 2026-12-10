@@ -414,7 +414,7 @@ usage(void)
 	    "    job-follow id step\n"
 	    "    agent-update [-dr] program\n"
 	    "    agent-build [-y] [-i key] [-o file] repository [ref]\n"
-	    "    console-update [-y] [-i key] repository [ref]\n"
+	    "    console-update [-a] [-y] [-i key] repository [ref]\n"
 	    "    source-head [-y] [-i key] repository [ref]\n"
 	    "    source-log [-i key] [-n count] repository [ref]\n"
 	    "with -q, start, stop, restart, kill, address, service (but "
@@ -3896,8 +3896,8 @@ cmd_agent_build(cbl_conn *conn, int argc, char **argv)
 }
 
 /*
- * console-update [-y] [-i key] repository [ref]: have the host build
- * the whole tree, install it and restart the console's service.
+ * console-update [-a] [-y] [-i key] repository [ref]: install the
+ * full tree or the Agent and its support files with -a.
  */
 static int
 cmd_console_update(cbl_conn *conn, int argc, char **argv)
@@ -3906,15 +3906,19 @@ cmd_console_update(cbl_conn *conn, int argc, char **argv)
 	const char	*sshkey;
 	char		 err[CBL_ERRMSG_MAX];
 	char		*keys;
-	bool		 trust;
+	bool		 trust, agent_only;
 	int		 ch, error;
 
 	sshkey = NULL;
 	trust = false;
+	agent_only = false;
 	keys = NULL;
 	optreset = optind = 1;
-	while ((ch = getopt(argc, argv, "i:y")) != -1) {
+	while ((ch = getopt(argc, argv, "ai:y")) != -1) {
 		switch (ch) {
+		case 'a':
+			agent_only = true;
+			break;
 		case 'i':
 			sshkey = optarg;
 			break;
@@ -3931,7 +3935,8 @@ cmd_console_update(cbl_conn *conn, int argc, char **argv)
 	for (;;) {
 		ytold_begin(conn);
 		error = yh_console_update(conn, argv[optind],
-		    argv[optind + 1], keys, sshkey, &data, err, sizeof(err));
+		    argv[optind + 1], keys, sshkey, agent_only, NULL, &data, err,
+		    sizeof(err));
 		ytold_end(true);
 		if (!fetch_refused("console-update", error, data, err,
 		    trust, &keys))
@@ -3939,8 +3944,12 @@ cmd_console_update(cbl_conn *conn, int argc, char **argv)
 		ucl_object_unref(data);
 	}
 	if (error == 0) {
-		xo_emit("{Lwc:Console}{:console/installed}{d:restarting/%s}\n",
-		    ", restarting");
+		if (agent_only)
+			xo_emit("{Lwc:Agent}{:agent/installed}{d:restarting/%s}\n",
+			    ", restarting");
+		else
+			xo_emit("{Lwc:Console}{:console/installed}{d:restarting/%s}\n",
+			    ", restarting");
 		if (ucl_object_lookup(data, "commit") != NULL)
 			xo_emit("{Lwc:Commit}{:commit/%s}\n",
 			    tx(ucl_object_tostring(ucl_object_lookup(data,

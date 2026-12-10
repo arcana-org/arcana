@@ -104,7 +104,8 @@ int	yh_source_head(cbl_conn *conn, const char *source, const char *ref,
 	    const char *host_keys, const char *ssh_key, ucl_object_t **data,
 	    char *err, size_t errlen);
 int	yh_console_update(cbl_conn *conn, const char *source, const char *ref,
-	    const char *host_keys, const char *ssh_key, ucl_object_t **data,
+	    const char *host_keys, const char *ssh_key, bool agent_only,
+	    const char *expected, ucl_object_t **data,
 	    char *err, size_t errlen);
 int	yh_agent_build(cbl_conn *conn, const char *source, const char *ref,
 	    const char *host_keys, const char *ssh_key, ucl_object_t **data,

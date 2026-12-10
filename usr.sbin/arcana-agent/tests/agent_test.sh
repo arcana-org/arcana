@@ -26994,6 +26994,8 @@ echo "HOME=\$HOME" >> $(pwd)/made
 [ -f $(pwd)/make-taints ] && echo changed >> "\$dir/CLONED"
 case " \$* " in
 *" -V .OBJDIR "*) echo "\$dir/obj" ;;
+*" WITHOUT_CONSOLE=yes -j"*) mkdir -p "\$dir/usr.sbin/arcana-agent/obj"
+	cp "$JGD" "\$dir/usr.sbin/arcana-agent/obj/arcana-agent" ;;
 */usr.sbin/arcana-agent*) src="$JGD"; [ -f $(pwd)/big-agent ] && src=$(pwd)/big-agent
 	mkdir -p "\$dir/obj" && cp "\$src" "\$dir/obj/arcana-agent" ;;
 esac
@@ -27124,8 +27126,18 @@ EOS
 		sleep 0.1
 	done
 	atf_check test -e running.arcana_agent
-	# A build that fails installs nothing and restarts nothing.
 	rm running.arcana_console running.arcana_agent made
+	atf_check -o match:'^Agent: +installed, restarting' \
+	    "$JGC" -t -c "$SOCK" console-update -a https://example.org/arcana.git
+	atf_check -o match:'MK_TESTS=no WITHOUT_CONSOLE=yes install$' cat made
+	for i in $(seq 1 60); do
+		[ -e running.arcana_agent ] && break
+		sleep 0.1
+	done
+	atf_check test -e running.arcana_agent
+	atf_check test ! -e running.arcana_console
+	# A build that fails installs nothing and restarts nothing.
+	rm running.arcana_agent made
 	touch make-fails
 	atf_check -s exit:1 -e match:'make exited with status 1' -o ignore \
 	    "$JGC" -c "$SOCK" console-update https://example.org/arcana.git

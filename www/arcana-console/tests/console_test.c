@@ -8486,6 +8486,51 @@ ATF_TC_BODY(workflows_arcana, tc)
 	ATF_REQUIRE(system("sed -i '' '/exited with status/d' console.out") == 0);
 }
 
+CONSOLE_TC(workflows_agent_install, "Scheduled Agent installs track the "
+    "installed commit per host and retry only hosts that still need it")
+ATF_TC_BODY(workflows_agent_install, tc)
+{
+	struct authn	a;
+	struct resp	r;
+	char		body[512], gone[16], run[32], sid[16], wid[16];
+
+	if (geteuid() == 0)
+		atf_tc_skip("run as an unprivileged user for the source build fixture");
+	wf_start(tc, &a, sid, sizeof(sid));
+	http("PATCH", CC "settings", "{\"arcana-console:settings\":{"
+	    "\"agent-source\":\"https://example.org/arcana.git\"}}", &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	snprintf(body, sizeof(body), "\"name\":\"install agents\",\"host\":[\"%s\"],"
+	    "\"every\":3600,\"step\":[{\"id\":\"check\",\"arcana\":\"check\"},"
+	    "{\"id\":\"agents\",\"arcana\":\"install-agents\",\"when\":{\"step\":"
+	    "\"check\",\"path\":\"new_install\",\"op\":\"eq\",\"value\":\"true\"}}]", sid);
+	r2_wf_new(body, wid, sizeof(wid));
+	r2_run(wid, NULL, run, sizeof(run));
+	run_wait(run, &r);
+	r2_traces(&r);
+	ATF_CHECK_STREQ("true", jstr(&r, "host.0.step.0.trace.new_install"));
+	ATF_CHECK_STREQ("done", jstr(&r, "host.0.step.1.state"));
+	ATF_CHECK_STREQ("true", jstr(&r, "host.0.step.1.trace.hosts.0.ok"));
+	resp_free(&r);
+	r2_run(wid, NULL, run, sizeof(run));
+	run_wait(run, &r);
+	r2_traces(&r);
+	ATF_CHECK_STREQ("false", jstr(&r, "host.0.step.0.trace.new_install"));
+	ATF_CHECK_STREQ("skipped", jstr(&r, "host.0.step.1.state"));
+	resp_free(&r);
+	host_add("gone", "unix:/nonexistent/arcana.sock", gone, sizeof(gone));
+	r2_run(wid, NULL, run, sizeof(run));
+	run_wait(run, &r);
+	r2_traces(&r);
+	ATF_CHECK_STREQ("true", jstr(&r, "host.0.step.0.trace.new_install"));
+	ATF_CHECK_STREQ("failed", jstr(&r, "host.0.step.1.state"));
+	ATF_CHECK_STREQ("true", jstr(&r, "host.0.step.1.trace.hosts.0.skipped"));
+	resp_free(&r);
+	ATF_CHECK(system("[ $(grep -c 'MK_TESTS=no WITHOUT_CONSOLE=yes install' "
+	    "agent-installs) -eq 1 ]") == 0);
+}
+
 CONSOLE_TC(workflows_every, "A workflow at an interval, counted from when "
     "it last ran, which a restart of the console does not forget")
 ATF_TC_BODY(workflows_every, tc)
@@ -38887,6 +38932,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, page_stream_follow);
 	ATF_TP_ADD_TC(tp, page_stream_freed);
 	ATF_TP_ADD_TC(tp, workflows_arcana);
+	ATF_TP_ADD_TC(tp, workflows_agent_install);
 	ATF_TP_ADD_TC(tp, feeds);
 	ATF_TP_ADD_TC(tp, telegram_job);
 	ATF_TP_ADD_TC(tp, workflows);

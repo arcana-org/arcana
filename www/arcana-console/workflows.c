@@ -669,7 +669,7 @@ static const char *const ops[] = { "eq", "ne", "contains", "gt", "lt",
     "exists", "missing" };
 /* What a step does to Arcana itself (run_arcana). */
 static const char *const arcana_steps[] = { "check", "build", "agents",
-    "console" };
+    "console", "install-agents" };
 
 static bool
 in_list(const char *s, const char *const *v, size_t n)
@@ -1206,7 +1206,8 @@ wf_arcana(const ucl_object_t *w, bool every)
 	while ((st = ucl_object_iterate(ucl_object_lookup(w, "steps"), &it,
 	    true)) != NULL)
 		if (ucl_str(st, "arcana") != NULL && (!every || strcmp(ucl_str(
-		    st, "arcana"), "agents") == 0))
+		    st, "arcana"), "agents") == 0 ||
+		    strcmp(ucl_str(st, "arcana"), "install-agents") == 0))
 			return (true);
 	return (false);
 }
@@ -1862,6 +1863,7 @@ run_read(struct hostrun *hr, int k, const ucl_object_t *step)
  *	build	arcana-agent built on the step's host, kept to be sent
  *	agents	that agent sent to every host of the console, each
  *		restarted with it
+ *	install-agents	the complete Agent installed on each host
  *	console	the console updated where it runs, through the step's
  *		host, which is the one it runs on (a server added by its
  *		local socket); it restarts once the step has ended
@@ -1886,9 +1888,10 @@ source_state(void)
 }
 
 static void
-source_note(const char *key, const char *commit)
+source_note(const char *key, const char *host, const char *commit)
 {
-	ucl_object_t	*o;
+	const ucl_object_t *previous;
+	ucl_object_t	*o, *entries;
 	unsigned char	*json;
 	char		 path[MAXPATHLEN], tmp[MAXPATHLEN];
 	FILE		*fp;
@@ -1897,7 +1900,16 @@ source_note(const char *key, const char *commit)
 		return;
 	pthread_mutex_lock(&source_lock);
 	o = source_state();
-	put(o, key, ucl_object_fromstring(commit));
+	if (host != NULL) {
+		previous = ucl_object_lookup(o, key);
+		entries = previous != NULL && ucl_object_type(previous) ==
+		    UCL_OBJECT ? ucl_object_copy(previous) :
+		    ucl_object_typed_new(UCL_OBJECT);
+		put(entries, host, ucl_object_fromstring(commit));
+		put(o, key, entries);
+	} else {
+		put(o, key, ucl_object_fromstring(commit));
+	}
 	json = ucl_object_emit(o, UCL_EMIT_JSON);
 	ucl_object_unref(o);
 	snprintf(path, sizeof(path), "%s/%s", cfg.datadir,
@@ -1910,6 +1922,16 @@ source_note(const char *key, const char *commit)
 	}
 	free(json);
 	pthread_mutex_unlock(&source_lock);
+}
+
+static bool
+agent_installed(const ucl_object_t *state, const struct hostref *h,
+    const char *commit)
+{
+	const char *installed;
+
+	installed = ucl_str(ucl_object_lookup(state, "installed_agents"), h->id);
+	return (installed != NULL && strcmp(installed, commit) == 0);
 }
 
 /* An answer of a call: kept as the step's trace and for the steps after. */
@@ -1931,14 +1953,14 @@ step_answer(struct hostrun *hr, int k, const ucl_object_t *step,
 
 /* One call of Arcana's to a host, as JSON; NULL and why when it failed. */
 static ucl_object_t *
-arcana_call(const struct hostref *h, const char *what, char *why,
-    size_t len)
+arcana_call(const struct hostref *h, const char *what, const char *expected,
+    char *why, size_t len)
 {
 	ucl_object_t	*ans;
 	char		*json;
 	int		 status;
 
-	json = hosts_arcana(h->uri, h->peer, h->name, what, &status);
+	json = hosts_arcana(h->uri, h->peer, h->name, what, expected, &status);
 	ans = parse(json);
 	free(json);
 	if (ans == NULL || status != 200 || !ucl_object_toboolean(
@@ -2088,11 +2110,11 @@ run_arcana(struct hostrun *hr, int k, const ucl_object_t *step)
 	struct hostref	 all[256];
 	ucl_object_t	*ans, *st, *list, *one, *wait_one[256];
 	const char	*what, *head, *updated, *agents;
-	char		 why[400], sent[256][65];
+	char		 why[400], sent[256][65], commit[65];
 	char		 who[sizeof(((struct hoststep *)0)->error)];
 	int		 i, j, m, n, nw, failed, wait_ref[256];
 	time_t		 until;
-	bool		 na, nc;
+	bool		 na, nc, ni, install;
 
 	what = ucl_str(step, "arcana");
 	if (cfg.agent_source == NULL) {
@@ -2101,7 +2123,7 @@ run_arcana(struct hostrun *hr, int k, const ucl_object_t *step)
 		return (false);
 	}
 	if (strcmp(what, "check") == 0) {
-		if ((ans = arcana_call(&hr->h, "source-head", why,
+		if ((ans = arcana_call(&hr->h, "source-head", NULL, why,
 		    sizeof(why))) == NULL) {
 			step_set(hr, k, "failed", "%s", why);
 			return (false);
@@ -2122,8 +2144,18 @@ run_arcana(struct hostrun *hr, int k, const ucl_object_t *step)
 		    0);
 		nc = head != NULL && (updated == NULL || strcmp(head, updated) !=
 		    0);
+		ni = false;
+		n = host_refs_get(all, nitems(all));
+		for (i = 0; head != NULL && i < n; i++) {
+			if (principal_host_at(&hr->run->who, all[i].uri) != ROLE_NONE &&
+			    !agent_installed(st, &all[i], head)) {
+				ni = true;
+				break;
+			}
+		}
 		put(ans, "new_agents", ucl_object_frombool(na));
 		put(ans, "new_console", ucl_object_frombool(nc));
+		put(ans, "new_install", ucl_object_frombool(ni));
 		put(ans, "new", ucl_object_frombool(na || nc));
 		ucl_object_unref(st);
 		step_answer(hr, k, step, ans);
@@ -2131,30 +2163,54 @@ run_arcana(struct hostrun *hr, int k, const ucl_object_t *step)
 		return (true);
 	}
 	if (strcmp(what, "build") == 0 || strcmp(what, "console") == 0) {
-		if (strcmp(what, "console") == 0 && strncmp(hr->h.uri, "unix:",
-		    5) != 0) {
+		bool console = strcmp(what, "console") == 0;
+
+		if (console && strncmp(hr->h.uri, "unix:", 5) != 0) {
 			step_set(hr, k, "failed", "the console is updated "
 			    "through the agent of the host it runs on: a "
 			    "server added by its local socket");
 			return (false);
 		}
-		if ((ans = arcana_call(&hr->h, strcmp(what, "build") == 0 ?
-		    "agent-build" : "console-update", why, sizeof(why))) ==
-		    NULL) {
+		head = console ? ucl_str(ucl_object_lookup(hr->answers, "check"),
+		    "commit") : NULL;
+		if ((ans = arcana_call(&hr->h, console ? "console-update" :
+		    "agent-build", head, why, sizeof(why))) == NULL) {
 			step_set(hr, k, "failed", "%s", why);
 			return (false);
 		}
-		source_note(strcmp(what, "build") == 0 ? "built" : "updated",
+		source_note(console ? "updated" : "built", NULL,
 		    ucl_str(ans, "commit"));
 		step_answer(hr, k, step, ans);
 		step_set(hr, k, "done", NULL);
 		return (true);
 	}
+	install = strcmp(what, "install-agents") == 0;
+	st = NULL;
+	if (install) {
+		ans = NULL;
+		head = ucl_str(ucl_object_lookup(hr->answers, "check"), "commit");
+		if (head == NULL) {
+			ans = arcana_call(&hr->h, "source-head", NULL, why,
+			    sizeof(why));
+			if (ans == NULL) {
+				step_set(hr, k, "failed", "%s", why);
+				return (false);
+			}
+			head = ucl_str(ans, "commit");
+		}
+		if (head == NULL || strlcpy(commit, head, sizeof(commit)) >=
+		    sizeof(commit)) {
+			ucl_object_unref(ans);
+			step_set(hr, k, "failed", "the repository did not name a commit");
+			return (false);
+		}
+		ucl_object_unref(ans);
+		pthread_mutex_lock(&source_lock);
+		st = source_state();
+		pthread_mutex_unlock(&source_lock);
+	}
 	/* agents: every host the console has, one after the other. */
-	pthread_mutex_lock(&ref_lock);
-	n = nrefs;
-	memcpy(all, refs, sizeof(all[0]) * (size_t)n);
-	pthread_mutex_unlock(&ref_lock);
+	n = host_refs_get(all, nitems(all));
 	list = ucl_object_typed_new(UCL_ARRAY);
 	failed = nw = 0;
 	who[0] = '\0';
@@ -2166,7 +2222,14 @@ run_arcana(struct hostrun *hr, int k, const ucl_object_t *step)
 		m++;
 		one = ucl_object_typed_new(UCL_OBJECT);
 		put(one, "host", ucl_object_fromstring(all[i].name));
-		if ((ans = arcana_call(&all[i], "agent-update", why,
+		if (install && agent_installed(st, &all[i], commit)) {
+			put(one, "ok", ucl_object_frombool(true));
+			put(one, "skipped", ucl_object_frombool(true));
+			ucl_array_append(list, one);
+			continue;
+		}
+		if ((ans = arcana_call(&all[i], install ? "agent-install" :
+		    "agent-update", install ? commit : NULL, why,
 		    sizeof(why))) == NULL) {
 			failed++;
 			put(one, "ok", ucl_object_frombool(false));
@@ -2175,6 +2238,8 @@ run_arcana(struct hostrun *hr, int k, const ucl_object_t *step)
 			snprintf(who + strlen(who), sizeof(who) - strlen(who),
 			    "%s%s", who[0] != '\0' ? "; " : "", why);
 		} else {
+			if (install)
+				source_note("installed_agents", all[i].id, commit);
 			put(one, "ok", ucl_object_frombool(true));
 			if (ucl_str(ans, "version") != NULL)
 				put(one, "version", ucl_object_fromstring(
@@ -2192,6 +2257,7 @@ run_arcana(struct hostrun *hr, int k, const ucl_object_t *step)
 		}
 		ucl_array_append(list, one);
 	}
+	ucl_object_unref(st);
 	/* Taken is not running: each restarted host asked until it
 	 * answers as the build sent, or said not to. */
 	for (until = time(NULL) + AGENT_RESTART_WAIT; nw > 0 &&
@@ -2227,17 +2293,25 @@ run_arcana(struct hostrun *hr, int k, const ucl_object_t *step)
 	put(ans, "hosts", list);
 	put(ans, "failed", ucl_object_fromint(failed));
 	step_answer(hr, k, step, ans);
+	if (cancelled(hr->run)) {
+		step_set(hr, k, "failed", "the update was cancelled");
+		return (false);
+	}
 	if (failed > 0) {
 		step_set(hr, k, "failed", "%d of %d hosts did not take it "
 		    "(%s)", failed, m, who);
 		return (false);
+	}
+	if (install) {
+		step_set(hr, k, "done", NULL);
+		return (true);
 	}
 	/* What they run now: what was built last. */
 	pthread_mutex_lock(&source_lock);
 	st = source_state();
 	pthread_mutex_unlock(&source_lock);
 	if (ucl_str(st, "built") != NULL)
-		source_note("agents", ucl_str(st, "built"));
+		source_note("agents", NULL, ucl_str(st, "built"));
 	ucl_object_unref(st);
 	step_set(hr, k, "done", NULL);
 	return (true);

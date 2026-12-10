@@ -1410,6 +1410,16 @@
         "namespace": "data",
         "identifier": "/arcana-agent:agent/set-developer-mode/output/enabled",
         "sid": "83112"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-agent:agent/console-update/input/agent-only",
+        "sid": "83113"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-agent:agent/console-update/input/expected-commit",
+        "sid": "83114"
       }
     ]
   }
