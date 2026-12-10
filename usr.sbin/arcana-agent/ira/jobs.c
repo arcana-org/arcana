@@ -420,6 +420,12 @@ title_words(const struct arc_job_spec *sp)
 		    "fetched%s%s", sp->jail != NULL && sp->jail[0] != '\0' ?
 		    " in " : "", sp->jail != NULL ? sp->jail : "");
 		break;
+	case ARC_JOB_KIND_FREEBSD_BUILD:
+		rc = asprintf(&t, "FreeBSD build and packages (%s)", sp->kernconf);
+		break;
+	case ARC_JOB_KIND_NETPERF:
+		rc = asprintf(&t, "netperf %s to %s", sp->verb, sp->address);
+		break;
 	case ARC_JOB_KIND_RUN_TEST_PROFILE:
 		rc = asprintf(&t, "test profile %s on %s", sp->profile,
 		    testprofile_on_host(sp->jail) ? "the host" : sp->jail);
@@ -563,6 +569,8 @@ spec_copy(struct arc_job_spec *d, const struct arc_job_spec *s)
 	d->copy = xdup(s->copy, &bad);
 	d->path = xdup(s->path, &bad);
 	d->text = xdup(s->text, &bad);
+	d->selection = xdup(s->selection, &bad);
+	d->kernconf = xdup(s->kernconf, &bad);
 	d->preshared_key = xdup(s->preshared_key, &bad);
 	d->lladdr = xdup(s->lladdr, &bad);
 	d->user = xdup(s->user, &bad);
@@ -658,6 +666,8 @@ job_free(struct qjob *j)
 		explicit_bzero((char *)(uintptr_t)j->spec.text,
 		    strlen(j->spec.text));
 	free((char *)(uintptr_t)j->spec.text);
+	free((char *)(uintptr_t)j->spec.selection);
+	free((char *)(uintptr_t)j->spec.kernconf);
 	if (j->spec.preshared_key != NULL)
 		explicit_bzero((char *)(uintptr_t)j->spec.preshared_key,
 		    strlen(j->spec.preshared_key));
@@ -2436,7 +2446,16 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 		error = NULL;
 		ok = do_pkg_audit_fetch(w, sp->jail, &error) == 0;
 		break;
+	case ARC_JOB_KIND_FREEBSD_BUILD:
+		error = source_build_run(w, sp);
+		ok = error == NULL;
+		break;
+	case ARC_JOB_KIND_NETPERF:
+		error = netperf_run(w, sp);
+		ok = error == NULL;
+		break;
 	case ARC_JOB_KIND_RUN_TEST_PROFILE: {
+		struct live *live = NULL;
 		size_t nbytes = 0;
 		int code = -1, step, rc;
 		bool timeout = false, truncated = false;
@@ -2450,11 +2469,17 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 			ok = true;
 			break;
 		}
+		if (w->told && step >= 0 && (live = live_new()) != NULL) {
+			pthread_mutex_lock(&w->lock);
+			w->steps[step].live = live;
+			pthread_mutex_unlock(&w->lock);
+		}
 		out = wmalloc(w, TESTPROFILE_OUTPUT_MAX);
 		rc = testprofile_run(sp->jail, sp->profile, sp->verb,
-		    sp->names.v, sp->names.n, out,
+		    sp->selection, sp->names.v, sp->names.n, live, out,
 		    TESTPROFILE_OUTPUT_MAX, &nbytes, &code, &timeout,
 		    &truncated, why, sizeof(why));
+		live_end(live);
 		ok = rc == 0 && !timeout && code == 0;
 		if (rc != 0)
 			error = wstrdup(w, why[0] != '\0' ? why : strerror(rc));
@@ -2583,12 +2608,22 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 	return (ok);
 }
 
+static bool
+developer_lane(const struct arc_job_spec *sp)
+{
+
+	return (sp->kind == ARC_JOB_KIND_NETPERF ||
+	    sp->kind == ARC_JOB_KIND_FREEBSD_BUILD);
+}
+
 /*
  * Do what the job says; its outcome goes into the job.  In a lane, the
- * runner holds change_lock for every lane at once (lanes()).
+ * runner holds change_lock for the package lanes. Developer builds and
+ * benchmarks run without that lock because they only write their own
+ * workspace or send benchmark traffic.
  */
 static void
-run(struct qjob *j, bool lane)
+run(struct qjob *j, bool no_change_lock)
 {
 	const struct arc_job_spec	*sp;
 	const char			*error;
@@ -2602,7 +2637,7 @@ run(struct qjob *j, bool lane)
 	exec_set_job(j->id, sp->kind, j->title);
 	root = step_begin(&j->w, STEP_DAEMON, "arcana-agent", "job %ju: %s",
 	    (uintmax_t)j->id, j->title);
-	if (lane)
+	if (no_change_lock)
 		go = !changes_stopping();
 	else {
 		pthread_mutex_lock(&change_lock);
@@ -2695,13 +2730,14 @@ run(struct qjob *j, bool lane)
 	if (ok && held)
 		ok = undo_jail_scope(&j->w, "firewall change", &error) == 0 &&
 		    (error = ipfw_settle(&j->w, true)) == NULL;
-	if (!lane) {
+	if (!no_change_lock) {
 		(void)change_note(NULL);
 		pthread_mutex_unlock(&change_lock);
 	}
 	/* Cancelled at work: said so, whatever the program said. */
 	if (!ok && j->w.cancel)
-		error = "cancelled while at work: pkg was stopped";
+		error = developer_lane(sp) ? "cancelled while at work" :
+		    "cancelled while at work: pkg was stopped";
 	step_end(&j->w, root, ok, NULL);
 	exec_set_job(0, 0, NULL);
 
@@ -2764,12 +2800,13 @@ pkg_lane(const struct arc_job_spec *sp)
 
 /* The first job in the queue still to run, or NULL; jobs_lock held. */
 static struct qjob *
-next_queued(void)
+next_queued(bool developer)
 {
 	struct qjob	*j;
 
 	TAILQ_FOREACH(j, &jobs, link)
-		if (j->state == ARC_JOB_STATE_QUEUED)
+		if (j->state == ARC_JOB_STATE_QUEUED &&
+		    developer_lane(&j->spec) == developer)
 			return (j);
 	return (NULL);
 }
@@ -2788,7 +2825,7 @@ next_lane(bool *morep)
 
 	*morep = false;
 	TAILQ_FOREACH(j, &jobs, link) {
-		if (j->state != ARC_JOB_STATE_QUEUED)
+		if (j->state != ARC_JOB_STATE_QUEUED || developer_lane(&j->spec))
 			continue;
 		if (!pkg_lane(&j->spec))
 			break;
@@ -2944,13 +2981,14 @@ jobs_conf_load(void)
 }
 
 static void *
-runner(void *arg __unused)
+runner(void *arg)
 {
 	struct qjob	*j;
+	bool		 developer = arg != NULL;
 
 	for (;;) {
 		pthread_mutex_lock(&jobs_lock);
-		while ((j = next_queued()) == NULL)
+		while ((j = next_queued(developer)) == NULL)
 			pthread_cond_wait(&jobs_cv, &jobs_lock);
 		if (pkg_lane(&j->spec)) {
 			pthread_mutex_unlock(&jobs_lock);
@@ -2961,7 +2999,7 @@ runner(void *arg __unused)
 		j->started = time(NULL);
 		yang_changed(YANG_JOBS);
 		pthread_mutex_unlock(&jobs_lock);
-		run(j, false);
+		run(j, developer);
 	}
 	return (NULL);
 }
@@ -3064,6 +3102,8 @@ jobs_init(void)
 	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
 	if ((error = pthread_create(&tid, &attr, runner, NULL)) != 0)
 		errc(1, error, "pthread_create");
+	if ((error = pthread_create(&tid, &attr, runner, &jobs_lock)) != 0)
+		errc(1, error, "pthread_create (Developer jobs)");
 	pthread_attr_destroy(&attr);
 }
 
@@ -3163,7 +3203,7 @@ jobs_submit(const struct arc_job_spec *specs, size_t n, const char *peer,
 		    user != NULL ? ")" : "", (uintmax_t)j->id, j->title);
 	}
 	yang_changed(YANG_JOBS);
-	pthread_cond_signal(&jobs_cv);
+	pthread_cond_broadcast(&jobs_cv);
 	pthread_mutex_unlock(&jobs_lock);
 	*vp = v;
 	*np = n;
@@ -3289,10 +3329,10 @@ jobs_cancel(struct work *w, uint64_t id, const char **errp)
 			fill(w, o, j);
 			break;
 		}
-		/* pkg in a jail at work: stopped, which a download or
-		 * the catalogue's update survives; a change it was making
-		 * pkg's own database rolls back. */
-		if (j->state == ARC_JOB_STATE_RUNNING && pkg_lane(&j->spec)) {
+		/* Watched package, build and benchmark processes support
+		 * cancellation. A build only leaves its object files behind. */
+		if (j->state == ARC_JOB_STATE_RUNNING && (pkg_lane(&j->spec) ||
+		    developer_lane(&j->spec))) {
 			j->w.cancel = true;
 			o = wcalloc(w, 1, sizeof(*o));
 			fill(w, o, j);
@@ -3381,6 +3421,8 @@ dry_refusal(struct work *w, const struct arc_job_spec *sp, bool undo)
 	case ARC_JOB_KIND_JAIL_ACTION:
 	case ARC_JOB_KIND_REBOOT:
 	case ARC_JOB_KIND_RUN_TEST_PROFILE:
+	case ARC_JOB_KIND_FREEBSD_BUILD:
+	case ARC_JOB_KIND_NETPERF:
 		if (undo)
 			break;
 		return (NULL);

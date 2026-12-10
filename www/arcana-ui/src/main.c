@@ -243,7 +243,7 @@ loc_of(char *buf, size_t len)
 		naspage_loc(buf, len);
 		break;
 	case NODE_DEVELOPER:
-		snprintf(buf, len, "#/developer");
+		strlcpy(buf, developer_location(), len);
 		break;
 	case NODE_BUILDER:
 		builder_loc(buf, len);
@@ -367,7 +367,7 @@ loc_go(const char *r)
 		    np > offset + 1 ? f[offset + 1] : "");
 		builder_open(rest);
 	} else if (IS(0, "developer")) {
-		dispatch("select-developer", "", "");
+		dispatch("select-developer", np > 1 ? f[1] : "", "");
 	} else if (IS(0, "troubleshoot")) {
 		dispatch("select-trouble", "", "");
 		if (query != NULL)
@@ -1391,7 +1391,7 @@ dispatch(const char *act, const char *arg, const char *value)
 	    sysview_action(act, arg, value) || cron_action(act, arg, value) || mail_action(act, arg, value) || relay_action(act, arg, value) ||
 	    monitor_action(act, arg, value) ||
 	    secpage_action(act, arg, value) || naspage_action(act, arg, value) ||
-	    developer_action(act, value) || builder_action(act, arg, value) ||
+	    developer_action(act, arg, value) || builder_action(act, arg, value) ||
 	    cfg_action(act, arg, value) ||
 	    iflabel_action(act, arg) || pfxlists_action(act, arg, value) ||
 	    feeds_action(act, arg, value) ||

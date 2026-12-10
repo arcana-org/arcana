@@ -23,6 +23,9 @@ static const char *const features[] = {
 	ZPROG_FEATURE,		/* agent-update's program compressed */
 	SIGNED_UPDATE_FEATURE,	/* its signature of its statement */
 	"agent-source-install",
+	KYUA_SELECTION_FEATURE,
+	NETPERF_FEATURE,
+	FREEBSD_BUILD_FEATURE,
 	TESTPROFILE_SUITE_FEATURE,
 	TESTPROFILE_HOST_FEATURE,
 	TESTPROFILE_FEATURE,	/* jail-only administrator-defined test profiles */

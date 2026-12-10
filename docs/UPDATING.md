@@ -12,6 +12,15 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Console 0.495.42 and Agent 0.352.42
+
+Developer Mode adds a Kyua suite browser, netperf benchmarks and FreeBSD
+source builds. Upgrade both components to use case selection, benchmarks
+and builds. Arcana builds from the selected host's existing /usr/src as
+its dedicated build user. The host's checked-out source must be readable
+by that account. Objects and the pkgbase repository live under the
+Agent's build directory.
+
 ## Console 0.495.41 and Agent 0.352.41
 
 Console owners can create organizations, invite their initial device

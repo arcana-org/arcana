@@ -2,7 +2,7 @@
   "ietf-sid-file:sid-file": {
     "module-name": "arcana",
     "module-revision": "2026-10-22",
-    "sid-file-version": 18,
+    "sid-file-version": 19,
     "description": "Arcana's SIDs for arcana (RFC 9595's experimental range; share/yang/SIDS.md).",
     "dependency-revision": [
       {
@@ -10994,6 +10994,31 @@
         "namespace": "data",
         "identifier": "/arcana:job-spec/profile",
         "sid": "74849"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana:job-spec/kernconf",
+        "sid": "74850"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana:job-spec/parallelism",
+        "sid": "74851"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana:job-spec/port",
+        "sid": "74852"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana:job-spec/seconds",
+        "sid": "74853"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana:job-spec/selection",
+        "sid": "74854"
       }
     ]
   }

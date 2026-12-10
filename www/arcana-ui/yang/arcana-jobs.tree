@@ -444,11 +444,22 @@ module: arcana-jobs
     |  |     |  |     +---w jail      string
     |  |     |  |     +---w pkg-ip?   uint32
     |  |     |  +--:(run-test-profile)
-    |  |     |     +---w run-test-profile!
-    |  |     |        +---w jail       string
-    |  |     |        +---w profile    string
-    |  |     |        +---w verb?      enumeration
-    |  |     |        +---w args*      string
+    |  |     |  |  +---w run-test-profile!
+    |  |     |  |     +---w jail         string
+    |  |     |  |     +---w profile      string
+    |  |     |  |     +---w verb?        enumeration
+    |  |     |  |     +---w args*        string
+    |  |     |  |     +---w selection?   string
+    |  |     |  +--:(netperf)
+    |  |     |  |  +---w netperf!
+    |  |     |  |     +---w verb       enumeration
+    |  |     |  |     +---w address    string
+    |  |     |  |     +---w port?      uint32
+    |  |     |  |     +---w seconds?   uint32
+    |  |     |  +--:(freebsd-build)
+    |  |     |     +---w freebsd-build!
+    |  |     |        +---w kernconf       string
+    |  |     |        +---w parallelism?   uint32
     |  |     +---w safe?        boolean
     |  |     +---w safe-wait?   uint32
     |  +--ro output
@@ -841,11 +852,22 @@ module: arcana-jobs
        |  |  |  |     +---w jail      string
        |  |  |  |     +---w pkg-ip?   uint32
        |  |  |  +--:(run-test-profile)
-       |  |  |     +---w run-test-profile!
-       |  |  |        +---w jail       string
-       |  |  |        +---w profile    string
-       |  |  |        +---w verb?      enumeration
-       |  |  |        +---w args*      string
+       |  |  |  |  +---w run-test-profile!
+       |  |  |  |     +---w jail         string
+       |  |  |  |     +---w profile      string
+       |  |  |  |     +---w verb?        enumeration
+       |  |  |  |     +---w args*        string
+       |  |  |  |     +---w selection?   string
+       |  |  |  +--:(netperf)
+       |  |  |  |  +---w netperf!
+       |  |  |  |     +---w verb       enumeration
+       |  |  |  |     +---w address    string
+       |  |  |  |     +---w port?      uint32
+       |  |  |  |     +---w seconds?   uint32
+       |  |  |  +--:(freebsd-build)
+       |  |  |     +---w freebsd-build!
+       |  |  |        +---w kernconf       string
+       |  |  |        +---w parallelism?   uint32
        |  |  +---w safe?        boolean
        |  |  +---w safe-wait?   uint32
        |  +---w undo?     uint64

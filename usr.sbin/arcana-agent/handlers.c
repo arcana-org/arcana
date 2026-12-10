@@ -418,6 +418,19 @@ check_spec(const struct arc_job_spec *sp, int *error)
 		if (sp->names.n > 0)
 			return ("pkg audit -F takes no names");
 		break;
+	case ARC_JOB_KIND_FREEBSD_BUILD:
+	case ARC_JOB_KIND_NETPERF:
+		if (!developer_mode_enabled()) {
+			*error = EPERM;
+			return ("Developer Mode is disabled on this agent");
+		}
+		if (sp->safe || sp->has_safe_wait)
+			return ("Developer jobs do not support confirmed rollback");
+		if (!has_feature(sp->kind == ARC_JOB_KIND_NETPERF ?
+		    NETPERF_FEATURE : FREEBSD_BUILD_FEATURE))
+			return ("this Developer job is unavailable on this Agent");
+		return (sp->kind == ARC_JOB_KIND_NETPERF ?
+		    netperf_check(sp) : source_build_check(sp));
 	case ARC_JOB_KIND_RUN_TEST_PROFILE:
 		if (!developer_mode_enabled()) {
 			*error = EPERM;
@@ -432,6 +445,9 @@ check_spec(const struct arc_job_spec *sp, int *error)
 			return ("choose the host or a named jail");
 		if (sp->profile == NULL || !testprofile_id_valid(sp->profile))
 			return ("invalid test profile identifier");
+		if (sp->selection != NULL && (!has_feature(KYUA_SELECTION_FEATURE) ||
+		    !testprofile_selection_valid(sp->selection)))
+			return ("invalid or unsupported Kyua selection");
 		if (!testprofile_operation_valid(sp->verb))
 			return ("invalid Kyua operation");
 		if (!testprofile_options_valid(sp->names.v, sp->names.n, true))
@@ -819,13 +835,15 @@ cuts_off(cbl_req *req, const struct arc_job_spec *sp)
  * (yarcana.c).
  */
 static const char *
-host_test_refusal(cbl_req *req, const struct arc_job_spec *spec, int *error)
+developer_refusal(cbl_req *req, const struct arc_job_spec *spec, int *error)
 {
 
-	if (spec->kind == ARC_JOB_KIND_RUN_TEST_PROFILE &&
-	    testprofile_on_host(spec->jail) && clearance(req) < CLEAR_ADMIN) {
+	if ((spec->kind == ARC_JOB_KIND_FREEBSD_BUILD ||
+	    spec->kind == ARC_JOB_KIND_NETPERF ||
+	    (spec->kind == ARC_JOB_KIND_RUN_TEST_PROFILE &&
+	    testprofile_on_host(spec->jail))) && clearance(req) < CLEAR_ADMIN) {
 		*error = EACCES;
-		return ("host Kyua tests require a host administrator");
+		return ("this Developer job requires a host administrator");
 	}
 	return (NULL);
 }
@@ -839,7 +857,7 @@ jobs_submit_checked(cbl_req *req, const struct arc_job_spec *specs, size_t n,
 	int	 error = EIO;
 
 	for (i = 0; i < n; i++)
-		if ((*errp = host_test_refusal(req, &specs[i], &error)) != NULL ||
+		if ((*errp = developer_refusal(req, &specs[i], &error)) != NULL ||
 		    (*errp = check_spec(&specs[i], &error)) != NULL ||
 		    (*errp = cuts_off(req, &specs[i])) != NULL)
 			return (error);
@@ -871,7 +889,7 @@ jobs_dry_checked(cbl_req *req, const struct arc_job_spec *specs, size_t n,
 	int	error = EIO;
 
 	for (i = 0; i < n; i++)
-		if ((*errp = host_test_refusal(req, &specs[i], &error)) != NULL ||
+		if ((*errp = developer_refusal(req, &specs[i], &error)) != NULL ||
 		    (*errp = check_spec(&specs[i], &error)) != NULL ||
 		    (*errp = cuts_off(req, &specs[i])) != NULL)
 			return (error);

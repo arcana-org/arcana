@@ -185,24 +185,45 @@ literal_path(const char *p, size_t n)
 	return (true);
 }
 
-static bool
-selection_valid(const char *file, const char *test)
+bool
+testprofile_selection_valid(const char *test)
 {
-	const char *colon, *base;
+	const char *colon;
+	size_t len;
 
-	if (!(strncmp(file, "/usr/tests/", 11) == 0 ||
-	    strncmp(file, "/usr/local/tests/", 17) == 0) ||
-	    (base = strrchr(file, '/')) == NULL || strcmp(base, "/Kyuafile") != 0 ||
-	    !literal_path(file + 1, strlen(file + 1)))
-		return (false);
-	if (*test == '\0')
+	if (test == NULL || *test == '\0')
 		return (true);
+	if ((len = strlen(test)) > 255)
+		return (false);
 	colon = strchr(test, ':');
 	if (colon == NULL)
-		return (literal_path(test, strlen(test)));
+		return (literal_path(test, len));
 	return (literal_path(test, (size_t)(colon - test)) &&
 	    strchr(colon + 1, '/') == NULL &&
 	    literal_path(colon + 1, strlen(colon + 1)));
+}
+
+static bool
+selection_valid(const char *file, const char *test)
+{
+	const char *base;
+
+	return ((strncmp(file, "/usr/tests/", 11) == 0 ||
+	    strncmp(file, "/usr/local/tests/", 17) == 0) &&
+	    (base = strrchr(file, '/')) != NULL && strcmp(base, "/Kyuafile") == 0 &&
+	    literal_path(file + 1, strlen(file + 1)) &&
+	    testprofile_selection_valid(test));
+}
+
+/* Intersect a request with the scope provisioned in the profile. */
+static bool
+within_selection(const char *scope, const char *test)
+{
+	size_t n = strlen(scope);
+
+	return (n == 0 || strcmp(scope, test) == 0 ||
+	    (strchr(scope, ':') == NULL && strncmp(scope, test, n) == 0 &&
+	    (test[n] == '/' || test[n] == ':')));
 }
 
 /* Pin each path component. Refuse to trust a directory or file that
@@ -778,7 +799,8 @@ testprofile_child(const char *jail, const char *file, const char *test,
 /* Drain fairly even after truncation so a noisy test cannot block on its
  * output pipe or starve the timeout check. */
 static int
-drain(int fd, char *text, size_t limit, size_t *used, bool *truncated)
+drain(int fd, struct live *live, char *text, size_t limit, size_t *used,
+    bool *truncated)
 {
 	char buf[4096];
 	ssize_t n;
@@ -793,6 +815,7 @@ drain(int fd, char *text, size_t limit, size_t *used, bool *truncated)
 				continue;
 			return (errno);
 		}
+		live_put(live, buf, (size_t)n);
 		keep = MIN((size_t)n, limit - *used);
 		memcpy(text + *used, buf, keep);
 		*used += keep;
@@ -804,11 +827,12 @@ drain(int fd, char *text, size_t limit, size_t *used, bool *truncated)
 
 int
 testprofile_run(const char *jail, const char *profile, const char *operation,
-    const char *const options[], size_t count, char *text, size_t len,
-    size_t *used, int *code,
+    const char *selection, const char *const options[], size_t count,
+    struct live *live, char *text, size_t len, size_t *used, int *code,
     bool *timed_out, bool *truncated, char *err, size_t errlen)
 {
 	char buf[1024], *file, *test, saved[PROFILE_OPTIONS_MAX];
+	const char *chosen;
 	const char *merged[nitems(config_keys)];
 	size_t nmerged = 0, keylen, j;
 	bool overrides, host = testprofile_on_host(jail);
@@ -843,6 +867,17 @@ testprofile_run(const char *jail, const char *profile, const char *operation,
 		    strerror(error));
 		return (error);
 	}
+	chosen = test;
+	if (selection != NULL && *selection != '\0') {
+		if (!testprofile_selection_valid(selection) ||
+		    !within_selection(test, selection) ||
+		    strcmp(operation, "config") == 0 ||
+		    strcmp(operation, "prepare") == 0) {
+			snprintf(err, errlen, "selection is outside this profile or operation");
+			return (EINVAL);
+		}
+		chosen = selection;
+	}
 	if (!testprofile_options_valid(options, count, overrides)) {
 		snprintf(err, errlen, "this profile does not permit the requested Kyua overrides");
 		return (EPERM);
@@ -871,8 +906,8 @@ testprofile_run(const char *jail, const char *profile, const char *operation,
 		options = merged;
 		count = nmerged;
 	}
-	if (strcmp(operation, "debug") == 0 && strchr(test, ':') == NULL) {
-		snprintf(err, errlen, "debug requires a single program:case profile");
+	if (strcmp(operation, "debug") == 0 && strchr(chosen, ':') == NULL) {
+		snprintf(err, errlen, "debug requires a single program:case");
 		return (EINVAL);
 	}
 	if (pipe2(pipes, O_CLOEXEC) != 0) {
@@ -890,7 +925,7 @@ testprofile_run(const char *jail, const char *profile, const char *operation,
 		goto disabled;
 	}
 	if (error == 0)
-		error = launch(jail, file, test, operation, config, options, count,
+		error = launch(jail, file, chosen, operation, config, options, count,
 		    pipes[1], &pid);
 	pthread_mutex_unlock(&mode_lock);
 	close(pipes[1]);
@@ -911,11 +946,11 @@ testprofile_run(const char *jail, const char *profile, const char *operation,
 			error = errno;
 			break;
 		}
-		if ((error = drain(pipes[0], text, len, used, truncated)) != 0)
+		if ((error = drain(pipes[0], live, text, len, used, truncated)) != 0)
 			break;
 		got = waitpid(pid, &status, WNOHANG);
 		if (got == pid) {
-			(void)drain(pipes[0], text, len, used, truncated);
+			(void)drain(pipes[0], live, text, len, used, truncated);
 			if (WIFEXITED(status) && WEXITSTATUS(status) == PROFILE_TIMEOUT)
 				*timed_out = true;
 			else if (WIFEXITED(status) && WEXITSTATUS(status) == PROFILE_ERROR) {

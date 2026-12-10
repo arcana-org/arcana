@@ -491,6 +491,8 @@ enum {
 	JOB_SVC_OFF,		/* a service stopped, then disabled (sysview.c) */
 	JOB_KYUA,		/* a provisioned Kyua profile */
 	JOB_CRASHES,		/* a core taken away (crashes.c) */
+	JOB_NETPERF,
+	JOB_FREEBSD_BUILD,
 };
 
 /* A change held back to be sent with others as one batch. */
@@ -1624,7 +1626,8 @@ bool		 iflabel_action(const char *, const char *);
 bool		 developer_host(const struct server *);
 bool		 developer_visible(void);
 void		 view_developer(struct html *);
-bool		 developer_action(const char *, const char *);
+bool		 developer_action(const char *, const char *, const char *);
+const char	*developer_location(void);
 bool		 developer_form(const char *, const ucl_object_t *);
 
 /* builder.c: the Builder page, poudriere's. */

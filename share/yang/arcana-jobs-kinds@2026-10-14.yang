@@ -193,6 +193,12 @@ submodule arcana-jobs-kinds {
       enum run-test-profile {
         value 56;
       }
+      enum netperf {
+        value 57;
+      }
+      enum freebsd-build {
+        value 58;
+      }
     }
     description
       "A kind of job, by its number in arcana.yaml's job-kind.";
@@ -2351,6 +2357,66 @@ submodule arcana-jobs-kinds {
             ordered-by user;
             description
               "Arguments";
+          }
+          leaf selection {
+            type string;
+            description
+              "Test selection";
+          }
+        }
+      }
+      case netperf {
+        container netperf {
+          presence
+            "This kind of job.";
+          description
+            "Measure a selected network peer with netperf";
+          leaf verb {
+            type enumeration {
+              enum tcp-stream;
+              enum tcp-maerts;
+              enum tcp-rr;
+              enum udp-stream;
+              enum udp-rr;
+            }
+            mandatory true;
+            description
+              "Verb";
+          }
+          leaf address {
+            type string;
+            mandatory true;
+            description
+              "Address";
+          }
+          leaf port {
+            type uint32;
+            description
+              "Netserver control port";
+          }
+          leaf seconds {
+            type uint32;
+            description
+              "Duration in seconds";
+          }
+        }
+      }
+      case freebsd-build {
+        container freebsd-build {
+          presence
+            "This kind of job.";
+          description
+            "Build FreeBSD world, kernel and base packages from /usr/src";
+          leaf kernconf {
+            type string;
+            mandatory true;
+            description
+              "Kernel configuration";
+          }
+          leaf parallelism {
+            type uint32;
+            description
+              "Parallel make jobs";
           }
         }
       }

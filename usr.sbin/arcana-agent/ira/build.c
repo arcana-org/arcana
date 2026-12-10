@@ -830,6 +830,97 @@ fetch_ready(struct work *w, const char *source, const char *ref,
 	return (true);
 }
 
+const char *
+source_build_check(const struct arc_job_spec *sp)
+{
+	const char *name = sp->kernconf;
+	size_t len;
+
+	if (name == NULL || (len = strlen(name)) == 0 || len > 64 ||
+	    !isalnum((unsigned char)name[0]) ||
+	    name[strspn(name, "abcdefghijklmnopqrstuvwxyz"
+	    "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")] != '\0')
+		return ("enter one kernel configuration name, such as GENERIC-NODEBUG");
+	if (sp->has_parallelism && (sp->parallelism == 0 ||
+	    sp->parallelism > 128))
+		return ("parallelism must be between 1 and 128");
+	return (NULL);
+}
+
+static const char *
+source_build(struct work *w, const struct arc_job_spec *sp)
+{
+	static const char *const phases[] = { "buildworld", "buildkernel", "packages" };
+	struct fetched setup = {0};
+	struct stat sb;
+	struct execres res;
+	const char *objects, *repository, *error = NULL;
+	const char *mkdir_argv[] = { "/bin/mkdir", "-p", "--", NULL, NULL, NULL };
+	const char *argv[] = { "/usr/bin/env", NULL, "GIT_CONFIG_COUNT=1",
+	    "GIT_CONFIG_KEY_0=safe.directory", "GIT_CONFIG_VALUE_0=/usr/src",
+	    opts.make_bin, "-C", "/usr/src", NULL, NULL, NULL, NULL, NULL };
+	unsigned int parallel = sp->has_parallelism ? sp->parallelism : 1;
+	bool unpriv = geteuid() == 0;
+	int rc, step;
+
+	if (!w->dry && !developer_mode_enabled())
+		return ("Developer Mode is disabled on this agent");
+	if (!w->dry && (stat("/usr/src/Makefile", &sb) == -1 ||
+	    !S_ISREG(sb.st_mode)))
+		return ("/usr/src does not contain a FreeBSD source checkout");
+	if (!w->dry && !fetch_ready(w, "/usr/src", NULL, unpriv, &setup))
+		return (setup.error);
+	objects = wfmt(w, "%s/freebsd-obj", opts.build_dir);
+	repository = wfmt(w, "%s/freebsd-packages", opts.build_dir);
+	mkdir_argv[3] = objects;
+	mkdir_argv[4] = repository;
+	if (run_as(w, unpriv && !w->dry, mkdir_argv, &res) != 0)
+		return (wtext(w, exec_error(w, &res, "prepare build directories")));
+	exec_set_home(w, objects);
+	argv[1] = wfmt(w, "MAKEOBJDIRPREFIX=%s", objects);
+	argv[8] = wfmt(w, "-j%u", parallel);
+	argv[9] = wfmt(w, "KERNCONF=%s", sp->kernconf);
+	argv[10] = wfmt(w, "REPODIR=%s", repository);
+	for (size_t i = 0; i < nitems(phases); i++) {
+		if (w->cancel || changes_stopping()) {
+			error = "build stopped before the next stage";
+			break;
+		}
+		argv[11] = phases[i];
+		step = step_begin(w, STEP_DAEMON, phases[i], "FreeBSD source build");
+		exec_set_limit(24 * 60 * 60);
+		exec_set_watch(60 * 60);
+		rc = run_as(w, unpriv && !w->dry, argv, &res);
+		if (rc != 0 || res.cancelled || res.timedout)
+			error = wtext(w, exec_error(w, &res, phases[i]));
+		step_end(w, step, error == NULL, "%s",
+		    error != NULL ? error : w->dry ? "planned" : "finished");
+		if (error != NULL)
+			break;
+	}
+	exec_set_watch(0);
+	exec_set_home(w, NULL);
+	if (error == NULL) {
+		step = step_begin(w, STEP_FILE, "Package repository", "%s", repository);
+		step_end(w, step, true, NULL);
+	}
+	return (error);
+}
+
+const char *
+source_build_run(struct work *w, const struct arc_job_spec *sp)
+{
+	const char *error;
+
+	if (w->dry)
+		return (source_build(w, sp));
+	if (pthread_mutex_trylock(&build_lock) != 0)
+		return ("another Arcana source operation is active");
+	error = source_build(w, sp);
+	pthread_mutex_unlock(&build_lock);
+	return (error);
+}
+
 /* A commit as git prints it: forty (or sixty-four) hex digits. */
 static const char *
 commit_of(struct work *w, const char *out, size_t len)

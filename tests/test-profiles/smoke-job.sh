@@ -197,13 +197,19 @@ sed -e 's/65534/0/g' -e 's/inline:"1/inline:"0/' \
 chmod 0555 "$host_suite/smoke_test"
 printf 'kyuafile=%s/Kyuafile\ncase=smoke_test:smoke\n' "$host_suite" \
     > "$host_profiles/$jname.conf"
-id=$(timeout 15 "$submit" "$sock" --kyua @host "$jname" debug)
+id=$(timeout 15 "$submit" "$sock" --kyua-select @host "$jname" debug smoke_test:smoke)
 if ! timeout 100 "$ctl" -c "$sock" job -w "$id" >host.log; then
 	cat host.log agent.log >&2
 	fail "host profile job failed or timed out"
 fi
 grep -E '[|] smoke_test:smoke[[:space:]]+->[[:space:]]+passed[[:space:]]*$' host.log
 echo "Arcana job $id passed its host root and jail assertions."
+
+id=$(timeout 15 "$submit" "$sock" --kyua-select @host "$jname" list smoke_test:hold)
+if timeout 100 "$ctl" -c "$sock" job -w "$id" >selection.log 2>&1; then
+	fail "a selection escaped its provisioned profile"
+fi
+grep -F 'selection is outside this profile or operation' selection.log
 
 # Run the same case through the suite and report entry points.
 id=$(timeout 15 "$submit" "$sock" --kyua "$jname" smoke list)

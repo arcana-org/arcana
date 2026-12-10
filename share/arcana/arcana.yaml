@@ -617,8 +617,11 @@ definitions:
           admin, never queued by Arcana itself.  Never in safe mode.
       - name: run-test-profile
         doc: |
-          Run a host-provisioned Kyua profile inside its named jail.
-          The caller selects the jail and profile, never a command.
+          Run a host-provisioned Kyua profile on the host or in its jail.
+      - name: netperf
+        doc: Run a bounded netperf benchmark against a selected peer.
+      - name: freebsd-build
+        doc: Build FreeBSD world, kernel and base packages from /usr/src.
   - name: job-state
     type: enum
     entries:
@@ -1350,6 +1353,25 @@ attribute-sets:
         doc: The host-provisioned test profile identifier.
         checks:
           max-len: 40
+      - name: selection
+        type: text
+        doc: A literal Kyua test subtree, program or program:case.
+        checks:
+          max-len: 255
+      - name: kernconf
+        type: text
+        doc: One FreeBSD kernel configuration name.
+        checks:
+          max-len: 64
+      - name: parallelism
+        type: u32
+        doc: Maximum simultaneous make jobs.
+      - name: seconds
+        type: u32
+        doc: Benchmark duration in seconds.
+      - name: port
+        type: u32
+        doc: Netserver control port.
   - name: job
     doc: |
       A job, as the agent's queue keeps it; arcana-jobs has it now:

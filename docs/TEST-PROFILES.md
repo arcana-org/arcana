@@ -44,7 +44,8 @@ can select a program or subdirectory instead of a case. Use an empty
 The **Developer → Kyua** panel lists tests, prepares the suite, runs
 tests, debugs a case, inspects configuration, and runs tests with a text
 or JUnit report. Report jobs generate the report from the database for
-that same run. Arcana keeps the bounded output in the job trace.
+that same run. Open the job trace to follow the output while Kyua runs.
+Arcana keeps bounded output in the trace after completion.
 
 A profile reads no Kyua configuration by default. Add `config=system`
 to use the jail's `/etc/kyua/kyua.conf`. It can contain Kyua's standard
@@ -85,3 +86,11 @@ and their tests, run as root.
 ```sh
 tests/test-profiles/smoke-job.sh .
 ```
+
+## Selecting cases in a profile
+
+Use the optional `selection` field on `run-test-profile` to narrow a profile to a
+suite directory, test program or `program:case`. With a provisioned case, only
+that case can be selected. List cases before sending a test or debug job.
+For a large base suite, list a subtree such as `sys/netinet`. The job trace
+keeps bounded output.

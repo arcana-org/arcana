@@ -77,6 +77,8 @@ main(int argc, char **argv)
 {
 	struct arcana_jobs_submit_input_change_if_state *st;
 	struct arcana_jobs_submit_input_change_run_test_profile profile = { 0 };
+	struct arcana_jobs_submit_input_change_freebsd_build build = { 0 };
+	struct arcana_jobs_submit_input_change_netperf netperf = { 0 };
 	struct arcana_jobs_submit_input_change_if_set set = { 0 };
 	struct arcana_jobs_submit_input	 in;
 	struct arcana_jobs_submit_output out;
@@ -89,20 +91,25 @@ main(int argc, char **argv)
 	char				 why[256];
 	const char			*bad;
 	int				 i, error, count;
-	bool				 ifset, runprofile, kyua;
+	bool				 ifset, runprofile, kyua, select, bench, world;
 
 	if (argc < 3)
 		errx(2, "usage: ysubmit uri interface ...");
 	ifset = strcmp(argv[2], "--if-set") == 0;
-	kyua = strcmp(argv[2], "--kyua") == 0;
+	select = strcmp(argv[2], "--kyua-select") == 0;
+	kyua = select || strcmp(argv[2], "--kyua") == 0;
+	bench = strcmp(argv[2], "--netperf") == 0;
+	world = strcmp(argv[2], "--freebsd-build") == 0;
 	runprofile = strcmp(argv[2], "--run-test-profile") == 0;
-	if (kyua && argc < 6)
-		errx(2, "usage: ysubmit uri --kyua jail profile verb [args ...]");
+	if (kyua && argc < (select ? 7 : 6))
+		errx(2, "usage: ysubmit uri --kyua[-select] jail profile verb [selection] [args ...]");
+	if ((bench || world) && argc != 4)
+		errx(2, "usage: ysubmit uri --netperf address | --freebsd-build kernconf");
 	if (runprofile && argc != 5)
 		errx(2, "usage: ysubmit uri --run-test-profile jail profile");
 	if (ifset && argc != 6 && argc != 7)
 		errx(2, "usage: ysubmit uri --if-set interface mtu description [jail]");
-	count = ifset || runprofile || kyua ? 1 : argc - 2;
+	count = ifset || runprofile || kyua || bench || world ? 1 : argc - 2;
 	if ((n = rpc_node("submit", &nin, &nout)) == NULL || nin == NULL ||
 	    nout == NULL)
 		errx(1, "no arcana-jobs:submit in the tables");
@@ -115,11 +122,26 @@ main(int argc, char **argv)
 		if (kyua) {
 			profile.has_verb = true;
 			profile.verb = kyua_operation(argv[5]);
-			profile.args.n = (size_t)(argc - 6);
-			profile.args.v = __DECONST(const char **, argv + 6);
+			profile.selection = select ? argv[6] : NULL;
+			profile.args.n = (size_t)(argc - (select ? 7 : 6));
+			profile.args.v = __DECONST(const char **, argv + (select ? 7 : 6));
 		}
 		v[0].kind = ARCANA_JOBS_SUBMIT_INPUT_CHANGE_KIND_RUN_TEST_PROFILE;
 		v[0].run_test_profile = &profile;
+	} else if (world) {
+		build.kernconf = argv[3];
+		build.has_parallelism = true;
+		build.parallelism = 2;
+		v[0].kind = ARCANA_JOBS_SUBMIT_INPUT_CHANGE_KIND_FREEBSD_BUILD;
+		v[0].freebsd_build = &build;
+	} else if (bench) {
+		netperf.has_verb = true;
+		netperf.verb = 0;	/* tcp-stream */
+		netperf.address = argv[3];
+		netperf.has_seconds = true;
+		netperf.seconds = 1;
+		v[0].kind = ARCANA_JOBS_SUBMIT_INPUT_CHANGE_KIND_NETPERF;
+		v[0].netperf = &netperf;
 	} else if (ifset) {
 		set.interface = argv[3];
 		set.has_mtu = true;

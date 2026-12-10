@@ -2,7 +2,7 @@
   "ietf-sid-file:sid-file": {
     "module-name": "arcana-jobs",
     "module-revision": "2026-10-14",
-    "sid-file-version": 39,
+    "sid-file-version": 40,
     "description": "RFC 9595's experimental range, for now (share/yang/SIDS.md): 62 400, 1 000.",
     "dependency-revision": [
       {
@@ -4041,6 +4041,96 @@
         "namespace": "data",
         "identifier": "/arcana-jobs:submit/input/change/run-test-profile/verb",
         "sid": "83216"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:dry-run/input/change/run-test-profile/selection",
+        "sid": "83217"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:dry-run/input/change/netperf",
+        "sid": "83218"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:dry-run/input/change/netperf/address",
+        "sid": "83219"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:dry-run/input/change/netperf/verb",
+        "sid": "83220"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:dry-run/input/change/netperf/port",
+        "sid": "83221"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:dry-run/input/change/netperf/seconds",
+        "sid": "83222"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:dry-run/input/change/freebsd-build",
+        "sid": "83223"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:dry-run/input/change/freebsd-build/kernconf",
+        "sid": "83224"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:dry-run/input/change/freebsd-build/parallelism",
+        "sid": "83225"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:submit/input/change/run-test-profile/selection",
+        "sid": "83226"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:submit/input/change/netperf",
+        "sid": "83227"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:submit/input/change/netperf/address",
+        "sid": "83228"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:submit/input/change/netperf/verb",
+        "sid": "83229"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:submit/input/change/netperf/port",
+        "sid": "83230"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:submit/input/change/netperf/seconds",
+        "sid": "83231"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:submit/input/change/freebsd-build",
+        "sid": "83232"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:submit/input/change/freebsd-build/kernconf",
+        "sid": "83233"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:submit/input/change/freebsd-build/parallelism",
+        "sid": "83234"
       }
     ]
   }

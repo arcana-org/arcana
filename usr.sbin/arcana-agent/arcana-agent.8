@@ -2153,6 +2153,31 @@ Given a job waiting to be confirmed instead, it says what undoing it
 would do now, the job held while it does and left as it was, neither
 confirmed nor cancelled.
 Its rights are submit's.
+.Sh DEVELOPER BUILDS AND BENCHMARKS
+With Developer Mode enabled, a host administrator may submit a
+.Li freebsd-build
+job with
+.Li kernconf
+and optional
+.Li parallelism .
+The Agent runs buildworld, buildkernel and packages in order from
+.Pa /usr/src
+as the build account.
+It puts object files and the pkgbase repository beneath the build
+directory, in
+.Pa freebsd-obj
+and
+.Pa freebsd-packages .
+.Pp
+The
+.Li netperf
+job runs an unprivileged benchmark client against a numeric unicast
+address and a netserver control port.
+It takes a test verb and an optional duration.
+Install the netperf package on the client and arrange a listener on the
+test peer.
+Jobs for FreeBSD source builds and benchmarks run one at a time in their
+own queue, with the usual job output and cancellation controls.
 .Sh JAIL TEST PROFILES
 The
 .Li run-test-profile

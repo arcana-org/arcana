@@ -369,12 +369,21 @@ bool		 work_oom_seen(void);
 void		 work_oom_clear(void);
 void		 work_fault(struct work *, const char *);
 
+#define	KYUA_SELECTION_FEATURE	"kyua-selection"
+#define	NETPERF_FEATURE		"netperf"
+#define	FREEBSD_BUILD_FEATURE	"freebsd-build"
+const char	*netperf_check(const struct arc_job_spec *);
+const char	*source_build_check(const struct arc_job_spec *);
+const char	*netperf_run(struct work *, const struct arc_job_spec *);
+const char	*source_build_run(struct work *, const struct arc_job_spec *);
+bool		 testprofile_selection_valid(const char *);
 #define	TESTPROFILE_FEATURE	"run-test-profile"
 #define	TESTPROFILE_SUITE_FEATURE "kyua-suite"
 #define	TESTPROFILE_HOST_FEATURE "kyua-host"
 #define	TESTPROFILE_HOST_TARGET "@host"
 #define	TESTPROFILE_SETTINGS_FILE "/usr/local/etc/arcana/kyua-options"
 #define	TESTPROFILE_OUTPUT_MAX	(16 * 1024)
+struct live;
 bool		 developer_mode_enabled(void);
 int		 developer_mode_set(bool);
 bool		 testprofile_id_valid(const char *);
@@ -384,7 +393,8 @@ bool		 testprofile_on_host(const char *);
 int		 testprofile_settings(struct work *, bool, const char *const *,
 		    size_t, const char *const **, size_t *);
 int		 testprofile_run(const char *, const char *, const char *,
-		    const char *const *, size_t, char *, size_t,
+		    const char *, const char *const *, size_t, struct live *,
+		    char *, size_t,
 		    size_t *, int *, bool *, bool *, char *, size_t);
 int		 testprofile_child(const char *, const char *, const char *,
 		    const char *, const char *, const char *const *, size_t);
@@ -2080,7 +2090,6 @@ int		 pcap_put_open(cbl_req *, const struct arcana_stream_open *,
 int		 pcap_get_open(cbl_req *, const struct arcana_stream_open *,
 		    cbl_stream *);
 /* ira/live.c: a job's program followed while it runs */
-struct live;
 struct live	*live_new(void);
 void		 live_ref(struct live *);
 void		 live_rele(struct live *);

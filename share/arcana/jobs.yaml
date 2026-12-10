@@ -261,6 +261,26 @@ fields:
     label: Test profile
     help: The identifier of a test profile installed by the host administrator.
 
+  - field: selection
+    type: text
+    label: Test selection
+    help: A literal subtree, program or program:case inside the chosen profile.
+  - field: kernconf
+    type: text
+    label: Kernel configuration
+  - field: parallelism
+    type: number
+    label: Parallel make jobs
+    range: 1-128
+  - field: seconds
+    type: number
+    label: Duration in seconds
+    range: 1-60
+  - field: port
+    type: number
+    label: Netserver control port
+    range: 1-65535
+
 kinds:
   - kind: jail-action
     title: A jail started, stopped, restarted or killed, or started at boot or not
@@ -533,5 +553,14 @@ kinds:
   - kind: run-test-profile
     title: Run a Kyua test profile on the host or in a jail
     needs: jail profile
-    uses: verb args
+    uses: verb args selection
     values: verb=debug|list|config|test|prepare|report|report-junit
+  - kind: netperf
+    title: Measure a selected network peer with netperf
+    needs: verb address
+    uses: port seconds
+    values: verb=tcp-stream|tcp-maerts|tcp-rr|udp-stream|udp-rr
+  - kind: freebsd-build
+    title: Build FreeBSD world, kernel and base packages from /usr/src
+    needs: kernconf
+    uses: parallelism
