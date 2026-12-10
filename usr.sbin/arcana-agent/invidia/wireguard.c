@@ -5,15 +5,9 @@
  */
 
 /*
- * Invidia: WireGuard.  The interfaces and their peers are read from
- * what wg(8) shows, and set up by running wg(8).  A private key is made
- * here, on the host it is for, and stays here: what is told of an
- * interface is its public key, and what wg(8) prints with keys in it is
- * kept out of the trace.  To be there after a boot, an interface is
- * written as wg-quick(8) reads it, for the rc.d script that comes with
- * wg-quick to bring up.
+ * The default uses the base WireGuard driver. A configured wg(8)
+ * executable selects the tools backend and its wg-quick boot format.
  */
-
 #include <sys/param.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -284,12 +278,12 @@ new_key(struct work *w, const char *ifname, const char **errp)
 	EVP_EncodeBlock((unsigned char *)text, raw, sizeof(raw));
 	explicit_bzero(raw, sizeof(raw));
 	text[44] = '\n';
-	path = wfmt(w, "%s/.%s.key.%08x", opts.wg_dir, ifname, arc4random());
+	path = wfmt(w, "%s/.%s.key.%08x", (wg_base() ? "/etc" : opts.wg_dir), ifname, arc4random());
 	rc = scope_replace(w, path, text, 45, 0600, NULL);
 	explicit_bzero(text, sizeof(text));
 	step_end(w, step, rc == 0, rc == 0 ? NULL : "%s", strerror(errno));
 	if (rc != 0) {
-		*errp = wfmt(w, "%s: %s", opts.wg_dir, strerror(errno));
+		*errp = wfmt(w, "%s: %s", path, strerror(errno));
 		return (-1);
 	}
 	argv[0] = (char *)(uintptr_t)opts.wg_bin;
@@ -309,6 +303,8 @@ static char *
 conf_path(struct work *w, const char *ifname)
 {
 
+	if (wg_base())
+		return (wfmt(w, "/etc/arcana.wg.%s", ifname));
 	return (wfmt(w, "%s/%s.conf", opts.wg_dir, ifname));
 }
 
@@ -380,7 +376,7 @@ wg_boot_inherited(struct work *w, const char *name, const char *effective,
 /* Record writes and the settings already as requested, to check both. */
 static int
 wg_boot_plan(struct work *w, struct wg_change *change, const char *name,
-    const char *ifname, const char *assigned, const char **errp)
+    const char *ifname, const char *assigned, bool add, const char **errp)
 {
 	const char	*before, *effective;
 	int		 rc;
@@ -392,8 +388,7 @@ wg_boot_plan(struct work *w, struct wg_change *change, const char *name,
 	if (rc != 0)
 		return (-1);
 	if (ifname != NULL)
-		assigned = wg_boot_list(w, effective, ifname,
-		    strcmp(name, "wireguard_interfaces") == 0);
+		assigned = wg_boot_list(w, effective, ifname, add);
 	write = !rc_same(assigned, ifname != NULL ? effective : before);
 	if (write && (!rc_value_ok(before) || (before != NULL &&
 	    !rc_same(before, effective)))) {
@@ -430,17 +425,23 @@ wg_boot_prepare(struct work *w, const char *ifname, struct wg_change *change,
 	const char	**names;
 	size_t		 i, n;
 
+	if (wg_base()) {
+		change->boot = wcalloc(w, 2, sizeof(*change->boot));
+		if (wg_boot_plan(w, change, "cloned_interfaces", ifname, NULL,
+		    true, errp) != 0 || wg_boot_plan(w, change,
+		    "wireguard_interfaces", ifname, NULL, false, errp) != 0)
+			return (-1);
+		return (0);
+	}
 	if ((names = rc_if_names(w, ifname, &n, errp)) == NULL)
 		return (-1);
 	change->boot = wcalloc(w, n + 3, sizeof(*change->boot));
-	if (wg_boot_plan(w, change, "cloned_interfaces", ifname, NULL, errp) != 0)
+	if (wg_boot_plan(w, change, "cloned_interfaces", ifname, NULL, false, errp) != 0)
 		return (-1);
 	for (i = 0; i < n; i++)
-		if (wg_boot_plan(w, change, names[i], NULL, NULL, errp) != 0)
+		if (wg_boot_plan(w, change, names[i], NULL, NULL, false, errp) != 0)
 			return (-1);
-	if (wg_boot_plan(w, change, "wireguard_interfaces", ifname, NULL,
-	    errp) != 0 || wg_boot_plan(w, change, "wireguard_enable", NULL, "YES",
-	    errp) != 0)
+	if (wg_boot_plan(w, change, "wireguard_interfaces", ifname, NULL, true, errp) != 0 || wg_boot_plan(w, change, "wireguard_enable", NULL, "YES", false, errp) != 0)
 		return (-1);
 	if (w->oom) {
 		*errp = "out of memory preparing WireGuard boot settings";
@@ -631,21 +632,62 @@ wg_save(struct work *w, const char *ifname, bool safe, struct wg_change *change,
 void
 wg_forget(struct work *w, const char *ifname)
 {
-	const char	*e;
+	const char	*e, *path;
 	int		 step;
 
 	if (!wg_ifname(ifname))
 		return;
-	step = step_begin(w, STEP_FILE, "remove", "%s", conf_path(w,
-	    ifname));
-	step_end(w, step, scope_rename(w, conf_path(w, ifname), wfmt(w,
+	path = conf_path(w, ifname);
+	if (wg_base()) {
+		(void)scope_unlink(w, path);
+		return;
+	}
+	step = step_begin(w, STEP_FILE, "remove", "%s", path);
+	step_end(w, step, scope_rename(w, path, wfmt(w,
 	    "%s.conf", ifname), NULL) == 0 || errno == ENOENT, NULL);
 	e = NULL;
 	(void)rc_set(w, "wireguard_interfaces", "-=", ifname, &e);
 }
 
-int
-do_wg(struct work *w, const struct arc_job_spec *sp, struct wg_change *change,
+/*
+ * The native boot service uses wg(8) to read the WireGuard settings.
+ * The interface's addresses, MTU and state belong in the netif settings.
+ */
+static int
+wg_native_save(struct work *w, const char *name, struct wg_change *change,
+    const char **errp)
+{
+	const char *path, *ignored;
+	char *text;
+	int step, rc;
+
+	path = conf_path(w, name);
+	if (w->dry) {
+		(void)work_dry(w, step_begin(w, STEP_FILE, "write", "%s, mode 0600",
+		    path));
+		return (0);
+	}
+	if (wg_showconf(w, name, &text, errp) != 0)
+		return (-1);
+	rc = wg_boot_apply(w, change, errp);
+	if (rc == 0) {
+		step = step_begin(w, STEP_FILE, "write", "%s", path);
+		rc = scope_replace(w, path, text, strlen(text), 0600, NULL);
+		if (rc == 0)
+			change->flags |= WG_CONF;
+		else
+			*errp = wfmt(w, "%s: %s", path, strerror(errno));
+		step_end(w, step, rc == 0, "%s", rc != 0 ? *errp : "mode 0600");
+	}
+	explicit_bzero(text, strlen(text));
+	free(text);
+	if (rc != 0)
+		(void)wg_boot_undo(w, change, &ignored);
+	return (rc);
+}
+
+static int
+wg_live(struct work *w, const struct arc_job_spec *sp, struct wg_change *change,
     const char **errp)
 {
 	struct execres	 res;
@@ -654,8 +696,6 @@ do_wg(struct work *w, const struct arc_job_spec *sp, struct wg_change *change,
 
 	change->flags = 0;
 	psk = NULL;
-	if ((*errp = wg_check(w, sp)) != NULL)
-		return (-1);
 	n = 0;
 	argv[n++] = (char *)(uintptr_t)opts.wg_bin;
 	argv[n++] = (char *)(uintptr_t)"set";
@@ -701,14 +741,14 @@ do_wg(struct work *w, const struct arc_job_spec *sp, struct wg_change *change,
 			    '\0') {
 				char	text[48];
 
-				psk = wfmt(w, "%s/.%s.psk.%08x", opts.wg_dir,
+				psk = wfmt(w, "%s/.%s.psk.%08x", (wg_base() ? "/etc" : opts.wg_dir),
 				    sp->interface, arc4random());
 				snprintf(text, sizeof(text), "%s\n",
 				    sp->preshared_key);
 				if (scope_replace(w, psk, text, strlen(text), 0600,
 				    NULL) != 0) {
 					explicit_bzero(text, sizeof(text));
-					*errp = wfmt(w, "%s: %s", opts.wg_dir,
+					*errp = wfmt(w, "%s: %s", psk,
 					    strerror(errno));
 					return (-1);
 				}
@@ -728,9 +768,38 @@ do_wg(struct work *w, const struct arc_job_spec *sp, struct wg_change *change,
 	}
 	if (n > 3 && !w->dry)
 		change->flags |= WG_LIVE;
-	if (sp->persist)
-		return (wg_save(w, sp->interface, sp->safe, change, errp));
 	return (0);
+}
+
+int
+do_wg(struct work *w, const struct arc_job_spec *sp, struct wg_change *change,
+    const char **errp)
+{
+	const char *ignored;
+	char *before = NULL;
+	int rc;
+
+	if ((*errp = wg_check(w, sp)) != NULL)
+		return (-1);
+	if (wg_base() && sp->persist) {
+		if (change->boot == NULL &&
+		    wg_boot_prepare(w, sp->interface, change, errp) != 0)
+			return (-1);
+		if (!w->dry && !sp->safe &&
+		    wg_showconf(w, sp->interface, &before, errp) != 0)
+			return (-1);
+	}
+	rc = wg_live(w, sp, change, errp);
+	if (rc == 0 && sp->persist)
+		rc = wg_base() ? wg_native_save(w, sp->interface, change, errp) :
+		    wg_save(w, sp->interface, sp->safe, change, errp);
+	if (before != NULL) {
+		if (rc != 0 && (change->flags & WG_LIVE) != 0)
+			(void)wg_syncconf(w, sp->interface, before, &ignored);
+		explicit_bzero(before, strlen(before));
+		free(before);
+	}
+	return (rc);
 }
 
 /* The file wg-quick(8) reads for the interface, for a safe change's
@@ -791,9 +860,9 @@ wg_syncconf(struct work *w, const char *ifname, const char *text,
 	char		*argv[5], *path;
 	int		 rc, step;
 
-	path = wfmt(w, "%s/.%s.sync.%08x", opts.wg_dir, ifname, arc4random());
+	path = wfmt(w, "%s/.%s.sync.%08x", (wg_base() ? "/etc" : opts.wg_dir), ifname, arc4random());
 	if (scope_replace(w, path, text, strlen(text), 0600, NULL) != 0) {
-		*errp = wfmt(w, "%s: %s", opts.wg_dir, strerror(errno));
+		*errp = wfmt(w, "%s: %s", path, strerror(errno));
 		return (-1);
 	}
 	step = step_begin(w, STEP_EXEC, "wg", "syncconf %s: the key, "

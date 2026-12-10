@@ -42,6 +42,8 @@
 #define	PLUGINS_KEPT_S	10	/* a jail's answer, kept */
 #define	PLUGINS_JAILS	64
 
+static const char *const wg_quick = "/usr/local/bin/wg-quick";
+
 static const struct {
 	const char		*name;
 	const char *const	*program;
@@ -56,6 +58,7 @@ static const struct {
 	{ "smtpd", &opts.smtpd_bin },
 	{ "speederv2", &opts.speederv2_bin },
 	{ "sslproxy", &opts.sslproxy_bin },
+	{ "wireguard", &wg_quick },
 };
 
 /* A bit for each plugin's program: the helper prints them as a number. */

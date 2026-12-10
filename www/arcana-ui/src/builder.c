@@ -294,15 +294,10 @@ bld_ycb(int status, const ucl_object_t *o, const char *err, void *arg)
 static void
 bld_load(void)
 {
-	const struct server	*s = NULL;
+	const struct server	*s;
 	char			*sid, in[160], *q;
 
-	if (bld.sid[0] == '\0' || bld.loading)
-		return;
-	for (int i = 0; i < app.nservers && s == NULL; i++)
-		if (strcmp(app.servers[i].id, bld.sid) == 0)
-			s = &app.servers[i];
-	if (s == NULL)
+	if (bld.loading || (s = bld_server()) == NULL)
 		return;
 	if ((sid = strdup(bld.sid)) == NULL)
 		abort();
@@ -426,7 +421,8 @@ bld_server(void)
 	int	i;
 
 	for (i = 0; i < app.nservers; i++)
-		if (strcmp(app.servers[i].id, bld.sid) == 0)
+		if (strcmp(app.servers[i].id, bld.sid) == 0 &&
+		    developer_host(&app.servers[i]))
 			return (&app.servers[i]);
 	return (NULL);
 }
@@ -496,9 +492,11 @@ host_pick(struct html *h)
 	int	i;
 
 	h_raw(h, "<label class=\"secpick\">Host <select data-input=\"bld-host\">");
-	if (bld.sid[0] == '\0')
-		h_raw(h, "<option value=\"\" selected>choose…</option>");
+	if (bld_server() == NULL)
+		h_raw(h, "<option value=\"\" selected>Choose a host</option>");
 	for (i = 0; i < app.nservers; i++) {
+		if (!developer_host(&app.servers[i]))
+			continue;
 		h_raw(h, "<option");
 		h_attr(h, "value", app.servers[i].id);
 		if (strcmp(app.servers[i].id, bld.sid) == 0)
@@ -1408,7 +1406,7 @@ view_builder(struct html *h)
 		    "data-arg=\"%s\" title=\"%s\">%s</button>", (size_t)bld.tab ==
 		    i ? " on" : "", tabs[i], titles[i], names[i]);
 	h_raw(h, "</nav>");
-	if (bld.sid[0] == '\0') {
+	if (bld_server() == NULL) {
 		h_raw(h, "<div class=\"empty\"><p>Choose a host.</p><p class=\""
 		    "dim\">The one that builds the packages: poudriere on it, "
 		    "with room for its jails and the ports' sources.</p></div>"
@@ -1768,12 +1766,12 @@ builder_form(const char *form, const ucl_object_t *f)
 	return (false);
 }
 
-/* "#/builder[/tab[/host]]" */
+/* "#/developer/builder[/tab[/host]]" */
 void
 builder_loc(char *buf, size_t len)
 {
 
-	snprintf(buf, len, "#/builder/%s%s%s", tabs[bld.tab], bld.sid[0] !=
+	snprintf(buf, len, "#/developer/builder/%s%s%s", tabs[bld.tab], bld.sid[0] !=
 	    '\0' ? "/" : "", bld.sid);
 }
 
@@ -1810,7 +1808,8 @@ builder_action(const char *act, const char *arg, const char *value)
 		app.node = NODE_BUILDER;
 		app.jail[0] = '\0';
 		app.rail_open = false;
-		if (bld.sid[0] == '\0' && app.nservers == 1)
+		if (bld.sid[0] == '\0' && app.nservers == 1 &&
+		    developer_host(&app.servers[0]))
 			snprintf(bld.sid, sizeof(bld.sid), "%s",
 			    app.servers[0].id);
 		bld_load();

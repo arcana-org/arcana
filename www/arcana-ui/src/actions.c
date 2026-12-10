@@ -114,11 +114,12 @@ net_scope(void)
 
 /*
  * What each plugin with a tab needs installed: its program, and the
- * package that has it.  WireGuard's wg(8) is the base system's.
+ * package that has it.
  */
 static const struct plugin_pkg plugin_pkgs[] = {
 	{ "bird", "BIRD", "birdc(8)", "bird3" },
 	{ "strongswan", "strongSwan", "swanctl(8)", "strongswan" },
+	{ "wireguard", "WireGuard tools", "wg-quick(8)", "wireguard-tools" },
 };
 
 const struct plugin_pkg *
@@ -181,7 +182,7 @@ kind_plugin(int kind)
 {
 
 	return (kind == NET_BIRD ? "bird" : kind == NET_IPSEC ? "strongswan" :
-	    NULL);
+	    kind == NET_WG_TOOLS ? "wireguard" : NULL);
 }
 
 /*
@@ -1557,13 +1558,16 @@ health_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 		    jstr(o, "agent_build") != NULL ? jstr(o, "agent_build") :
 		    "");
 	if (status == 200) {
+		const char *source = jstr(o, "agent_source");
+		const char *ref = jstr(o, "agent_ref");
+
 		snprintf(app.agent_version, sizeof(app.agent_version), "%s",
 		    jstr(o, "agent_version") != NULL ? jstr(o,
 		    "agent_version") : "");
 		snprintf(app.agent_source, sizeof(app.agent_source), "%s%s%s",
-		    jstr(o, "agent_source") != NULL ? jstr(o, "agent_source") :
-		    "", jstr(o, "agent_ref") != NULL ? " at " : "",
-		    jstr(o, "agent_ref") != NULL ? jstr(o, "agent_ref") : "");
+		    source != NULL ? source : "", source != NULL &&
+		    ref != NULL ? " at " : "", source != NULL &&
+		    ref != NULL ? ref : "");
 	}
 }
 
@@ -3865,6 +3869,11 @@ refresh_network(struct server *s, bool user)
 	char		 title[160];
 
 	net_gen++;
+	if (app.net.kind == NET_WG_TOOLS) {
+		ns_stop();
+		app.net.loading = false;
+		return;
+	}
 	/*
 	 * A plugin's view, of a host or jail known not to have the plugin:
 	 * nothing to ask, and the tab says how to install it.
@@ -5134,11 +5143,14 @@ agent_build_cb(int status, const ucl_object_t *o, const char *err, void *arg)
  * With console, it is the whole tree, installed there, and the console
  * restarted: its own update, on the host it runs on.
  */
+static uintptr_t notes_request;
+
 static void
 notes_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 {
 
-	(void)arg;
+	if ((uintptr_t)arg != notes_request)
+		return;
 	app.notes_busy = false;
 	if (status != 200 || jget(o, "notes") == NULL) {
 		snprintf(app.notes_error, sizeof(app.notes_error), "%s", err !=
@@ -5172,7 +5184,7 @@ notes_load(const char *component, const char *from, const char *to,
 		ucl_object_unref(app.notes);
 		app.notes = NULL;
 	}
-	rc_get(RC_C "update-notes", url, notes_cb, NULL);
+	rc_get(RC_C "update-notes", url, notes_cb, (void *)++notes_request);
 }
 
 void
@@ -5330,6 +5342,8 @@ settings_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 		/* What the console sends and checks may have changed. */
 		check_health();
 		check_update();
+		if (app.node == NODE_SETTINGS && app.settab == SET_UPDATE)
+			notes_load("console", app.version, NULL, false);
 	}
 }
 
@@ -5385,6 +5399,8 @@ int
 setting_group(const char *key)
 {
 
+	if (strncmp(key, "agent_", 6) == 0 || strncmp(key, "update_", 7) == 0)
+		return (SETG_UPDATE);
 	return (strncmp(key, "mail_", 5) == 0 ?
 	    SETG_MAIL : strncmp(key, "telegram_", 9) == 0 ? SETG_TELEGRAM :
 	    strncmp(key, "ldap_", 5) == 0 ? SETG_LDAP : strncmp(key,

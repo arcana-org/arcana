@@ -59,7 +59,8 @@ cleanup()
 		umount "$root/$d" || status=1
 	done
 	if [ "$installed" = yes ]; then
-		rm -f "$profiles/$profile.conf" "$profiles/hold.conf" || status=1
+		rm -f "$profiles/$profile.conf" "$profiles/hold.conf" \
+		    "$profiles/configurable.conf" || status=1
 	fi
 	[ -z "${staged_profile:-}" ] || rm -f "$staged_profile"
 	rm -f "$mode" || status=1
@@ -169,6 +170,31 @@ grep -Eq '[|] smoke_test:smoke[[:space:]]+->[[:space:]]+passed[[:space:]]*$' job
     fail "job trace did not contain the passing Kyua result"
 [ -z "$(ls -A "$root/tmp")" ] || fail "runner left files in the jail's tmp"
 echo "Arcana job $id passed its in-jail UID, GID and jail assertions."
+
+# Run the same case through the suite and report entry points.
+id=$(timeout 15 "$submit" "$sock" --kyua "$jname" smoke list)
+timeout 100 "$ctl" -c "$sock" job -w "$id" >list.log
+grep -F 'smoke_test:smoke' list.log
+id=$(timeout 15 "$submit" "$sock" --kyua "$jname" smoke report parallelism=2)
+timeout 100 "$ctl" -c "$sock" job -w "$id" >report.log
+grep -F 'Kyua report' report.log
+grep -F 'smoke_test:smoke' report.log
+id=$(timeout 15 "$submit" "$sock" --kyua "$jname" smoke report-junit)
+timeout 100 "$ctl" -c "$sock" job -w "$id" >junit.log
+grep -F '<testsuite' junit.log
+
+# An explicit profile opt-in is required for FreeBSD policy variables.
+cat "$profiles/$profile.conf" > "$profiles/configurable.conf"
+printf 'allow-overrides=yes\n' >> "$profiles/configurable.conf"
+option=test_suites.FreeBSD.allow_network_access=true
+id=$(timeout 15 "$submit" "$sock" --kyua "$jname" smoke config "$option")
+if timeout 100 "$ctl" -c "$sock" job -w "$id" >denied.log 2>&1; then
+	fail "the profile accepted an unauthorized policy override"
+fi
+grep -F 'does not permit the requested Kyua overrides' denied.log
+id=$(timeout 15 "$submit" "$sock" --kyua "$jname" configurable config "$option")
+timeout 100 "$ctl" -c "$sock" job -w "$id" >config.log
+grep -F 'test_suites.FreeBSD.allow_network_access = true' config.log
 
 id=$(timeout 15 "$submit" "$sock" --run-test-profile "$jname" missing)
 if timeout 100 "$ctl" -c "$sock" job -w "$id" >missing.log 2>&1; then

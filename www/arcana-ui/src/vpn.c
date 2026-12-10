@@ -234,9 +234,8 @@ static struct {
 } wge;
 
 static const char keep_wg[] = "<label class=\"toggle\"><input type=\""
-    "checkbox\" name=\"persist\" checked><span>Keep the interface for a "
-    "boot: written for <code>wg-quick</code>, with its key, for root "
-    "alone to read</span></label>";
+    "checkbox\" name=\"persist\" checked><span>Start with these settings at boot"
+    "</span></label>";
 
 bool
 vpn_modal(struct html *h)
@@ -258,8 +257,8 @@ vpn_modal(struct html *h)
 		h_raw(h, "<form data-form=\"wg-peer\"><h2>");
 		h_raw(h, wge.on ? "A peer of " : "A new peer of ");
 		h_txt(h, app.confirm.arg);
-		h_raw(h, "</h2><p>With <code>wg set</code>: what is given here "
-		    "is what the peer has after; its key is what names it."
+		h_raw(h, "</h2><p>The public key identifies the peer. Empty optional fields "
+		    "keep their current values."
 		    "</p><label>Its public key<input name=\"peer\" "
 		    "spellcheck=\"false\" autocomplete=\"off\" placeholder="
 		    "\"44 characters of base64\"");
@@ -785,10 +784,10 @@ vpn_action(const char *act, const char *arg, const char *value)
 		app.modal = MODAL_WG_PEER;
 		app.modal_error[0] = '\0';
 	} else if (strcmp(act, "wg-unpeer") == 0) {
-		snprintf(body, sizeof(body), "wg set %s peer %.12s… remove, on "
+		snprintf(body, sizeof(body), "Remove peer %.12s… from %s on "
 		    "%s. What goes to that peer through the tunnel stops. If "
 		    "the interface is kept for a boot, the peer is forgotten "
-		    "there too.", arg, value, s->name);
+		    "there too.", value, arg, s->name);
 		confirm("Remove the peer", body, "Remove", true, "",
 		    "do-wg-unpeer", arg, value);
 	} else if (strcmp(act, "do-wg-unpeer") == 0) {

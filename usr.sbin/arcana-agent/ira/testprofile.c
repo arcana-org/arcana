@@ -34,6 +34,7 @@
 #include "agent.h"
 
 #define PROFILE_LIMIT   60              /* wall-clock seconds */
+#define PROFILE_SUITE_LIMIT 3600
 #define PROFILE_USER    65534
 #define PROFILE_TIMEOUT 124
 #define PROFILE_ERROR   125
@@ -55,6 +56,105 @@ testprofile_id_valid(const char *s)
 		if (i >= 40 || (!letter_or_digit(s[i]) && s[i] != '_' &&
 		    s[i] != '-'))
 			return (false);
+	return (true);
+}
+
+bool
+testprofile_operation_valid(const char *operation)
+{
+	static const char *const operations[] = {
+	    "debug", "list", "config", "test", "prepare", "report", "report-junit"
+	};
+
+	if (operation == NULL)
+		return (true);
+	for (size_t i = 0; i < nitems(operations); i++)
+		if (strcmp(operation, operations[i]) == 0)
+			return (true);
+	return (false);
+}
+
+static const char *const config_keys[] = {
+    "parallelism", "architecture", "platform", "unprivileged_user",
+    "test_suites.FreeBSD.allow_network_access",
+    "test_suites.FreeBSD.allow_devfs_side_effects",
+    "test_suites.FreeBSD.allow_sysctl_side_effects",
+    "test_suites.FreeBSD.disks", "test_suites.FreeBSD.fibs"
+};
+
+static bool
+list_option(const char *text, bool disks)
+{
+	char copy[256], *entry, *rest;
+	bool any = false;
+
+	if (strlcpy(copy, text, sizeof(copy)) >= sizeof(copy))
+		return (false);
+	rest = copy;
+	while ((entry = strsep(&rest, " ")) != NULL) {
+		if (*entry == '\0')
+			continue;
+		if (disks) {
+			if (strncmp(entry, "/dev/", 5) != 0 || entry[5] == '.' ||
+			    entry[5] == '\0' ||
+			    entry[5 + strspn(entry + 5, "abcdefghijklmnopqrstuvwxyz"
+			    "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")] != '\0')
+				return (false);
+		} else if (strlen(entry) > 5 ||
+		    entry[strspn(entry, "0123456789")] != '\0')
+			return (false);
+		any = true;
+	}
+	return (any);
+}
+
+bool
+testprofile_options_valid(const char *const options[], size_t count,
+    bool unrestricted)
+{
+	static const char identifier[] = "abcdefghijklmnopqrstuvwxyz"
+	    "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-";
+	const char *eq, *why;
+	unsigned int seen = 0;
+	size_t key, len;
+
+	if (count > nitems(config_keys))
+		return (false);
+	for (size_t i = 0; i < count; i++) {
+		if (options[i] == NULL || (eq = strchr(options[i], '=')) == NULL)
+			return (false);
+		len = (size_t)(eq - options[i]);
+		for (key = 0; key < nitems(config_keys); key++)
+			if (len == strlen(config_keys[key]) &&
+			    memcmp(options[i], config_keys[key], len) == 0)
+				break;
+		if (key == nitems(config_keys) || (!unrestricted && key != 0) ||
+		    (seen & (1u << key)) != 0)
+			return (false);
+		seen |= 1u << key;
+		eq++;
+		switch (key) {
+		case 0:
+			(void)strtonum(eq, 1, 32, &why);
+			if (why != NULL || *eq == '+' || *eq == '-' ||
+			    *eq < '0' || *eq > '9')
+				return (false);
+			break;
+		case 1: case 2: case 3:
+			len = strspn(eq, identifier);
+			if (len == 0 || len > 64 || eq[len] != '\0')
+				return (false);
+			break;
+		case 4: case 5: case 6:
+			if (strcmp(eq, "true") != 0 && strcmp(eq, "false") != 0)
+				return (false);
+			break;
+		case 7: case 8:
+			if (!list_option(eq, key == 7))
+				return (false);
+			break;
+		}
+	}
 	return (true);
 }
 
@@ -87,8 +187,12 @@ selection_valid(const char *file, const char *test)
 	    (base = strrchr(file, '/')) == NULL || strcmp(base, "/Kyuafile") != 0 ||
 	    !literal_path(file + 1, strlen(file + 1)))
 		return (false);
+	if (*test == '\0')
+		return (true);
 	colon = strchr(test, ':');
-	return (colon != NULL && literal_path(test, (size_t)(colon - test)) &&
+	if (colon == NULL)
+		return (literal_path(test, strlen(test)));
+	return (literal_path(test, (size_t)(colon - test)) &&
 	    strchr(colon + 1, '/') == NULL &&
 	    literal_path(colon + 1, strlen(colon + 1)));
 }
@@ -197,30 +301,37 @@ out:
 }
 
 static int
-profile_parse(char *buf, char **file, char **test)
+profile_parse(char *buf, char **file, char **test, const char **config,
+    bool *overrides)
 {
-	char *first, *second, *end;
+	char *line;
 
-	first = buf;
-	if ((second = strchr(first, '\n')) == NULL)
-		return (EINVAL);
-	*second++ = '\0';
-	if ((end = strchr(second, '\n')) != NULL) {
-		if (end[1] != '\0')
+	*file = *test = NULL;
+	*config = "none";
+	*overrides = false;
+	while ((line = strsep(&buf, "\n")) != NULL) {
+		if (*line == '\0' && buf == NULL)
+			break;
+		if (strncmp(line, "kyuafile=", 9) == 0 && *file == NULL)
+			*file = line + 9;
+		else if (strncmp(line, "case=", 5) == 0 && *test == NULL)
+			*test = line + 5;
+		else if (strcmp(line, "config=system") == 0 &&
+		    strcmp(*config, "none") == 0)
+			*config = "/etc/kyua/kyua.conf";
+		else if (strcmp(line, "allow-overrides=yes") == 0 && !*overrides)
+			*overrides = true;
+		else
 			return (EINVAL);
-		*end = '\0';
 	}
-	if (strncmp(first, "kyuafile=", sizeof("kyuafile=") - 1) != 0 ||
-	    strncmp(second, "case=", 5) != 0)
+	if (*file == NULL || *test == NULL || !selection_valid(*file, *test))
 		return (EINVAL);
-	*file = first + sizeof("kyuafile=") - 1;
-	*test = second + 5;
-	return (selection_valid(*file, *test) ? 0 : EINVAL);
+	return (0);
 }
 
 static int
 profile_read(const char *jail, const char *id, char *buf, size_t size,
-    char **file, char **test)
+    char **file, char **test, const char **config, bool *overrides)
 {
 	char name[48];
 	size_t used;
@@ -260,7 +371,7 @@ profile_read(const char *jail, const char *id, char *buf, size_t size,
 	if (used == size - 1 || memchr(buf, '\0', used) != NULL)
 		return (EINVAL);
 	buf[used] = '\0';
-	return (profile_parse(buf, file, test));
+	return (profile_parse(buf, file, test, config, overrides));
 }
 
 /*
@@ -286,16 +397,21 @@ attach_named(const char *jail)
 }
 
 static int
-launch(const char *jail, const char *file, const char *test, int out, pid_t *pid)
+launch(const char *jail, const char *file, const char *test,
+    const char *operation, const char *config, const char *const options[],
+    size_t count, int out, pid_t *pid)
 {
 	posix_spawn_file_actions_t actions;
 	posix_spawnattr_t attrs;
 	sigset_t def, mask;
 	int error;
-	const char *const argv[] = { opts.own_bin, "--test-profile-child",
-	    jail, file, test, NULL };
+	const char *argv[8 + nitems(config_keys)] = { opts.own_bin,
+	    "--test-profile-child", jail, file, test, operation, config };
 	const char *const env[] = { "PATH=/usr/bin:/bin", "LC_ALL=C", NULL };
 
+	for (size_t i = 0; i < count; i++)
+		argv[7 + i] = options[i];
+	argv[7 + count] = NULL;
 	if ((error = posix_spawn_file_actions_init(&actions)) != 0)
 		return (error);
 	if ((error = posix_spawnattr_init(&attrs)) != 0)
@@ -376,21 +492,125 @@ clean_tmp(char *tmp)
 	return (error);
 }
 
+/*
+ * The supervisor remains outside the test processes' environment. Kill
+ * descendants after each phase, including when a test process forks.
+ */
+static int
+kyua_run(const char *const argv[], const char *const env[], int64_t deadline)
+{
+	pid_t child, got;
+	int status, code = PROFILE_ERROR;
+
+	if ((child = fork()) == -1)
+		return (PROFILE_ERROR);
+	if (child == 0) {
+		execve("/usr/bin/kyua", __DECONST(char **, argv),
+		    __DECONST(char **, env));
+		dprintf(2, "execute /usr/bin/kyua: %s\n", strerror(errno));
+		_exit(PROFILE_ERROR);
+	}
+	for (;;) {
+		got = waitpid(child, &status, WNOHANG);
+		if (got == child) {
+			code = WIFEXITED(status) ? WEXITSTATUS(status) :
+			    128 + WTERMSIG(status);
+			break;
+		}
+		if (got == -1 && errno != EINTR)
+			break;
+		if (millis() >= deadline) {
+			code = PROFILE_TIMEOUT;
+			break;
+		}
+		usleep(50000);
+	}
+	kill_descendants(getpid());
+	while (waitpid(-1, NULL, 0) > 0 || errno == EINTR)
+		continue;
+	return (code);
+}
+
+static int
+kyua_profile(const char *file, const char *test, const char *operation,
+    const char *config, const char *const options[], size_t count,
+    const char *dir, const char *const env[])
+{
+	const char *argv[16 + 2 * nitems(config_keys)];
+	char results[128];
+	int code, reported;
+	size_t base, n;
+	int64_t deadline;
+	bool debug, report;
+
+	debug = strcmp(operation, "debug") == 0;
+	report = strcmp(operation, "report") == 0 ||
+	    strcmp(operation, "report-junit") == 0;
+	deadline = millis() + (debug ? PROFILE_LIMIT : PROFILE_SUITE_LIMIT) * 1000;
+	snprintf(results, sizeof(results), "%s/results.db", dir);
+	n = 0;
+	argv[n++] = "kyua";
+	argv[n++] = "--logfile=/dev/null";
+	argv[n++] = "-c";
+	argv[n++] = config;
+	for (size_t i = 0; i < count; i++) {
+		argv[n++] = "-v";
+		argv[n++] = options[i];
+	}
+	base = n;
+	argv[n++] = report ? "test" : operation;
+	if (strcmp(operation, "config") == 0) {
+		for (size_t i = 0; i < nitems(config_keys); i++)
+			argv[n++] = config_keys[i];
+	} else {
+		argv[n++] = "-k";
+		argv[n++] = file;
+		if (report || strcmp(operation, "test") == 0) {
+			argv[n++] = "-r";
+			argv[n++] = results;
+		}
+		if (*test != '\0' && strcmp(operation, "prepare") != 0)
+			argv[n++] = test;
+	}
+	argv[n] = NULL;
+	code = kyua_run(argv, env, deadline);
+	/* Kyua returns 1 for configuration keys left undefined. */
+	if (code == 1 && strcmp(operation, "config") == 0)
+		return (0);
+	if (!report || code > 1)
+		return (code);
+	/* Preserve the result of the run even when reporting failed tests. */
+	n = base;
+	argv[n++] = operation;
+	argv[n++] = "-r";
+	argv[n++] = results;
+	if (strcmp(operation, "report") == 0)
+		argv[n++] = "--verbose";
+	argv[n] = NULL;
+	dprintf(STDOUT_FILENO, "\nKyua %s\n", operation);
+	reported = kyua_run(argv, env, deadline);
+	return (reported != 0 ? reported : code);
+}
+
 int
-testprofile_child(const char *jail, const char *file, const char *test)
+testprofile_child(const char *jail, const char *file, const char *test,
+    const char *operation, const char *config, const char *const options[],
+    size_t count)
 {
 	char tmp[] = "/tmp/arcana-test.XXXXXXXX", home[96], temp[96];
 	const char *const env[] = {
 	    "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin",
 	    "LC_ALL=C", home, temp, NULL };
-	const char *const argv[] = { "kyua", "-c", "none", "--logfile=/dev/null",
-	    "debug", "-k", file, test, NULL };
 	struct rlimit core = { 0, 0 }, fsize = { 16 * 1024 * 1024, 16 * 1024 * 1024 };
-	int nnp = PROC_NO_NEW_PRIVS_ENABLE, status, error, code = PROFILE_ERROR;
-	int64_t deadline;
-	pid_t child, got;
+	int nnp = PROC_NO_NEW_PRIVS_ENABLE, error, code = PROFILE_ERROR;
 
-	if (!valid_jail(jail) || !selection_valid(file, test))
+	if (!valid_jail(jail) || !selection_valid(file, test) ||
+	    !testprofile_operation_valid(operation) ||
+	    (strcmp(operation, "debug") == 0 && strchr(test, ':') == NULL) ||
+	    (strcmp(config, "none") != 0 &&
+	    strcmp(config, "/etc/kyua/kyua.conf") != 0))
+		return (PROFILE_ERROR);
+	if (!testprofile_options_valid(options, count, true))
 		return (PROFILE_ERROR);
 	closefrom(3);
 	if ((error = attach_named(jail)) != 0) {
@@ -413,36 +633,11 @@ testprofile_child(const char *jail, const char *file, const char *test)
 	}
 	snprintf(home, sizeof(home), "HOME=%s", tmp);
 	snprintf(temp, sizeof(temp), "TMPDIR=%s", tmp);
-	if (chdir(tmp) != 0 || (child = fork()) == -1) {
+	if (chdir(tmp) == 0)
+		code = kyua_profile(file, test, operation, config, options, count,
+		    tmp, env);
+	else
 		dprintf(2, "start test: %s\n", strerror(errno));
-		goto cleanup;
-	}
-	if (child == 0) {
-		execve("/usr/bin/kyua", __DECONST(char **, argv),
-		    __DECONST(char **, env));
-		dprintf(2, "execute /usr/bin/kyua: %s\n", strerror(errno));
-		_exit(PROFILE_ERROR);
-	}
-	deadline = millis() + PROFILE_LIMIT * 1000;
-	for (;;) {
-		got = waitpid(child, &status, WNOHANG);
-		if (got == child) {
-			code = WIFEXITED(status) ? WEXITSTATUS(status) :
-			    128 + WTERMSIG(status);
-			break;
-		}
-		if (got == -1 && errno != EINTR)
-			break;
-		if (millis() >= deadline) {
-			code = PROFILE_TIMEOUT;
-			break;
-		}
-		usleep(50000);
-	}
-	kill_descendants(getpid());
-	while (waitpid(-1, NULL, 0) > 0 || errno == EINTR)
-		continue;
-cleanup:
 	if (chdir("/") != 0 || clean_tmp(tmp) != 0) {
 		dprintf(2, "could not remove test working directory\n");
 		if (code == 0)
@@ -479,10 +674,14 @@ drain(int fd, char *text, size_t limit, size_t *used, bool *truncated)
 }
 
 int
-testprofile_run(const char *jail, const char *profile, char *text, size_t len,
-    size_t *used, int *code, bool *timed_out, bool *truncated, char *err, size_t errlen)
+testprofile_run(const char *jail, const char *profile, const char *operation,
+    const char *const options[], size_t count, char *text, size_t len,
+    size_t *used, int *code,
+    bool *timed_out, bool *truncated, char *err, size_t errlen)
 {
 	char buf[1024], *file, *test;
+	bool overrides;
+	const char *config;
 	struct pollfd pfd;
 	int pipes[2], flags, status, error = 0;
 	int64_t deadline;
@@ -495,13 +694,25 @@ testprofile_run(const char *jail, const char *profile, char *text, size_t len,
 		snprintf(err, errlen, "a running jail name and valid profile ID are required");
 		return (EINVAL);
 	}
+	if (!testprofile_operation_valid(operation))
+		return (EINVAL);
+	if (operation == NULL)
+		operation = "debug";
 	if (!developer_mode_enabled())
 		goto disabled;
 	if ((error = profile_read(jail, profile, buf, sizeof(buf), &file,
-	    &test)) != 0) {
+	    &test, &config, &overrides)) != 0) {
 		snprintf(err, errlen, "cannot load test profile %s: %s", profile,
 		    strerror(error));
 		return (error);
+	}
+	if (!testprofile_options_valid(options, count, overrides)) {
+		snprintf(err, errlen, "this profile does not permit the requested Kyua overrides");
+		return (EPERM);
+	}
+	if (strcmp(operation, "debug") == 0 && strchr(test, ':') == NULL) {
+		snprintf(err, errlen, "debug requires a single program:case profile");
+		return (EINVAL);
 	}
 	if (pipe2(pipes, O_CLOEXEC) != 0) {
 		error = errno;
@@ -518,7 +729,8 @@ testprofile_run(const char *jail, const char *profile, char *text, size_t len,
 		goto disabled;
 	}
 	if (error == 0)
-		error = launch(jail, file, test, pipes[1], &pid);
+		error = launch(jail, file, test, operation, config, options, count,
+		    pipes[1], &pid);
 	pthread_mutex_unlock(&mode_lock);
 	close(pipes[1]);
 	if (error != 0) {
@@ -527,7 +739,8 @@ testprofile_run(const char *jail, const char *profile, char *text, size_t len,
 	}
 	pfd = (struct pollfd){ .fd = pipes[0], .events = POLLIN };
 	len = MIN(len, TESTPROFILE_OUTPUT_MAX);
-	deadline = millis() + (PROFILE_LIMIT + 5) * 1000;
+	deadline = millis() + (5 + (strcmp(operation, "debug") == 0 ?
+	    PROFILE_LIMIT : PROFILE_SUITE_LIMIT)) * 1000;
 	for (;;) {
 		if (millis() >= deadline) {
 			*timed_out = true;

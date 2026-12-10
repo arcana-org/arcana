@@ -628,7 +628,13 @@ main(int argc, char *argv[])
 	if (argc >= 2 && strcmp(argv[1], "--scope-helper") == 0)
 		return (scope_helper(argc - 2, argv + 2));
 	if (argc == 5 && strcmp(argv[1], "--test-profile-child") == 0)
-		return (testprofile_child(argv[2], argv[3], argv[4]));
+		return (testprofile_child(argv[2], argv[3], argv[4], "debug",
+		    "none", NULL, 0));
+	if (argc >= 7 && strcmp(argv[1], "--test-profile-child") == 0)
+		return (testprofile_child(argv[2], argv[3], argv[4], argv[5],
+		    argv[6], __DECONST(const char *const *, argv + 7), argc - 7));
+	if (argc == 3 && strcmp(argv[1], "--wireguard-boot") == 0)
+		return (wg_base_boot(argv[2]));
 	/* The letters are all taken: what comes after has a name. */
 	while ((ch = getopt_long(argc, argv, "A:a:B:b:C:c:D:dE:e:Ff:G:g:H:h:I:J:j:K:k:l:M:N:n:O:o:P:p:Q:R:r:s:i:m:q:S:T:t:u:U:Vv:w:W:X:0:1:2:3:4:5:6:7:8:x:Y:y:Z:z:", longopts, NULL)) != -1) {
 		switch (ch) {
@@ -1094,6 +1100,10 @@ main(int argc, char *argv[])
 	(void)cbl_ctx_set_limit(ctx, CBL_LIM_MAX_FRAME, MAX_FRAME);
 	(void)cbl_ctx_set_limit(ctx, CBL_LIM_MAX_ATTRS, MAX_ATTRS);
 	(void)cbl_ctx_set_limit(ctx, CBL_LIM_MAX_DEPTH, MAX_DEPTH);
+	/* A single address cannot consume the listener's entire pre-TLS
+	 * connection budget. Unix peers have no network source address. */
+	if ((error = cbl_ctx_set_limit(ctx, CBL_LIM_MAX_CONNS_PER_SRC, 64)) != 0)
+		fatal(pfh, "connection limit: %s", strerror(error));
 	if ((error = transport_watch(ctx)) != 0)
 		fatal(pfh, "cbl_ctx_set_conn_cbs: %s", strerror(error));
 	if ((error = admit_init(ctx)) != 0)
@@ -1158,6 +1168,7 @@ main(int argc, char *argv[])
 	sdwan_ids_start();
 	kmsg_start();
 	route_watch_start();
+	wg_base_follow();
 	jail_watch_start();
 	host_watch_start();
 	bird_watch_start();

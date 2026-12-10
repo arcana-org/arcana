@@ -17,6 +17,7 @@
 # ARCANA_ORIGIN	The exact origin the browser uses.
 #			Default: https://${ARCANA_RP_ID}
 # ARCANA_PORT		The port to listen on.  Default: 8443
+# ARCANA_ALLOW_REMOTE_HTTP  Set to yes for a trusted HTTPS reverse proxy.
 # ARCANA_AGENT_SOURCE	A git repository a host can be asked to build
 #			arcana-agent from, and ARCANA_AGENT_REF, a
 #			branch or tag of it.  Default: none; the console
@@ -77,8 +78,11 @@ if [ ! -f "${web}" ]; then
 			printf '\tcertfile = "%s/console.pem";\n' ${etc}
 			printf '\tcertkey = "%s/console.key";\n' ${etc}
 			tls=HTTPS
-		else
+		elif [ "${ARCANA_ALLOW_REMOTE_HTTP:-}" = yes ]; then
+			printf '\tallow_remote_http = true;\n'
 			tls=HTTP
+		else
+			die "mount console.pem and console.key, or opt in to a private HTTPS proxy with ARCANA_ALLOW_REMOTE_HTTP=yes"
 		fi
 		printf '\tuser = "";\n\ttask_threads = 8;\n}\n'
 		printf 'rp_id = "%s";\n' "${ARCANA_RP_ID}"

@@ -242,6 +242,9 @@ loc_of(char *buf, size_t len)
 	case NODE_STORAGE:
 		naspage_loc(buf, len);
 		break;
+	case NODE_DEVELOPER:
+		snprintf(buf, len, "#/developer");
+		break;
 	case NODE_BUILDER:
 		builder_loc(buf, len);
 		break;
@@ -354,13 +357,17 @@ loc_go(const char *r)
 		snprintf(rest, sizeof(rest), "%s%s%s", np > 1 ? f[1] : "",
 		    np > 2 ? "/" : "", np > 2 ? f[2] : "");
 		naspage_open(rest);
-	} else if (IS(0, "builder")) {
+	} else if (IS(0, "builder") || (IS(0, "developer") && IS(1, "builder"))) {
 		char	rest[64];
+		size_t	offset = IS(0, "builder") ? 1 : 2;
 
 		dispatch("select-builder", "", "");
-		snprintf(rest, sizeof(rest), "%s%s%s", np > 1 ? f[1] : "",
-		    np > 2 ? "/" : "", np > 2 ? f[2] : "");
+		snprintf(rest, sizeof(rest), "%s%s%s", np > offset ?
+		    f[offset] : "", np > offset + 1 ? "/" : "",
+		    np > offset + 1 ? f[offset + 1] : "");
 		builder_open(rest);
+	} else if (IS(0, "developer")) {
+		dispatch("select-developer", "", "");
 	} else if (IS(0, "troubleshoot")) {
 		dispatch("select-trouble", "", "");
 		if (query != NULL)
@@ -640,7 +647,8 @@ tick(void *arg)
 		bool	fleet;
 
 		fleet = app.node == NODE_FLEET || app.node == NODE_NETWORK ||
-		    app.node == NODE_USAGE || app.node == NODE_DEVICES;
+		    app.node == NODE_USAGE || app.node == NODE_DEVICES ||
+		    app.node == NODE_DEVELOPER || app.node == NODE_BUILDER;
 		for (i = 0; fleet && i < app.nservers; i++) {
 			s = &app.servers[i];
 			if (sse_due(s, SD_JAILS, now, REFRESH_MS, false))
@@ -870,7 +878,7 @@ submit(const char *form, const ucl_object_t *f)
 	    workflows_form(form, f) || sdwan_form(form, f) ||
 	    trouble_form(form, f) || secpage_form(form, f) ||
 	    naspage_form(form, f) || sysview_form(form, f) || cron_form(form, f) || mail_form(form, f) || relay_form(form, f) || monitor_form(form, f) ||
-	    builder_form(form, f) ||
+	    developer_form(form, f) || builder_form(form, f) ||
 	    kernel_form(form, f) || storage_form(form, f) || cfg_form(form, f) ||
 	    sysctl_form(form, f) || term_form(form, f) || nacm_form(form, f) || ra_form(form, f) || procs_form(form, f) || logs_form(form, f) || usage_form(form, f) ||
 	    macdo_form(form, f) || yform_form(form, f) ||
@@ -1290,6 +1298,8 @@ submit_form(const char *form, const ucl_object_t *f)
 				    "host_keys"), app.build_console);
 	} else if (strcmp(form, "settings") == 0) {
 		save_settings(f, SETG_CONSOLE);
+	} else if (strcmp(form, "settings-update") == 0) {
+		save_settings(f, SETG_UPDATE);
 	} else if (strcmp(form, "settings-mail") == 0) {
 		save_settings(f, SETG_MAIL);
 	} else if (strcmp(form, "settings-telegram") == 0) {
@@ -1370,7 +1380,8 @@ dispatch(const char *act, const char *arg, const char *value)
 	    sysview_action(act, arg, value) || cron_action(act, arg, value) || mail_action(act, arg, value) || relay_action(act, arg, value) ||
 	    monitor_action(act, arg, value) ||
 	    secpage_action(act, arg, value) || naspage_action(act, arg, value) ||
-	    builder_action(act, arg, value) || cfg_action(act, arg, value) ||
+	    developer_action(act, value) || builder_action(act, arg, value) ||
+	    cfg_action(act, arg, value) ||
 	    iflabel_action(act, arg) || pfxlists_action(act, arg, value) ||
 	    feeds_action(act, arg, value) ||
 	    user_action(act, arg) ||
@@ -1455,11 +1466,13 @@ dispatch(const char *act, const char *arg, const char *value)
 		if (app.tab == TAB_NETWORK && !NET_PLUGIN(app.net.kind) &&
 		    app.net.kind != NET_MONITORS)
 			net_base = app.net.kind;
-		if (strcmp(arg, "wireguard") == 0 || strcmp(arg, "bird") == 0 ||
+		if (strcmp(arg, "wireguard") == 0 || strcmp(arg, "wireguard-tools") ==
+		    0 || strcmp(arg, "bird") == 0 ||
 		    strcmp(arg, "strongswan") == 0 || strcmp(arg, "monitors") ==
 		    0 || (strcmp(arg, "network") == 0 && (NET_PLUGIN(
 		    app.net.kind) || app.net.kind == NET_MONITORS))) {
-			app.net.kind = arg[0] == 'w' ? NET_WIREGUARD : arg[0] ==
+			app.net.kind = strcmp(arg, "wireguard-tools") == 0 ?
+			    NET_WG_TOOLS : arg[0] == 'w' ? NET_WIREGUARD : arg[0] ==
 			    'b' ? NET_BIRD : arg[0] == 's' ? NET_IPSEC : arg[0] ==
 			    'm' ? NET_MONITORS : (enum netkind)net_base;
 			/* Opened where the plugin is, when not here. */
@@ -1479,7 +1492,8 @@ dispatch(const char *act, const char *arg, const char *value)
 		app.tab = strcmp(arg, "services") == 0 ? TAB_SERVICES :
 		    strcmp(arg, "network") == 0 || strcmp(arg, "wireguard") ==
 		    0 || strcmp(arg, "bird") == 0 || strcmp(arg, "strongswan") ==
-		    0 || strcmp(arg, "monitors") == 0 ? TAB_NETWORK :
+		    0 || strcmp(arg, "wireguard-tools") == 0 ||
+		    strcmp(arg, "monitors") == 0 ? TAB_NETWORK :
 		    strcmp(arg, "ipsec") == 0 ? TAB_IPSEC :
 		    strcmp(arg, "monitoring") == 0 ? TAB_MONITORING :
 		    strcmp(arg, "alerts") == 0 ? TAB_ALERTS :
@@ -1823,6 +1837,32 @@ dispatch(const char *act, const char *arg, const char *value)
 		network_more(s);
 	} else if (strcmp(act, "net-live") == 0) {
 		app.net.paused = !app.net.paused;
+	} else if ((strcmp(act, "wireguard-tools-service") == 0 ||
+	    strcmp(act, "do-wireguard-tools-service") == 0) && s != NULL &&
+	    app.net.kind == NET_WG_TOOLS && has_plugin(s, "wireguard")) {
+		char *jail, *verb, *json;
+		const char *scope = net_scope();
+
+		if (strcmp(act, "wireguard-tools-service") == 0 &&
+		    (strcmp(arg, "stop") == 0 || strcmp(arg, "restart") == 0)) {
+			confirm("Change WireGuard tools service",
+			    "Tunnels managed by wg-quick will go down.",
+			    strcmp(arg, "stop") == 0 ? "Stop" : "Restart", false,
+			    "", "do-wireguard-tools-service", arg, "");
+		} else if (strcmp(arg, "start") == 0 || strcmp(arg, "stop") == 0 ||
+		    strcmp(arg, "restart") == 0 || strcmp(arg, "enable") == 0 ||
+		    strcmp(arg, "disable") == 0) {
+			jail = json_quote(scope);
+			verb = json_quote(arg);
+			if (asprintf(&json, "{\"kind\":\"service-action\","
+			    "\"service\":\"wireguard\",\"action\":%s%s%s}",
+			    verb, *scope != '\0' ? ",\"jail\":" : "",
+			    *scope != '\0' ? jail : "") == -1)
+				abort();
+			free(jail);
+			free(verb);
+			job_send(s, json, "WireGuard tools service", JOB_SERVICE, "wireguard");
+		}
 	} else if (strcmp(act, "net-kind") == 0 && s != NULL) {
 		app.net.sort = -1;
 		/* From the base system's IPsec, its row's other views. */
@@ -2529,6 +2569,9 @@ dispatch(const char *act, const char *arg, const char *value)
 			    sizeof(app.toasts[0]));
 			app.ntoasts--;
 		}
+	} else if (strcmp(act, "input:fleet-filter") == 0 ||
+	    strcmp(act, "fleet-filter-clear") == 0) {
+		snprintf(app.fleet_filter, sizeof(app.fleet_filter), "%s", value);
 	} else if (strcmp(act, "input:filter") == 0) {
 		/* Keep one extra character to detect a too-long host search. */
 		snprintf(app.filter, app.node == NODE_HOST && app.tab ==

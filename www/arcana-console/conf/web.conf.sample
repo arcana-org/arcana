@@ -7,6 +7,8 @@ server {
 	listen = [ "0.0.0.0:443", "[::]:443" ];
 	certfile = "/usr/local/etc/arcana/console.pem";
 	certkey = "/usr/local/etc/arcana/console.key";
+	# Only for a trusted HTTPS proxy on a private backend network.
+	#allow_remote_http = true;
 	#webroot = "/usr/local/www/arcana-console";
 	#user = "arcana";
 	# One task thread per call to a host under way: more for a larger

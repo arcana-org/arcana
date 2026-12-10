@@ -110,6 +110,7 @@ static struct {
 	int	 lfd[LISTEN_MAX];	/* the supervisor's, every worker's */
 	int	 nlisten;
 	char	*certfile;
+	bool	 allow_remote_http;
 	char	*certkey;
 	char	*webroot;
 	char	*user;
@@ -2021,7 +2022,7 @@ callback(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 		if ((req = pss->req) == NULL || (b = req->http_body) == NULL ||
 		    req->status != 0)
 			return (0);
-		if (b->length + len > srv.body_max) {
+		if (b->length > srv.body_max || len > srv.body_max - b->length) {
 			http_response(req, 413, NULL, 0);
 			return (0);
 		}
@@ -2246,10 +2247,6 @@ conf_read(void)
 				srv.listen[srv.nlisten++] = xstrdup(
 				    ucl_object_tostring(e));
 	}
-	if (srv.nlisten == 0) {
-		srv.listen[srv.nlisten++] = xstrdup("0.0.0.0:443");
-		srv.listen[srv.nlisten++] = xstrdup("[::]:443");
-	}
 	if ((v = conf_str(s, "certfile", NULL)) != NULL)
 		srv.certfile = xstrdup(v);
 	if ((v = conf_str(s, "certkey", NULL)) != NULL)
@@ -2257,6 +2254,18 @@ conf_read(void)
 	if ((srv.certfile == NULL) != (srv.certkey == NULL))
 		errx(EX_CONFIG, "%s: server: certfile and certkey go together",
 		    web_conf_path);
+	if ((e = ucl_object_lookup(s, "allow_remote_http")) != NULL) {
+		if (ucl_object_type(e) != UCL_BOOLEAN)
+			errx(EX_CONFIG, "%s: allow_remote_http must be boolean",
+			    web_conf_path);
+		srv.allow_remote_http = ucl_object_toboolean(e);
+	}
+	if (srv.nlisten == 0) {
+		srv.listen[srv.nlisten++] = xstrdup(srv.certfile != NULL ?
+		    "0.0.0.0:443" : "127.0.0.1:443");
+		srv.listen[srv.nlisten++] = xstrdup(srv.certfile != NULL ?
+		    "[::]:443" : "[::1]:443");
+	}
 	srv.webroot = xstrdup(conf_str(s, "webroot", ARCW_WEBROOT));
 	srv.user = xstrdup(conf_str(s, "user", "arcana"));
 	srv.pidfile = xstrdup(conf_str(s, "pidfile",
@@ -2427,6 +2436,15 @@ listen_open(void)
 				    srv.listen[k]);
 			sl = sizeof(*sin6);
 		}
+		if (srv.certfile == NULL && !srv.allow_remote_http &&
+		    ((fam == AF_INET &&
+		    (ntohl(((struct sockaddr_in *)&ss)->sin_addr.s_addr) >> 24) != 127) ||
+		    (fam == AF_INET6 &&
+		    !IN6_IS_ADDR_LOOPBACK(&((struct sockaddr_in6 *)&ss)->sin6_addr))))
+			errx(EX_CONFIG, "listen %s: TLS is required for "
+			    "non-loopback HTTP; configure certfile and certkey "
+			    "or explicitly allow a private reverse proxy",
+			    srv.listen[k]);
 		if ((fd = socket(fam, SOCK_STREAM, 0)) == -1)
 			err(EX_OSERR, "listen %s", srv.listen[k]);
 		on = 1;

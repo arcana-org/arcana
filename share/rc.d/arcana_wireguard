@@ -1,0 +1,30 @@
+#!/bin/sh
+#
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# PROVIDE: arcana_wireguard
+# REQUIRE: netif
+# BEFORE: NETWORKING arcana_agent
+
+. /etc/rc.subr
+
+name=arcana_wireguard
+rcvar=arcana_wireguard_enable
+start_cmd=arcana_wireguard_start
+stop_cmd=:
+
+arcana_wireguard_start()
+{
+	local file prog
+
+	prog="%%PREFIX%%/sbin/arcana-agent"
+	for file in /etc/arcana.wg.wg*; do
+		[ -f "$file" ] || continue
+		"$prog" --wireguard-boot "${file#/etc/arcana.wg.}" ||
+		    warn "could not restore $file"
+	done
+}
+
+load_rc_config "$name"
+: "${arcana_wireguard_enable:=YES}"
+run_rc_command "$1"

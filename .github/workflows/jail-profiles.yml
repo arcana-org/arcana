@@ -11,6 +11,8 @@ on:
       - 'www/arcana-console/**'
       - 'www/arcana-ui/yang/**'
       - 'tests/test-profiles/**'
+      - 'tests/wireguard-base.sh'
+      - 'tests/console-listeners.sh'
       - '.github/ci/jail-profiles.sh'
       - '.github/workflows/jail-profiles.yml'
   pull_request:

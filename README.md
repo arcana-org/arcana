@@ -225,12 +225,14 @@ it through a socket only its group can open.
 cblink image; the workflow in `.github/workflows` publishes it as
 `ghcr.io/arcana-org/arcana`. It runs the console unprivileged (uid 4310) on
 port 8443: HTTPS with a certificate (RSA or EC) mounted as `console.pem`
-and `console.key` in `/usr/local/etc/arcana`, plain HTTP for a reverse
-proxy without one.
+and `console.key` in `/usr/local/etc/arcana`. For an HTTPS reverse
+proxy on a private network, explicitly set `ARCANA_ALLOW_REMOTE_HTTP=yes`.
 
 ```sh
 podman run -d --name arcana -p 8443:8443 \
     -e ARCANA_RP_ID=console.example \
+    -v /path/to/console.pem:/usr/local/etc/arcana/console.pem:ro \
+    -v /path/to/console.key:/usr/local/etc/arcana/console.key:ro \
     -v arcana:/var/db/arcana \
     ghcr.io/arcana-org/arcana
 podman exec arcana cat /var/db/arcana/setup-token

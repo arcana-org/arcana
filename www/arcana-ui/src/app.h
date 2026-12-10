@@ -248,6 +248,7 @@ enum node {
 	NODE_SDWAN,		/* SD-WAN services, as MEF 70.2 says them */
 	NODE_TROUBLE,		/* a packet followed, and what stops it */
 	NODE_SECURITY,		/* the luxuria plugins that guard a host */
+	NODE_DEVELOPER,		/* tests in Developer Mode */
 	NODE_BUILDER,		/* poudriere: packages built */
 	NODE_SETTINGS,		/* the console's settings, a tab each */
 	NODE_DEVICES,		/* the hosts as a table */
@@ -322,9 +323,10 @@ enum netkind {
 	NET_MULTICAST,		/* IGMP's and MLD's state, ifmcstat(8) */
 	NET_KEPT,		/* the static routes rc.conf keeps */
 	NET_MONITORS,		/* the tunnels measured (monitors.c) */
+	NET_WG_TOOLS,		/* optional wireguard-tools package */
 };
 /* A plugin's view: a tab of its own on a host that has it. */
-#define	NET_PLUGIN(k)	((k) == NET_BIRD || (k) == NET_IPSEC)
+#define	NET_PLUGIN(k)	((k) == NET_BIRD || (k) == NET_IPSEC || (k) == NET_WG_TOOLS)
 #define	NET_HAS_FIB(k)	((k) == NET_ROUTES || (k) == NET_NEXTHOPS)
 #define	NET_FILTER_LEN	129	/* host search, including its terminator */
 
@@ -487,6 +489,7 @@ enum {
 	JOB_RELAY,		/* a host's FEC relay (relay.c) */
 	JOB_MONITOR,		/* a tunnel measured (monitors.c) */
 	JOB_SVC_OFF,		/* a service stopped, then disabled (sysview.c) */
+	JOB_KYUA,		/* a provisioned Kyua profile */
 	JOB_CRASHES,		/* a core taken away (crashes.c) */
 };
 
@@ -671,6 +674,7 @@ struct app {
 	bool		 settings_schema;
 	char		 ipsec_auth[8];	/* the connection form: how the peer is known */
 	char		 filter[NET_FILTER_LEN + 1];
+	char		 fleet_filter[128];
 	char		 case_filter[2][64]; /* the cases': mail's, Telegram's */
 	int		 devtab;	/* Devices: 0 the hosts, 1 templates */
 	enum node	 node;		/* what the tree has selected */
@@ -900,7 +904,7 @@ void		 token_new(void);
 void		 token_del(const char *);
 /* The forms settings are in. */
 enum { SETG_CONSOLE, SETG_MAIL, SETG_TELEGRAM, SETG_LDAP, SETG_ALERTS,
-	SETG_NACM };
+	SETG_NACM, SETG_UPDATE };
 int		 setting_group(const char *);
 void		 save_settings(const ucl_object_t *, int);
 ucl_object_t	*alert_cases(const char *);
@@ -1605,6 +1609,13 @@ const char	*label_of(const char *, const char *);
 void		 label_cell(struct html *, const char *, const char *);
 bool		 iflabel_form(const char *, const ucl_object_t *);
 bool		 iflabel_action(const char *, const char *);
+
+/* developer.c: Developer Mode and the Kyua panel. */
+bool		 developer_host(const struct server *);
+bool		 developer_visible(void);
+void		 view_developer(struct html *);
+bool		 developer_action(const char *, const char *);
+bool		 developer_form(const char *, const ucl_object_t *);
 
 /* builder.c: the Builder page, poudriere's. */
 void		 view_builder(struct html *);

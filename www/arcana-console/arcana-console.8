@@ -102,7 +102,8 @@ A list of where to listen:
 .Dq Bq Ar address : Ns Ar port
 for IPv6 (which then listens for IPv6 alone), or
 .Dq unix: Ns Ar path .
-By default 0.0.0.0:443 and [::]:443.
+With TLS the defaults are 0.0.0.0:443 and [::]:443.
+Without TLS the defaults are 127.0.0.1:443 and [::1]:443.
 A client over a unix socket is known by its user,
 .Xr getpeereid 2 Ns 's
 uid, as
@@ -131,8 +132,12 @@ decrypts nothing), and TLS 1.0 and 1.1 are not spoken.
 Over HTTPS the console speaks HTTP/2 to a client that offers it, as
 browsers do, and HTTP/1.1 to one that does not; a WebSocket is carried
 over HTTP/2 too (RFC 8441).
-Without them the console speaks plain HTTP/1.1, for a proxy in front
-of it or a local socket.
+Without them the console accepts plain HTTP/1.1 on a loopback address
+or a Unix socket.
+.It Va allow_remote_http
+Boolean, off by default.
+Enable only for a trusted HTTPS reverse proxy that reaches the console
+over an isolated private network.
 .It Va webroot
 The web application; by default
 .Pa /usr/local/www/arcana-console .

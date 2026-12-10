@@ -36,7 +36,9 @@ native_checks()
     make check-wire check-nacm check-cnodes
     make -C www/arcana-ui check-yang
     test -x obj/www/arcana-console/tests/profile_test
+    sh tests/console-listeners.sh /var/tmp/arcana
     sh tests/test-profiles/smoke-job.sh /var/tmp/arcana
+    sh tests/wireguard-base.sh /var/tmp/arcana
 }
 
 # FreeBSD CI always packs /meta back into the second drive before shutdown.

@@ -24,7 +24,25 @@ itself, past the browser's own cache.
 
 ## Updating the console from the repository
 
-With a repository set (`agent_source`, under **Settings**), the header
+Console owners can change the Git repository, branch or tag, build key,
+agent binary and release feed under **Settings → Update**. The Console
+saves its overrides in its data directory and applies them immediately.
+Reset a field to restore its startup value from `web.conf`.
+
+The same settings can be read with `GET` and edited with `PATCH` at
+`/restconf/data/arcana-console:settings` using an owner session. For
+example, send this body as `application/yang-data+json`.
+
+```json
+{"arcana-console:settings":{"agent-source":"https://github.com/arcana-org/arcana.git","agent-ref":"main"}}
+```
+
+The settings endpoint also manages Console session policy, WebAuthn
+display name, notifications and other application settings. The Console
+reads its listener addresses, TLS key paths and sign-in origin at startup
+from `web.conf`.
+
+With a repository set (`agent_source`, under **Settings → Update**), the header
 of the host the console runs on, the one added by its local socket
 (`unix:/var/run/arcana-agent.sock`), has **Update console**. The agent
 there clones the repository, builds all of Arcana as the build user

@@ -427,6 +427,10 @@ check_spec(const struct arc_job_spec *sp, int *error)
 			return ("a test profile requires a named jail");
 		if (sp->profile == NULL || !testprofile_id_valid(sp->profile))
 			return ("invalid test profile identifier");
+		if (!testprofile_operation_valid(sp->verb))
+			return ("invalid Kyua operation");
+		if (!testprofile_options_valid(sp->names.v, sp->names.n, true))
+			return ("invalid or duplicate Kyua override");
 		if (sp->safe || sp->has_safe_wait)
 			return ("test profiles do not support confirmed rollback");
 		break;

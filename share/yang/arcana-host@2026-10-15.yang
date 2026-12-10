@@ -48,7 +48,7 @@ module arcana-host {
   identity wireguard {
     base plugin;
     description
-      "WireGuard's keys and peers, through wg(8).";
+      "Optional WireGuard tools, including wg-quick(8).";
   }
   identity strongswan {
     base plugin;

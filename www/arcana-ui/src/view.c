@@ -230,7 +230,8 @@ topbar(struct html *h)
 	    NODE_USAGE || app.node == NODE_WORKFLOWS ||
 	    app.node == NODE_SDWAN || app.node == NODE_SETTINGS || app.node ==
 	    NODE_DEVICES || app.node == NODE_TROUBLE || app.node ==
-	    NODE_SECURITY || app.node == NODE_BUILDER || app.node ==
+	    NODE_SECURITY || app.node == NODE_DEVELOPER || app.node ==
+	    NODE_BUILDER || app.node ==
 	    NODE_STORAGE)
 		h_fmt(h, "<span class=\"crumb place\">%s</span>", app.node ==
 		    NODE_NETWORK ? "Network" : app.node == NODE_USAGE ?
@@ -238,8 +239,8 @@ topbar(struct html *h)
 		    NODE_WORKFLOWS ? "Workflows" : app.node == NODE_SDWAN ?
 		    "SD-WAN" : app.node == NODE_TROUBLE ? "Troubleshoot" : app.node ==
 		    NODE_SECURITY ? "Security" : app.node == NODE_STORAGE ?
-		    "Storage" : app.node == NODE_BUILDER ?
-		    "Builder" : app.node == NODE_SETTINGS ? "Settings" : app.node ==
+		    "Storage" : (app.node == NODE_BUILDER ||
+		    app.node == NODE_DEVELOPER) ? "Developer" : app.node == NODE_SETTINGS ? "Settings" : app.node ==
 		    NODE_DEVICES ? "Devices" :
 		    "All hosts");
 	else if (s != NULL) {
@@ -433,7 +434,8 @@ rail(struct html *h)
 	    app.node == NODE_TROUBLE ? "Troubleshoot" :
 	    app.node == NODE_SECURITY ? "Security" :
 	    app.node == NODE_STORAGE ? "Storage" :
-	    app.node == NODE_BUILDER ? "Builder" :
+	    (app.node == NODE_BUILDER || app.node == NODE_DEVELOPER) ?
+	    "Developer" :
 	    app.node == NODE_SETTINGS ? "Settings" : app.node == NODE_DEVICES ?
 	    "Devices" : app.node == NODE_FLEET || s == NULL ? "All hosts" :
 	    s->name);
@@ -473,9 +475,12 @@ rail(struct html *h)
 	rail_item(h, " nasnode", "select-storage", app.node == NODE_STORAGE,
 	    icon_disks, "Storage");
 	h_raw(h, "</button></li>");
-	rail_item(h, " bldnode", "select-builder", app.node == NODE_BUILDER,
-	    icon_builder, "Builder");
-	h_raw(h, "</button></li>");
+	if (developer_visible()) {
+		rail_item(h, " bldnode", "select-developer",
+		    app.node == NODE_DEVELOPER || app.node == NODE_BUILDER,
+		    icon_builder, "Developer");
+		h_raw(h, "</button></li>");
+	}
 	rail_item(h, " tsnode", "select-trouble", app.node == NODE_TROUBLE,
 	    icon_trouble, "Troubleshoot");
 	h_raw(h, "</button></li></ul><ul class=\"tree rail-foot\">");
@@ -1005,8 +1010,8 @@ stage(struct html *h)
 		h_raw(h, "</main>");
 		return;
 	}
-	if (app.node == NODE_BUILDER) {
-		view_builder(h);
+	if (app.node == NODE_DEVELOPER || app.node == NODE_BUILDER) {
+		view_developer(h);
 		h_raw(h, "</main>");
 		return;
 	}
@@ -1076,7 +1081,8 @@ stage(struct html *h)
 			    tabs[t].arg, tabs[t].title);
 		}
 		if ((size_t)app.tab < nitems(leaf) && leaf[app.tab] != NULL &&
-		    !mon)
+		    !mon && !(app.tab == TAB_NETWORK &&
+		    app.net.kind == NET_WG_TOOLS))
 			export_bar(h, app.tab == TAB_NETWORK &&
 			    NET_PLUGIN(app.net.kind) ? (app.net.kind == NET_BIRD ?
 			    "bird" : "ipsec") : leaf[app.tab]);
@@ -2511,13 +2517,20 @@ set_update(struct html *h)
 		}
 	}
 
+	if (!app.by_token && strcmp(app.console_role, "owner") == 0 &&
+	    app.settings != NULL) {
+		h_raw(h, "<form class=\"settings set-form\" "
+		    "data-form=\"settings-update\"><h3>Update source</h3>");
+		settings_fields(h, SETG_UPDATE);
+		h_fmt(h, "<div class=\"actions\"><button class=\"primary\"%s>"
+		    "Save update settings</button></div></form>",
+		    app.modal_busy ? " disabled" : "");
+	}
 	h_raw(h, "<div class=\"upd\"><h3>Console</h3><p>Arcana console <b>");
 	h_txt(h, app.version[0] != '\0' ? app.version : "?");
 	h_raw(h, "</b>");
 	if (app.agent_source[0] == '\0') {
-		h_raw(h, ". No repository is set to update it from: set it on "
-		    "the <a href=\"#\" data-act=\"set-tab\" data-arg=\"console\""
-		    ">Console</a> tab.</p>");
+		h_raw(h, ". No update repository is configured.</p>");
 	} else {
 		h_raw(h, ", from <code>");
 		h_txt(h, app.agent_source);

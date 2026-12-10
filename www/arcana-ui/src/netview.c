@@ -953,6 +953,22 @@ view_network(struct html *h, struct server *s)
 		plugin_missing(h, s);
 		return;
 	}
+	if (app.net.kind == NET_WG_TOOLS) {
+		static const char *const actions[] =
+		    { "start", "stop", "restart", "enable", "disable" };
+		static const char *const labels[] =
+		    { "Start", "Stop", "Restart", "Enable at boot", "Disable at boot" };
+
+		h_raw(h, "<section class=\"pane\"><h3>WireGuard tools</h3>"
+		    "<p>Manage the package's wg-quick service for interfaces "
+		    "configured with wg-quick.</p><div class=\"actions\">");
+		for (size_t j = 0; j < nitems(actions); j++)
+			h_fmt(h, "<button class=\"ghost small\" data-act=\""
+			    "wireguard-tools-service\" data-arg=\"%s\">%s</button>",
+			    actions[j], labels[j]);
+		h_raw(h, "</div></section>");
+		return;
+	}
 	/* Keep the search and its Clear button visible if there are no rows. */
 	if (app.net.kind == NET_ROUTES && (app.net.host_filter[0] != '\0' ||
 	    (mine && jget(app.net.data, "total") != NULL))) {

@@ -370,13 +370,18 @@ void		 work_oom_clear(void);
 void		 work_fault(struct work *, const char *);
 
 #define	TESTPROFILE_FEATURE	"run-test-profile"
+#define	TESTPROFILE_SUITE_FEATURE "kyua-suite"
 #define	TESTPROFILE_OUTPUT_MAX	(16 * 1024)
 bool		 developer_mode_enabled(void);
 int		 developer_mode_set(bool);
 bool		 testprofile_id_valid(const char *);
-int		 testprofile_run(const char *, const char *, char *, size_t,
+bool		 testprofile_operation_valid(const char *);
+bool		 testprofile_options_valid(const char *const *, size_t, bool);
+int		 testprofile_run(const char *, const char *, const char *,
+		    const char *const *, size_t, char *, size_t,
 		    size_t *, int *, bool *, bool *, char *, size_t);
-int		 testprofile_child(const char *, const char *, const char *);
+int		 testprofile_child(const char *, const char *, const char *,
+		    const char *, const char *, const char *const *, size_t);
 
 int		 step_begin(struct work *, uint8_t, const char *,
 		    const char *, ...) __printflike(4, 5);
@@ -1124,6 +1129,9 @@ char		*wg_conf_path(struct work *, const char *);
 int		 wg_showconf(struct work *, const char *, char **, const char **);
 int		 wg_syncconf(struct work *, const char *, const char *,
 		    const char **);
+bool		 wg_base(void);
+int		 wg_base_boot(const char *);
+void		 wg_base_follow(void);
 bool		 wg_key_ok(const char *);
 
 /* luxuria/ipsec.c: a plugin, strongSwan through swanctl(8). */

@@ -447,6 +447,8 @@ module: arcana-jobs
     |  |     |     +---w run-test-profile!
     |  |     |        +---w jail       string
     |  |     |        +---w profile    string
+    |  |     |        +---w verb?      enumeration
+    |  |     |        +---w args*      string
     |  |     +---w safe?        boolean
     |  |     +---w safe-wait?   uint32
     |  +--ro output
@@ -842,6 +844,8 @@ module: arcana-jobs
        |  |  |     +---w run-test-profile!
        |  |  |        +---w jail       string
        |  |  |        +---w profile    string
+       |  |  |        +---w verb?      enumeration
+       |  |  |        +---w args*      string
        |  |  +---w safe?        boolean
        |  |  +---w safe-wait?   uint32
        |  +---w undo?     uint64

@@ -2451,7 +2451,8 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 			break;
 		}
 		out = wmalloc(w, TESTPROFILE_OUTPUT_MAX);
-		rc = testprofile_run(sp->jail, sp->profile, out,
+		rc = testprofile_run(sp->jail, sp->profile, sp->verb,
+		    sp->names.v, sp->names.n, out,
 		    TESTPROFILE_OUTPUT_MAX, &nbytes, &code, &timeout,
 		    &truncated, why, sizeof(why));
 		ok = rc == 0 && !timeout && code == 0;

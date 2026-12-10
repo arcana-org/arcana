@@ -1763,7 +1763,7 @@ if_create(struct work *w, const struct arc_job_spec *sp, bool restoring,
 	 * A WireGuard interface is kept another way, once it has its key:
 	 * written for wg-quick(8), which makes the interface itself.
 	 */
-	if (strncmp(name, "wg", 2) == 0)
+	if (!wg_base() && strncmp(name, "wg", 2) == 0)
 		return (0);
 
 	/* Its tables first, as above: at boot ifconfig(8) takes the words

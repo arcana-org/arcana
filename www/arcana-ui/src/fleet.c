@@ -10,9 +10,11 @@
  * jails as a graph), and a host's own list of jobs.
  */
 
+#define	_GNU_SOURCE		/* strcasestr(3) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "app.h"
 
@@ -220,9 +222,10 @@ view_fleet(struct html *h)
 {
 	struct server	*s;
 	char		 buf[64];
-	int		 i, row, rows, up, jails, running, behind;
+	int		 i, row, rows, up, jails, running, behind, matches;
+	bool		 shown[MAX_SERVERS];
 
-	up = jails = running = 0;
+	up = jails = running = matches = 0;
 	rows = 0;
 	for (i = 0; i < app.nservers; i++) {
 		s = &app.servers[i];
@@ -240,11 +243,16 @@ view_fleet(struct html *h)
 					running++;
 			}
 		}
-		rows += jail_rows(s, true);
+		shown[i] = app.fleet_filter[0] == '\0' ||
+		    strcasestr(s->name, app.fleet_filter) != NULL ||
+		    strcasestr(s->uri, app.fleet_filter) != NULL;
+		if (shown[i]) {
+			rows += jail_rows(s, true);
+			matches++;
+		}
 	}
 	h_raw(h, "<section class=\"hostbar\"><div class=\"host-id\"><h1>Fleet"
-	    "</h1><div class=\"facts\"><span>The Seven Archives of FreeBSD"
-	    "</span>");
+	    "</h1><div class=\"facts\">");
 	behind = 0;
 	for (i = 0; i < app.nservers; i++)
 		if (agent_outdated(&app.servers[i]))
@@ -261,11 +269,32 @@ view_fleet(struct html *h)
 	tile(h, buf, "jails running", "ok");
 	snprintf(buf, sizeof(buf), "%d", app.nops);
 	tile(h, buf, "tasks this session", "");
-	h_raw(h, "</div><div class=\"hosts\">");
+	h_raw(h, "</div>");
+	if (app.nservers == 0) {
+		h_raw(h, "<p>No hosts have been added.</p><button class=\"primary\" "
+		    "data-act=\"enrol\">Enrol a host</button>");
+		return;
+	}
+	h_raw(h, "<div class=\"fleet-filter\"><label for=\"fleet-filter\">"
+	    "Filter hosts</label><input id=\"fleet-filter\" type=\"search\" "
+	    "data-input=\"fleet-filter\" maxlength=\"127\" "
+	    "placeholder=\"Name or address\"");
+	h_attr(h, "value", app.fleet_filter);
+	h_raw(h, "><button class=\"ghost small\" data-act=\"fleet-filter-clear\" "
+	    "type=\"button\">Clear</button>");
+	h_fmt(h, "<span class=\"dim\" role=\"status\">%d of %d hosts</span></div>",
+	    matches, app.nservers);
+	if (matches == 0) {
+		h_raw(h, "<p>No hosts match the filter.</p>");
+		return;
+	}
+	h_raw(h, "<div class=\"hosts\">");
 	for (i = 0; i < app.nservers; i++) {
 		char	key[32];
 		bool	shut;
 
+		if (!shown[i])
+			continue;
 		s = &app.servers[i];
 		/* A host not sampled: a line, until it is unfolded. */
 		snprintf(key, sizeof(key), "card:%s", s->id);
@@ -274,9 +303,12 @@ view_fleet(struct html *h)
 		    "select-server\"", s->failed ? "down" : s->list != NULL ?
 		    "up" : "unknown", shut ? " folded" : "");
 		h_attr(h, "data-arg", s->id);
-		h_raw(h, "><header><i class=\"led\"></i><h3>");
+		h_raw(h, "><header><i class=\"led\" aria-hidden=\"true\"></i><h3>"
+		    "<button class=\"fleet-host-link\" data-act=\"select-server\"");
+		h_attr(h, "data-arg", s->id);
+		h_raw(h, ">");
 		h_txt(h, s->name);
-		h_raw(h, "</h3><span class=\"dim\">");
+		h_raw(h, "</button></h3><span class=\"dim\">");
 		h_txt(h, s->list != NULL && jstr(s->list, "host.release") !=
 		    NULL ? jstr(s->list, "host.release") : s->uri);
 		h_raw(h, "</span>");
@@ -332,7 +364,8 @@ view_fleet(struct html *h)
 		int	w, wmax;
 
 		for (wmax = T_NODE_W, i = 0; i < app.nservers; i++)
-			if ((w = jails_width(&app.servers[i], true)) > wmax)
+			if (shown[i] &&
+			    (w = jails_width(&app.servers[i], true)) > wmax)
 				wmax = w;
 		h_fmt(h, "<div class=\"graph-scroll\"><div class=\"topo\" "
 		    "style=\"width:%dpx;height:%dpx\">", T_PAD * 2 + 2 *
@@ -343,8 +376,9 @@ view_fleet(struct html *h)
 	    "data-act=\"select-fleet\">console</div>", T_PAD, T_PAD);
 	row = 0;
 	for (i = 0; i < app.nservers; i++)
-		row += topology(h, &app.servers[i], 1, row, T_PAD +
-		    T_NODE_H / 2, true);
+		if (shown[i])
+			row += topology(h, &app.servers[i], 1, row, T_PAD +
+			    T_NODE_H / 2, true);
 	h_raw(h, "</div></div>");
 }
 

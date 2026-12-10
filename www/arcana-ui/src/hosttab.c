@@ -44,6 +44,8 @@ static const struct hsect {
 	    NULL },
 	{ "network", "strongswan", "strongSwan", "strongswan", TAB_NETWORK,
 	    NET_IPSEC, "strongswan", NULL },
+	{ "network", "wireguard-tools", "WireGuard tools", "wireguard-tools",
+	    TAB_NETWORK, NET_WG_TOOLS, "wireguard", NULL },
 	{ "network", "relay", "FEC relay", "relay", TAB_RELAY, -1,
 	    "speederv2", NULL },
 	{ "monitoring", "utilization", "Utilization", "monitoring",

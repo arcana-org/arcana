@@ -2331,6 +2331,25 @@ submodule arcana-jobs-kinds {
             description
               "Test profile";
           }
+          leaf verb {
+            type enumeration {
+              enum debug;
+              enum list;
+              enum config;
+              enum test;
+              enum prepare;
+              enum report;
+              enum report-junit;
+            }
+            description
+              "Verb";
+          }
+          leaf-list args {
+            type string;
+            ordered-by user;
+            description
+              "Arguments";
+          }
         }
       }
     }

@@ -533,3 +533,5 @@ kinds:
   - kind: run-test-profile
     title: Run a provisioned Kyua test profile in its jail
     needs: jail profile
+    uses: verb args
+    values: verb=debug|list|config|test|prepare|report|report-junit
