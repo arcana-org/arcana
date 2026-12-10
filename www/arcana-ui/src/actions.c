@@ -2054,12 +2054,13 @@ refresh_jails(struct server *s, bool user)
 }
 
 static void
-developer_mode_cb(int status, const ucl_object_t *o __unused, const char *err,
+developer_mode_cb(int status, const ucl_object_t *o, const char *err,
     void *arg)
 {
 	struct ctx *c = arg;
 	struct server *s;
 
+	(void)o;
 	if (status >= 200 && status < 300) {
 		if ((s = server_by_id(c->sid)) != NULL)
 			refresh_jails(s, false);
