@@ -359,7 +359,7 @@ loc_go(const char *r)
 		naspage_open(rest);
 	} else if (IS(0, "builder") || (IS(0, "developer") && IS(1, "builder"))) {
 		char	rest[64];
-		size_t	offset = IS(0, "builder") ? 1 : 2;
+		int	offset = IS(0, "builder") ? 1 : 2;
 
 		dispatch("select-builder", "", "");
 		snprintf(rest, sizeof(rest), "%s%s%s", np > offset ?
