@@ -12,6 +12,12 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Console 0.495.44 and Agent 0.352.43
+
+Source updates retain the start and end of long make output in the
+operation trace. Select the failed make step to see its final lines,
+or open **Raw output** to see everything the Agent kept.
+
 ## Console 0.495.43
 
 The Dashboard routing widget compares established BGP sessions with the

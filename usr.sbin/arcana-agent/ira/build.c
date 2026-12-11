@@ -121,8 +121,8 @@ valid_ref(const char *s)
 
 /* Drop the Agent's user and group credentials before running build tools. */
 static int
-run_as(struct work *w, bool unpriv, const char *const *argv,
-    struct execres *res)
+run_as_capture(struct work *w, bool unpriv, const char *const *argv,
+    struct execres *res, bool build)
 {
 	struct passwd	 pwd, *pw;
 	char		 buf[1024], gid[32], *full[MAX_ARGS + 9];
@@ -153,7 +153,15 @@ run_as(struct work *w, bool unpriv, const char *const *argv,
 	for (i = 0; argv[i] != NULL && i < MAX_ARGS; i++)
 		full[n++] = (char *)(uintptr_t)argv[i];
 	full[n] = NULL;
-	return (run_exec(w, full, res));
+	return (build ? run_exec_build(w, full, res) : run_exec(w, full, res));
+}
+
+static int
+run_as(struct work *w, bool unpriv, const char *const *argv,
+    struct execres *res)
+{
+
+	return (run_as_capture(w, unpriv, argv, res, false));
 }
 
 /*
@@ -1475,7 +1483,7 @@ console_update(struct work *w, const char *source, const char *ref,
 		argv[n++] = "WITHOUT_CONSOLE=yes";
 	argv[n] = wfmt(w, "-j%u", console_build_jobs());
 	argv[n + 1] = NULL;
-	if (run_as(w, unpriv, argv, &res) != 0) {
+	if (run_as_capture(w, unpriv, argv, &res, true) != 0) {
 		rsp->error = wtext(w, exec_error(w, &res, "make"));
 		return (0);
 	}
@@ -1511,7 +1519,7 @@ console_update(struct work *w, const char *source, const char *ref,
 	step_end(w, s, true, "as fetched");
 	argv[n++] = "install";
 	argv[n] = NULL;
-	if (run_as(w, false, argv, &res) != 0) {
+	if (run_as_capture(w, false, argv, &res, true) != 0) {
 		rsp->error = wtext(w, exec_error(w, &res, "make install"));
 		return (0);
 	}

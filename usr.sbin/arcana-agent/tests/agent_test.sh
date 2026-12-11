@@ -26991,6 +26991,15 @@ dir=\$2
 echo "\$*" >> $(pwd)/made
 echo "HOME=\$HOME" >> $(pwd)/made
 [ -f $(pwd)/make-fails ] && exit 1
+if [ -f $(pwd)/make-chatty ]; then
+	printf '%s\n' 'build stdout start'
+	printf '%s\n' 'build stderr start' >&2
+	jot -b 'compiler command with include paths and compilation flags repeated on every line' 5000
+	jot -b 'compiler warning with a source file and its location repeated on every line' 5000 >&2
+	printf '%s\n' 'make: final stdout diagnostic'
+	printf '%s\n' 'cc: error: final stderr diagnostic' >&2
+	exit 2
+fi
 [ -f $(pwd)/make-taints ] && echo changed >> "\$dir/CLONED"
 case " \$* " in
 *" -V .OBJDIR "*) echo "\$dir/obj" ;;
@@ -27146,6 +27155,17 @@ EOS
 	atf_check test ! -e running.arcana_console
 	atf_check test ! -e running.arcana_agent
 	rm make-fails
+	touch make-chatty
+	atf_check -s exit:1 -o save:chatty.out \
+	    -e match:'make exited with status 2.*final stderr diagnostic' \
+	    "$JGC" -t -c "$SOCK" console-update https://example.org/arcana.git
+	for line in 'build stdout start' 'build stderr start' \
+	    'middle of build output omitted' 'final stdout diagnostic' \
+	    'final stderr diagnostic'; do
+		atf_check -o ignore grep -F "$line" chatty.out
+	done
+	atf_check -o not-match:'install' cat made
+	rm make-chatty
 	# make install runs as root in the tree the build user built: only
 	# in the commit fetched.  A file the build changed, or what git says
 	# is not the commit's, and nothing is installed or restarted.

@@ -124,6 +124,24 @@ lines(struct html *h, const char *text, const char *cls, int max)
 	h_raw(h, "</pre>");
 }
 
+static const char *
+last_lines(const char *text, int count)
+{
+	const char	*p;
+
+	if (text == NULL || *text == '\0')
+		return (text);
+	p = text + strlen(text);
+	if (p[-1] == '\n')
+		p--;
+	while (p > text) {
+		if (p[-1] == '\n' && --count == 0)
+			break;
+		p--;
+	}
+	return (p);
+}
+
 static void
 step_details(struct html *h, const ucl_object_t *s)
 {
@@ -469,10 +487,17 @@ view_trace(struct html *h, const struct op *o)
 			step_details(h, s);
 			if (jstr(s, "kind") != NULL && strcmp(jstr(s, "kind"),
 			    "exec") == 0) {
+				const char *out = jstr(s, "output");
+				const char *err = jstr(s, "error_output");
+
 				follow_pane(h, o, s);
-				lines(h, jstr(s, "output"), "out preview", 12);
-				lines(h, jstr(s, "error_output"),
-				    "out err preview", 12);
+				if (jint(s, "exit", 0) != 0) {
+					lines(h, last_lines(err, 12), "out err preview", 12);
+					lines(h, last_lines(out, 12), "out preview", 12);
+				} else {
+					lines(h, out, "out preview", 12);
+					lines(h, err, "out err preview", 12);
+				}
 			}
 		}
 		/* What the operation is on the wire. */

@@ -466,6 +466,7 @@ int		 run_exec_lines(struct work *, char *const [],
 		    void (*)(const char *, void *), void *);
 int		 run_exec_max(struct work *, char *const [], struct execres *,
 		    size_t);
+int		 run_exec_build(struct work *, char *const [], struct execres *);
 const char	*exec_error(struct work *, const struct execres *,
 		    const char *);
 

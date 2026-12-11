@@ -48,6 +48,7 @@ struct capture {
 	char	*buf;
 	size_t	 len;
 	size_t	 max;
+	size_t	 head;		/* preserve the beginning and end if nonzero */
 	bool	 truncated;
 	bool	 oom;		/* out of memory: kept no more */
 };
@@ -63,7 +64,8 @@ struct window {
 	size_t	 len;
 };
 
-static void	capture_read(int *, struct capture *, struct window *);
+static int	run_exec_capture(struct work *, char *const [],
+		    struct execres *, size_t, bool);
 
 static void
 window_put(struct window *win, const char *p, size_t len)
@@ -85,10 +87,11 @@ window_put(struct window *win, const char *p, size_t len)
 }
 
 static void
-capture_read(int *fd, struct capture *c, struct window *win)
+capture_read(int *fd, struct capture *c, struct window *win, struct live *live)
 {
 	char	buf[8192], *p;
 	ssize_t	n;
+	size_t	keep;
 
 	n = read(*fd, buf, sizeof(buf));
 	if (n <= 0) {
@@ -98,19 +101,37 @@ capture_read(int *fd, struct capture *c, struct window *win)
 	}
 	window_put(win, buf, (size_t)n);
 	if (c->len + (size_t)n > c->max) {
-		n = (ssize_t)(c->max - c->len);
 		c->truncated = true;
+		if (c->head != 0 && (size_t)n <= c->max - c->head) {
+			keep = c->max - (size_t)n;
+			memmove(c->buf + c->head, c->buf + c->head +
+			    (c->len - keep), keep - c->head);
+			c->len = keep;
+		} else
+			n = (ssize_t)(c->max - c->len);
 	}
 	if (n > 0) {
 		if ((p = realloc(c->buf, c->len + (size_t)n)) == NULL) {
 			c->truncated = c->oom = true;
 			c->max = c->len;
+			c->head = 0;
 			return;
 		}
 		c->buf = p;
 		memcpy(c->buf + c->len, buf, (size_t)n);
 		c->len += (size_t)n;
+		live_put(live, buf, (size_t)n);
 	}
+}
+
+static void
+capture_mark_gap(struct capture *c)
+{
+	static const char mark[] = "\n[... middle of build output omitted ...]\n";
+
+	if (c->truncated && c->head != 0 &&
+	    c->len >= c->head + sizeof(mark) - 1)
+		memcpy(c->buf + c->head, mark, sizeof(mark) - 1);
 }
 
 /* Both ends of a pipe closed, those open. */
@@ -482,6 +503,22 @@ int
 run_exec_max(struct work *w, char *const argv[], struct execres *res,
     size_t max)
 {
+
+	return (run_exec_capture(w, argv, res, max, false));
+}
+
+/* Keep both dependency checks and the compiler's final diagnostics. */
+int
+run_exec_build(struct work *w, char *const argv[], struct execres *res)
+{
+
+	return (run_exec_capture(w, argv, res, ARC_MAX_OUTPUT, true));
+}
+
+static int
+run_exec_capture(struct work *w, char *const argv[], struct execres *res,
+    size_t max, bool build)
+{
 	posix_spawn_file_actions_t	 fa;
 	posix_spawnattr_t		 sa;
 	sigset_t			 none, dfl;
@@ -517,7 +554,6 @@ run_exec_max(struct work *w, char *const argv[], struct execres *res,
 					 n, infd, outfd;
 	bool				 exited, reads;
 	struct live			*live;
-	size_t				 had;
 	const char			*in;
 	size_t				 inlen, off;
 	ssize_t				 wr;
@@ -582,6 +618,8 @@ run_exec_max(struct work *w, char *const argv[], struct execres *res,
 	memset(&eout, 0, sizeof(eout));
 	out.max = max;
 	eout.max = ARC_MAX_OUTPUT;
+	if (build)
+		out.head = eout.head = ARC_MAX_OUTPUT / 4;
 	op[0] = op[1] = ep[0] = ep[1] = ip[0] = ip[1] = -1;
 	/* No descriptors left (EMFILE): this program alone not run. */
 	if ((outfd == -1 && pipe2(op, O_CLOEXEC) == -1) ||
@@ -723,18 +761,10 @@ run_exec_max(struct work *w, char *const argv[], struct execres *res,
 				heard = time(NULL);
 				noted = false;
 			}
-			if (op[0] != -1 &&
-			    (pfd[0].revents & (POLLIN | POLLHUP))) {
-				had = out.len;
-				capture_read(&op[0], &out, &win);
-				live_put(live, out.buf + had, out.len - had);
-			}
-			if (ep[0] != -1 &&
-			    (pfd[1].revents & (POLLIN | POLLHUP))) {
-				had = eout.len;
-				capture_read(&ep[0], &eout, &win);
-				live_put(live, eout.buf + had, eout.len - had);
-			}
+			if (op[0] != -1 && (pfd[0].revents & (POLLIN | POLLHUP)))
+				capture_read(&op[0], &out, &win, live);
+			if (ep[0] != -1 && (pfd[1].revents & (POLLIN | POLLHUP)))
+				capture_read(&ep[0], &eout, &win, live);
 			if (!marked && marks != NULL)
 				marked = window_marked(&win, marks);
 		} else if (n == 0 && exited)
@@ -807,6 +837,8 @@ run_exec_max(struct work *w, char *const argv[], struct execres *res,
 	    128 + WTERMSIG(status);
 	live_end(live);
 
+	capture_mark_gap(&out);
+	capture_mark_gap(&eout);
 	res->status = rc;
 	res->out = out.len > 0 ? wstrndup(w, out.buf, out.len) : "";
 	res->outlen = out.len;
