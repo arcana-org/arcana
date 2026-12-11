@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#define	_GNU_SOURCE		/* strcasestr(3) */
 #include <ctype.h>
 #include <math.h>
 #include <stdbool.h>

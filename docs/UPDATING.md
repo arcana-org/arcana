@@ -12,6 +12,11 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Console 0.495.45
+
+The Kyua case browser now builds with Emscripten. The search uses
+`strcasestr()`, whose declaration needs the GNU feature macros.
+
 ## Console 0.495.44 and Agent 0.352.43
 
 Source updates retain the start and end of long make output in the
