@@ -1257,6 +1257,15 @@ form.settings dl.kv { font-size: .74rem; }
 .dashboard-widgets label { white-space: nowrap; }
 .dashboard-widget .table-scroll { overflow-x: auto; }
 .dashboard-widget .tiles { margin-bottom: 0; }
+.dashboard-ospf-target { margin-top: .6rem; }
+.dashboard-ospf-target form {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: .5rem;
+	margin-top: .5rem;
+}
+.dashboard-ospf-target input { width: 7rem; }
 .fleet-filter {
 	display: flex;
 	flex-wrap: wrap;

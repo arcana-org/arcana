@@ -11,6 +11,7 @@
  */
 
 #define	_GNU_SOURCE		/* strcasestr(3) */
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -250,6 +251,26 @@ static unsigned int widget_selection;
 static bool widgets_loaded;
 static double dashboard_fetched;
 
+static void
+ospf_target_key(char key[160])
+{
+	snprintf(key, 160, "arc_dashboard_ospf:%zu:%s:%s", strlen(app.user),
+	    app.user, app.tenant);
+}
+
+/* An unset or invalid target is distinct from a target of zero. */
+static int
+ospf_target_parse(const char *value)
+{
+	unsigned long n;
+
+	if (value == NULL || value[0] == '\0' ||
+	    value[strspn(value, "0123456789")] != '\0')
+		return (-1);
+	n = strtoul(value, NULL, 10);
+	return (n <= INT_MAX ? (int)n : -1);
+}
+
 static unsigned int
 widget_flags(void)
 {
@@ -273,9 +294,25 @@ widget_flags(void)
 bool
 dashboard_form(const char *form, const ucl_object_t *f)
 {
-	char key[128], value[16];
+	char key[160], value[16];
+	const char *target;
 	unsigned int flags = 0;
+	int expected;
 
+	if (strcmp(form, "dashboard-ospf-target") == 0) {
+		target = jstr(f, "expected");
+		expected = ospf_target_parse(target);
+		if (target != NULL && target[0] != '\0' && expected < 0) {
+			toast(true, "Enter a whole number of expected OSPF neighbors");
+			return (true);
+		}
+		value[0] = '\0';
+		if (expected >= 0)
+			snprintf(value, sizeof(value), "%d", expected);
+		ospf_target_key(key);
+		arc_store_set(key, value);
+		return (true);
+	}
 	if (strcmp(form, "dashboard-widgets") != 0)
 		return (false);
 	for (size_t i = 0; i < nitems(widgets); i++)
@@ -427,14 +464,20 @@ static void
 widget_routing(struct html *h)
 {
 	const ucl_object_t *data, *neighbor;
+	const char *proto, *peer, *state;
 	ucl_object_iter_t it;
 	struct server *s;
-	char value[24];
-	int bgp = 0, ospf = 0, checked = 0;
+	char key[160], value[32], *saved;
+	int bgp_up = 0, bgp = 0, ospf_up = 0, ospf = 0, checked = 0, hosts = 0;
+	int expected;
+	bool bgp_dynamic = false;
 
 	for (int i = 0; i < app.nservers; i++) {
 		s = &app.servers[i];
-		if (s->local || s->failed)
+		if (s->local)
+			continue;
+		hosts++;
+		if (s->failed)
 			continue;
 		data = dashboard_host(s)->data[DASH_ROUTING];
 		if (ucl_array_size(jget(data, "status")) == 0 &&
@@ -444,26 +487,69 @@ widget_routing(struct html *h)
 		checked++;
 		it = NULL;
 		while ((neighbor = ucl_object_iterate(jget(data, "protocols"), &it,
-		    true)) != NULL)
-			if (jstr(neighbor, "neighbor") != NULL && jstr(neighbor, "proto") !=
-			    NULL && strcmp(jstr(neighbor, "proto"), "BGP") == 0)
-				bgp++;
-		ospf += (int)ucl_array_size(jget(data, "ospf"));
+		    true)) != NULL) {
+			proto = jstr(neighbor, "proto");
+			if (proto == NULL || strcmp(proto, "BGP") != 0)
+				continue;
+			peer = jstr(neighbor, "neighbor");
+			if (peer == NULL || peer[0] == '\0' ||
+			    strcmp(peer, "0.0.0.0") == 0 || strcmp(peer, "::") == 0) {
+				bgp_dynamic = true;
+				continue;
+			}
+			bgp++;
+			state = jstr(neighbor, "bgp-state");
+			if (state != NULL) {
+				if (strcmp(state, "Established") == 0)
+					bgp_up++;
+			} else if ((state = jstr(neighbor, "state")) != NULL &&
+			    strcmp(state, "up") == 0)
+				bgp_up++;
+		}
+		it = NULL;
+		while ((neighbor = ucl_object_iterate(jget(data, "ospf"), &it,
+		    true)) != NULL) {
+			ospf++;
+			state = jstr(neighbor, "state");
+			if (state != NULL && (strncmp(state, "Full", 4) == 0 ||
+			    strncmp(state, "2-Way", 5) == 0))
+				ospf_up++;
+		}
 	}
+	ospf_target_key(key);
+	saved = arc_store_get(key);
+	expected = ospf_target_parse(saved);
+	free(saved);
 	h_raw(h, "<section class=\"pane dashboard-widget\"><h2>Routing neighbors</h2>");
-	if (checked == 0)
-		h_raw(h, "<p>No BIRD neighbor data available.</p>");
-	else {
-		h_fmt(h, "<p class=\"dim\">Reported by %d BIRD host%s. Each host "
-		    "reports its own neighbors.</p><div class=\"tiles\">", checked,
-		    checked == 1 ? "" : "s");
-		snprintf(value, sizeof(value), "%d", bgp);
-		tile(h, value, "BGP neighbors", "");
-		snprintf(value, sizeof(value), "%d", ospf);
-		tile(h, value, "OSPF neighbors", "");
-		h_raw(h, "</div>");
-	}
-	h_raw(h, "</section>");
+	h_fmt(h, "<p class=\"dim\">BIRD data from %d of %d network hosts</p>"
+	    "<div class=\"tiles\">", checked, hosts);
+	if (checked > 0)
+		snprintf(value, sizeof(value), "%d / %d", bgp_up, bgp);
+	tile(h, checked > 0 ? value : "— / —", bgp_dynamic ?
+	    "BGP established / loaded peers" : "BGP established / configured",
+	    bgp == 0 ? "" : bgp_up == bgp ? "ok" : "warn");
+	if (checked > 0 && expected >= 0)
+		snprintf(value, sizeof(value), "%d / %d", ospf_up, expected);
+	else if (checked > 0)
+		snprintf(value, sizeof(value), "%d / —", ospf_up);
+	else if (expected >= 0)
+		snprintf(value, sizeof(value), "— / %d", expected);
+	tile(h, checked > 0 || expected >= 0 ? value : "— / —",
+	    "OSPF ready / expected", checked == 0 || expected < 0 ? "" :
+	    ospf_up == expected ? "ok" : "warn");
+	h_raw(h, "</div>");
+	if (checked > 0)
+		h_fmt(h, "<p class=\"dim\">%d OSPF neighbor%s seen. Full and 2-Way "
+		    "count as ready.</p>", ospf, ospf == 1 ? "" : "s");
+	h_raw(h, "<details class=\"dashboard-ospf-target\"><summary>Set OSPF target"
+	    "</summary><form data-form=\"dashboard-ospf-target\"><label>"
+	    "Expected OSPF neighbors <input type=\"number\" name=\"expected\" "
+	    "min=\"0\" step=\"1\" placeholder=\"Unset\"");
+	h_fmt(h, " max=\"%d\"", INT_MAX);
+	if (expected >= 0)
+		h_fmt(h, " value=\"%d\"", expected);
+	h_raw(h, "></label><button class=\"small\" type=\"submit\">Save target"
+	    "</button></form></details></section>");
 }
 
 /* Network hosts at a glance and as a graph. */

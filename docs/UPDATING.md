@@ -12,6 +12,12 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Console 0.495.43
+
+The Dashboard routing widget compares established BGP sessions with the
+configured peers reported by BIRD. Set an expected OSPF neighbor count in
+the widget to compare it with the number in Full or 2-Way state.
+
 ## Console 0.495.42 and Agent 0.352.42
 
 Developer Mode adds a Kyua suite browser, netperf benchmarks and FreeBSD
