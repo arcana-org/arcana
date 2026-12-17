@@ -33179,23 +33179,45 @@ safe_ipfw_table_head()
 }
 safe_ipfw_table_body()
 {
-	local id op
+	local id op scenario table reason
 
 	# ipfw(8)'s tables, each a file of ./tbl: its entries, key and
 	# value; what it refuses as ipfw does; what it is told logged.
-	mkdir tbl
+	mkdir tbl edge peer
+	printf 'edge 4 new %s/edge\npeer 5 new %s/peer\n' "$(pwd)" "$(pwd)" > jails
+	cat > fake-jexec <<'EOS'
+#!/bin/sh
+case "$1" in
+4) export TABLE_DIR=edge ;;
+5) export TABLE_DIR=peer ;;
+*) exit 1 ;;
+esac
+shift
+exec "$@"
+EOS
+	chmod +x fake-jexec
 	cat > fake-ipfw <<EOS
 #!/bin/sh
 echo "ipfw \$*" >> $(pwd)/ipfw.log
 q=
 [ "\$1" = -q ] && { q=1; shift; }
 [ "\$1" = table ] || exit 0
-t=$(pwd)/tbl/\$2 k=\$4
-case "\$k" in */*|"") ;; *:*) k=\$k/128 ;; *.*) k=\$k/32 ;; esac
+t=$(pwd)/\${TABLE_DIR:-tbl}/\$2 k=\$4
+case "\$k" in
+*/*|"") ;;
+??:??:??:??:??:??) k=\$k/48 ;;
+*:*) k=\$k/128 ;;
+*.*) k=\$k/32 ;;
+esac
 case "\$3" in
 info)	[ -f \$t ] || { echo "ipfw: table \$2 does not exist" >&2; exit 71; } ;;
 list)	[ -f \$t ] || { echo "ipfw: table \$2 does not exist" >&2; exit 71; }
-	echo "--- table(\$2), set(0) ---"; cat \$t ;;
+	if [ -f bad-table-list ]; then
+		echo "--- table(other), set(0) ---"
+		exit 0
+	fi
+	[ ! -f headerless ] && echo "--- table(\$2), set(0) ---"
+	cat \$t ;;
 create)	[ -f \$t ] && { echo "ipfw: Table creation failed: File exists" >&2; exit 71; }
 	: > \$t ;;
 destroy) rm \$t ;;
@@ -33204,7 +33226,15 @@ add)	[ -f \$t ] || : > \$t
 		[ -n "\$q" ] || { echo "ipfw: Adding record failed: record already exists" >&2; exit 71; }
 		grep -v "^\$k " \$t > \$t.new; mv \$t.new \$t
 	fi
-	echo "\$k \${5:-0}" >> \$t ;;
+	v=\${5:-0}
+	[ "\$k" = 192.0.2.24/32 ] && v=0x7
+	if [ "\$k" = 192.0.2.25/32 ]; then
+		echo "added: 192.0.2.7/32 42"
+	else
+		echo "added: \$k \$v"
+	fi
+	[ "\$k" = 192.0.2.23/32 ] && v=99
+	echo "\$k \$v" >> \$t ;;
 delete)	grep -q "^\$k " \$t || { echo "ipfw: Deleting record failed: record not found" >&2; exit 71; }
 	if [ "\$k" = 192.0.2.19/32 ] && [ -f refuse-table-undo ]; then
 		echo "ipfw: table rollback refused" >&2
@@ -33242,6 +33272,112 @@ EOS
 	    "$JGC" -c "$SOCK" job "$id"
 	atf_check -o match:'^ipfw table T9 destroy$' tail -1 ipfw.log
 	atf_check test ! -e tbl/T9
+	# Honor the reply from add even when someone changes the key
+	# before the first list. A single table can have no list header.
+	touch headerless
+	atf_check -s exit:1 -o match:'entry changed' "$JGC" -s -p -c "$SOCK" \
+	    ipfw table T46 add 192.0.2.23 7
+	atf_check -o match:'^192.0.2.23/32 99$' cat tbl/T46
+	atf_check test ! -e fw/ipfw.rules
+	cp T46.was tbl/T46
+	# A mismatched success message cannot authorize deleting a
+	# different address during the automatic undo.
+	atf_check -s exit:1 -o match:'unexpected.*key' "$JGC" -s -p -c "$SOCK" \
+	    ipfw table T46 add 192.0.2.25 7
+	atf_check cmp T46.was tbl/T46
+	atf_check test ! -e fw/ipfw.rules
+	# Match a host MAC key with the full mask printed by ipfw.
+	: > tbl/mac
+	atf_check -o match:'queued' "$JGC" -q -s -c "$SOCK" \
+	    ipfw table mac add 02:00:00:00:00:01
+	id=$(safe_settled)
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check -o empty cat tbl/mac
+	rm tbl/mac
+	# Native values can differ from the spelling supplied by the client.
+	atf_check -o match:'queued' "$JGC" -q -s -c "$SOCK" \
+	    ipfw table T46 add 192.0.2.24 7
+	id=$(safe_settled)
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check cmp T46.was tbl/T46
+	rm headerless
+	# A list that cannot prove the saved state prevents the mutation.
+	: > ipfw.log
+	awk 'BEGIN { for (i = 0; i < 100000; i++) print "192.0.2.1/32 0" }' > tbl/big
+	atf_check -s exit:1 -o match:'table list was truncated' "$JGC" -s \
+	    -c "$SOCK" ipfw table big add 192.0.2.2 1
+	atf_check -o not-match:'table big add' cat ipfw.log
+	rm tbl/big
+	# The same table and key have different values in all three
+	# scopes. Only the target jail gets a readback and an inverse.
+	: > edge/T46
+	printf '192.0.2.7/32 77\n' > peer/T46
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -j edge -c "$SOCK" \
+	    ipfw table T46 add 192.0.2.7 9
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "jail table add did not reach confirmation"
+	atf_check -o inline:'192.0.2.7/32 9\n' cat edge/T46
+	printf '192.0.2.8/32 31\n' >> edge/T46
+	atf_check -o match:'table T46 delete 192.0.2.7' \
+	    "$JGC" -n -c "$SOCK" job-cancel "$id"
+	atf_check -o match:'192.0.2.7/32 9' cat edge/T46
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	wait_match "^ *$id (failed|cancelled)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "jail table rollback did not settle"
+	atf_check -s exit:1 -o match:': undone' "$JGC" -c "$SOCK" job "$id"
+	atf_check -o inline:'192.0.2.8/32 31\n' cat edge/T46
+	atf_check -o inline:'192.0.2.7/32 77\n' cat peer/T46
+	atf_check cmp T46.was tbl/T46
+	# An administrator can change the live table while a job waits.
+	# Both cancel preview and cancel must leave later changes alone.
+	for scenario in changed populated removed replaced unreadable; do
+		table=T46
+		case "$scenario" in
+		changed) set -- add 192.0.2.9 7 ;;
+		populated|unreadable) table=T9; set -- create type addr ;;
+		removed|replaced) set -- delete 192.0.2.7 ;;
+		esac
+		atf_check -o save:q.out "$JGC" -q -s -p -W 30 -c "$SOCK" \
+		    ipfw table "$table" "$@"
+		id=$(queued_id q.out)
+		wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+		    atf_fail "$scenario did not reach confirmation"
+		case "$scenario" in
+		changed)
+			sed -i '' 's/\/32 7$/\/32 99/' tbl/T46
+			reason='entry changed' ;;
+		populated)
+			printf '192.0.2.1/32 9\n' >> tbl/T9
+			reason='no longer empty' ;;
+		removed)
+			rm tbl/T46
+			reason='does not exist' ;;
+		replaced)
+			printf '192.0.2.7/32 77\n' >> tbl/T46
+			reason='entry changed' ;;
+		unreadable)
+			touch bad-table-list
+			reason='unexpected table' ;;
+		esac
+		atf_check cp -R tbl "tbl.$scenario"
+		: > ipfw.log
+		atf_check -o match:"undo would fail: .*$reason" \
+		    "$JGC" -n -c "$SOCK" job-cancel "$id"
+		atf_check diff -ru "tbl.$scenario" tbl
+		atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+		wait_match "^ *$id (failed|cancelled)" "$JGC" -c "$SOCK" jobs ||
+		    atf_fail "$scenario did not finish rollback"
+		atf_check -s exit:1 -o match:"could not be undone: .*$reason" \
+		    "$JGC" -c "$SOCK" job "$id"
+		atf_check diff -ru "tbl.$scenario" tbl
+		atf_check -o not-match:' (add|delete|destroy)( |$)' cat ipfw.log
+		atf_check test ! -e fw/ipfw.rules
+		rm -f tbl/T9 bad-table-list
+		cp T46.was tbl/T46
+	done
 	# A refused add leaves the old entry intact and creates no table.
 	atf_check -s exit:1 -o match:'record already exists' \
 	    "$JGC" -s -c "$SOCK" ipfw table T46 add 192.0.2.7 1

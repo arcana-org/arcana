@@ -3391,6 +3391,26 @@ kept_line(struct work *w, const char *line, struct ipfw_job_change *change,
 	return (rc);
 }
 
+/* ipfw prints a full mask even for a single IP or MAC address. */
+static bool
+table_key_equal(const char *left, const char *right)
+{
+	size_t	i;
+
+	if (strcmp(left, right) == 0 || prefix_equal(left, right))
+		return (true);
+	if (strlen(left) < 17 || strlen(right) < 17 ||
+	    strncasecmp(left, right, 17) != 0 ||
+	    (left[17] != '\0' && strcmp(left + 17, "/48") != 0) ||
+	    (right[17] != '\0' && strcmp(right + 17, "/48") != 0))
+		return (false);
+	for (i = 0; i < 17; i++)
+		if (i % 3 == 2 ? left[i] != ':' :
+		    !isxdigit((unsigned char)left[i]))
+			return (false);
+	return (true);
+}
+
 /*
  * Lines of the kept file that what was just undone had made, taken out:
  * an object deleted (destroy, delete) takes all its lines, a table
@@ -3450,8 +3470,7 @@ kept_forget(struct work *w, const char *const words[], size_t n,
 				t += elen;
 				t += strspn(t, " \t");
 				key = wstrndup(w, t, strcspn(t, " \t"));
-				drop = strcmp(key, words[3]) == 0 ||
-				    prefix_equal(key, words[3]);
+				drop = table_key_equal(key, words[3]);
 			}
 		}
 		if (drop) {
@@ -4177,6 +4196,64 @@ ipfw_add_undo(struct work *w, const struct ipfw_job_change *change, long num)
 }
 
 /*
+ * A non-quiet add reports the native key and value. A later list can
+ * already show somebody else's replacement, so never adopt its value.
+ * With no reply only the requested words can authorize an inverse.
+ */
+static int
+table_added(struct work *w, const struct arc_job_spec *sp,
+    const struct execres *res, struct ipfw_job_change *change, const char **errp)
+{
+	const char	*observed, *requested;
+	char		*line, *key, *value;
+	int		 rc;
+
+	requested = sp->names.v[2];
+	key = NULL;
+	change->table_value = sp->names.n == 4 ? sp->names.v[3] : "0";
+	if (res->truncated || (res->outlen > 0 &&
+	    memchr(res->out, '\0', res->outlen) != NULL)) {
+		*errp = "incomplete ipfw table add result";
+		return (-1);
+	}
+	if (res->outlen > 0) {
+		line = wstrndup(w, res->out, res->outlen);
+		if (line[res->outlen - 1] == '\n')
+			line[res->outlen - 1] = '\0';
+		if (strncmp(line, "added: ", 7) != 0 ||
+		    strchr(line, '\n') != NULL) {
+			*errp = "unexpected ipfw table add result";
+			return (-1);
+		}
+		value = line + 7;
+		key = strsep(&value, " \t");
+		if (!word_ok(key) || value == NULL || *value == '\0') {
+			*errp = "incomplete ipfw table add result";
+			return (-1);
+		}
+		if (!table_key_equal(key, requested)) {
+			*errp = "unexpected key in ipfw table add result";
+			return (-1);
+		}
+		change->table_value = value;
+	}
+	rc = ipfw_table_entry(w, sp->names.v[0], key != NULL ? key : requested,
+	    &observed, errp);
+	if (rc < 0)
+		return (-1);
+	if (rc == 1) {
+		*errp = "could not find the added table entry";
+		return (-1);
+	}
+	if (strcmp(observed, change->table_value) != 0) {
+		*errp = "the table entry changed before verification";
+		return (-1);
+	}
+	change->table_key = key != NULL ? key : requested;
+	return (0);
+}
+
+/*
  * Do the job.  *heldp says an apply left the old rules to be settled.
  * change tracks completed safe rule, table and firewall switch changes.
  */
@@ -4319,6 +4396,9 @@ do_ipfw_job(struct work *w, const struct arc_job_spec *sp,
 		}
 		if (change != NULL)
 			change->live = true;
+		if (change != NULL && strcmp(sp->names.v[1], "add") == 0 &&
+		    table_added(w, sp, &res, change, errp) != 0)
+			return (-1);
 		if (!sp->persist)
 			return (0);
 		/* Undone: so are the kept lines it had made. */
@@ -4363,10 +4443,8 @@ do_ipfw_job(struct work *w, const struct arc_job_spec *sp,
 }
 
 /*
- * Before a safe table change, verify the table is there (ipfw would
- * auto-create it on add).  With a key, read its value to add back.
- * 1: the table has no such entry (the job fails: nothing to put back);
- * 0; -1 and *errp: the table could not be read.
+ * Read the exact key, or check for any entry when key is NULL.
+ * 0 if found, 1 if absent, -1 if the listing could not be verified.
  */
 int
 ipfw_table_entry(struct work *w, const char *table, const char *key,
@@ -4374,12 +4452,13 @@ ipfw_table_entry(struct work *w, const char *table, const char *key,
 {
 	struct execres	 res;
 	char		*argv[6], *text, *line, *k, *v;
+	const char	*header;
 
 	*valuep = NULL;
 	argv[0] = (char *)(uintptr_t)opts.ipfw_bin;
 	argv[1] = (char *)(uintptr_t)"table";
 	argv[2] = (char *)(uintptr_t)table;
-	argv[3] = (char *)(uintptr_t)(key == NULL ? "info" : "list");
+	argv[3] = (char *)(uintptr_t)"list";
 	argv[4] = NULL;
 	if (run_read_max(w, scope_argv(w, argv), &res, IPFW_FILE_MAX) != 0) {
 		*errp = scope_missing(w, &res, "ipfw", NULL);
@@ -4387,31 +4466,41 @@ ipfw_table_entry(struct work *w, const char *table, const char *key,
 			*errp = wtext(w, exec_error(w, &res, "ipfw table list"));
 		return (-1);
 	}
-	if (key == NULL)
-		return (0);
-	text = wstrndup(w, res.out != NULL ? res.out : "", res.outlen);
-	while ((line = strsep(&text, "\n")) != NULL) {
-		if (text == NULL && res.truncated)
-			break;
-		if (strncmp(line, "---", 3) == 0)
-			continue;
-		k = strsep(&line, " \t");
-		v = line != NULL ? line + strspn(line, " \t") : NULL;
-		if (k == NULL || k[0] == '\0')
-			continue;
-		if (strcmp(k, key) != 0 && (strchr(k, '/') == NULL ||
-		    !prefix_equal(k, key)))
-			continue;
-		if (v == NULL || v[0] == '\0')
-			break;
-		*valuep = wstrdup(w, v);
-		return (0);
-	}
 	if (res.truncated) {
-		*errp = "ipfw table list was truncated before a matching entry";
+		*errp = "ipfw table list was truncated";
 		return (-1);
 	}
-	return (1);
+	if (res.outlen > 0 && memchr(res.out, '\0', res.outlen) != NULL) {
+		*errp = "unreadable ipfw table list";
+		return (-1);
+	}
+	header = wfmt(w, "--- table(%s), set(0) ---", table);
+	text = wstrndup(w, res.out != NULL ? res.out : "", res.outlen);
+	while ((line = strsep(&text, "\n")) != NULL) {
+		line += strspn(line, " \t");
+		if (*line == '\0' || strcmp(line, header) == 0)
+			continue;
+		if (strncmp(line, "--- table(", 10) == 0) {
+			*errp = "unexpected table in ipfw listing";
+			return (-1);
+		}
+		if (key == NULL)
+			return (0);
+		k = strsep(&line, " \t");
+		v = line != NULL ? line + strspn(line, " \t") : NULL;
+		if (v == NULL || *v == '\0') {
+			*errp = "unreadable ipfw table entry";
+			return (-1);
+		}
+		if (!table_key_equal(k, key))
+			continue;
+		if (*valuep != NULL) {
+			*errp = "ambiguous ipfw table entry";
+			return (-1);
+		}
+		*valuep = wstrdup(w, v);
+	}
+	return (*valuep == NULL ? 1 : 0);
 }
 
 /*
@@ -4422,22 +4511,39 @@ ipfw_table_entry(struct work *w, const char *table, const char *key,
  */
 const char *
 ipfw_table_undo(struct work *w, const struct arc_job_spec *sp,
-    const char *value)
+    const struct ipfw_job_change *change)
 {
-	const char	*e, *t, *op;
+	const char	*e, *t, *op, *current, *key, *value;
+	int		 rc;
 
 	e = NULL;
 	t = sp->names.v[0];
 	op = sp->names.v[1];
-	if (strcmp(op, "add") == 0)
-		(void)ipfw(w, &e, false, "table", t, "delete", sp->names.v[2],
-		    NULL);
-	else if (strcmp(op, "delete") == 0 && value != NULL)
-		(void)ipfw(w, &e, false, "table", t, "add", sp->names.v[2],
-		    value, NULL);
-	else if (strcmp(op, "create") == 0)
+	value = change->table_value;
+	key = strcmp(op, "create") == 0 ? NULL : sp->names.v[2];
+	if (change->table_key != NULL)
+		key = change->table_key;
+	rc = ipfw_table_entry(w, t, key, &current, &e);
+	if (rc < 0)
+		return (e);
+	if (key == NULL) {
+		if (rc == 0)
+			return ("the created table is no longer empty");
 		(void)ipfw(w, &e, false, "table", t, "destroy", NULL);
-	else
+	} else if (value == NULL)
+		return ("could not verify the table entry for rollback");
+	else if (rc == 0 && strcmp(current, value) != 0)
+		return ("the table entry changed after the job ran");
+	else if (strcmp(op, "add") == 0) {
+		if (rc == 1 && change->table_key == NULL)
+			return ("could not verify the added key for rollback");
+		if (rc == 0)
+			(void)ipfw(w, &e, false, "table", t, "delete", key, NULL);
+	} else if (strcmp(op, "delete") == 0) {
+		if (rc == 1)
+			(void)ipfw(w, &e, false, "table", t, "add", key, value,
+			    NULL);
+	} else
 		e = "not a table change that is taken back";
 	return (e);
 }

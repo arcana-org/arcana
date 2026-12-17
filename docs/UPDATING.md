@@ -12,6 +12,14 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Agent 0.352.47
+
+Safe IPFW table jobs verify additions against the native response and
+the live entry before saving. Cancellation and timeout preserve a
+changed entry or a newly populated table and report the conflict.
+Rollback still checks the saved rules independently. A safe add or
+delete requires a readable table listing within the 1 MiB limit.
+
 ## Console 0.495.49
 
 The dashboard opens a single settings dialog for the selected widget.

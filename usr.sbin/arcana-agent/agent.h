@@ -2023,6 +2023,8 @@ struct ipfw_job_change {
 	struct rc_boot_setting	 boot_enable, boot_type;
 	const char		*rule;
 	const char		*kept;
+	const char		*table_key;	/* key ipfw reported on add */
+	const char		*table_value;	/* before delete or after add */
 	size_t			 nmodules;
 	bool			 was_on;
 	bool			 live;
@@ -2061,7 +2063,7 @@ const char	*ipfw_unadd(struct work *, long, const char *);
 int		 ipfw_table_entry(struct work *, const char *, const char *,
 		    const char **, const char **);
 const char	*ipfw_table_undo(struct work *, const struct arc_job_spec *,
-		    const char *);
+		    const struct ipfw_job_change *);
 int		 transport_watch(cbl_ctx *);
 void		 transport_add(const char *, cbl_listener *);
 void		 transport_init(cbl_ctx *, cbl_loop *, cbl_tls *);

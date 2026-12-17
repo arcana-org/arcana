@@ -958,7 +958,11 @@ Written and tested with stand-ins only:
   kernel refuses the live undo. `agent_test:safe_ipfw_table` checks
   the file, the live entry and the job error after that refusal. A
   failed module setting rolls back a completed save. Cancellation
-  preserves later edits and files the job did not write.
+  preserves later edits and files the job did not write. The same
+  fixture checks live rollback conflicts, an immediate replacement
+  before readback, native value formatting, MAC masks and truncated
+  listings. The fake VNET case checks the host and sibling jail too.
+  IPFW still has a race between the last read and the inverse command.
 - Firewall Apply stops before swapping the running rules when the
   staging set cannot be cleared or a staged threat-feed table fails.
   `agent_test:firewall_apply` and `firewall_feeds` check those refusals,

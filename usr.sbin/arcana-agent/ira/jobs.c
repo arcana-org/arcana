@@ -77,7 +77,6 @@ struct qjob {
 	struct wg_change	 wg_change;
 	struct rca		*undo_rca;	/* a service's rc.conf: the files
 						 * as they were (rcarcana.c) */
-	const char		*undo_value;	/* sysctl: the kernel's before */
 	struct sysctl_change	 sysctl_change;
 	struct route_change	 route_change;
 	struct if_alias_change	 alias_change;
@@ -1365,21 +1364,29 @@ undo_prepare(struct qjob *j)
 			    strerror(errno)));
 		if (strcmp(sp->verb, "add") == 0)
 			break;
-		/* Keep the value of a table entry that will be deleted. */
+		/* Refuse an unreadable table before a safe change. An add
+		 * can auto-create a missing table and must own its key. */
 		if (strcmp(sp->names.v[1], "add") == 0 ||
 		    strcmp(sp->names.v[1], "delete") == 0) {
+			bool add = strcmp(sp->names.v[1], "add") == 0;
+
 			e = NULL;
 			switch (ipfw_table_entry(&j->w, sp->names.v[0],
-			    strcmp(sp->names.v[1], "delete") == 0 ?
-			    sp->names.v[2] : NULL, &j->undo_value, &e)) {
+			    sp->names.v[2], &j->firewall_change.table_value, &e)) {
 			case -1:
 				return (wfmt(&j->w, "not changed: table %s could "
 				    "not be read, so its entry could not be put "
 				    "back: %s", sp->names.v[0], e));
 			case 1:
+				if (add)
+					break;
 				return (wfmt(&j->w, "not changed: no matching "
 				    "entry %s in table %s to put back",
 				    sp->names.v[2], sp->names.v[0]));
+			case 0:
+				if (add)
+					return ("not changed: record already exists");
+				break;
 			}
 		}
 		break;
@@ -2098,7 +2105,7 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 
 			change = &j->firewall_change;
 			if (change->live && strcmp(sp->verb, "table") == 0)
-				e = ipfw_table_undo(w, sp, j->undo_value);
+				e = ipfw_table_undo(w, sp, change);
 			else if (change->live)
 				e = ipfw_add_undo(w, change,
 				    strtol(sp->names.v[0], NULL, 10));

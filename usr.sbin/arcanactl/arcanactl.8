@@ -3,7 +3,7 @@
 .\"
 .\" Copyright (c) 2026 Pouria Mousavizadeh Tehrani <pouria@FreeBSD.org>
 .\"
-.Dd October 2, 2026
+.Dd December 17, 2026
 .Dt ARCANACTL 8
 .Os
 .Sh NAME
@@ -2629,6 +2629,18 @@ With
 of that jail's own firewall, as every
 .Cm ipfw
 command is: ipfw is run in the jail.
+.Pp
+With
+.Fl s ,
+create one table or add or delete one entry.
+The agent checks the table listing before changing an entry and
+verifies an addition before saving it.
+An unreadable or truncated listing prevents the change.
+On cancellation or timeout the agent checks the live table again.
+It leaves a changed entry or a newly populated table in place and
+reports the conflict.
+The saved rules are checked and restored independently.
+The check and the inverse command are separate operations.
 .It Cm ipfw rules Oo Fl r | Fl w Ar file Oo Fl n Oc Oc Oo Fl a Ar warning Oc ...
 The kept rules, a file of
 .Xr ipfw 8
