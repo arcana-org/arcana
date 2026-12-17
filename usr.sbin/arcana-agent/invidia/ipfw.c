@@ -140,7 +140,7 @@ file_modules(struct work *w, const char *text, size_t len,
 		{ "sched", "dummynet_enable" },
 	};
 	bool		 set[nitems(need)];
-	const char	*v, *saved, *e;
+	const char	*v, *e;
 	char		*copy, *line, *p, *t;
 	size_t		 k;
 
@@ -160,23 +160,26 @@ file_modules(struct work *w, const char *text, size_t len,
 	for (k = 0; k < nitems(need); k++) {
 		if (!set[k])
 			continue;
-		saved = NULL;
 		if (change == NULL)
 			v = rc_get(w, need[k].var);
-		else if (rc_read_override(w, need[k].var, &v, &saved, errp) != 0)
+		else if (rc_read(w, need[k].var, &v, errp) != 0)
 			return (-1);
 		if (v != NULL && strcasecmp(v, "YES") == 0)
 			continue;
-		e = NULL;
-		if (rc_set(w, need[k].var, "=", "YES", &e) != 0) {
-			if (change != NULL) {
-				*errp = e;
+		if (change != NULL) {
+			struct rc_boot_setting *s;
+
+			s = &change->modules[change->nmodules];
+			if (rc_boot_prepare(w, s, need[k].var, errp) != 0)
 				return (-1);
-			}
-		} else if (change != NULL) {
-			change->modules[change->nmodules++] =
-			    (struct arc_variable){ .key = need[k].var,
-			    .value = saved };
+			/* sysrc can fail after changing its file. */
+			change->nmodules++;
+			if (rc_boot_write(w, s, need[k].var, "YES",
+			    "firewall module change", errp) != 0)
+				return (-1);
+		} else {
+			e = NULL;
+			(void)rc_set(w, need[k].var, "=", "YES", &e);
 		}
 	}
 	return (0);

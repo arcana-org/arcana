@@ -2019,7 +2019,7 @@ const char	*ipfw_check(const struct arc_job_spec *);
 char		*ipfw_title(const struct arc_job_spec *);
 struct ipfw_job_change {
 	struct ipfw_add_plan	*add;
-	struct arc_variable	*modules;
+	struct rc_boot_setting	*modules;
 	struct rc_boot_setting	 boot_enable, boot_type;
 	const char		*rule;
 	const char		*kept;

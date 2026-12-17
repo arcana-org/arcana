@@ -2511,6 +2511,12 @@ For a live add the preview shows the insertion position in the ordered
 output, including rules from other sets.
 Safe jobs compare that listing after insertion and at confirmation.
 Rollback checks it against the original listing.
+For a safe addition or table change that saves rules, the kept file
+must be absent or a regular file.
+Rollback preserves later edits to the file or its permissions and
+leaves any boot settings needed by those rules in place.
+After restoring the file, rollback checks each module setting in the
+original boot file and reports conflicting edits.
 .Cm delete
 takes the one rule of
 .Ar number

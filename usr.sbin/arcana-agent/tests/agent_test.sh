@@ -31218,7 +31218,7 @@ add 00010 set 1 allow ip from table(T46) to any
 	mv fake-sysrc fake-sysrc.original
 	cat > fake-sysrc <<'EOS'
 #!/bin/sh
-if [ "$*" = 'firewall_nat_enable=YES' ]; then
+if [ "${*##* }" = 'firewall_nat_enable=YES' ]; then
 	echo "boot NAT setting refused" >&2
 	exit 1
 fi
@@ -33398,6 +33398,17 @@ EOS
 	atf_check -o inline:'10.0.0.0/8 0\n192.0.2.7/32 42\n' sort tbl/T46
 	atf_check cmp kept.was fw/ipfw.rules
 	rmdir fw/ipfw.rules.arcana-old
+	# The saved mode and text must belong to the same regular file.
+	mv fw/ipfw.rules fw/original
+	ln -s original fw/ipfw.rules
+	: > ipfw.log
+	atf_check -s exit:1 -o match:'not changed: .*ipfw.rules could not be read' \
+	    "$JGC" -s -p -c "$SOCK" ipfw table T46 add 10.9.9.9 7
+	atf_check test -L fw/ipfw.rules
+	atf_check cmp kept.was fw/original
+	atf_check -o not-match:'table T46 add' cat ipfw.log
+	rm fw/ipfw.rules
+	mv fw/original fw/ipfw.rules
 	# A later edit belongs to the administrator, even when the live
 	# entry can still be put back. Check both kept-file writers.
 	for op in add delete; do
@@ -33447,7 +33458,7 @@ EOS
 	mv fake-sysrc fake-sysrc.original
 	cat > fake-sysrc <<'EOS'
 #!/bin/sh
-if [ "$*" = 'firewall_nat_enable=YES' ]; then
+if [ "${*##* }" = 'firewall_nat_enable=YES' ]; then
 	echo "boot NAT setting refused" >&2
 	exit 1
 fi
@@ -33623,7 +33634,7 @@ safe_ipfw_switch_install_sysrc()
 #!/bin/sh
 case "$*" in
 -l|'-j 4 -l') echo '/etc/rc.conf /etc/rc.conf.local'; exit ;;
-*firewall_enable*|*firewall_type*|*rc_conf_files*) ;;
+*firewall_enable*|*firewall_type*|*firewall_nat_enable*|*dummynet_enable*|*rc_conf_files*) ;;
 *) exec ./fake-sysrc.original "$@" ;;
 esac
 
@@ -33666,7 +33677,7 @@ if [ "$mode" = -n ] && [ "$1" = rc_conf_files ]; then
 fi
 key=${1%%=*}
 case "$key" in
-firewall_type|firewall_enable) ;;
+firewall_type|firewall_enable|firewall_nat_enable|dummynet_enable) ;;
 *) exit 2 ;;
 esac
 
@@ -33753,6 +33764,112 @@ set)
 esac
 EOS
 	chmod +x fake-sysrc
+}
+
+safe_ipfw_modules_setup()
+{
+	safe_ipfw_switch_setup
+	printf 'add 00100 pipe 1 ip from any to any\n' > edge/etc/ipfw.rules
+	cp edge/etc/ipfw.rules kept.before
+	printf 'firewall_nat_enable="NO"\n' > edge/etc/rc.conf.local
+	printf 'dummynet_enable="NO"\n' > edge/etc/rc.defaults
+	: > edge/etc/rc.conf
+	cp rc.conf host.before
+}
+
+atf_test_case safe_ipfw_modules_failed_save cleanup
+safe_ipfw_modules_failed_save_head()
+{
+	atf_set descr 'A failed module assignment that took effect is undone in its jail'
+}
+safe_ipfw_modules_failed_save_body()
+{
+	safe_ipfw_modules_setup
+	echo '-j 4 dummynet_enable=YES' > fail-firewall-boot
+	atf_check -s exit:1 -o match:'firewall boot write failed after writing: undone' \
+	    "$JGC" -s -j edge -c "$SOCK" ipfw keep add 1700 nat 1 ip from any to any
+	atf_check -o inline:'-j 4 dummynet_enable=YES\n' cat firewall-boot-written
+	atf_check cmp kept.before edge/etc/ipfw.rules
+	atf_check -o inline:'firewall_nat_enable="NO"\n' cat edge/etc/rc.conf.local
+	atf_check -o empty cat edge/etc/rc.conf
+	atf_check cmp host.before rc.conf
+}
+safe_ipfw_modules_failed_save_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_ipfw_modules_conflict cleanup
+safe_ipfw_modules_conflict_head()
+{
+	atf_set descr 'Firewall rollback keeps a later module edit and restores the other file'
+}
+safe_ipfw_modules_conflict_body()
+{
+	local id
+
+	safe_ipfw_modules_setup
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -j edge -c "$SOCK" \
+	    ipfw keep add 1700 nat 1 ip from any to any
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the kept rule did not reach confirmation"
+	atf_check -o inline:'firewall_nat_enable="YES"\n' cat edge/etc/rc.conf.local
+	atf_check -o inline:'dummynet_enable="YES"\n' cat edge/etc/rc.conf
+	printf 'firewall_nat_enable="${operator_firewall_enable}"\n' > edge/etc/rc.conf.local
+	echo 'dummynet_enable="YES"' >> edge/etc/rc.conf.local
+	cp edge/etc/rc.conf.local changed
+	cp edge/etc/ipfw.rules pending
+	atf_check -o match:'undo would fail: .*firewall_nat_enable changed since' \
+	    "$JGC" -n -c "$SOCK" job-cancel "$id"
+	atf_check cmp pending edge/etc/ipfw.rules
+	atf_check cmp changed edge/etc/rc.conf.local
+	atf_check -o inline:'dummynet_enable="YES"\n' cat edge/etc/rc.conf
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: .*firewall_nat_enable changed since' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check cmp kept.before edge/etc/ipfw.rules
+	atf_check cmp changed edge/etc/rc.conf.local
+	atf_check -o empty cat edge/etc/rc.conf
+	atf_check cmp host.before rc.conf
+}
+safe_ipfw_modules_conflict_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_ipfw_kept_mode cleanup
+safe_ipfw_kept_mode_head()
+{
+	atf_set descr 'A later mode change protects the kept rules and the modules they need'
+}
+safe_ipfw_kept_mode_body()
+{
+	local id
+
+	safe_ipfw_modules_setup
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -j edge -c "$SOCK" \
+	    ipfw keep add 1700 nat 1 ip from any to any
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the kept rule did not reach confirmation"
+	atf_check -o inline:'600\n' stat -f %Lp edge/etc/ipfw.rules
+	chmod 640 edge/etc/ipfw.rules
+	cp edge/etc/ipfw.rules pending
+	atf_check -o match:'undo would fail: .*kept rules changed' \
+	    "$JGC" -n -c "$SOCK" job-cancel "$id"
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: .*kept rules changed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o inline:'640\n' stat -f %Lp edge/etc/ipfw.rules
+	atf_check cmp pending edge/etc/ipfw.rules
+	atf_check -o inline:'firewall_nat_enable="YES"\n' cat edge/etc/rc.conf.local
+	atf_check -o inline:'dummynet_enable="YES"\n' cat edge/etc/rc.conf
+	atf_check cmp host.before rc.conf
+}
+safe_ipfw_kept_mode_cleanup()
+{
+	stop_daemon
 }
 
 atf_test_case safe_ipfw_switch_first_write cleanup
@@ -37287,6 +37404,9 @@ atf_init_test_cases()
 	atf_add_test_case safe_carp
 	atf_add_test_case safe_carp_jail_replaced
 	atf_add_test_case safe_ipfw_table
+	atf_add_test_case safe_ipfw_modules_failed_save
+	atf_add_test_case safe_ipfw_modules_conflict
+	atf_add_test_case safe_ipfw_kept_mode
 	atf_add_test_case safe_ipfw_switch
 	atf_add_test_case safe_ipfw_switch_first_write
 	atf_add_test_case safe_ipfw_switch_second_write

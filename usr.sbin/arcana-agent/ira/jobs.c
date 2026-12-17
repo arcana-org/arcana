@@ -789,7 +789,8 @@ undo_snap_file(struct qjob *j, const char *path)
 	f->text = NULL;
 	f->len = 0;
 	f->mode = 0;
-	if (j->spec.kind == ARC_JOB_KIND_SYSFILE) {
+	if (j->spec.kind == ARC_JOB_KIND_SYSFILE ||
+	    j->spec.kind == ARC_JOB_KIND_IPFW) {
 		text = scope_slurp_stat(&j->w, path, &len, &sb);
 		if (text != NULL)
 			f->mode = sb.st_mode & ALLPERMS;
@@ -1112,16 +1113,16 @@ undo_destroy_rc_vars(struct work *w, const struct if_destroy_change *change,
 
 /* Try each changed boot file even if one assignment cannot be restored. */
 static int
-undo_sysfile_rc(struct sysfile_change *change, struct work *w,
-    const char **errp)
+undo_boot_settings(struct work *w, const struct rc_boot_setting *settings,
+    size_t n, const char *edit, const char **errp)
 {
 	const char	*e;
 	size_t		 i;
 
 	*errp = NULL;
-	for (i = 0; i < change->nboot; i++)
-		if (rc_boot_restore(w, &change->boot[i], "system-file edit", &e)
-		    != 0 && *errp == NULL)
+	for (i = 0; i < n; i++)
+		if (rc_boot_restore(w, &settings[i], edit, &e) != 0 &&
+		    *errp == NULL)
 			*errp = e;
 	return (*errp == NULL ? 0 : -1);
 }
@@ -1131,7 +1132,8 @@ undo_sysfile(struct qjob *j, struct work *w, const char **errp)
 {
 
 	if (strcmp(j->spec.verb, "rc") == 0)
-		return (undo_sysfile_rc(&j->sysfile_change, w, errp));
+		return (undo_boot_settings(w, j->sysfile_change.boot,
+		    j->sysfile_change.nboot, "system-file edit", errp));
 	if (j->sysfile_change.writes == 0 && !j->sysfile_change.wrote_file)
 		return (0);
 	if (undo_jail_scope(w, "system-file job", errp) != 0)
@@ -1855,17 +1857,18 @@ static int
 undo_ipfw_kept(struct qjob *j, struct work *w, const char **errp)
 {
 	const struct ipfw_job_change	*change;
+	struct stat			 sb;
 	const char			*current;
 	size_t				 len;
 
 	change = &j->firewall_change;
-	current = scope_slurp(w, opts.ipfw_rules, &len);
+	current = scope_slurp_stat(w, opts.ipfw_rules, &len, &sb);
 	if (current == NULL) {
 		*errp = wfmt(w, "could not verify the kept rules for rollback "
 		    "(%s)", strerror(errno));
 		return (-1);
 	}
-	if (len != strlen(change->kept) ||
+	if ((sb.st_mode & ALLPERMS) != 0600 || len != strlen(change->kept) ||
 	    memcmp(current, change->kept, len) != 0) {
 		*errp = "the kept rules changed after the job wrote them";
 		return (-1);
@@ -1873,7 +1876,8 @@ undo_ipfw_kept(struct qjob *j, struct work *w, const char **errp)
 	/* If the kept file remains, it can still need its modules. */
 	if (undo_files_back(j, w, errp) != 0)
 		return (-1);
-	return (rc_restore_vars(w, change->modules, change->nmodules, errp));
+	return (undo_boot_settings(w, change->modules, change->nmodules,
+	    "firewall module change", errp));
 }
 
 static int

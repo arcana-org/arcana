@@ -984,6 +984,11 @@ Written and tested with stand-ins only:
   setting rolls back a kept-only addition. If the file was edited
   during confirmation, the live rule is still removed and Arcana
   reports that the saved file could not be restored.
+  `safe_ipfw_modules_failed_save` and `safe_ipfw_modules_conflict`
+  check a failed write that took effect, an edited assignment and a
+  later override in a different jail boot file. `safe_ipfw_kept_mode`
+  checks that a permissions change protects the rules and their modules.
+  `safe_ipfw_table` refuses a symlink before the live change.
 - Safe CARP jobs check the original jail before rollback
   (`safe_carp_jail_replaced`) and refuse a change when the saved
   aliases cannot be read.

@@ -12,6 +12,15 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Agent 0.352.48
+
+Safe IPFW rule and table jobs now track each required module setting
+in the boot file they changed, even when sysrc reports a failure after
+writing. Rollback preserves later edits and reports conflicts. It
+leaves the module settings in place if the saved rules or their
+permissions have changed. The saved rules path must be a regular file
+or absent. A symbolic link stops the job before the live change.
+
 ## Agent 0.352.47
 
 Safe IPFW table jobs verify additions against the native response and
