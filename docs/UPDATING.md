@@ -12,6 +12,14 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Agent 0.352.46
+
+The kernel log reader checks the full overlap of consecutive reads
+after the ring wraps. This prevents a repeated 256-byte tail from
+hiding a new message when the earlier context distinguishes the two.
+The reader retains one prior snapshot and uses temporary matching
+space on wrap. No configuration changes are required.
+
 ## Console 0.495.48
 
 In **Dashboard → Edit layout**, neighboring widgets now move as you

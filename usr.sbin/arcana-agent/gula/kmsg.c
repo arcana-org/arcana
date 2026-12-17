@@ -32,14 +32,9 @@
  * uid, the last CORES_SEEN of them): crashes.c reads no core but one of
  * those.
  *
- * A line not finished yet is left for the next read.  The end of the
- * last read is looked for where it must be if the buffer only grew (it
- * begins as it did); when it did not, or that is not there (the ring
- * wrapped, its oldest bytes gone), at the
- * last place it is found at no later than that, never in what is new
- * (a line the kernel says again is not taken as read).  When it is
- * nowhere (more was written in a second than the ring holds, or it was
- * cleared), all of it is taken as new.
+ * Only complete lines count. A wrapped ring starts with the remaining
+ * suffix of the previous read. Without a kernel write sequence, two
+ * identical stretches of messages can still be indistinguishable.
  */
 
 #include <sys/param.h>
@@ -60,7 +55,6 @@
 #include "agent.h"
 
 #define	KMSG_KEPT	1000		/* lines kept, to be read again */
-#define	KMSG_TAIL	256		/* bytes of the last read, to find it */
 #define	KMSG_EVENTS	20		/* events a read makes at most */
 #define	KMSG_LINE	1024
 #define	CRASH_MAX	64		/* programs whose crashes are counted */
@@ -96,11 +90,9 @@ static pthread_mutex_t	km_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct kline	km_ring[KMSG_KEPT];
 static size_t		km_first, km_count;
 static uint64_t		km_last;	/* the number of the newest */
-static char		km_tail[KMSG_TAIL];
-static size_t		km_taillen;
-static size_t		km_end;		/* where the last read ended */
-static char		km_head[KMSG_TAIL];	/* and how it began */
-static size_t		km_headlen;
+/* Owned by the sole reader, including the first read before it starts. */
+static char		*km_previous;
+static size_t		km_end;
 static bool		km_running;
 static bool		km_readable;	/* the last read was let */
 static struct crashes	cr[CRASH_MAX];	/* under km_lock */
@@ -108,12 +100,12 @@ static int		ncr;
 static struct core_seen	cs[CORES_SEEN];	/* a ring, under km_lock */
 static int		ncs, cs_next;
 
-/* The buffer, without the priorities "<6>" that dmesg(8) leaves out. */
+/* Keep raw bytes for matching, including priorities at a wrap. */
 static char *
 msgbuf(size_t *lenp)
 {
-	char	*buf, *p, *q;
-	size_t	 len, n;
+	char	*buf;
+	size_t	 len;
 
 	len = 0;
 	if (sysctlbyname("kern.msgbuf", NULL, &len, NULL, 0) == -1 ||
@@ -123,45 +115,45 @@ msgbuf(size_t *lenp)
 		free(buf);
 		return (NULL);
 	}
-	for (p = q = buf; p < buf + len; ) {
-		/* "<6>", "<118>": one to three digits. */
-		if ((p == buf || p[-1] == '\n') && p[0] == '<' &&
-		    (n = strspn(p + 1, "0123456789")) >= 1 && n <= 3 &&
-		    p[1 + n] == '>') {
-			p += n + 2;
-			continue;
-		}
-		*q++ = *p++;
-	}
-	*q = '\0';
-	*lenp = (size_t)(q - buf);
+	*lenp = len;
 	return (buf);
 }
 
 /*
- * Where in buf (len bytes) the last read's tail (taillen bytes) ends, the
- * last read having ended at was: just there when the buffer only grew
- * (grew: it begins as it did); when it wrapped (its oldest bytes gone)
- * earlier, never later, so the last place it is found at that ends no
- * later than was.  NULL when it is nowhere.
+ * Return the first new byte, or NULL to retry after allocation failure.
+ * Usually the ring only grew. On wrap, match the longest prefix of buf
+ * that is a suffix of old. The KMP prefix table keeps a run of repeated
+ * lines linear even if many shorter suffixes would also match.
  */
 const char *
-kmsg_find(const char *buf, size_t len, const char *tail, size_t taillen,
-    size_t was, bool grew)
+kmsg_find(const char *buf, size_t len, const char *old, size_t was)
 {
-	const char	*p, *found, *lim;
+	size_t	*prefix, i, k, n;
 
-	if (taillen == 0 || taillen > len)
+	n = MIN(len, was);
+	if (n == 0)
+		return (buf);
+	if (memcmp(buf, old + was - n, n) == 0)
+		return (buf + n);
+	prefix = reallocarray(NULL, n, sizeof(*prefix));
+	if (prefix == NULL)
 		return (NULL);
-	if (grew && was >= taillen && was <= len && memcmp(buf + was - taillen,
-	    tail, taillen) == 0)
-		return (buf + was);
-	lim = buf + (was < len ? was : len);
-	found = NULL;
-	for (p = buf; p + taillen <= lim && (p = memmem(p, (size_t)(lim - p),
-	    tail, taillen)) != NULL; p++)
-		found = p + taillen;
-	return (found);
+	prefix[0] = 0;
+	for (i = 1, k = 0; i < n; i++) {
+		while (k > 0 && buf[i] != buf[k])
+			k = prefix[k - 1];
+		if (buf[i] == buf[k])
+			k++;
+		prefix[i] = k;
+	}
+	for (i = was - n, k = 0; i < was; i++) {
+		while (k > 0 && old[i] != buf[k])
+			k = prefix[k - 1];
+		if (old[i] == buf[k])
+			k++;
+	}
+	free(prefix);
+	return (buf + k);
 }
 
 /* A signal's name, SIGBUS; or its number, when it has none. */
@@ -431,46 +423,38 @@ add_line(const char *s, size_t n, time_t t, int *events, int *more)
 }
 
 /*
- * One read: the lines after the end of the last, each finished one
- * kept; first is the read at start, whose lines came before the agent
- * and are not events.
+ * The sole reader transfers ownership of a raw snapshot. On the first
+ * read keep the complete lines without announcing historical events.
  */
-static void
-kmsg_read(bool first)
+void
+kmsg_ingest(char *buf, size_t len, bool first)
 {
 	const char	*from, *p, *e, *end;
-	char		*buf;
-	size_t		 len, keep;
+	size_t		 n;
 	time_t		 now;
 	int		 events, more;
-	bool		 grew;
 
-	if ((buf = msgbuf(&len)) == NULL) {
-		/* Not root, and not let read (unprivileged_read_msgbuf). */
-		pthread_mutex_lock(&km_lock);
-		km_readable = false;
-		pthread_mutex_unlock(&km_lock);
-		return;
-	}
 	/* What is not a whole line yet waits for the next read. */
 	end = buf + len;
 	while (end > buf && end[-1] != '\n')
 		end--;
+	from = kmsg_find(buf, (size_t)(end - buf), km_previous, km_end);
+	if (from == NULL) {
+		free(buf);
+		return;
+	}
 	pthread_mutex_lock(&km_lock);
 	km_readable = true;
-	/* Only grown: it begins as it did. */
-	grew = km_headlen > 0 && (size_t)(end - buf) >= km_headlen &&
-	    memcmp(buf, km_head, km_headlen) == 0;
-	from = kmsg_find(buf, (size_t)(end - buf), km_tail, km_taillen, km_end,
-	    grew);
-	if (from == NULL)
-		from = buf;
 	now = time(NULL);
 	events = more = 0;
 	for (p = from; p < end; p = e + 1) {
 		e = memchr(p, '\n', (size_t)(end - p));
 		if (e == NULL)
 			break;
+		/* Strip the priority only for display and crash parsing. */
+		if (*p == '<' && (n = strspn(p + 1, "0123456789")) >= 1 &&
+		    n <= 3 && p[n + 1] == '>')
+			p += n + 2;
 		if (e > p)
 			add_line(p, (size_t)(e - p), first ? 0 : now, first ?
 			    NULL : &events, &more);
@@ -478,19 +462,25 @@ kmsg_read(bool first)
 	if (more > 0)
 		event_add("kmsg", "{\"seq\":%ju,\"more\":%d}", (uintmax_t)km_last,
 		    more);
-	/* The end of what was read, to be found in the next. */
-	keep = (size_t)(end - buf) < KMSG_TAIL ? (size_t)(end - buf) :
-	    KMSG_TAIL;
-	if (keep > 0 || first) {
-		memcpy(km_tail, end - keep, keep);
-		km_taillen = keep;
-		km_end = (size_t)(end - buf);
-		/* And its beginning, to tell a buffer that only grew. */
-		memcpy(km_head, buf, keep);
-		km_headlen = keep;
-	}
 	pthread_mutex_unlock(&km_lock);
-	free(buf);
+	free(km_previous);
+	km_previous = buf;
+	km_end = (size_t)(end - buf);
+}
+
+static void
+kmsg_read(bool first)
+{
+	char	*buf;
+	size_t	 len;
+
+	if ((buf = msgbuf(&len)) != NULL) {
+		kmsg_ingest(buf, len, first);
+		return;
+	}
+	pthread_mutex_lock(&km_lock);
+	km_readable = false;
+	pthread_mutex_unlock(&km_lock);
 }
 
 static void *

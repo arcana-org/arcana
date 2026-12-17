@@ -1315,8 +1315,8 @@ bool		 kmsg_crash_line(const char *, time_t);
 bool		 kmsg_core_dumped(const char *, int, int, int *);
 void		 kmsg_crash_sweep(time_t);
 void		 kmsg_crash_adopt(void);
-const char	*kmsg_find(const char *, size_t, const char *, size_t, size_t,
-		    bool);
+const char	*kmsg_find(const char *, size_t, const char *, size_t);
+void		 kmsg_ingest(char *, size_t, bool);
 void		 history_save(void);
 void		 history_look(void);
 /* gula/archive.c: the long run of the samples, on the disk, by class

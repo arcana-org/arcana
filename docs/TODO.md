@@ -497,12 +497,11 @@
   services_pidfile_fallback, services_pidfile_timer_fallback,
   services_pidfile_fd_limit, services_pidfile_effective_ceiling and
   services_pidfile_host_after_jail.
-- The kernel message buffer's end found by its contents
-  (gula/kmsg.c): when the ring wrapped and the kernel said the last
-  line read again, which of its places is the old one stays a guess (the
-  last no later than where the read before ended).  kern.msgbuf says no
-  sequence; a reader of /dev/klog, or a sysctl that tells the ring's
-  write sequence, would end the guessing.
+- The kernel message reader (gula/kmsg.c) now matches the longest
+  overlap of successive complete snapshots. `agent_test:kmsg_tail`
+  checks a repeated 256-byte tail, partial lines and wrap. Identical
+  overlapping runs can still hide a write because kern.msgbuf has no
+  sequence number. A sequenced reader could distinguish those runs.
 - The routing socket record.c reads carries every routing message:
   FreeBSD has no ROUTE_MSGFILTER (OpenBSD's) to have the kernel send
   RTM_IPFWLOG alone; the others are read and passed over.

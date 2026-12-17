@@ -3178,24 +3178,20 @@ EOF
 atf_test_case kmsg_tail
 kmsg_tail_head()
 {
-	atf_set "descr" "the end of the last read of the kernel's messages" \
-	    "found where it must be when the buffer only grew, a line said" \
-	    "again after it new; when the ring wrapped, at the last place no" \
-	    "later than that; nowhere, all new.  The crash faults an agent" \
-	    "before left open taken up, cleared an hour after their last"
+	atf_set "descr" "Kernel message overlap after growth and wrap, repeated lines and crash fault adoption"
 }
 kmsg_tail_body()
 {
-	local f="$(atf_get_srcdir)/kmsg"
+	local f="$(atf_get_srcdir)/kmsg" repeated
 
 	# "|" a line's end.  Read up to "a|b|" (4): the kernel said "b"
 	# again, twice, after it: those are new.  The ring wrapped ("x|x|"
 	# of "x|x|a|b|" gone): "b|" where it is now.
 	cat > lines <<'EOF'
-find 4 grew b| a|b|b|
-find 4 grew b| a|b|b|b|
-find 8 wrapped b| a|b|c|d|
-find 6 wrapped zz| a|b|c|
+find a|b| a|b|b|
+find a|b| a|b|b|b|
+find x|x|a|b| a|b|c|d|
+find zz|zz| a|b|c|
 open 1000 host:bird
 open 5000 jail:web/nginx
 adopt
@@ -3205,6 +3201,26 @@ EOF
 	atf_check -o save:out "$f" < lines
 	atf_check -o inline:'found 4\nfound 4\nfound 4\nfound none\nclear crash host:bird: bird ran an hour without crashing\nclear crash jail:web/nginx: nginx ran an hour without crashing\n' \
 	    cat out
+	# Exactly 256 bytes recur after the wrap. The line before the
+	# first copy identifies the real end of the old messages.
+	repeated=$(printf '%0255d|' 0)
+	cat > lines <<EOF
+find ${repeated}a|${repeated} a|${repeated}${repeated}
+find lost|old|again| old|again|again|
+find dropped|retained| tained|new|
+find old|again| other|again|
+EOF
+	atf_check -o inline:'found 258\nfound 10\nfound 7\nfound none\n' "$f" < lines
+	# Historical messages are silent. Keep the repeated line after
+	# wrapping, finish the partial line once, and omit priorities.
+	cat > lines <<'EOF'
+first <6>lost|<6>old|<6>again|
+read <6>old|<6>again|<6>again|<118>part
+read <6>old|<6>again|<6>again|<118>partial|
+read <6>old|<6>again|<6>again|<118>partial|
+EOF
+	atf_check -o inline:'event kmsg {"seq":4,"text":"again"}\nevent kmsg {"seq":5,"text":"partial"}\n' \
+	    "$f" < lines
 }
 
 atf_test_case viewer_programs cleanup

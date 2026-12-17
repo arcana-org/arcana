@@ -10,9 +10,9 @@
  * line of the standard input is "<seconds> <the kernel's line>", or
  * "sweep <seconds>"; "open <seconds> <object>", a crash fault an agent
  * before left open, last said then, and "adopt", the start's taking
- * them up; or "find <was> grew|wrapped <tail> <buffer>", where the tail
- * of the last read (which ended at was) ends in the buffer read now ("|"
- * a line's end in both).  What the events and faults are told is printed in
+ * them up; "first <buffer>" and "read <buffer>" feed snapshots, and
+ * "find <old> <buffer>" compares successive reads ("|" ends a line).
+ * What the events and faults are told is printed in
  * their place, one line each, and where the tail ends as "found <at>"
  * or "found none".
  */
@@ -211,20 +211,28 @@ main(void)
 			    "crash %s", p + 1);
 			continue;
 		}
+		if (strncmp(line, "first ", 6) == 0 || strncmp(line, "read ", 5) == 0) {
+			p = strdup(strchr(line, ' ') + 1);
+			if (p == NULL)
+				err(1, "strdup");
+			lines(p);
+			kmsg_ingest(p, strlen(p), line[0] == 'f');
+			continue;
+		}
 		if (strncmp(line, "find ", 5) == 0) {
-			char		*tail, *buf, *grew;
+			char		*old, *buf;
 			const char	*at;
 
-			t = strtol(line + 5, &p, 10);
-			if (*p != ' ' || strsep(&p, " ") == NULL ||
-			    (grew = strsep(&p, " ")) == NULL ||
-			    (tail = strsep(&p, " ")) == NULL || (buf = p) == NULL)
+			buf = line + 5;
+			old = strsep(&buf, " ");
+			if (buf == NULL)
 				errx(1, "not a line of the test: %s", line);
-			lines(tail);
+			lines(old);
 			lines(buf);
-			at = kmsg_find(buf, strlen(buf), tail, strlen(tail),
-			    (size_t)t, strcmp(grew, "grew") == 0);
+			at = kmsg_find(buf, strlen(buf), old, strlen(old));
 			if (at == NULL)
+				err(1, "kmsg_find");
+			if (at == buf)
 				printf("found none\n");
 			else
 				printf("found %td\n", at - buf);
