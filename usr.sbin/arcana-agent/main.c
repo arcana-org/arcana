@@ -11,6 +11,7 @@
 #include <sys/param.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/un.h>
 
 #include <err.h>
 #include <errno.h>
@@ -37,6 +38,7 @@
 
 #include "agent.h"
 #include "agent_version.h"
+#include "luxuria/ipsec_notify.h"
 #include "ystream.h"
 #include "collect.h"
 #include "stamp.h"
@@ -98,6 +100,8 @@ struct opts opts = {
 	.subs_file = "/usr/local/etc/arcana/subscriptions.cbor",
 	.wg_bin = PATH_WG_BIN,
 	.wg_dir = PATH_WG_DIR,
+	.ipsec_watch_file = "/usr/local/etc/arcana/ipsec-watch.conf",
+	.ipsec_watch_s = 30,
 	.swanctl_bin = PATH_SWANCTL_BIN,
 	.squid_bin = PATH_SQUID_BIN,
 	.cicap_bin = PATH_CICAP_BIN,
@@ -161,7 +165,8 @@ enum { OPT_ROOT = 1000, OPT_BIRD_WATCH, OPT_SCTP_ALSO, OPT_TELEGRAM_API,
     OPT_BMP_PORT, OPT_ARCHIVE, OPT_PFKEY, OPT_TERMINAL_LOGIN,
     OPT_TERMINAL_IDLE, OPT_REPO_REACH, OPT_RC_SUBR, OPT_DEV, OPT_DEVD_PIPE,
     OPT_ALLOC_FAULT, OPT_TERMINAL_USERS, OPT_TERMINAL_GETENT,
-    OPT_TERMINAL_NOLOGIN, OPT_TEST_UNREGISTER, OPT_CRONTAB };
+    OPT_TERMINAL_NOLOGIN, OPT_TEST_UNREGISTER, OPT_CRONTAB,
+    OPT_IPSEC_WATCH_FILE, OPT_IPSEC_WATCH, OPT_IPSEC_VICI };
 static const struct option longopts[] = {
 	/* The system's files read and written under a directory: a test's
 	 * tree (config-export, config-apply). */
@@ -196,6 +201,9 @@ static const struct option longopts[] = {
 	 * as a test of what a console sends it has it. */
 	{ "features", required_argument, NULL, OPT_FEATURES },
 	/* How often BIRD's sessions are looked at for faults; 0, never. */
+	{ "ipsec-watch-file", required_argument, NULL, OPT_IPSEC_WATCH_FILE },
+	{ "ipsec-watch", required_argument, NULL, OPT_IPSEC_WATCH },
+	{ "ipsec-vici", required_argument, NULL, OPT_IPSEC_VICI },
 	{ "bird-watch", required_argument, NULL, OPT_BIRD_WATCH },
 	{ "smtpd-watch", required_argument, NULL, OPT_SMTPD_WATCH },
 	/* rc.subr(8), /dev and devd(8)'s socket: stand-ins in the tests. */
@@ -299,6 +307,8 @@ usage(void)
 	    "[-5 swanctl-directory]\n"
 	    "                 [-N netstat] [-W swapinfo] "
 	    "[-Z zpool] [-P pkg]\n"
+	    "                 [--ipsec-watch-file path] [--ipsec-watch seconds]\n"
+	    "                 [--ipsec-vici path|off]\n"
 	    "                 [-X traceroute] [--bird-watch seconds]\n"
 	    "                 [--routes-cache seconds]\n"
 	    "                 [--sctp-also addresses] [--telegram-api url]\n"
@@ -610,7 +620,7 @@ main(int argc, char *argv[])
 	cbl_ctx		*ctx;
 	cbl_tls		*tls;
 	const char	*uris[MAX_LISTEN], *cafile, *certfile, *keyfile;
-	const char	*pidpath, *errstr;
+	const char	*pidpath, *errstr, *vici;
 	gid_t		 gid;
 	pid_t		 other;
 	pthread_t	 tid;
@@ -618,7 +628,7 @@ main(int argc, char *argv[])
 	bool		 network;
 	int		 ch, i, nl, error;
 
-	cafile = certfile = keyfile = NULL;
+	cafile = certfile = keyfile = vici = NULL;
 	pidpath = PATH_PIDFILE;
 	gid = (gid_t)-1;
 	opts.sock_gid = (gid_t)-1;
@@ -763,6 +773,23 @@ main(int argc, char *argv[])
 			    &errstr);
 			if (errstr != NULL)
 				errx(1, "--repo-reach %s: %s", optarg, errstr);
+			break;
+		case OPT_IPSEC_VICI:
+			if (strcmp(optarg, "off") != 0 && (optarg[0] != '/' ||
+			    strlen(optarg) >= sizeof(((struct sockaddr_un *)0)->sun_path)))
+				errx(1, "--ipsec-vici needs an absolute socket path or off");
+			vici = optarg;
+			break;
+		case OPT_IPSEC_WATCH_FILE:
+			if (optarg[0] != '/')
+				errx(1, "--ipsec-watch-file needs an absolute path");
+			opts.ipsec_watch_file = optarg;
+			break;
+		case OPT_IPSEC_WATCH:
+			opts.ipsec_watch_s = (int)strtonum(optarg, 0, 3600,
+			    &errstr);
+			if (errstr != NULL)
+				errx(1, "--ipsec-watch %s: %s", optarg, errstr);
 			break;
 		case OPT_BIRD_WATCH:
 			opts.bird_watch_s = (int)strtonum(optarg, 0, 3600, &errstr);
@@ -1145,6 +1172,10 @@ main(int argc, char *argv[])
 	transport_init(ctx, loop, tls);
 	build_user_init();
 	cf_load();
+	if (vici == NULL)
+		vici = strcmp(opts.swanctl_bin, PATH_SWANCTL_BIN) == 0 ?
+		    "/var/run/charon.vici" : "off";
+	ipsec_notify_init(strcmp(vici, "off") == 0 ? NULL : vici);
 	jobs_conf_load();
 	jobs_init();
 	/* What a job of the agent before this one left running. */
@@ -1173,6 +1204,7 @@ main(int argc, char *argv[])
 	jail_watch_start();
 	host_watch_start();
 	bird_watch_start();
+	ipsec_watch_start();
 	smtpd_watch_start();
 	sslproxy_watch_start();
 	services_collect_start();

@@ -3,7 +3,7 @@
 .\"
 .\" Copyright (c) 2026 Pouria Mousavizadeh Tehrani <pouria@FreeBSD.org>
 .\"
-.Dd November 17, 2026
+.Dd December 17, 2026
 .Dt ARCANA-AGENT 8
 .Os
 .Sh NAME
@@ -72,6 +72,9 @@
 .Op Fl -build-user Ar user
 .Op Fl -subscriptions Ar file
 .Op Fl -features Ar list
+.Op Fl -ipsec-watch Ar seconds
+.Op Fl -ipsec-watch-file Ar file
+.Op Fl -ipsec-vici Ar path Ns | Ns Cm off
 .Op Fl -bird-watch Ar seconds
 .Op Fl -routes-cache Ar seconds
 .Op Fl -smtpd-watch Ar seconds
@@ -1058,6 +1061,59 @@ says what to put in the candidate, and its
 .Pa subscription-token
 action hands the host a token in it, for a console that knows its hosts by
 their tokens (web.conf's notif_auth) rather than their certificates.
+.It Fl -ipsec-watch Ar seconds
+Check the live endpoints of enrolled
+.Xr ipsec 4
+tunnels every 1 to 3600 seconds, by default every 30 seconds.
+Zero disables the worker and new enrollments.
+The worker also checks at startup, on host
+.Xr netlink 4
+address changes and on
+.Dv PF_KEY
+acquire and expire events.
+These events only prompt a fresh check of strongSwan's installed SAs
+in the target VNET.
+.Pp
+Enroll an existing tunnel with
+.Cm ipsec route-watch
+in
+.Xr arcanactl 8 .
+The initial endpoint change must be confirmed before enrollment.
+The worker leaves the tunnel alone if the original jail root, either
+IKE identity, the managed child include or the last verified tunnel
+endpoints no longer match.
+A crash between changing the pair and saving its digest may require
+inspecting the tunnel and enrolling it again.
+Use
+.Cm ipsec route-unwatch
+before changing these settings.
+Removing the registration leaves the live tunnel in place.
+.It Fl -ipsec-vici Ar path Ns | Ns Cm off
+Subscribe to strongSwan IKE and CHILD_SA events at this absolute
+local socket path in each enrolled VNET.
+The default is
+.Pa /var/run/charon.vici ,
+or
+.Cm off
+when using a custom
+.Xr swanctl 8
+executable.
+This option selects only the event stream.
+The agent uses the same socket path inside each jail and never falls
+back to the host socket for a jail.
+Events prompt a fresh read without using their payload.
+Checks continue if the connection fails or notifications are disabled.
+.It Fl -ipsec-watch-file Ar file
+Keep up to 32 confirmed registrations across agent restarts in this
+private file on the host, including registrations for VNET jails.
+Use an absolute path in an existing agent-controlled directory without
+symbolic links.
+An existing registry must be a regular file owned by the agent with
+one link and mode 0600.
+A directory sync warning means the change is active, but may be lost
+after a crash.
+Default
+.Pa /usr/local/etc/arcana/ipsec-watch.conf .
 .It Fl -bird-watch Ar seconds
 How often the BIRD of the host, and that of each running jail with a
 network of its own where
@@ -2369,6 +2425,8 @@ More flags, added to those the variables above give.
 .It Pa /var/run/arcana-agent.pid
 .It Pa /usr/local/etc/arcana/feeds/
 The threat feeds' tables, a file each.
+.It Pa /usr/local/etc/arcana/ipsec-watch.conf
+Confirmed IPsec tunnel watches on this host and in its VNET jails.
 .It Pa /usr/local/etc/arcana/terminal-users
 Who may become which account by a mapped login.
 .El

@@ -16,6 +16,14 @@ CFLAGS.${_s}+=	-I${.CURDIR}/.. -I${.CURDIR}/../gula -I${.OBJDIR}/.. \
 LDFLAGS.monitor_test+= -Wl,--gc-sections
 LDADD.monitor_test+= ${STAMP_LIBS} ${UCL_LIBS} -lpthread -lm -lcrypto
 
+# Verify the IPsec clone rollback guard on in-memory route dumps.
+ATF_TESTS_C+=	unused_test
+SRCS.unused_test=	unused_test.c
+CFLAGS.unused_test.c+=	-I${.CURDIR}/.. -I${.OBJDIR}/.. \
+		-I${.CURDIR}/../../../lib/libvarconf ${UCL_CFLAGS} \
+		-ffunction-sections -fdata-sections
+LDFLAGS.unused_test+=	-Wl,--gc-sections
+
 # libfakejail.so: the jails agent_test.sh's agent finds by name, from a
 # file of the case's, through libjail's jail_getv(3) preloaded.
 SUBDIR+=	libfakejail
@@ -190,6 +198,10 @@ PROGS+=		echoid
 SRCS.echoid=	echoid_test.c probe_echo.c
 CFLAGS.echoid_test.c+=	-I${.CURDIR}/.. -I${.CURDIR}/../gula -I${.OBJDIR}/.. -I${.CURDIR}/../../../lib/libvarconf ${UCL_CFLAGS} ${STAMP_CFLAGS}
 CFLAGS.probe_echo.c+=	-I${.CURDIR}/.. -I${.OBJDIR}/.. -I${.CURDIR}/../../../lib/libvarconf ${UCL_CFLAGS} ${STAMP_CFLAGS}
+# fakevici: a local strongSwan event socket and simulated VNET helper.
+PROGS+=		fakevici
+SRCS.fakevici=	fakevici.c
+
 # fakepfkey: a stand-in for the kernel's PF_KEY, for the SA cases.
 PROGS+=		fakepfkey
 SRCS.fakepfkey=	fakepfkey.c

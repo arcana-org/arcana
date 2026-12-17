@@ -10,6 +10,7 @@
 
 #include <sys/param.h>
 #include <sys/capsicum.h>
+#include <net/if_ipsec.h>
 #include <sys/stat.h>
 
 #include <capsicum_helpers.h>
@@ -246,7 +247,18 @@ usage(void)
 	    "    ipsec child conn name tunnel | transport [reqid n] [local-ts list]\n"
 	    "        [remote-ts list] [start start | trap | none]\n"
 	    "    ipsec unchild conn name\n"
-	    "    -s ipsec route-add conn child ipsecN reqid n local-ts cidr remote-ts cidr\n"
+	    "    -s ipsec route-stage | route-add conn child ipsecN reqid n\n"
+	    "        local-ts list remote-ts list\n"
+	    "        (route-stage uses conf.d, route-add a reserved include)\n"
+	    "        (two non-default CIDRs, or 0.0.0.0/0,::/0 on both sides)\n"
+	    "    -s ipsec route-prepare conn child ipsecN reqid n local-ts list\n"
+	    "        remote-ts list mtu bytes fib n tunnelfib n (create down)\n"
+	    "    -s ipsec route-transit conn child ipsecN reqid n\n"
+	    "        local endpoint remote endpoint local-id id remote-id id\n"
+	    "        local-ts 0.0.0.0/0,::/0 remote-ts 0.0.0.0/0,::/0\n"
+	    "        [mtu bytes fib n tunnelfib n] (create down)\n"
+	    "        (new IKE only, endpoints are addresses or %%any)\n"
+	    "    -s ipsec route-watch | route-unwatch conn child ipsecN reqid n\n"
 	    "    -s ipsec route-remove | route-sync conn child ipsecN reqid n\n"
 	    "    ipsec unconn | up | down name\n"
 	    "    bird enable | disable | restart | reload protocol\n"
@@ -8355,6 +8367,21 @@ cmd_pkg_install(cbl_conn *conn, int argc, char **argv)
 	return (submit(conn, &sp));
 }
 
+/* Keep the preview gate and IPsec job parser in step. */
+static bool
+ipsec_route_verb(const char *verb)
+{
+
+	return (strcmp(verb, "route-add") == 0 ||
+	    strcmp(verb, "route-stage") == 0 ||
+	    strcmp(verb, "route-prepare") == 0 ||
+	    strcmp(verb, "route-transit") == 0 ||
+	    strcmp(verb, "route-watch") == 0 ||
+	    strcmp(verb, "route-unwatch") == 0 ||
+	    strcmp(verb, "route-remove") == 0 ||
+	    strcmp(verb, "route-sync") == 0);
+}
+
 /*
  * ipsec init | conn name local remote mode pubkey [word value ...] |
  * unconn name | up name | down name: strongSwan, a job, in the vnet
@@ -8389,11 +8416,10 @@ cmd_ipsec(cbl_conn *conn, int argc, char **argv)
 			usage();
 		return (submit(conn, &sp));
 	}
-	if (strcmp(argv[1], "route-add") == 0 ||
-	    strcmp(argv[1], "route-remove") == 0 ||
-	    strcmp(argv[1], "route-sync") == 0) {
-		if (argc != (strcmp(argv[1], "route-add") == 0 ? 11 : 7) ||
-		    strcmp(argv[5], "reqid") != 0)
+	if (ipsec_route_verb(argv[1])) {
+		bool	transit;
+
+		if (argc < 7 || strcmp(argv[5], "reqid") != 0)
 			usage();
 		sp.child = argv[3];
 		sp.interface = argv[4];
@@ -8401,13 +8427,60 @@ cmd_ipsec(cbl_conn *conn, int argc, char **argv)
 		sp.reqid = (uint32_t)strtonum(argv[6], 1, 16383, &errstr);
 		if (errstr != NULL)
 			xo_errx(2, "reqid %s: %s", argv[6], errstr);
-		if (argc == 11) {
-			if (strcmp(argv[7], "local-ts") != 0 ||
-			    strcmp(argv[9], "remote-ts") != 0)
+		i = 7;
+		transit = strcmp(sp.verb, "route-transit") == 0;
+		if (transit) {
+			if (argc < 15 || strcmp(argv[7], "local") != 0 ||
+			    strcmp(argv[9], "remote") != 0 ||
+			    strcmp(argv[11], "local-id") != 0 ||
+			    strcmp(argv[13], "remote-id") != 0 ||
+			    *argv[8] == '\0' || *argv[10] == '\0' ||
+			    *argv[12] == '\0' || *argv[14] == '\0')
 				usage();
-			sp.local_ts = argv[8];
-			sp.remote_ts = argv[10];
+			sp.tunnel_local = argv[8];
+			sp.tunnel_remote = argv[10];
+			sp.local_id = argv[12];
+			sp.remote_id = argv[14];
+			i = 15;
 		}
+		if (transit || strcmp(sp.verb, "route-prepare") == 0 ||
+		    strcmp(sp.verb, "route-stage") == 0 ||
+		    strcmp(sp.verb, "route-add") == 0) {
+			if (argc < i + 4 || strcmp(argv[i], "local-ts") != 0 ||
+			    strcmp(argv[i + 2], "remote-ts") != 0)
+				usage();
+			sp.local_ts = argv[i + 1];
+			sp.remote_ts = argv[i + 3];
+			if (transit &&
+			    (strcmp(sp.local_ts, "0.0.0.0/0,::/0") != 0 ||
+			    strcmp(sp.remote_ts, sp.local_ts) != 0))
+				usage();
+			i += 4;
+		}
+		if (strcmp(sp.verb, "route-prepare") == 0 ||
+		    (transit && i < argc)) {
+			if (argc != i + 6 || strcmp(argv[i], "mtu") != 0 ||
+			    strcmp(argv[i + 2], "fib") != 0 ||
+			    strcmp(argv[i + 4], "tunnelfib") != 0)
+				usage();
+			sp.has_mtu = sp.has_fib = sp.has_tunnelfib = true;
+			sp.mtu = (uint32_t)strtonum(argv[i + 1], IPSEC_MTU_MIN,
+			    IPSEC_MTU_MAX, &errstr);
+			if (errstr != NULL)
+				xo_errx(2, "mtu %s: %s", argv[i + 1], errstr);
+			sp.fib = (uint32_t)strtonum(argv[i + 3], 0, 65535,
+			    &errstr);
+			if (errstr != NULL)
+				xo_errx(2, "fib %s: %s", argv[i + 3], errstr);
+			sp.tunnelfib = (uint32_t)strtonum(argv[i + 5], 0, 65535,
+			    &errstr);
+			if (errstr != NULL)
+				xo_errx(2, "tunnelfib %s: %s", argv[i + 5],
+				    errstr);
+			i += 6;
+		}
+		if (i != argc)
+			usage();
 		return (submit(conn, &sp));
 	}
 	if (strcmp(argv[1], "unchild") == 0) {
@@ -8947,9 +9020,8 @@ main(int argc, char *argv[])
 		 * the cores' list, the jails' files, the kept rules) is no
 		 * job. */
 		if (i == (int)nitems(dryable) || (strcmp(argv[0],
-		    "ipsec") == 0 && (argc < 2 || (strcmp(argv[1],
-		    "route-add") != 0 && strcmp(argv[1], "route-remove") != 0 &&
-		    strcmp(argv[1], "route-sync") != 0))) || (strcmp(argv[0],
+		    "ipsec") == 0 && (argc < 2 || !ipsec_route_verb(argv[1]))) ||
+		    (strcmp(argv[0],
 		    "sysctl") == 0 && (argc != 2 || strchr(argv[1],
 		    '=') == NULL)) || (strcmp(argv[0], "kmod") == 0 &&
 		    argc != 3) || ((strcmp(argv[0], "cron") == 0 ||

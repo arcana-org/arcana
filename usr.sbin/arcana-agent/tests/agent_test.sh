@@ -289,6 +289,28 @@ echo "\$*" >> $(pwd)/helper.log
 jid=\$1 verb=\$2
 shift 2
 case "\$verb" in
+sysctl-int)
+	[ "\$1" = net.fibs ] || exit 1
+	echo 4
+	exit 0 ;;
+ipsec-unused)
+	[ "\$#" = 2 ] && [ "\$1" = ipsec7 ] && [ "\$2" = 17 ] || exit 1
+	if [ "\$jid" != 0 ]; then
+		dir=\$(awk -v jid="\$jid" '\$2 == jid { print \$4; exit }' jails)
+		[ -n "\$dir" ] && cd "\$dir" || exit 1
+	fi
+	[ ! -e referenced ] || exit 1
+	printf 'unused'
+	exit 0 ;;
+ipsec-current)
+	[ "\$#" = 2 ] && [ "\$1" = ipsec7 ] && [ "\$2" = - ] || exit 1
+	if [ "\$jid" != 0 ]; then
+		dir=\$(awk -v jid="\$jid" '\$2 == jid { print \$4; exit }' jails)
+		[ -n "\$dir" ] && cd "\$dir" || exit 1
+	fi
+	cat ipsec-current || exit 1
+	[ ! -e ioctl-error ] || exit 1
+	exit 0 ;;
 routes)
 	if [ "\$4" != - ]; then
 		[ -f $(pwd)/covers ] && cat $(pwd)/covers
@@ -636,6 +658,7 @@ start_daemon()
 	    -6 "$(pwd)/rtadvd.conf" -7 "$(pwd)/fake-dnsmasq" -8 "$(pwd)/fake-rtsol" \
 	    --pfkey "$(pwd)/pfkey.sock" -0 "$(pwd)/fake-local-unbound" \
 	    --rtadvctl "$(pwd)/fake-rtadvctl" \
+	    --ipsec-watch-file "$(pwd)/ipsec-watch.conf" \
 	    --bird-watch 0 --sslproxy-watch 0 $DAEMON_ARGS \
 	    > daemon.out 2>&1 &
 	echo $! > daemon.pid
@@ -10182,8 +10205,10 @@ if [ "$*" = "-a" ]; then
 		echo 'ipsec7: flags=1<UP> metric 0 mtu 1380'
 	fi
 	echo '	reqid: 77'
-	echo '	fib: 1'
-	echo '	tunnelfib: 2'
+	if [ ! -f default-fibs ]; then
+		echo '	fib: 1'
+		echo '	tunnelfib: 2'
+	fi
 	cat tunnel
 	[ ! -f extra ] || cat extra
 	exit 0
@@ -10199,6 +10224,7 @@ esac
 if [ -f fail_once ]; then mv fail_once failed; exit 1; fi
 EOF
 	chmod +x fake-swanctl fake-ifconfig
+	printf '17 77 1380 1 2' > ipsec-current
 	: > tunnel
 	: > writes
 	start_daemon
@@ -10224,6 +10250,7 @@ ipsec_route_sa()
 list-sa event {
   edge {
     uniqueid = 12
+    version = 2
     state = ESTABLISHED
     local-host = 100.64.1.2
     remote-host = 192.0.2.9
@@ -10330,6 +10357,104 @@ ipsec_route_sync_cleanup()
 	stop_daemon
 }
 
+atf_test_case ipsec_route_ioctl
+ipsec_route_ioctl_head()
+{
+	atf_set descr "IPsec scope reads require a stable index and all four successful ioctls"
+}
+ipsec_route_ioctl_body()
+{
+	local mode
+
+	programs
+	# A missing, stale or ignored preload must stop the test before any
+	# interface query.  Without the shim this incomplete request exits 2.
+	atf_check -s exit:73 env LD_PRELOAD="$FJL" FAKE_IPSEC_IOCTL=probe \
+	    "$JGD" --scope-helper 0
+	for mode in normal inet6; do
+		atf_check -o inline:'17 77 1380 1 2' env LD_PRELOAD="$FJL" \
+		    FAKE_IPSEC_IOCTL="$mode" "$JGD" --scope-helper 0 \
+		    ipsec-current ipsec7 -
+	done
+	atf_check -o inline:'17 77 1380 0 0' env LD_PRELOAD="$FJL" \
+	    FAKE_IPSEC_IOCTL=zero "$JGD" --scope-helper 0 ipsec-current ipsec7 -
+	for mode in socket mtu fib tunnelfib reqid unbound missing index; do
+		atf_check -s exit:1 -o empty env LD_PRELOAD="$FJL" \
+		    FAKE_IPSEC_IOCTL="$mode" "$JGD" --scope-helper 0 \
+		    ipsec-current ipsec7 -
+	done
+}
+
+
+atf_test_case ipsec_route_link_read cleanup
+ipsec_route_link_read_head()
+{
+	atf_set descr "Both default FIBs must be verified, never inferred from missing ifconfig fields"
+}
+ipsec_route_link_read_body()
+{
+	local state
+
+	ipsec_route_fixture
+	touch default-fibs
+	printf '17 77 1380 0 0' > ipsec-current
+	touch ioctl-error
+	atf_check -o match:'would fail: cannot verify IPsec interface' \
+	    -o not-match:'stage child' "$JGC" -n -s -c "$SOCK" $set_route
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $set_route
+	atf_check cmp empty "$slot"
+	mv ioctl-error recovered
+	atf_check -o match:'policies = no' "$JGC" -n -s -c "$SOCK" $set_route
+	atf_check -o match:'^0 ipsec-current ipsec7 -$' cat helper.log
+	for state in '17 77 1380 0' '17 77 1380 -1 0' '17 77 1380 0 4294967296' \
+	    '17 77 1380 0 0 junk' '0 77 1380 0 0' '17 78 1380 0 0' \
+	    '17 77 1390 0 0' '17 77 1380 1 0' '17 77 1380 0 2'; do
+		printf '%s' "$state" > ipsec-current
+		atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $set_route
+		atf_check cmp empty "$slot"
+	done
+	printf '17 77 1380 0 0' > ipsec-current
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $set_route
+	ipsec_route_sa
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $sync_route
+	atf_check -o inline:'ipsec7 inet tunnel 100.64.1.2 192.0.2.9\n' cat writes
+}
+ipsec_route_link_read_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_link_replace cleanup
+ipsec_route_link_replace_head()
+{
+	atf_set descr "An interface replacement blocks publication and cannot receive a pending inverse"
+}
+ipsec_route_link_replace_body()
+{
+	local id
+
+	ipsec_stage_fixture
+	ipsec_stage_pending $stage_route
+	printf '18 77 1380 1 2' > ipsec-current
+	atf_check -s exit:1 -o match:'interface .*changed' "$JGC" -c "$SOCK" job -w "$id"
+	atf_check test ! -e "$stage"
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $stage_route
+	ipsec_route_sa
+	atf_check -o save:q.out "$JGC" -s -q -W 30 -c "$SOCK" $sync_route
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs || atf_fail "no change"
+	cp tunnel replacement
+	printf '19 77 1380 1 2' > ipsec-current
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'interface changed' "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check cmp replacement tunnel
+	atf_check -o inline:'ipsec7 inet tunnel 100.64.1.2 192.0.2.9\n' cat writes
+}
+ipsec_route_link_replace_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case ipsec_route_refuse cleanup
 ipsec_route_refuse_head()
 {
@@ -10406,7 +10531,7 @@ ipsec_route_dual_head()
 }
 ipsec_route_dual_body()
 {
-	local both dual
+	local both dual wildcard
 
 	ipsec_route_fixture
 	both=0.0.0.0/0,::/0
@@ -10421,6 +10546,14 @@ ipsec_route_dual_body()
 	sed '/^      gre {/,/^      }/d' conns > transit
 	cat policy transit > conns
 	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $dual
+	# A wildcard identity on another loaded parent cannot prove that
+	# the existing policy children are isolated.
+	for wildcard in '0.0.0.0' '::' 'fqdn:^peer[.]invalid$'; do
+		sed "s/peer.invalid/$wildcard/" policy > conns
+		cat transit >> conns
+		atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $dual
+		atf_check cmp empty "$slot"
+	done
 	sed -i '' 's/peer.invalid/other.invalid/' policy
 	cat policy transit > conns
 	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" \
@@ -10446,6 +10579,12 @@ ipsec_route_dual_body()
 	    -e 's@0.0.0.0/0@192.0.2.2/32[gre]@' -e '/::\/0/d' \
 	    -e '/list-sas reply/,$d' sas > gre-active
 	cat gre-active sas > good
+	# A pre-reload GRE IKE_SA can still have the same identities even
+	# though the loaded policy now has distinct IDs. Reject the old SA
+	# regardless of the different child name, reqid and IKE name.
+	sed 's/other.invalid/peer.invalid/' good > sas
+	atf_check -s exit:1 -o match:'overlapping IKE' "$JGC" -s -c "$SOCK" $sync_route
+	atf_check -o empty cat writes
 	sed 's/peer.invalid/other.invalid/' good > sas
 	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $sync_route
 	cp good sas
@@ -10534,21 +10673,1614 @@ ipsec_route_guard_cleanup()
 	stop_daemon
 }
 
+# A directory included by the operator, without a reserved child slot.
+ipsec_stage_fixture()
+{
+	ipsec_route_fixture
+	mv "$slot" reserved
+	top=swanctl/swanctl.conf
+	owner=swanctl/conf.d/edge.conf
+	stage=swanctl/conf.d/arcana.route.77.conf
+	other=swanctl/conf.d/independent.conf
+	stage_route="ipsec route-stage edge routed ipsec7 reqid 77 local-ts 10.0.1.0/24 remote-ts 10.0.2.0/24"
+	echo 'include conf.d/*.conf' > "$top"
+	cat > "$owner" <<'EOF'
+connections {
+  edge {
+    version = 2
+    local_addrs = %any
+    remote_addrs = 192.0.2.9
+    local {
+      auth = pubkey
+      id = local.invalid
+    }
+    remote {
+      auth = pubkey
+      id = peer.invalid
+    }
+    children {
+      gre {
+        mode = tunnel
+        local_ts = 192.0.2.2/32[gre]
+        remote_ts = 198.51.100.9/32[gre]
+      }
+    }
+  }
+}
+EOF
+	cat > "$other" <<'EOF'
+secrets {
+  ike-fixture {
+    id = independent.invalid
+    secret = "fixture-private-value"
+  }
+}
+EOF
+	cp "$top" initial
+	cp "$owner" parent
+	cp "$other" independent
+	cp sas down
+	: > reads
+}
+
+ipsec_stage_pending()
+{
+	atf_check -o save:queued "$JGC" -s -q -W 30 -c "$SOCK" "$@"
+	id=$(queued_id queued)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the stage job did not run"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	atf_check -o match:'pending publication' -o not-match:'the change is made' \
+	    "$JGC" -t -c "$SOCK" job "$id"
+	if [ "$2" = route-stage ] || [ "$2" = route-prepare ] ||
+	    [ "$2" = route-transit ]; then
+		atf_check test ! -e "$stage"
+	else
+		atf_check cmp staged "$stage"
+	fi
+}
+
+# An explicitly requested preparatory clone. Keep ifconfig's public
+# listing and the scoped ioctl helper's five fields independently visible.
+ipsec_prepare_fixture()
+{
+	ipsec_stage_fixture
+	prepare_base="ipsec route-prepare edge routed ipsec7 reqid 77 local-ts 10.0.1.0/24 remote-ts 10.0.2.0/24"
+	prepare_route="$prepare_base mtu 1380 fib 0 tunnelfib 2"
+	printf 'cloned_interfaces="lo9 epair4"\ncreate_args_lo9="mtu 1400"\n' >> rc.conf
+	cp rc.conf boot-before
+	: > sysrc.log
+	cat > fake-ifconfig <<'EOF'
+#!/bin/sh
+set -eu
+if [ "$#" = 1 ] && [ "$1" = -a ]; then
+	echo 'wan0: flags=1<UP> metric 0 mtu 1500'
+	echo '	inet 192.0.2.2 netmask 0xffffff00'
+	echo 'ipsec3: flags=8010<POINTOPOINT,MULTICAST> metric 0 mtu 1400'
+	echo '	reqid: 43'
+	[ ! -e conflict ] || {
+		echo 'ipsec8: flags=8010<POINTOPOINT,MULTICAST> metric 0 mtu 1400'
+		echo '	reqid: 77'
+	}
+	[ -e ipsec-current ] || exit 0
+	set -- $(cat ipsec-current)
+	[ "$#" = 5 ] || exit 1
+	if [ -e activated ]; then
+		echo "ipsec7: flags=8011<UP,POINTOPOINT,MULTICAST> metric 0 mtu $3"
+	else
+		echo "ipsec7: flags=8010<POINTOPOINT,MULTICAST> metric 0 mtu $3"
+	fi
+	[ ! -f ipsec-tag ] || printf '\tdescription: %s\n' "$(cat ipsec-tag)"
+	printf '\treqid: %s\n' "$2"
+	[ "$4" = 0 ] || printf '\tfib: %s\n' "$4"
+	[ "$5" = 0 ] || printf '\ttunnelfib: %s\n' "$5"
+	cat tunnel
+	exit 0
+fi
+echo "$*" >> writes
+case "$*" in
+'ipsec7 create')
+	# FreeBSD may edit an existing interface if create has extra args.
+	[ "$#" = 2 ] && [ ! -e ipsec-current ] || exit 1
+	if [ -e concurrent ]; then
+		printf '84 78 1350 0 0' > ipsec-current
+		exit 1
+	fi
+	printf '17 16384 1400 0 0' > ipsec-current ;;
+'ipsec7 description arcana-'*' reqid 77 mtu 1380 fib 0 tunnelfib 2 down')
+	[ "$#" = 12 ] && [ "$(cat ipsec-current)" = '17 16384 1400 0 0' ] &&
+	    [ ! -e ipsec-tag ] || exit 1
+	case "$3" in
+	arcana-|*[!a-zA-Z0-9_-]*) exit 1 ;;
+	esac
+	printf '%s\n' "$3" > ipsec-tag
+	[ ! -f ignored ] || exit 0
+	printf '17 77 1380 0 2' > ipsec-current
+	[ ! -f fail-after ] || exit 1 ;;
+'ipsec7 destroy')
+	[ "$#" = 2 ] && [ -f ipsec-current ] || exit 1
+	[ ! -f refuse-destroy ] || exit 0
+	rm -f ipsec-current ipsec-tag ;;
+*) exit 1 ;;
+esac
+EOF
+	chmod +x fake-ifconfig
+	if [ "$1" = jail ]; then
+		ipsec_route_jail_install
+		mv vpn/ipsec-current prior-link
+		mkdir -p vpn/etc
+		cp boot-before vpn/etc/rc.conf
+	else
+		mv ipsec-current prior-link
+	fi
+}
+
+ipsec_prepare_unchanged()
+{
+	atf_check cmp boot-before rc.conf
+	atf_check -o empty cat sysrc.log
+	atf_check cmp parent "$owner"
+	atf_check cmp initial "$top"
+	atf_check cmp independent "$other"
+	atf_check -o not-match:'load|terminate|initiate' cat reads
+	atf_check -o empty cat tunnel
+}
+
+atf_test_case ipsec_route_prepare cleanup
+ipsec_route_prepare_head()
+{
+	atf_set descr "Only an explicit create prepares a down unbound IPsec clone and confirmation publishes just the child"
+}
+ipsec_route_prepare_body()
+{
+	local id
+
+	ipsec_prepare_fixture host
+	# Ordinary staging still requires an existing dedicated interface.
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $stage_route
+	atf_check -o match:'policies = no' -o match:'reqid 77 mtu 1380 fib 0 tunnelfib 2 down' \
+	    -o not-match:'would fail' "$JGC" -n -s -c "$SOCK" $prepare_route
+	atf_check -o empty cat writes
+	atf_check test ! -e ipsec-current
+	atf_check test ! -e "$stage"
+	ipsec_stage_pending $prepare_route
+	atf_check -o inline:'17 77 1380 0 2' cat ipsec-current
+	atf_check -o match:'^0 ipsec-current ipsec7 -$' cat helper.log
+	printf 'ipsec7 create\nipsec7 description %s reqid 77 mtu 1380 fib 0 tunnelfib 2 down\n' \
+	    "$(cat ipsec-tag)" > expected
+	atf_check cmp expected writes
+	atf_check test ! -e "$stage"
+	atf_check -o match:'done' "$JGC" -c "$SOCK" job -w "$id"
+	atf_check -o match:'policies = no' -o match:'reqid = 77' cat "$stage"
+	atf_check -o inline:'17 77 1380 0 2' cat ipsec-current
+	atf_check cmp expected writes
+	ipsec_prepare_unchanged
+}
+ipsec_route_prepare_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_prepare_undo cleanup
+ipsec_route_prepare_undo_head()
+{
+	atf_set descr "Dry cancellation, cancellation, timeout and a failed publication undo only the new down interface"
+}
+ipsec_route_prepare_undo_body()
+{
+	local id why
+
+	export FAKE_IPSEC_OVERLAY_SYNC=yes
+	ipsec_prepare_fixture host
+	for why in cancel expire publish; do
+		: > writes
+		case "$why" in
+		cancel)
+			ipsec_stage_pending $prepare_route
+			cp writes pending
+			atf_check -o match:'destroy' "$JGC" -n -c "$SOCK" job-cancel "$id"
+			atf_check cmp pending writes
+			atf_check -o inline:'17 77 1380 0 2' cat ipsec-current
+			atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+			atf_check -s exit:1 -o match:'cancelled' \
+			    "$JGC" -c "$SOCK" job -w "$id" ;;
+		expire)
+			atf_check -o match:'queued' "$JGC" -s -q -c "$SOCK" $prepare_route
+			atf_check -s exit:1 -o match:'not confirmed' \
+			    "$JGC" -c "$SOCK" job "$(safe_settled)" ;;
+		publish)
+			touch swanctl/conf.d/fail-overlay-sync
+			atf_check -s exit:1 -o match:'sync IPsec overlay directory' \
+			    "$JGC" -s -c "$SOCK" $prepare_route
+			atf_check test ! -e swanctl/conf.d/fail-overlay-sync ;;
+		esac
+		atf_check -o inline:'create\ndescription\ndestroy\n' awk '{print $2}' writes
+		atf_check test ! -e ipsec-current
+		atf_check test ! -e ipsec-tag
+		atf_check test ! -e "$stage"
+		ipsec_prepare_unchanged
+	done
+}
+ipsec_route_prepare_undo_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_prepare_drift cleanup
+ipsec_route_prepare_drift_head()
+{
+	atf_set descr "An interface replacement or independent edit prevents both publication and destructive rollback"
+}
+ipsec_route_prepare_drift_body()
+{
+	local id how
+
+	ipsec_prepare_fixture host
+	for how in index tag up mtu tunnel address route overlay slot disk; do
+		: > writes
+		ipsec_stage_pending $prepare_route
+		cp writes pending
+		case "$how" in
+		index) printf '18 77 1380 0 2' > ipsec-current ;;
+		tag) echo 'owned-elsewhere' > ipsec-tag ;;
+		up) touch activated ;;
+		mtu) printf '17 77 1390 0 2' > ipsec-current ;;
+		address) printf '\tinet 192.0.2.3 netmask 0xffffff00\n' > tunnel ;;
+		route) touch referenced ;;
+		overlay) echo '# independent overlay' > "$stage" ;;
+		slot) echo '# reserved independently' > "$slot" ;;
+		disk) echo '# independent edit' >> "$other" ;;
+		tunnel) printf '\ttunnel inet 192.0.2.2 --> 192.0.2.9\n' > tunnel ;;
+		esac
+		cp ipsec-current current
+		cp ipsec-tag tag
+		cp tunnel endpoints
+		# Confirmation must refuse the replacement, including its
+		# automatic rollback. Exercise direct cancellation as well.
+		if [ "$how" = tag ] || [ "$how" = up ] || [ "$how" = overlay ]; then
+			atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+		fi
+		atf_check -s exit:1 -o match:'could not be undone' \
+		    "$JGC" -c "$SOCK" job -w "$id"
+		atf_check cmp pending writes
+		atf_check cmp current ipsec-current
+		atf_check cmp tag ipsec-tag
+		atf_check cmp endpoints tunnel
+		case "$how" in
+		overlay)
+			atf_check -o match:'independent overlay' cat "$stage"
+			mv "$stage" external ;;
+		slot)
+			atf_check -o match:'reserved independently' cat "$slot"
+			mv "$slot" late-slot ;;
+		disk)
+			atf_check -o match:'independent edit' cat "$other"
+			cp independent "$other" ;;
+		esac
+		atf_check test ! -e "$stage"
+		mv ipsec-current "kept-$how"
+		mv ipsec-tag "tag-$how"
+		[ ! -f activated ] || mv activated was-up
+		[ ! -f referenced ] || mv referenced was-referenced
+		: > tunnel
+	done
+	ipsec_prepare_unchanged
+}
+ipsec_route_prepare_drift_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_prepare_jail cleanup
+ipsec_route_prepare_jail_head()
+{
+	atf_set descr "Only the selected VNET gets a temporary clone and its guarded inverse"
+}
+ipsec_route_prepare_jail_body()
+{
+	local id dir
+
+	ipsec_prepare_fixture jail
+	atf_check -o save:queued "$JGC" -j vpn -s -q -W 30 -c "$SOCK" $prepare_route
+	id=$(queued_id queued)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the jailed clone job did not start"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	atf_check -o inline:'17 77 1380 0 2' cat vpn/ipsec-current
+	atf_check test ! -e "vpn$(pwd)/$stage"
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'cancelled' "$JGC" -c "$SOCK" job -w "$id"
+	atf_check -o inline:'create\ndescription\ndestroy\n' awk '{print $2}' vpn/writes
+	atf_check test ! -e vpn/ipsec-current
+	atf_check -o match:'^4 ipsec-current ipsec7 -$' \
+	    -o not-match:'^[05] ipsec-current' cat helper.log
+	atf_check -s exit:1 grep -Ev '^(jexec 4 |ifconfig -j 4 )' commands
+	atf_check -o empty cat writes reads sibling/writes sibling/reads \
+	    replacement/writes replacement/reads vpn/tunnel
+	atf_check -o not-match:'load|terminate|initiate' cat vpn/reads
+	atf_check cmp boot-before vpn/etc/rc.conf
+	atf_check cmp prior-link ipsec-current
+	for dir in vpn sibling replacement; do
+		[ "$dir" = vpn ] || atf_check cmp prior-link "$dir/ipsec-current"
+		atf_check test ! -e "$dir$(pwd)/$stage"
+		atf_check cmp parent "$dir$(pwd)/$owner"
+	done
+	ipsec_prepare_unchanged
+}
+ipsec_route_prepare_jail_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_prepare_refuse cleanup
+ipsec_route_prepare_refuse_head()
+{
+	atf_set descr "Do not reconfigure an existing clone, trust a failed setter or claim an unverified inverse"
+}
+ipsec_route_prepare_refuse_body()
+{
+	local id args
+
+	ipsec_prepare_fixture host
+	for args in 'mtu 1380 fib 0' 'mtu 1200 fib 0 tunnelfib 2' \
+	    'mtu 1380 fib 0 tunnelfib 65536'; do
+		atf_check -s exit:2 -o ignore -e ignore "$JGC" -n -s -c "$SOCK" $prepare_base $args
+	done
+	atf_check -o match:'would fail: .*FIBs' -o not-match:'ipsec7 create' \
+	    "$JGC" -n -s -c "$SOCK" $prepare_base mtu 1380 fib 4 tunnelfib 0
+	cp prior-link ipsec-current
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $prepare_route
+	atf_check cmp prior-link ipsec-current
+	mv ipsec-current existing
+	touch conflict
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $prepare_route
+	atf_check -o empty cat writes
+	mv conflict concurrent
+	atf_check -s exit:1 -o match:'could not be undone.*inspect ipsec7' \
+	    "$JGC" -s -c "$SOCK" $prepare_route
+	atf_check -o inline:'ipsec7 create\n' cat writes
+	atf_check -o inline:'84 78 1350 0 0' cat ipsec-current
+	mv ipsec-current concurrent-link
+	mv concurrent fail-after
+	: > writes
+	atf_check -s exit:1 -o match:'undone' "$JGC" -s -c "$SOCK" $prepare_route
+	atf_check test ! -e ipsec-current
+	atf_check -o inline:'create\ndescription\ndestroy\n' awk '{print $2}' writes
+	mv fail-after ignored
+	: > writes
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $prepare_route
+	atf_check test ! -e "$stage"
+	atf_check test ! -e ipsec-current
+	mv ignored refuse-destroy
+	ipsec_stage_pending $prepare_route
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone' "$JGC" -c "$SOCK" job -w "$id"
+	atf_check -o inline:'17 77 1380 0 2' cat ipsec-current
+	atf_check test ! -e "$stage"
+	ipsec_prepare_unchanged
+}
+ipsec_route_prepare_refuse_cleanup()
+{
+	stop_daemon
+}
+
+# The existing GRE parent stays loaded and its child stays installed.
+# The transit parent has neither an Arcana connection model nor an owner
+# file to modify. Its only publication is a new, separate overlay.
+ipsec_transit_fixture()
+{
+	if [ "$1" = prepare ]; then
+		ipsec_prepare_fixture host
+	else
+		ipsec_stage_fixture
+	fi
+	cp conns gre-loaded
+	ipsec_route_sa
+	cp gre-loaded conns
+	sed -e 's/routed/gre/g' -e 's/reqid = 77/reqid = 91/' \
+	    -e 's@10\.0\.1\.0/24@192.0.2.2/32[gre]@' \
+	    -e 's@10\.0\.2\.0/24@198.51.100.9/32[gre]@' sas > gre-installed
+	cp gre-installed sas
+	both=0.0.0.0/0,::/0
+	transit_base="ipsec route-transit transit internet ipsec7 reqid 77"
+	transit_ends="local %any remote 192.0.2.9"
+	transit_ids="local-id transit-a.invalid remote-id transit-b.invalid"
+	transit_ts="local-ts $both remote-ts $both"
+	transit_route="$transit_base $transit_ends $transit_ids $transit_ts"
+	transit_remove="ipsec route-remove transit internet ipsec7 reqid 77"
+}
+
+ipsec_transit_kept()
+{
+	atf_check cmp initial "$top"
+	atf_check cmp parent "$owner"
+	atf_check cmp independent "$other"
+	atf_check cmp gre-loaded conns
+	atf_check cmp gre-installed sas
+	atf_check test ! -e "$slot"
+	atf_check test ! -e swanctl/pubkey/arcana-transit.pub
+	atf_check -o empty cat tunnel
+	atf_check -o not-match:'load|terminate|initiate' cat reads
+	atf_check -o not-match:'fixture-private-value' cat daemon.out
+}
+
+# Compare the complete set of keys, including their section paths. An
+# extra setting, credential reference, sibling or repeated section fails.
+ipsec_transit_overlay()
+{
+	atf_check -o save:fields awk '
+		!NF || $1 ~ /^#/ { next }
+		$2 == "{" && NF == 2 {
+			name = path[depth] "/" $1
+			if (seen[name]++) exit 1
+			sections++
+			path[++depth] = name
+			next
+		}
+		$1 == "}" && NF == 1 { if (--depth < 0) exit 1; next }
+		{
+			if ($2 != "=" || NF != 3) exit 1
+			print path[depth] "/" $1, $3
+		}
+		END { if (depth != 0 || sections != 6) exit 1 }
+	' "$stage"
+	cat > wanted <<'EOF'
+/connections/transit/children/internet/local_ts 0.0.0.0/0,::/0
+/connections/transit/children/internet/mode tunnel
+/connections/transit/children/internet/policies no
+/connections/transit/children/internet/remote_ts 0.0.0.0/0,::/0
+/connections/transit/children/internet/reqid 77
+/connections/transit/children/internet/start_action none
+/connections/transit/local/auth pubkey
+/connections/transit/local/id transit-a.invalid
+/connections/transit/local_addrs %any
+/connections/transit/remote/auth pubkey
+/connections/transit/remote/id transit-b.invalid
+/connections/transit/remote_addrs 192.0.2.9
+/connections/transit/unique keep
+/connections/transit/version 2
+EOF
+	atf_check -o file:wanted env LC_ALL=C sort fields
+	atf_check -o inline:'arcana.route.77.conf\nedge.conf\nindependent.conf\n' \
+	    env LC_ALL=C ls -A swanctl/conf.d
+}
+
+# Simulate the operator loading a second IKE without touching the GRE
+# listing. Keep its identities, selectors and reqid exact.
+ipsec_transit_loaded()
+{
+	sed -e '/list-conns reply/,$d' -e 's/edge {/transit {/' \
+	    -e 's/local\.invalid/transit-a.invalid/' \
+	    -e 's/peer\.invalid/transit-b.invalid/' -e 's/gre {/internet {/' \
+	    -e 's@.*\[gre\]@          0.0.0.0/0\
+          ::/0@' gre-loaded > conns
+	sed -i '' '/^    version = IKEv2/a\
+    unique = UNIQUE_KEEP
+/^      id = transit-/a\
+      class = public key
+' conns
+	cat gre-loaded >> conns
+}
+
+atf_test_case ipsec_route_transit cleanup
+ipsec_route_transit_head()
+{
+	atf_set descr "An isolated dual-stack IKE overlay leaves operator GRE configuration and SAs in service"
+}
+ipsec_route_transit_body()
+{
+	local id remote
+
+	ipsec_transit_fixture existing
+	for remote in %any 192.0.2.9; do
+		atf_check -o match:'policies = no' -o not-match:'would fail' \
+		    "$JGC" -n -s -c "$SOCK" $transit_base local 100.64.1.2 \
+		    remote "$remote" $transit_ids $transit_ts
+	done
+	atf_check -o match:'local_addrs = %any' -o match:'remote_addrs = 192.0.2.9' \
+	    -o match:'policies = no' -o match:'start_action = none' \
+	    -o not-match:'would fail|fixture-private-value|independent.invalid' \
+	    "$JGC" -n -s -c "$SOCK" $transit_route
+	atf_check test ! -e "$stage"
+	ipsec_stage_pending $transit_route
+	atf_check -o match:'done' -o not-match:'fixture-private-value' \
+	    "$JGC" -t -c "$SOCK" job -w "$id"
+	ipsec_transit_overlay
+	cp "$stage" staged
+	atf_check -s exit:1 -o ignore "$JGC" -s -c "$SOCK" $transit_route
+	ipsec_transit_kept
+	# Removing this parent is not a live teardown. Loaded IKEs and
+	# installed SAs can outlive each other and must each be checked.
+	ipsec_transit_loaded
+	atf_check -s exit:1 -o ignore "$JGC" -s -c "$SOCK" $transit_remove
+	atf_check cmp staged "$stage"
+	cp gre-loaded conns
+	sed -e '/list-sas reply/,$d' -e 's/edge {/transit {/' \
+	    -e 's/uniqueid = 12/uniqueid = 31/' \
+	    -e 's/local\.invalid/transit-a.invalid/' \
+	    -e 's/peer\.invalid/transit-b.invalid/' -e 's/gre-29/internet-39/' \
+	    -e 's/name = gre/name = internet/' -e 's/reqid = 91/reqid = 77/' \
+	    -e 's@.*\[gre\]@          0.0.0.0/0\
+          ::/0@' gre-installed > sas
+	cat gre-installed >> sas
+	atf_check -s exit:1 -o ignore "$JGC" -s -c "$SOCK" $transit_remove
+	atf_check cmp staged "$stage"
+	cp gre-installed sas
+	ipsec_stage_pending $transit_remove
+	atf_check -o match:'done' "$JGC" -c "$SOCK" job -w "$id"
+	atf_check test ! -e "$stage"
+	atf_check -o inline:'edge.conf\nindependent.conf\n' ls -A swanctl/conf.d
+	atf_check -o empty cat writes
+	ipsec_transit_kept
+}
+ipsec_route_transit_cleanup()
+{
+	stop_daemon
+}
+
+ipsec_transit_refused()
+{
+	atf_check -s not-exit:0 -o not-match:'fixture-private-value' \
+	    -e not-match:'fixture-private-value' "$JGC" -t -s -c "$SOCK" "$@"
+	atf_check test ! -e "$stage"
+	atf_check -o empty cat writes
+}
+
+atf_test_case ipsec_route_transit_refuse cleanup
+ipsec_route_transit_refuse_head()
+{
+	atf_set descr "Transit needs explicit selectors, endpoints, identities and unique IKE, child and reqid"
+}
+ipsec_route_transit_refuse_body()
+{
+	local file original edit
+
+	ipsec_transit_fixture existing
+	ipsec_transit_refused $transit_base $transit_ids $transit_ts
+	ipsec_transit_refused $transit_base local %any remote %any \
+	    $transit_ids $transit_ts
+	ipsec_transit_refused $transit_base local %any remote bad.invalid \
+	    $transit_ids $transit_ts
+	ipsec_transit_refused $transit_base local 100.64.1.2 remote 2001:db8::9 \
+	    $transit_ids $transit_ts
+	ipsec_transit_refused $transit_base $transit_ends $transit_ts
+	ipsec_transit_refused $transit_base $transit_ends \
+	    local-id %any remote-id transit-b.invalid $transit_ts
+	ipsec_transit_refused $transit_base $transit_ends \
+	    local-id transit-a.invalid remote-id %any $transit_ts
+	ipsec_transit_refused $transit_base $transit_ends $transit_ids
+	ipsec_transit_refused $transit_base $transit_ends $transit_ids local-ts "$both"
+	ipsec_transit_refused $transit_base $transit_ends $transit_ids \
+	    local-ts 0.0.0.0/0 remote-ts 0.0.0.0/0
+	ipsec_transit_refused $transit_base $transit_ends $transit_ids \
+	    local-ts "$both" remote-ts ::/0
+	ipsec_transit_refused $transit_base $transit_ends $transit_ids \
+	    local-ts 10.0.1.0/24 remote-ts 10.0.2.0/24
+
+	# A loaded-only conflict and an inactive disk conflict are separate
+	# blockers, even if only one identity matches the new parent.
+	for file in conns "$owner"; do
+		case "$file" in
+		conns) original=gre-loaded ;;
+		*) original=parent ;;
+		esac
+		for edit in 's/local\.invalid/transit-a.invalid/' \
+		    's/peer\.invalid/transit-b.invalid/' 's/edge {/transit {/' \
+		    's/gre {/internet {/' '/^      gre {$/a\
+        reqid = 77
+'; do
+			sed "$edit" "$original" > conflict
+			cp conflict "$file"
+			ipsec_transit_refused $transit_route
+			atf_check cmp conflict "$file"
+			cp "$original" "$file"
+		done
+	done
+	sed 's/reqid = 91/reqid = 77/' gre-installed > sas
+	ipsec_transit_refused $transit_route
+	cp gre-installed sas
+	# A positive control prevents old agents rejecting the verb from
+	# satisfying all these negative assertions.
+	atf_check -o match:'policies = no' -o not-match:'would fail' \
+	    "$JGC" -n -s -c "$SOCK" $transit_route
+	ipsec_transit_kept
+}
+ipsec_route_transit_refuse_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_transit_conflict cleanup
+ipsec_route_transit_conflict_head()
+{
+	atf_set descr "Cancellation and conflicting edits during transit confirmation cannot publish a parent"
+}
+ipsec_route_transit_conflict_body()
+{
+	local id
+
+	ipsec_transit_fixture existing
+	ipsec_stage_pending $transit_route
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'cancelled' "$JGC" -c "$SOCK" job -w "$id"
+	atf_check test ! -e "$stage"
+	ipsec_stage_pending $transit_route
+	sed 's/local\.invalid/transit-a.invalid/' gre-loaded > conns
+	atf_check -s exit:1 -o ignore "$JGC" -c "$SOCK" job -w "$id"
+	atf_check test ! -e "$stage"
+	cp gre-loaded conns
+	ipsec_stage_pending $transit_route
+	echo '# independent edit' >> "$other"
+	cp "$other" updated
+	atf_check -s exit:1 -o ignore "$JGC" -c "$SOCK" job -w "$id"
+	atf_check test ! -e "$stage"
+	atf_check cmp updated "$other"
+	cp independent "$other"
+	ipsec_stage_pending $transit_route
+	echo '# operator-owned' > "$stage"
+	cp "$stage" foreign
+	atf_check -s exit:1 -o ignore "$JGC" -c "$SOCK" job -w "$id"
+	atf_check cmp foreign "$stage"
+	atf_check -o empty cat writes
+	ipsec_transit_kept
+}
+ipsec_route_transit_conflict_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_transit_prepare cleanup
+ipsec_route_transit_prepare_head()
+{
+	atf_set descr "Transit creates a down clone only when both FIBs and MTU are explicit"
+}
+ipsec_route_transit_prepare_body()
+{
+	local id create
+
+	ipsec_transit_fixture prepare
+	create="$transit_route mtu 1380 fib 0 tunnelfib 2"
+	ipsec_transit_refused $transit_route
+	ipsec_transit_refused $transit_route mtu 1380 fib 0
+	atf_check -o match:'reqid 77 mtu 1380 fib 0 tunnelfib 2 down' \
+	    -o not-match:'would fail' "$JGC" -n -s -c "$SOCK" $create
+	atf_check test ! -e ipsec-current
+	atf_check -o empty cat writes
+	ipsec_stage_pending $create
+	atf_check -o inline:'17 77 1380 0 2' cat ipsec-current
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'cancelled' "$JGC" -c "$SOCK" job -w "$id"
+	atf_check test ! -e ipsec-current
+	atf_check test ! -e "$stage"
+	atf_check -o inline:'create\ndescription\ndestroy\n' awk '{print $2}' writes
+	: > writes
+	ipsec_stage_pending $create
+	atf_check -o match:'done' "$JGC" -c "$SOCK" job -w "$id"
+	atf_check -o inline:'17 77 1380 0 2' cat ipsec-current
+	printf 'ipsec7 create\nipsec7 description %s reqid 77 mtu 1380 fib 0 tunnelfib 2 down\n' \
+	    "$(cat ipsec-tag)" > expected
+	atf_check cmp expected writes
+	ipsec_transit_overlay
+	ipsec_prepare_unchanged
+	ipsec_transit_kept
+}
+ipsec_route_transit_prepare_cleanup()
+{
+	stop_daemon
+}
+
+
+atf_test_case ipsec_route_transit_sync cleanup
+ipsec_route_transit_sync_head()
+{
+	atf_set descr "Only a separately authenticated loaded transit parent and exact installed selectors may update the tunnel"
+}
+ipsec_transit_active()
+{
+	ipsec_transit_fixture existing
+	sync="ipsec route-sync transit internet ipsec7 reqid 77"
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $transit_route
+	ipsec_transit_loaded
+	cp conns loaded
+	sed -e '/list-sas reply/,$d' -e 's/edge {/transit {/' \
+	    -e 's/uniqueid = 12/uniqueid = 31/' \
+	    -e 's/local\.invalid/transit-a.invalid/' \
+	    -e 's/peer\.invalid/transit-b.invalid/' -e 's/gre-29/internet-39/' \
+	    -e 's/name = gre/name = internet/' -e 's/reqid = 91/reqid = 77/' \
+	    -e 's@.*\[gre\]@          0.0.0.0/0\
+          ::/0@' gre-installed > sas
+	cat gre-installed >> sas
+	cp sas active
+}
+
+ipsec_route_transit_sync_body()
+{
+	local edit
+
+	ipsec_transit_active
+	for edit in 's/version = 2/version = 1/' '/version = 2/d' \
+	    's/peer.invalid/transit-b.invalid/'; do
+		sed "$edit" active > sas
+		atf_check -s exit:1 -o ignore "$JGC" -s -c "$SOCK" $sync
+		atf_check -o empty cat writes
+	done
+	cp active sas
+	for edit in 's/class = public key/class = pre-shared key/' \
+	    's/UNIQUE_KEEP/UNIQUE_REPLACE/' '/unique = /d' \
+	    '/internet {/a\
+        policies = yes
+' '/internet {/a\
+        start_action = trap
+' \
+	    's/transit-a.invalid/local.invalid/' 's/192.0.2.9/192.0.2.10/'; do
+		sed "$edit" loaded > conns
+		atf_check -s exit:1 -o ignore "$JGC" -s -c "$SOCK" $sync
+		atf_check -o empty cat writes
+	done
+	cp loaded conns
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $sync
+	atf_check -o inline:'ipsec7 inet tunnel 100.64.1.2 192.0.2.9\n' cat writes
+	atf_check cmp active sas
+	atf_check cmp loaded conns
+	atf_check cmp parent "$owner"
+	atf_check -o not-match:'load|terminate|initiate' cat reads
+}
+ipsec_route_transit_sync_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_sync_stale cleanup
+ipsec_route_sync_stale_head()
+{
+	atf_set descr "Cancelling renumbering can restore a previously inactive, bound tunnel"
+}
+ipsec_route_sync_stale_body()
+{
+	local id
+
+	ipsec_route_fixture
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $set_route
+	ipsec_route_sa
+	printf '\ttunnel inet 100.64.1.8 --> 192.0.2.9\n' > tunnel
+	cp tunnel stale
+	sed -i '' 's/if \[ -s tunnel \]/if ! cmp -s stale tunnel/' fake-ifconfig
+	atf_check -o save:queued "$JGC" -s -q -W 30 -c "$SOCK" $sync_route
+	id=$(queued_id queued)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "sync did not reach confirmation"
+	atf_check -o match:'100.64.1.2 ' cat tunnel
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'cancelled.*: undone' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check cmp stale tunnel
+	atf_check -o inline:'ipsec7 inet tunnel 100.64.1.2 192.0.2.9\nipsec7 inet tunnel 100.64.1.8 192.0.2.9\n' \
+	    cat writes
+}
+ipsec_route_sync_stale_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_transit_sources cleanup
+ipsec_route_transit_sources_head()
+{
+	atf_set descr "Transit sync and enrollment recheck the active include path and source ownership"
+}
+ipsec_route_transit_sources_body()
+{
+	local id watch file
+
+	ipsec_transit_active
+	watch="ipsec route-watch transit internet ipsec7 reqid 77"
+	: > "$top"
+	atf_check -s exit:1 -o ignore "$JGC" -s -c "$SOCK" $sync
+	cp initial "$top"
+	sed '/mode = tunnel/a\
+        reqid = 77
+' parent > "$owner"
+	atf_check -s exit:1 -o ignore "$JGC" -s -c "$SOCK" $watch
+	atf_check test ! -e ipsec-watch.conf
+	atf_check -o empty cat writes
+	cp parent "$owner"
+	for file in "$slot" "$other"; do
+		atf_check -o save:queued "$JGC" -s -q -W 30 -c "$SOCK" $watch
+		id=$(queued_id queued)
+		wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+		    atf_fail "watch did not reach confirmation"
+		atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+		atf_check -o match:'100.64.1.2' cat tunnel
+		echo '# reserved' > "$file"
+		atf_check -s exit:1 -o match:'undone' "$JGC" -c "$SOCK" job -w "$id"
+		atf_check -o empty cat tunnel
+		atf_check test ! -e ipsec-watch.conf
+		atf_check -o inline:'# reserved\n' cat "$file"
+		mv "$file" conflict
+		cp independent "$other"
+	done
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $watch
+	atf_check -o match:'transit' cat ipsec-watch.conf
+	atf_check cmp parent "$owner"
+	atf_check cmp loaded conns
+	atf_check cmp active sas
+}
+ipsec_route_transit_sources_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_transit_ids cleanup
+ipsec_route_transit_ids_head()
+{
+	atf_set descr "Distinct numeric GRE identities are compatible with a dedicated DNS identity on each side"
+}
+ipsec_route_transit_ids_body()
+{
+	local edit
+
+	ipsec_transit_fixture existing
+	for edit in 's/local.invalid/192.0.2.1/g;s/peer.invalid/192.0.2.2/g' \
+	    's/local.invalid/2001:db8::1/g;s/peer.invalid/2001:db8::2/g'; do
+		sed "$edit" parent > "$owner"
+		sed "$edit" gre-loaded > conns
+		sed "$edit" gre-installed > sas
+		atf_check -o match:'policies = no' -o not-match:'would fail' \
+		    "$JGC" -n -s -c "$SOCK" $transit_route
+	done
+	cp parent "$owner"
+	cp gre-loaded conns
+	cp gre-installed sas
+	for edit in 's/peer.invalid/0.0.0.0/g' 's/peer.invalid/::/g' \
+	    's/local.invalid/%any/g' 's/local.invalid/*.invalid/g' \
+	    '/^    local-1 {/i\
+    local-2 {\
+      id = transit-a.invalid\
+    }
+'; do
+		sed "$edit" gre-loaded > conns
+		ipsec_transit_refused $transit_route
+	done
+	cp gre-loaded conns
+	ipsec_transit_kept
+}
+ipsec_route_transit_ids_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_transit_follow cleanup
+ipsec_route_transit_follow_head()
+{
+	atf_set descr "A VNET transit watch suspends on include drift and resumes only from its restored sources"
+	atf_set timeout 120
+}
+ipsec_route_transit_follow_body()
+{
+	local peer root dir
+
+	peer="$(atf_get_srcdir)/fakevici"
+	ipsec_watch_setup
+	DAEMON_ARGS="--ipsec-watch 120 --ipsec-vici $(pwd)/charon.sock"
+	ipsec_transit_active
+	ipsec_route_jail_install
+	root="vpn$(pwd)"
+	cp "$stage" published
+	: > commands
+	: > helper.log
+	: > reads
+	# Only the scoped fake has a listener. The standard helper still
+	# answers interface queries from the corresponding VNET directory.
+	(cd vpn && exec "$peer") > vici.log 2>&1 &
+	echo $! > vici.pid
+	wait_match '^ready$' cat vici.log || atf_fail "VNET peer not ready"
+	mv fake-helper other-helper
+	cat > fake-helper <<EOF
+#!/bin/sh
+if [ "\$3" = ipsec-event-socket ]; then
+	exec "$peer" "\$@"
+fi
+exec "$(pwd)/other-helper" "\$@"
+EOF
+	chmod +x fake-helper
+	atf_check -o match:'done' "$JGC" -j vpn -s -c "$SOCK" \
+	    ipsec route-watch transit internet ipsec7 reqid 77
+	wait_match '^subscribed 1 5$' cat vici.log || atf_fail "no VNET subscription"
+	atf_check -o inline:'attached 4\n' cat vici.attach
+	atf_check -o inline:'ipsec7 inet tunnel 100.64.1.2 192.0.2.9\n' cat vpn/writes
+	cp vpn/tunnel previous
+	cp ipsec-watch.conf enrolled
+	cut -f 1-5 enrolled > immutable
+	atf_check -o inline:'vpn transit internet ipsec7 77\n' \
+	    awk 'NR == 2 { print $1, $2, $3, $4, $5 }' enrolled
+	# Allow the connection's initial reconciliation to finish before
+	# changing sources. The 120-second poll is outside the event waits.
+	sleep 2
+	atf_check -o not-match:'automatic tunnel reconciliation failed' cat daemon.out
+	: > vpn/writes
+	: > "$root/$top"
+	# The local wildcard moved. The fixed remote and the GRE SA did not.
+	printf 'wan1: flags=1<UP> metric 0 mtu 1500\n\tinet 100.64.1.62 netmask 0xffffff00\n' > vpn/extra
+	sed '/^  transit {/,/^  }/s/^    local-host = .*/    local-host = 100.64.1.62/' \
+	    active > moved
+	cp moved vpn/next
+	mv vpn/next vpn/sas
+	touch vpn/vici.burst
+	wait_match '^burst 1$' cat vici.log || atf_fail "missing drift event"
+	wait_match 'automatic tunnel reconciliation failed' cat daemon.out ||
+	    atf_fail "the missing VNET include did not suspend transit"
+	atf_check -o empty cat vpn/writes "$root/$top"
+	atf_check cmp previous vpn/tunnel
+	atf_check cmp enrolled ipsec-watch.conf
+	atf_check cmp published "$root/$stage"
+
+	# The same installed SA is now eligible, without reenrollment.
+	cp initial "$root/$top"
+	: > vpn/reads
+	: > helper.log
+	touch vpn/vici.burst
+	wait_match '^2$' grep -c '^burst 1$' vici.log || atf_fail "missing recovery event"
+	wait_match 'automatic tunnel reconciliation updated endpoints' cat daemon.out ||
+	    atf_fail "restoring the VNET include did not resume transit"
+	atf_check -o inline:'ipsec7 inet tunnel 100.64.1.62 192.0.2.9\n' cat vpn/writes
+	atf_check -o inline:'\ttunnel inet 100.64.1.62 --> 192.0.2.9\n' cat vpn/tunnel
+	atf_check -o match:'^--list-sas --pretty$' cat vpn/reads
+	atf_check -o match:'^4 ipsec-current ipsec7 -$' \
+	    -o not-match:'^[05] ipsec-current' cat helper.log
+	atf_check -o file:immutable cut -f 1-5 ipsec-watch.conf
+	atf_check -s exit:1 cmp -s enrolled ipsec-watch.conf
+	atf_check cmp moved vpn/sas
+	atf_check cmp loaded vpn/conns
+	atf_check -s exit:1 grep -Ev '^(jexec 4 |ifconfig -j 4 )' commands
+	atf_check -o not-match:'load|terminate|initiate' cat commands
+	atf_check -o empty cat reads writes tunnel sibling/reads sibling/writes \
+	    sibling/tunnel replacement/reads replacement/writes replacement/tunnel
+	for dir in . "$root" "sibling$(pwd)" "replacement$(pwd)"; do
+		atf_check cmp initial "$dir/$top"
+		atf_check cmp parent "$dir/$owner"
+		atf_check cmp independent "$dir/$other"
+		atf_check cmp published "$dir/$stage"
+	done
+	atf_check -o not-match:'fixture-private-value|fixture-private-vici|203\.0\.113\.99' \
+	    cat daemon.out ipsec-watch.conf
+}
+ipsec_route_transit_follow_cleanup()
+{
+	stop_daemon
+	[ -f vici.pid ] && kill "$(cat vici.pid)" 2>/dev/null
+	true
+}
+
+
+atf_test_case ipsec_route_transit_registered cleanup
+ipsec_route_transit_registered_head()
+{
+	atf_set descr "A transit IKE reserves both names against another watch in this VNET"
+}
+ipsec_route_transit_registered_body()
+{
+	local file names
+
+	ipsec_transit_fixture existing
+	file=ipsec-watch.conf
+	for names in 'Transit other' 'other TRANSIT' 'INTERNET other' 'other Internet'; do
+		set -- $names
+		printf 'arcana-ipsec-watch 1\n-\t%s\t%s\tipsec8\t78\t%064d\n' \
+		    "$1" "$2" 0 > "$file"
+		chmod 600 "$file"
+		ipsec_transit_refused $transit_route
+	done
+	printf 'arcana-ipsec-watch 1\nlab\ttransit\tinternet\tipsec7\t77\t%064d\n' \
+	    0 > "$file"
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $transit_route
+	printf 'arcana-ipsec-watch 1\n-\tTRANSIT\tother\tipsec8\t78\t%064d\n' \
+	    0 > "$file"
+	atf_check -s exit:1 -o match:'another IPsec watch' \
+	    "$JGC" -s -c "$SOCK" $transit_remove
+	ipsec_transit_overlay
+	ipsec_transit_kept
+}
+ipsec_route_transit_registered_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_reservations cleanup
+ipsec_route_reservations_head()
+{
+	atf_set descr "Legacy reloads and whole-IKE commands cannot take over an external routed child"
+}
+ipsec_route_reservations_body()
+{
+	local args
+
+	ipsec_stage_fixture
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $stage_route
+	cp "$stage" published
+	: > reads
+	mkdir -p swanctl/pubkey
+	# Even the absence of an old model cannot authorize --terminate.
+	for args in 'unconn edge' 'up routed' 'down edge' 'up edge' \
+	    'down routed' 'unconn unrelated'; do
+		atf_check -s exit:1 -o match:'protected IPsec' -e ignore \
+		    "$JGC" -s -c "$SOCK" ipsec $args
+		atf_check -o empty cat reads
+		atf_check cmp published "$stage"
+		atf_check cmp parent "$owner"
+	done
+	# An unrelated explicit child initiation must still reach the daemon.
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -c "$SOCK" ipsec up gre
+	atf_check -o inline:'--initiate --child gre --timeout 20\n' cat reads
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $del_route
+	atf_check test ! -e "$stage"
+	# A reserved include is another storage layout for the same child.
+	mv reserved "$slot"
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $set_route
+	cp "$slot" protected
+	: > reads
+	atf_check -s exit:1 -o match:'protected IPsec' -e ignore \
+	    "$JGC" -c "$SOCK" ipsec down edge
+	atf_check cmp protected "$slot"
+	atf_check -o empty cat reads writes
+}
+ipsec_route_reservations_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_reservation_undo cleanup
+ipsec_route_reservation_undo_head()
+{
+	atf_set descr "A newly protected IKE cannot be terminated by cancelling a pending legacy initiation"
+}
+ipsec_route_reservation_undo_body()
+{
+	local id when
+
+	# Save a genuine overlay so that an external publisher can put it
+	# in place while the legacy job holds the agent's change lock.
+	ipsec_stage_fixture
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $stage_route
+	mv "$stage" published
+	cat > fake-swanctl <<'EOF'
+#!/bin/sh
+echo "$*" >> commands
+case "$*" in
+'--initiate --child edge --timeout 20') touch sa ;;
+'--terminate --ike edge --timeout 10') rm -f sa ;;
+*) exit 1 ;;
+esac
+EOF
+	chmod +x fake-swanctl
+	for when in ordinary protected; do
+		atf_check test ! -e "$stage"
+		atf_check test ! -e sa
+		: > commands
+		atf_check -o save:queued "$JGC" -q -s -W 30 -c "$SOCK" ipsec up edge
+		id=$(queued_id queued)
+		wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+		    atf_fail "legacy initiation did not reach confirmation"
+		atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+		atf_check test -e sa
+		atf_check -o inline:'--initiate --child edge --timeout 20\n' cat commands
+		if [ "$when" = protected ]; then
+			cp -p published incoming
+			mv incoming "$stage"
+			stat -f '%i' "$stage" > inode
+		fi
+		atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+		if [ "$when" = ordinary ]; then
+			atf_check -s exit:1 -o match:'cancelled.*: undone' \
+			    "$JGC" -c "$SOCK" job -w "$id"
+			atf_check test ! -e sa
+			atf_check -o inline:'--initiate --child edge --timeout 20\n--terminate --ike edge --timeout 10\n' \
+			    cat commands
+		else
+			atf_check -s exit:1 -o match:'cancelled.*could not be undone.*protected IPsec' \
+			    "$JGC" -c "$SOCK" job -w "$id"
+			atf_check test -e sa
+			atf_check -o inline:'--initiate --child edge --timeout 20\n' cat commands
+			atf_check cmp published "$stage"
+			atf_check -o file:inode stat -f '%i' "$stage"
+		fi
+	done
+	atf_check cmp parent "$owner"
+	atf_check cmp initial "$top"
+	atf_check cmp independent "$other"
+	atf_check -o empty cat writes
+}
+ipsec_route_reservation_undo_cleanup()
+{
+	stop_daemon
+}
+
+
+atf_test_case ipsec_route_reserved_names cleanup
+ipsec_route_reserved_names_head()
+{
+	atf_set descr "A generated child cannot be an include directive or collide with an IKE name"
+}
+ipsec_route_reserved_names_body()
+{
+	local child
+
+	ipsec_stage_fixture
+	for child in include edge; do
+		atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" \
+		    ipsec route-stage edge "$child" ipsec7 reqid 77 \
+		    local-ts 10.0.1.0/24 remote-ts 10.0.2.0/24
+		atf_check test ! -e "$stage"
+	done
+	atf_check cmp parent "$owner"
+	atf_check -o empty cat writes
+}
+ipsec_route_reserved_names_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_stage cleanup
+ipsec_route_stage_head()
+{
+	atf_set descr "Stage one external connection child, reconcile it after operator activation and remove just its file"
+}
+ipsec_route_stage_body()
+{
+	local id
+
+	ipsec_stage_fixture
+	atf_check -o match:'policies = no' -o match:'10.0.2.0/24' \
+	    -o not-match:'fixture-private-value|independent.invalid' \
+	    "$JGC" -n -s -c "$SOCK" $stage_route
+	atf_check test ! -e "$stage"
+	atf_check -o match:'done' -o not-match:'fixture-private-value|independent.invalid' \
+	    "$JGC" -t -s -c "$SOCK" $stage_route
+	atf_check test ! -e "$slot"
+	atf_check -o empty cat writes
+	# The only settings are the new child's. In particular there is
+	# no parent auth, startup or endpoint override anywhere in the file.
+	atf_check -o save:fields awk '
+		!NF || $1 ~ /^#/ { next }
+		$2 == "{" && NF == 2 { section[++depth] = $1; next }
+		$1 == "}" && NF == 1 { if (--depth < 0) exit 1; next }
+		{
+			if (depth != 4 || section[1] != "connections" ||
+			    section[2] != "edge" || section[3] != "children" ||
+			    section[4] != "routed" || $2 != "=" || NF != 3)
+				exit 1
+			print $1, $3
+		}
+		END { if (depth != 0) exit 1 }
+	' "$stage"
+	cat > wanted <<'EOF'
+local_ts 10.0.1.0/24
+mode tunnel
+policies no
+remote_ts 10.0.2.0/24
+reqid 77
+start_action none
+EOF
+	atf_check -o file:wanted env LC_ALL=C sort fields
+	cp "$stage" staged
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $stage_route
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $sync_route
+	atf_check -o empty cat writes
+	# The operator has loaded the file and negotiated the new child.
+	ipsec_route_sa
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $sync_route
+	atf_check -o match:'inet 100.64.1.2 --> 192.0.2.9$' cat tunnel
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $del_route
+	atf_check cmp staged "$stage"
+	# An external reload cannot see a half-committed change. Removal
+	# keeps the exact include until the client confirms it.
+	cp down sas
+	stat -f '%i' "$stage" > inode
+	atf_check -o match:'queued' "$JGC" -q -s -c "$SOCK" $del_route
+	atf_check -s exit:1 -o match:'not confirmed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check cmp staged "$stage"
+	atf_check -o file:inode stat -f '%i' "$stage"
+	ipsec_stage_pending $del_route
+	atf_check -o match:'done' "$JGC" -c "$SOCK" job -w "$id"
+	atf_check test ! -e "$stage"
+	atf_check test ! -e "$slot"
+	atf_check cmp initial "$top"
+	atf_check cmp parent "$owner"
+	atf_check cmp independent "$other"
+	atf_check -o inline:'edge.conf\nindependent.conf\n' ls -A swanctl/conf.d
+	atf_check -o inline:'ipsec7 inet tunnel 100.64.1.2 192.0.2.9\n' cat writes
+	atf_check -o not-match:'load|terminate|initiate' cat reads
+	atf_check -o not-match:'fixture-private-value' cat daemon.out
+}
+ipsec_route_stage_cleanup()
+{
+	stop_daemon
+}
+
+ipsec_stage_refused()
+{
+	atf_check -s exit:1 -o not-match:'fixture-private-value' -e not-match:'fixture-private-value' \
+	    "$JGC" -t -s -c "$SOCK" $stage_route
+	atf_check test ! -e "$stage"
+}
+
+atf_test_case ipsec_route_stage_refuse cleanup
+ipsec_route_stage_refuse_head()
+{
+	atf_set descr "A directory stage refuses a second owner, foreign file, absent include and inactive collisions"
+}
+ipsec_route_stage_refuse_body()
+{
+	ipsec_stage_fixture
+	cp reserved "$slot"
+	ipsec_stage_refused
+	atf_check cmp reserved "$slot"
+	mv "$slot" removed-slot
+	echo '# operator-owned' > "$stage"
+	cp "$stage" foreign
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $stage_route
+	atf_check cmp foreign "$stage"
+	mv "$stage" removed-foreign
+	echo '# include conf.d/*.conf' > "$top"
+	ipsec_stage_refused
+	cp initial "$top"
+	mv "$owner" missing
+	ipsec_stage_refused
+	mv missing "$owner"
+	# The currently loaded daemon alone cannot expose a dormant
+	# duplicate on disk. The old GRE child must never be overwritten.
+	sed '/mode = tunnel/a\
+        reqid = 77
+' parent > "$owner"
+	cp "$owner" collision
+	ipsec_stage_refused
+	atf_check cmp collision "$owner"
+	sed 's/gre {/routed {/' parent > "$owner"
+	cp "$owner" collision
+	ipsec_stage_refused
+	atf_check cmp collision "$owner"
+	cp parent "$owner"
+	atf_check cmp independent "$other"
+	atf_check -o empty cat writes
+	atf_check -o not-match:'load|terminate|initiate' cat reads
+}
+ipsec_route_stage_refuse_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_stage_conflict cleanup
+ipsec_route_stage_conflict_head()
+{
+	atf_set descr "Publish only on confirmation, preserve foreign creators, changed files and identical replacements"
+}
+ipsec_route_stage_conflict_body()
+{
+	local id how
+
+	ipsec_stage_fixture
+	atf_check -o match:'queued' "$JGC" -s -q -c "$SOCK" $stage_route
+	atf_check -s exit:1 -o match:'not confirmed' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check test ! -e "$stage"
+	ipsec_stage_pending $stage_route
+	echo '# independent edit' >> "$other"
+	cp "$other" updated
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'cancelled' "$JGC" -c "$SOCK" job -w "$id"
+	atf_check test ! -e "$stage"
+	atf_check cmp updated "$other"
+
+	# The earlier lookup saw no overlay. An independent creator wins.
+	ipsec_stage_pending $stage_route
+	echo '# operator-owned' > "$stage"
+	cp "$stage" foreign
+	atf_check -s exit:1 -o ignore "$JGC" -c "$SOCK" job -w "$id"
+	atf_check cmp foreign "$stage"
+	mv "$stage" removed-foreign
+	# A loaded IKE of that name does not replace a missing disk parent.
+	ipsec_stage_pending $stage_route
+	mv "$owner" removed-parent
+	atf_check -s exit:1 -o ignore "$JGC" -c "$SOCK" job -w "$id"
+	atf_check test ! -e "$stage"
+	atf_check test ! -e "$owner"
+	atf_check cmp parent removed-parent
+	mv removed-parent "$owner"
+
+	ipsec_stage_pending $stage_route
+	atf_check -o match:'done' "$JGC" -c "$SOCK" job -w "$id"
+	cp "$stage" staged
+	for how in edit replace; do
+		ipsec_stage_pending $del_route
+		if [ "$how" = edit ]; then
+			echo '# another owner' >> "$stage"
+		else
+			cp -p "$stage" identical
+			mv identical "$stage"
+		fi
+		cp "$stage" changed
+		stat -f '%i' "$stage" > inode
+		atf_check -s exit:1 -o ignore "$JGC" -c "$SOCK" job -w "$id"
+		atf_check cmp changed "$stage"
+		atf_check -o file:inode stat -f '%i' "$stage"
+		mv "$stage" "operator-$how"
+		cp -p staged "$stage"
+		chmod 600 "$stage"
+	done
+	atf_check cmp parent "$owner"
+	atf_check cmp updated "$other"
+	atf_check cmp initial "$top"
+	atf_check -o empty cat writes
+	atf_check -o not-match:'load|terminate|initiate' cat reads
+}
+ipsec_route_stage_conflict_cleanup()
+{
+	stop_daemon
+}
+
+
+atf_test_case ipsec_route_stage_rollback cleanup
+ipsec_route_stage_rollback_head()
+{
+	atf_set descr "A directory save failure after creation or removal undoes only the generated file"
+}
+ipsec_route_stage_rollback_body()
+{
+	local fail
+
+	export FAKE_IPSEC_OVERLAY_SYNC=yes
+	ipsec_stage_fixture
+	fail=swanctl/conf.d/fail-overlay-sync
+	# An independent owner can reserve a legacy slot during the final
+	# save. Check that path again before reporting successful publication.
+	touch swanctl/conf.d/reserve-during-sync
+	atf_check -s exit:1 -o ignore "$JGC" -s -c "$SOCK" $stage_route
+	atf_check -o inline:'# external\n' cat "$slot"
+	atf_check test ! -e "$stage"
+	mv "$slot" independent-slot
+	touch "$fail"
+	atf_check -s exit:1 -o match:'sync IPsec overlay directory' \
+	    "$JGC" -s -c "$SOCK" $stage_route
+	atf_check test ! -e "$fail"
+	atf_check test ! -e "$stage"
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $stage_route
+	cp "$stage" staged
+	touch "$fail"
+	atf_check -s exit:1 -o match:'sync IPsec overlay directory' \
+	    "$JGC" -s -c "$SOCK" $del_route
+	atf_check test ! -e "$fail"
+	atf_check cmp staged "$stage"
+	atf_check -o inline:'600\n' stat -f '%Lp' "$stage"
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $del_route
+	atf_check test ! -e "$stage"
+	atf_check cmp parent "$owner"
+	atf_check cmp initial "$top"
+	atf_check cmp independent "$other"
+	atf_check -o inline:'edge.conf\nindependent.conf\n' ls -A swanctl/conf.d
+	atf_check -o empty cat writes
+}
+ipsec_route_stage_rollback_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_stage_watch cleanup
+ipsec_route_stage_watch_head()
+{
+	atf_set descr "A watched child follows a scoped overlay only while its exact content is present"
+}
+ipsec_route_stage_watch_body()
+{
+	ipsec_watch_setup
+	ipsec_stage_fixture
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $stage_route
+	ipsec_route_sa
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $watch_route
+	stop_daemon
+	: > writes
+	mv "$stage" generated
+	ln -s "$(pwd)/generated" "$stage"
+	sed -i '' 's/192.0.2.9/192.0.2.29/' sas
+	start_daemon
+	wait_match 'automatic tunnel reconciliation failed' cat daemon.out ||
+	    atf_fail "a symlink did not suspend the watch"
+	atf_check -o empty cat writes
+	mv "$stage" link
+	mv generated "$stage"
+	wait_match '192.0.2.29$' cat tunnel || atf_fail "the restored overlay did not resume"
+	ipsec_watch_reads
+	atf_check -o inline:'ipsec7 inet tunnel 100.64.1.2 192.0.2.29\n' cat writes
+	# Even an inactive SA does not permit removal before revocation.
+	mv down sas
+	atf_check -s exit:1 -o match:'watch active' "$JGC" -s -c "$SOCK" $del_route
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $unwatch_route
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $del_route
+	atf_check test ! -e "$stage"
+	atf_check cmp parent "$owner"
+	atf_check cmp independent "$other"
+	atf_check -o not-match:'fixture-private-value' cat daemon.out ipsec-watch.conf
+}
+ipsec_route_stage_watch_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_stage_jail cleanup
+ipsec_route_stage_jail_head()
+{
+	atf_set descr "Publish and remove an overlay in one VNET only, with the same jail at confirmation"
+}
+ipsec_route_stage_jail_body()
+{
+	local id root change dir
+
+	ipsec_stage_fixture
+	ipsec_route_jail_install
+	root="vpn$(pwd)"
+	cp jails original-jails
+	for change in jid root; do
+		atf_check -o save:queued "$JGC" -j vpn -s -q -W 30 -c "$SOCK" $stage_route
+		id=$(queued_id queued)
+		wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+		    atf_fail "the jailed stage job did not run"
+		atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+		atf_check test ! -e "$root/$stage"
+		cp commands before
+		case "$change" in
+		jid) sed -i '' 's/^vpn 4 /vpn 7 /' jails ;;
+		root) sed -i '' 's,/vpn$,/replacement,' jails ;;
+		esac
+		atf_check -s exit:1 -o match:'jail vpn changed' \
+		    "$JGC" -c "$SOCK" job -w "$id"
+		atf_check cmp before commands
+		atf_check test ! -e "$root/$stage"
+		atf_check test ! -e "replacement$(pwd)/$stage"
+		cp original-jails jails
+	done
+
+	atf_check -o match:'done' "$JGC" -j vpn -s -c "$SOCK" $stage_route
+	atf_check -o match:'policies = no' -o match:'reqid = 77' cat "$root/$stage"
+	atf_check test ! -e "$stage"
+	atf_check test ! -e "sibling$(pwd)/$stage"
+	atf_check -o match:'done' "$JGC" -j vpn -s -c "$SOCK" $del_route
+	atf_check -o match:'^jexec 4 .*fake-swanctl --list-conns --pretty$' cat commands
+	atf_check -s exit:1 grep -Ev '^(jexec 4 |ifconfig -j 4 )' commands
+	atf_check -o empty cat writes reads vpn/writes sibling/reads sibling/writes \
+	    replacement/reads replacement/writes
+	atf_check -o not-match:'load|terminate|initiate' cat vpn/reads
+	for dir in . "$root" "sibling$(pwd)" "replacement$(pwd)"; do
+		atf_check test ! -e "$dir/$stage"
+		atf_check cmp parent "$dir/$owner"
+		atf_check cmp initial "$dir/$top"
+		atf_check cmp independent "$dir/$other"
+	done
+}
+ipsec_route_stage_jail_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_stage_dual cleanup
+ipsec_route_stage_dual_head()
+{
+	atf_set descr "Dual-stack staging verifies isolation in both the loaded and the boot configuration"
+}
+ipsec_route_stage_dual_body()
+{
+	local both policy
+
+	ipsec_stage_fixture
+	both=0.0.0.0/0,::/0
+	stage_route="ipsec route-stage edge routed ipsec7 reqid 77 local-ts $both remote-ts $both"
+	policy=swanctl/conf.d/policy.conf
+	ipsec_stage_refused
+	# The running daemon has already separated the GRE connection, but
+	# the old GRE child still exists in this parent's on-disk definition.
+	sed -e 's/edge {/policy {/' -e 's/peer.invalid/other.invalid/' \
+	    -e '/list-conns reply/,$d' conns > loaded
+	sed '/^      gre {/,/^      }/d' conns >> loaded
+	cp loaded conns
+	ipsec_stage_refused
+	sed '/^      gre {/,/^      }/d' parent > "$owner"
+	cp "$owner" isolated
+	# Another parent with the original IDs on disk is still ambiguous.
+	sed 's/edge {/policy {/' parent > "$policy"
+	ipsec_stage_refused
+	sed -i '' 's/peer.invalid/other.invalid/' "$policy"
+	cp "$policy" preserved
+	atf_check -o match:'policies = no' -o match:'0.0.0.0/0,::/0' \
+	    "$JGC" -n -s -c "$SOCK" $stage_route
+	atf_check test ! -e "$stage"
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $stage_route
+	atf_check -o match:"local_ts = $both" -o match:"remote_ts = $both" \
+	    -o match:'reqid = 77' -o match:'policies = no' -o match:'start_action = none' \
+	    -o not-match:'gre|local_addrs|remote_addrs|auth' cat "$stage"
+	atf_check cmp isolated "$owner"
+	atf_check cmp preserved "$policy"
+	atf_check cmp loaded conns
+	atf_check cmp independent "$other"
+	atf_check -o empty cat writes
+	atf_check -o not-match:'load|terminate|initiate' cat reads
+}
+ipsec_route_stage_dual_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_stage_sources cleanup
+ipsec_route_stage_sources_head()
+{
+	atf_set descr "Unresolved references, missing identities and later configuration changes block publication"
+}
+ipsec_route_stage_sources_body()
+{
+	local id expr
+
+	ipsec_stage_fixture
+	cat initial initial > "$top"
+	ipsec_stage_refused
+	cp initial "$top"
+	for expr in 's/edge {/edge : defaults {/' 's/version = 2/version = 1/' \
+	    '/id = local.invalid/d' '/id = peer.invalid/d' \
+	    's/id = peer.invalid/id = %any/' 's/id = peer.invalid/id = other.invalid/'; do
+		sed "$expr" parent > "$owner"
+		cp "$owner" unchanged
+		ipsec_stage_refused
+		atf_check cmp unchanged "$owner"
+	done
+	for extra in 'include children.conf' 'version = 2' 'req_id = 77'; do
+		awk -v extra="$extra" '{ print } /version = 2/ { print "    " extra }' \
+		    parent > "$owner"
+		ipsec_stage_refused
+	done
+	cp parent "$owner"
+	cp conns loaded
+	sed -i '' '/id = peer.invalid/d' conns
+	ipsec_stage_refused
+	cp loaded conns
+
+	# A previously accepted source cannot be changed under a pending
+	# client. Even a new, unloaded connection can reserve the reqid.
+	ipsec_stage_pending $stage_route
+	echo '# edited after preview' >> "$other"
+	cp "$other" changed
+	atf_check -s exit:1 -o not-match:'fixture-private-value' \
+	    "$JGC" -t -c "$SOCK" job -w "$id"
+	atf_check test ! -e "$stage"
+	atf_check cmp changed "$other"
+	ipsec_stage_pending $stage_route
+	sed -e 's/edge {/dormant {/' -e 's/gre {/spare {/' \
+	    -e 's/peer.invalid/other.invalid/' -e '/mode = tunnel/a\
+        reqid = 77
+' parent > dormant
+	cp dormant swanctl/conf.d/dormant.conf
+	atf_check -s exit:1 -o ignore "$JGC" -c "$SOCK" job -w "$id"
+	atf_check test ! -e "$stage"
+	atf_check cmp dormant swanctl/conf.d/dormant.conf
+	atf_check cmp parent "$owner"
+	atf_check cmp changed "$other"
+	atf_check -o empty cat writes
+	atf_check -o not-match:'load|terminate|initiate' cat reads
+}
+ipsec_route_stage_sources_cleanup()
+{
+	stop_daemon
+}
+
+
 atf_test_case ipsec_route_jail cleanup
 ipsec_route_jail_head()
 {
 	atf_set descr "A child and tunnel belong to one VNET, even when its jail ID is reused"
 }
-ipsec_route_jail_body()
+ipsec_route_jail_install()
 {
-	local dir id root
+	local dir root
 
-	ipsec_route_fixture
 	for dir in vpn sibling replacement; do
 		root="$(pwd)/$dir"
 		mkdir -p "$root$(pwd)"
 		cp -R swanctl "$root$(pwd)/"
-		cp conns sas tunnel writes "$root/"
+		cp conns sas tunnel writes ipsec-current "$root/"
 		: > "$root/reads"
 	done
 	printf 'vpn 4 new %s/vpn\nsibling 5 new %s/sibling\n' \
@@ -10583,10 +12315,29 @@ echo "host $*" >> commands
 exit 1
 EOF
 	chmod +x fake-jexec fake-ifconfig fake-swanctl
+}
+
+ipsec_route_jail_fixture()
+{
+	ipsec_route_fixture
+	ipsec_route_jail_install
 	atf_check -o match:'done' "$JGC" -j vpn -s -c "$SOCK" $set_route
 	atf_check -o match:'policies = no' cat "vpn$(pwd)/$slot"
 	ipsec_route_sa
 	cp conns sas vpn/
+}
+
+ipsec_route_jail_body()
+{
+	local dir id
+
+	ipsec_route_jail_fixture
+	atf_check -o match:'^4 ipsec-current ipsec7 -$' \
+	    -o not-match:'^[05] ipsec-current' cat helper.log
+	touch vpn/ioctl-error
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -j vpn -s -c "$SOCK" $sync_route
+	atf_check -o empty cat writes vpn/writes sibling/writes
+	mv vpn/ioctl-error vpn/recovered
 	atf_check -o save:q.out "$JGC" -j vpn -s -q -W 30 -c "$SOCK" $sync_route
 	id=$(queued_id q.out)
 	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
@@ -10616,6 +12367,719 @@ ipsec_route_jail_cleanup()
 	stop_daemon
 }
 
+
+# Publish a new authoritative SA independently of the stale VICI payload.
+ipsec_vici_peer()
+{
+	sed "s/192.0.2.9/192.0.2.$1/" installed > next
+	mv next sas
+	echo "ipsec7 inet tunnel 100.64.1.2 192.0.2.$1" >> expected
+	: > reads
+}
+
+ipsec_vici_applied()
+{
+	local count
+
+	# The successful readback and confirmation must finish before the
+	# next change to the SA fixture, or the rollback guard will fire.
+	count=$(wc -l < expected | tr -d ' ')
+	wait_match "^$count$" grep -c 'automatic tunnel reconciliation updated endpoints' \
+	    daemon.out || atf_fail "no verified endpoint change on $1"
+	atf_check -o match:'^--list-sas --pretty$' cat reads
+	atf_check cmp expected writes
+}
+
+atf_test_case ipsec_watch_vici cleanup
+ipsec_watch_vici_head()
+{
+	atf_set descr "VICI events wake the host watch only on complete frames and reconnect without trusting event data"
+	atf_set timeout 120
+}
+ipsec_watch_vici_body()
+{
+	local event session
+
+	"$(atf_get_srcdir)/fakevici" > vici.log 2>&1 &
+	echo $! > vici.pid
+	wait_match '^ready$' cat vici.log || atf_fail "fixture listener did not start"
+	ipsec_watch_setup
+	DAEMON_ARGS="--ipsec-watch 120 --ipsec-vici $(pwd)/charon.sock"
+	ipsec_route_fixture
+	atf_check -o ignore "$JGC" -s -c "$SOCK" $set_route
+	ipsec_route_sa
+	mv fake-swanctl read-vici-swanctl
+	cat > fake-swanctl <<'EOF'
+#!/bin/sh
+if [ ! -f waited ] && grep -q '^subscribed 1 ' vici.log; then
+	echo slow >> delays
+	sleep 2
+	[ "$(wc -l < delays)" -lt 3 ] || echo slow > waited
+fi
+exec ./read-vici-swanctl "$@"
+EOF
+	chmod +x fake-swanctl
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $watch_route
+	wait_match '^subscribed 1 5$' cat vici.log || atf_fail "missing VICI subscriptions"
+	cp sas installed
+	cp ipsec-watch.conf enrolled
+	# The confirmation packets may be queued for longer than the
+	# handshake timeout while the sweep finishes its other reads.
+	wait_match '^slow$' cat waited || atf_fail "missing slow sweep"
+	sleep 2
+	atf_check -o not-match:'^closed 1$' cat vici.log
+	: > writes
+	: > expected
+	ipsec_vici_peer 31
+	touch vici.fragment
+	wait_match '^partial 1$' cat vici.log || atf_fail "missing partial event"
+	# The last byte is withheld for longer than the coalescing period.
+	sleep 2
+	atf_check -o empty cat reads writes
+	atf_check -o match:'192.0.2.9$' cat tunnel
+	touch vici.finish
+	ipsec_vici_applied fragment
+
+	ipsec_vici_peer 32
+	touch vici.burst
+	ipsec_vici_applied burst
+	# Repeated events still prompt a fresh read but no duplicate change.
+	: > reads
+	touch vici.burst
+	wait_match 'list-sas' cat reads || atf_fail "missing repeat read"
+	atf_check cmp expected writes
+
+	# Drop the connection after the last no-op read has settled. There
+	# is no event for this change, so resubscription must cover the gap.
+	sleep 1
+	ipsec_vici_peer 33
+	touch vici.drop
+	wait_match '^subscribed 2 5$' cat vici.log || atf_fail "no reconnect"
+	ipsec_vici_applied reconnect
+	touch vici.bad
+	wait_match '^subscribed 3 5$' cat vici.log || atf_fail "no recovery from invalid length"
+	atf_check -o match:'^oversized 2$' -o match:'^closed 2$' cat vici.log
+	sleep 2
+	ipsec_vici_peer 34
+	touch vici.burst
+	ipsec_vici_applied recovery
+	atf_check -o match:'192.0.2.34$' cat tunnel
+	# Only the last verified pair in the registration should change.
+	cut -f 1-5 enrolled > immutable
+	atf_check -o file:immutable cut -f 1-5 ipsec-watch.conf
+	atf_check -s exit:1 cmp -s enrolled ipsec-watch.conf
+	for session in 1 2 3; do
+		for event in ike-updown ike-rekey ike-update child-updown child-rekey; do
+			atf_check -o inline:'1\n' grep -c "^register $session $event$" vici.log
+		done
+	done
+	atf_check -o not-match:'^register 4|unexpected|duplicate|missing registration' cat vici.log
+	atf_check -o not-match:'fixture-private-vici|203\.0\.113\.99|peer\.invalid|local\.invalid' \
+	    cat daemon.out reads writes ipsec-watch.conf
+	atf_check -o not-match:'fixture-private-vici|203\.0\.113\.99' "$JGC" -t -c "$SOCK" job 2
+	atf_check -o not-match:'load|terminate|initiate' cat reads
+}
+ipsec_watch_vici_cleanup()
+{
+	stop_daemon
+	[ -f vici.pid ] && kill "$(cat vici.pid)" 2>/dev/null
+	true
+}
+
+
+atf_test_case ipsec_watch_drift cleanup
+ipsec_watch_drift_head()
+{
+	atf_set descr "A watch preserves independent tunnel edits, even after an agent restart"
+}
+ipsec_watch_drift_body()
+{
+	ipsec_watch_setup
+	ipsec_route_fixture
+	atf_check -o ignore "$JGC" -s -c "$SOCK" $set_route
+	ipsec_route_sa
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $watch_route
+	stop_daemon
+	cp ipsec-watch.conf registered
+	cp tunnel previous
+	sed 's/192.0.2.9/192.0.2.20/' previous > tunnel
+	cp tunnel outside
+	sed -i '' 's/192.0.2.9/192.0.2.21/' sas
+	: > writes
+	start_daemon
+	ipsec_watch_reads
+	ipsec_watch_reads
+	atf_check cmp outside tunnel
+	atf_check -o empty cat writes
+	atf_check cmp registered ipsec-watch.conf
+	# Even identical endpoints and a matching reqid are insufficient
+	# when the interface has been replaced under the same name.
+	stop_daemon
+	cp previous tunnel
+	printf '18 77 1380 1 2' > ipsec-current
+	start_daemon
+	ipsec_watch_reads
+	ipsec_watch_reads
+	atf_check cmp previous tunnel
+	atf_check -o empty cat writes
+	atf_check cmp registered ipsec-watch.conf
+	# Recovery is allowed only from the last confirmed pair. If the
+	# registration has been replaced during a write, undo that change.
+	stop_daemon
+	printf '17 77 1380 1 2' > ipsec-current
+	sed -i '' '/^echo .*>> writes/a\
+if [ -f replace-watch ]; then mv replace-watch ipsec-watch.conf; fi
+' fake-ifconfig
+	printf 'arcana-ipsec-watch 1\n' > replace-watch
+	chmod 600 replace-watch
+	: > writes
+	start_daemon
+	wait_match '192.0.2.9$' cat writes || atf_fail "no rollback after registry conflict"
+	atf_check -o inline:'ipsec7 inet tunnel 100.64.1.2 192.0.2.21\nipsec7 inet tunnel 100.64.1.2 192.0.2.9\n' cat writes
+	atf_check cmp previous tunnel
+	atf_check -o inline:'arcana-ipsec-watch 1\n' cat ipsec-watch.conf
+}
+ipsec_watch_drift_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_watch_vici_jail cleanup
+ipsec_watch_vici_jail_head()
+{
+	atf_set descr "Only an attached VNET helper supplies VICI hints, and a replacement root loses the stream"
+	atf_set timeout 120
+}
+ipsec_watch_vici_jail_body()
+{
+	local peer
+
+	peer="$(atf_get_srcdir)/fakevici"
+	# An accepting host peer makes an accidental fallback observable.
+	"$peer" > host.log 2>&1 &
+	echo $! > host.pid
+	wait_match '^ready$' cat host.log || atf_fail "host decoy not ready"
+	ipsec_watch_setup
+	DAEMON_ARGS="--ipsec-watch 120 --ipsec-vici $(pwd)/charon.sock"
+	ipsec_route_jail_fixture
+	(cd vpn && exec "$peer") > vpn.log 2>&1 &
+	echo $! > vpn.pid
+	wait_match '^ready$' cat vpn.log || atf_fail "VNET peer not ready"
+
+	# The fake helper has no jail syscall. It checks the JID, root and
+	# socket argument, enters ./vpn, then returns the FD over SCM_RIGHTS.
+	mv fake-helper other-helper
+	cat > fake-helper <<EOF
+#!/bin/sh
+if [ "\$3" = ipsec-event-socket ]; then
+	echo "\$2" >> vici.scopes
+	exec "$peer" "\$@"
+fi
+exec "$(pwd)/other-helper" "\$@"
+EOF
+	chmod +x fake-helper
+	touch deny-attach
+	atf_check -o match:'done' "$JGC" -j vpn -s -c "$SOCK" $watch_route
+	wait_match '^denied 4$' cat vici.attach || atf_fail "no scoped attempt"
+	atf_check -o inline:'ready\n' cat host.log
+	atf_check -o inline:'ready\n' cat vpn.log
+	mv deny-attach allow-attach
+	wait_match '^subscribed 1 5$' cat vpn.log || atf_fail "no VNET subscription"
+	atf_check -o match:'^attached 4$' cat vici.attach
+	wait_match 'VICI events restored for JID 4' cat daemon.out ||
+	    atf_fail "missing VNET event recovery notice"
+	atf_check -o inline:'1\n' grep -c 'VICI events unavailable for JID 4' daemon.out
+	# Drain the reconnect sweep before changing the underlying SA.
+	sleep 2
+	: > commands
+	: > vpn/writes
+	sed 's/192.0.2.9/192.0.2.44/' vpn/sas > next
+	mv next vpn/sas
+	touch vpn/vici.burst
+	wait_match 'automatic tunnel reconciliation updated endpoints' cat daemon.out ||
+	    atf_fail "the connected VNET descriptor did not wake its watch"
+	atf_check -o inline:'ipsec7 inet tunnel 100.64.1.2 192.0.2.44\n' cat vpn/writes
+	atf_check -o match:'^jexec 4 .*fake-swanctl --list-sas --pretty$' cat commands
+	atf_check -s exit:1 grep -Ev '^(jexec 4 |ifconfig -j 4 )' commands
+
+	# A delayed event on the old connection may not contact a new jail
+	# reusing both the name and the JID, even with the same child include.
+	cp "vpn$(pwd)/$slot" "replacement$(pwd)/$slot"
+	cp vpn/conns vpn/sas replacement/
+	sed 's,/vpn$,/replacement,' jails > next
+	: > commands
+	mv next jails
+	touch vpn/vici.burst
+	wait_match '^closed 1$' cat vpn.log || atf_fail "stale VNET stream retained"
+	atf_check -o empty cat commands writes tunnel sibling/reads sibling/writes \
+	    replacement/reads replacement/writes
+	atf_check -s exit:1 grep -v '^4$' vici.scopes
+	atf_check -o inline:'ready\n' cat host.log
+	atf_check -o not-match:'fixture-private-vici|203\.0\.113\.99' cat daemon.out
+}
+ipsec_watch_vici_jail_cleanup()
+{
+	local pidfile
+
+	stop_daemon
+	for pidfile in host.pid vpn.pid; do
+		[ -f "$pidfile" ] && kill "$(cat "$pidfile")" 2>/dev/null
+	done
+	true
+}
+
+
+atf_test_case ipsec_watch_hint cleanup
+ipsec_watch_hint_head()
+{
+	atf_set descr "PF_KEY notifications prompt fresh reads, including after an expired unwatch"
+}
+ipsec_watch_hint_body()
+{
+	ipsec_watch_setup
+	DAEMON_ARGS="--ipsec-watch 120"
+	start_pfkey news
+	ipsec_route_fixture
+	atf_check -o ignore "$JGC" -s -c "$SOCK" $set_route
+	ipsec_route_sa
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $watch_route
+	cp ipsec-watch.conf authorized
+	# A post-confirmation sweep may already have finished by the
+	# time the client returns. Allow it to finish before testing hints.
+	sleep 2
+	: > writes
+	# An unconfirmed removal must not revoke the saved authorization.
+	atf_check -o ignore "$JGC" -s -q -c "$SOCK" $unwatch_route
+	atf_check -s exit:1 -o match:'not confirmed.*undone' \
+	    "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check cmp authorized ipsec-watch.conf
+	# The fake PF_KEY event describes an unrelated SA. Neither an event
+	# address nor a changed identity may grant access to this binding.
+	cp conns saved
+	cp sas installed
+	sed -i '' 's/peer.invalid/new.invalid/' conns
+	sed -e 's/peer.invalid/new.invalid/' -e 's/192.0.2.9/192.0.2.11/' installed > sas
+	: > reads
+	touch pfkey.log.news
+	wait_match 'list-conns' cat reads || atf_fail "no check on PF_KEY hint"
+	wait_match 'automatic tunnel reconciliation failed' cat daemon.out ||
+	    atf_fail "identity change did not suspend the watch"
+	atf_check -o empty cat writes
+	mv saved conns
+	sed 's/192.0.2.9/192.0.2.12/' installed > sas
+	touch pfkey.log.news
+	wait_match '192.0.2.12$' cat tunnel || atf_fail "did not follow new SA on hint"
+	atf_check -o inline:'ipsec7 inet tunnel 100.64.1.2 192.0.2.12\n' cat writes
+	atf_check -o not-match:'peer.invalid|local.invalid|new.invalid' cat daemon.out
+}
+ipsec_watch_hint_cleanup()
+{
+	stop_daemon
+	stop_pfkey
+}
+
+atf_test_case ipsec_watch_publish cleanup
+ipsec_watch_publish_head()
+{
+	atf_set descr "A directory sync warning after publication does not undo a confirmed watch"
+}
+ipsec_watch_publish_body()
+{
+	export FAKE_IPSEC_WATCH_SYNC=yes
+	ipsec_watch_setup
+	ipsec_route_fixture
+	atf_check -o ignore "$JGC" -s -c "$SOCK" $set_route
+	ipsec_route_sa
+	touch fail-watch-directory-sync
+	atf_check -o match:'done' -o match:'directory sync failed' \
+	    "$JGC" -t -s -c "$SOCK" $watch_route
+	atf_check test ! -e fail-watch-directory-sync
+	atf_check -o match:'192.0.2.9$' cat tunnel
+	sed 's/192.0.2.9/192.0.2.10/' sas > next
+	mv next sas
+	wait_match '192.0.2.10$' cat tunnel || atf_fail "committed watch inactive"
+	wait_match 'updated endpoints' cat daemon.out ||
+	    atf_fail "no reconciliation notice"
+	atf_check -o not-match:'event ipsec dropped' cat daemon.out
+	touch fail-watch-directory-sync
+	atf_check -o match:'done' -o match:'directory sync failed' \
+	    "$JGC" -t -s -c "$SOCK" $unwatch_route
+	atf_check test ! -e fail-watch-directory-sync
+	atf_check -o not-match:'routed' cat ipsec-watch.conf
+}
+ipsec_watch_publish_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_watch_store cleanup
+ipsec_watch_store_head()
+{
+	atf_set descr "Watch state is explicit, bounded, private and tied to a confirmed job"
+}
+ipsec_watch_store_body()
+{
+	local watch stop file
+
+	ipsec_route_fixture
+	file=ipsec-watch.conf
+	watch="ipsec route-watch edge routed ipsec7 reqid 77"
+	stop="ipsec route-unwatch edge routed ipsec7 reqid 77"
+	atf_check -o ignore "$JGC" -s -c "$SOCK" $set_route
+	ipsec_route_sa
+	atf_check -o match:'watch' "$JGC" -n -s -c "$SOCK" $watch
+	atf_check test ! -e "$file"
+	atf_check -o empty cat writes
+	# No authorization from a symlink, a foreign format or a second link.
+	printf 'not a watch file\n' > foreign
+	chmod 600 foreign
+	ln -s foreign "$file"
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $watch
+	mv "$file" sym
+	cp foreign "$file"
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $watch
+	atf_check cmp foreign "$file"
+	mv "$file" bad
+	printf 'arcana-ipsec-watch 1\n' > "$file"
+	chmod 644 "$file"
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $watch
+	chmod 600 "$file"
+	ln "$file" alias
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $watch
+	mv "$file" duplicate
+	atf_check -o empty cat writes
+	atf_check -o save:q.out "$JGC" -s -q -W 30 -c "$SOCK" $watch
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "initial sync did not wait"
+	atf_check test ! -e "$file"
+	# An independent change during confirmation wins.
+	cp foreign "$file"
+	atf_check -s exit:1 -o match:'undone' "$JGC" -c "$SOCK" job -w "$id"
+	atf_check cmp foreign "$file"
+	atf_check -o empty cat tunnel
+	mv "$file" conflict
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $watch
+	atf_check -o inline:'600\n' stat -f '%Lp' "$file"
+	atf_check -o not-match:'peer.invalid|local.invalid|100.64.1.2|192.0.2.9' cat "$file"
+	cp "$file" before
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" \
+	    ipsec route-unwatch edge different ipsec7 reqid 77
+	atf_check cmp before "$file"
+	stop_daemon
+	DAEMON_ARGS="--ipsec-watch 0" start_daemon
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $stop
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $watch
+	atf_check -o not-match:'routed' cat "$file"
+}
+ipsec_watch_store_cleanup()
+{
+	stop_daemon
+}
+
+# Changes are published whole.  Wait for actual reads even in refusal
+# cases, so a watcher that never started cannot pass by doing nothing.
+ipsec_watch_reads()
+{
+	: > reads
+	wait_match '^read$' awk '$1 == "--list-sas" && ++n == 2 { print "read" }' reads ||
+	    atf_fail "the watcher did not sample the installed SAs twice"
+}
+
+ipsec_watch_setup()
+{
+	DAEMON_ARGS="--ipsec-watch 1"
+	watch_route="ipsec route-watch edge routed ipsec7 reqid 77"
+	unwatch_route="ipsec route-unwatch edge routed ipsec7 reqid 77"
+}
+
+ipsec_watch_cancel()
+{
+	local id
+
+	atf_check -o save:q.out "$JGC" -s -q -W 30 -c "$SOCK" "$@"
+	id=$(queued_id q.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the change did not start"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	if [ "$2" = route-watch ]; then
+		atf_check -o match:'192.0.2.9$' cat tunnel
+		atf_check test ! -s ipsec-watch.conf
+	else
+		atf_check cmp enrolled ipsec-watch.conf
+	fi
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'undone' "$JGC" -c "$SOCK" job -w "$id"
+}
+
+atf_test_case ipsec_route_watch cleanup
+ipsec_route_watch_head()
+{
+	atf_set descr "Following a route-based child requires confirmation and excludes manual edits until unwatch"
+}
+ipsec_route_watch_body()
+{
+	ipsec_watch_setup
+	ipsec_route_fixture
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $watch_route
+	atf_check -o ignore "$JGC" -s -c "$SOCK" $set_route
+	cp sas down
+	ipsec_route_sa
+	mv sas installed
+	cp down sas
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $watch_route
+	cp installed sas
+	printf '\ttunnel inet 100.64.1.2 --> 192.0.2.80\n' > tunnel
+	cp tunnel previous
+	atf_check -o match:'ipsec7 inet tunnel 100.64.1.2 192.0.2.9' \
+	    -o not-match:'peer.invalid|local.invalid' "$JGC" -n -c "$SOCK" $watch_route
+	atf_check -o empty cat writes
+	atf_check test ! -s ipsec-watch.conf
+	ipsec_watch_cancel $watch_route
+	atf_check cmp previous tunnel
+	atf_check test ! -s ipsec-watch.conf
+
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $watch_route
+	atf_check -o match:'192.0.2.9$' cat tunnel
+	atf_check test -s ipsec-watch.conf
+	atf_check -o inline:'600\n' stat -f '%Lp' ipsec-watch.conf
+	cp ipsec-watch.conf enrolled
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $sync_route
+	# With no SA left, the watch alone prevents removal of this slot.
+	mv down sas
+	cp "$slot" staged
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $del_route
+	atf_check cmp staged "$slot"
+	ipsec_watch_cancel $unwatch_route
+	atf_check cmp enrolled ipsec-watch.conf
+	sed 's/192.0.2.9/192.0.2.19/' installed > next
+	mv next sas
+	wait_match '192.0.2.19$' cat tunnel || atf_fail "cancel lost the watch"
+	ipsec_watch_reads
+	cp tunnel followed
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $unwatch_route
+	atf_check cmp followed tunnel
+	: > writes
+	mv installed sas
+	# There should now be no reads to wait for.  Allow two polling periods.
+	sleep 2
+	atf_check -o empty cat writes
+	atf_check cmp followed tunnel
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $sync_route
+	atf_check -o match:'192.0.2.9$' cat tunnel
+}
+ipsec_route_watch_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_watch_follow cleanup
+ipsec_route_watch_follow_head()
+{
+	atf_set descr "Follow installed SAs across rekey, loss, roam and restart without adopting drift or failed writes"
+}
+ipsec_route_watch_follow_body()
+{
+	ipsec_watch_setup
+	ipsec_route_fixture
+	atf_check -o ignore "$JGC" -s -c "$SOCK" $set_route
+	cp sas down
+	ipsec_route_sa
+	cp sas installed
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $watch_route
+	: > writes
+	ipsec_watch_reads
+	atf_check -o empty cat writes
+	# Simultaneous old and new CHILD_SAs agreeing on a pair are fine.
+	sed -e '/list-sas reply/,$d' -e 's/routed-29/routed-30/' \
+	    -e 's/uniqueid = 12/uniqueid = 13/' installed > rekey
+	cat rekey installed > next
+	mv next sas
+	ipsec_watch_reads
+	atf_check -o empty cat writes
+	# Two *different* new pairs must not win by listing order.
+	sed 's/192.0.2.9/192.0.2.10/' rekey > next
+	sed 's/192.0.2.9/192.0.2.11/' installed >> next
+	mv next sas
+	ipsec_watch_reads
+	atf_check -o empty cat writes
+	mv down sas
+	ipsec_watch_reads
+	atf_check -o empty cat writes
+	atf_check -o match:'192.0.2.9$' cat tunnel
+
+	# A failed command that did change the tunnel must be rolled back
+	# before another poll can converge on the latest installed pair.
+	touch fail_once
+	sed 's/192.0.2.9/192.0.2.12/' installed > next
+	mv next sas
+	wait_match '192.0.2.9$' cat writes || atf_fail "missing rollback"
+	wait_match '192.0.2.12$' cat tunnel || atf_fail "missing reconnect"
+	ipsec_watch_reads
+	atf_check -o inline:'ipsec7 inet tunnel 100.64.1.2 192.0.2.12\nipsec7 inet tunnel 100.64.1.2 192.0.2.9\nipsec7 inet tunnel 100.64.1.2 192.0.2.12\n' cat writes
+
+	stop_daemon
+	sed -e 's/100.64.1.2/2001:db8::2/' -e 's/192.0.2.9/2001:db8::9/' \
+	    installed > sas
+	: > writes
+	start_daemon
+	wait_match 'inet6 2001:db8::2 --> 2001:db8::9$' cat tunnel ||
+	    atf_fail "the watch did not resume after restart"
+	ipsec_watch_reads
+	atf_check -o inline:'ipsec7 inet6 tunnel 2001:db8::2 2001:db8::9\n' cat writes
+
+	# All three sources agree, but this is no longer the enrolled include.
+	# The changed selector must not silently acquire the old authorization.
+	stop_daemon
+	cp "$slot" staged
+	cp conns loaded
+	sed -i '' 's,10.0.1.0/24,10.0.3.0/24,g' "$slot" conns
+	sed 's,10.0.1.0/24,10.0.3.0/24,g' installed > sas
+	: > writes
+	start_daemon
+	# A drift refusal can precede even the first swanctl read.
+	sleep 2
+	atf_check -o empty cat writes
+	atf_check -o match:'2001:db8::9$' cat tunnel
+	mv staged "$slot"
+	mv loaded conns
+	mv installed sas
+	wait_match 'inet 100.64.1.2 --> 192.0.2.9$' cat tunnel ||
+	    atf_fail "the original binding did not recover"
+	atf_check cmp parent swanctl/conf.d/edge.conf
+	atf_check -o not-match:'load|terminate|initiate' cat reads
+}
+ipsec_route_watch_follow_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_watch_jail cleanup
+ipsec_route_watch_jail_head()
+{
+	atf_set descr "A followed child survives VNET restart at the same root and refuses a replacement jail"
+}
+ipsec_route_watch_jail_body()
+{
+	ipsec_watch_setup
+	ipsec_route_jail_fixture
+	atf_check -o match:'done' "$JGC" -j vpn -s -c "$SOCK" $watch_route
+	atf_check test -s ipsec-watch.conf
+	atf_check test ! -e "vpn$(pwd)/ipsec-watch.conf"
+	atf_check -o match:'192.0.2.9$' cat vpn/tunnel
+	stop_daemon
+	sed -i '' 's/^vpn 4 /vpn 7 /' jails
+	sed -i '' 's/192.0.2.9/192.0.2.17/' vpn/sas
+	: > commands
+	start_daemon
+	wait_match '192.0.2.17$' cat vpn/tunnel ||
+	    atf_fail "the restarted VNET was not followed"
+	stop_daemon
+	atf_check -o match:'^jexec 7 .*fake-swanctl --list-sas --pretty$' \
+	    -o match:'^ifconfig -j 7 ipsec7 inet tunnel' cat commands
+	atf_check -s exit:1 grep -Ev '^(jexec 7 |ifconfig -j 7 )' commands
+	# An identical include and valid SA at another root grant no access.
+	cp "vpn$(pwd)/$slot" "replacement$(pwd)/$slot"
+	cp vpn/conns vpn/sas replacement/
+	sed -i '' 's,/vpn$,/replacement,' jails
+	: > commands
+	start_daemon
+	sleep 2
+	atf_check -o empty cat commands replacement/reads replacement/writes
+	: > jails
+	atf_check -o match:'done' "$JGC" -j vpn -s -c "$SOCK" $unwatch_route
+	atf_check -o empty cat commands writes tunnel sibling/reads sibling/writes
+	atf_check -o match:'192.0.2.17$' cat vpn/tunnel
+	atf_check cmp empty "$slot"
+}
+ipsec_route_watch_jail_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_watch_store cleanup
+ipsec_route_watch_store_head()
+{
+	atf_set descr "A bad watch file grants no partial access, and unwatch drops only the exact registration"
+}
+ipsec_route_watch_store_body()
+{
+	local db digest fault
+
+	ipsec_watch_setup
+	ipsec_route_fixture
+	db=ipsec-watch.conf
+	digest=$(printf '%064d' 0)
+	atf_check -o ignore "$JGC" -s -c "$SOCK" $set_route
+	ipsec_route_sa
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $watch_route
+	stop_daemon
+	cp "$db" enrolled
+	cp "$slot" staged
+	cp tunnel previous
+	sed -i '' 's/192.0.2.9/192.0.2.21/' sas
+	: > writes
+	: > reads
+	# Each bad suffix follows a real registration that would otherwise
+	# move the tunnel.  A parser must reject the whole file.
+	for fault in truncated malformed reqid interface oversized; do
+		cp enrolled next
+		case "$fault" in
+		truncated)
+			printf 'cold\tedge\trouted\tipsec7\t77\t%s' "$digest" >> next ;;
+		malformed)
+			printf 'cold\tedge\trouted\tipsec7\t77\t%sX\n' "$digest" >> next ;;
+		reqid)
+			printf '%s\tother\talt\tipsec8\t77\t%s\n' - "$digest" >> next ;;
+		interface)
+			printf '%s\tother\talt\tipsec7\t78\t%s\n' - "$digest" >> next ;;
+		oversized)
+			awk 'BEGIN { for (i = 0; i < 16384; i++) printf "x" }' >> next ;;
+		esac
+		chmod 600 next
+		cp next before
+		mv next "$db"
+		if [ "$fault" = truncated ]; then
+			start_daemon
+			# No reads are expected. Allow two polling periods.
+			sleep 2
+			atf_check -o empty cat reads writes
+		fi
+		atf_check -o match:'IPsec watch file' "$JGC" -n -s -c "$SOCK" $unwatch_route
+		atf_check -s exit:1 -o match:'IPsec watch file' \
+		    "$JGC" -s -c "$SOCK" $unwatch_route
+		atf_check cmp before "$db"
+		atf_check cmp previous tunnel
+		atf_check cmp staged "$slot"
+		atf_check -o empty cat writes
+	done
+
+	# The same local identifiers can be reserved independently in two
+	# offline VNETs.  Saving a third (host) binding must keep both.
+	printf 'arcana-ipsec-watch 1\n' > offline-watches
+	printf 'cold\tedge\trouted\tipsec7\t77\t%s\n' "$digest" >> offline-watches
+	cp offline-watches remaining
+	printf 'other\tedge\trouted\tipsec7\t77\t%s\n' "$digest" >> offline-watches
+	cp offline-watches next
+	chmod 600 next
+	mv next "$db"
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $watch_route
+	atf_check -o match:'192.0.2.21$' cat tunnel
+	cp "$db" all-watches
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -j other -s -c "$SOCK" \
+	    ipsec route-unwatch edge wrong ipsec7 reqid 77
+	atf_check cmp all-watches "$db"
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $unwatch_route
+	atf_check cmp offline-watches "$db"
+	atf_check -o match:'done' "$JGC" -j other -s -c "$SOCK" $unwatch_route
+	atf_check cmp remaining "$db"
+	atf_check -o inline:'ipsec7 inet tunnel 100.64.1.2 192.0.2.21\n' cat writes
+	atf_check cmp staged "$slot"
+}
+ipsec_route_watch_store_cleanup()
+{
+	stop_daemon
+}
 
 atf_test_case ipsec cleanup
 ipsec_head()
@@ -13672,6 +16136,80 @@ ipsec_replacement_check()
 		atf_check -o inline:"replacement $file\n" \
 		    cat "replacement$(pwd)/swanctl/$file"
 	done
+}
+
+atf_test_case safe_ipsec_switch_jail cleanup
+safe_ipsec_switch_jail_head()
+{
+	atf_set descr "A pending IPsec up or down cannot act on a replacement VNET with the original name and JID"
+}
+safe_ipsec_switch_jail_body()
+{
+	local action id verb
+
+	mkdir original replacement
+	cat > fake-jexec <<'EOF'
+#!/bin/sh
+[ "$1" = 4 ] && [ "$2" = "$(pwd)/fake-swanctl" ] || exit 1
+root=$(awk -v jid="$1" '$2 == jid { print $4; exit }' jails)
+[ -n "$root" ] || exit 1
+shift
+IPSEC_TEST_ROOT="$root" exec "$@"
+EOF
+	cat > fake-swanctl <<'EOF'
+#!/bin/sh
+[ -n "$IPSEC_TEST_ROOT" ] || exit 1
+echo "$*" >> "$IPSEC_TEST_ROOT/commands"
+case "$*" in
+'--initiate --child t1 --timeout 20') touch "$IPSEC_TEST_ROOT/sa" ;;
+'--terminate --ike t1 --timeout 10') rm -f "$IPSEC_TEST_ROOT/sa" ;;
+*) exit 1 ;;
+esac
+EOF
+	chmod +x fake-jexec fake-swanctl
+	start_daemon
+	for action in cancel confirm; do
+		for verb in up down; do
+			printf 'vpn 4 new %s/original\n' "$(pwd)" > jails
+			: > original/commands
+			: > replacement/commands
+			rm -f original/sa replacement/sa
+			if [ "$verb" = up ]; then
+				touch replacement/sa
+			else
+				touch original/sa
+			fi
+			atf_check -o save:q.out "$JGC" -q -s -W 30 -j vpn \
+			    -c "$SOCK" ipsec "$verb" t1
+			id=$(queued_id q.out)
+			wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+			    atf_fail "IPsec $verb did not reach confirmation"
+			atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+			if [ "$verb" = up ]; then
+				atf_check test -e original/sa
+			else
+				atf_check test ! -e original/sa
+			fi
+			cp original/commands before
+			printf 'vpn 4 new %s/replacement\n' "$(pwd)" > jails
+			if [ "$action" = cancel ]; then
+				atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+			fi
+			atf_check -s exit:1 -o save:job.out "$JGC" -c "$SOCK" job -w "$id"
+			atf_check -o empty cat replacement/commands
+			atf_check cmp before original/commands
+			if [ "$verb" = up ]; then
+				atf_check test -e replacement/sa
+			else
+				atf_check test ! -e replacement/sa
+			fi
+			atf_check -o match:'jail vpn changed' cat job.out
+		done
+	done
+}
+safe_ipsec_switch_jail_cleanup()
+{
+	stop_daemon
 }
 
 atf_test_case safe_ipsec_jail_undo cleanup
@@ -38223,6 +40761,7 @@ atf_init_test_cases()
 	atf_add_test_case safe_ipsec_switch_refused
 	atf_add_test_case safe_ipsec_undo_file_conflict
 	atf_add_test_case ipsec_termination_status
+	atf_add_test_case safe_ipsec_switch_jail
 	atf_add_test_case safe_ipsec_jail_undo
 	atf_add_test_case safe_ipsec_jail_confirm
 	atf_add_test_case ipsec_remove_backup_failure
@@ -38343,9 +40882,48 @@ atf_init_test_cases()
 	atf_add_test_case service_config
 	atf_add_test_case network
 	atf_add_test_case network_route_hyphen
+	atf_add_test_case ipsec_watch_vici
+	atf_add_test_case ipsec_watch_drift
+	atf_add_test_case ipsec_watch_vici_jail
+	atf_add_test_case ipsec_watch_hint
+	atf_add_test_case ipsec_watch_publish
+	atf_add_test_case ipsec_watch_store
+	atf_add_test_case ipsec_route_watch_store
+	atf_add_test_case ipsec_route_watch
+	atf_add_test_case ipsec_route_watch_follow
+	atf_add_test_case ipsec_route_watch_jail
 	atf_add_test_case ipsec_route
 	atf_add_test_case ipsec_route_sync
+	atf_add_test_case ipsec_route_ioctl
+	atf_add_test_case ipsec_route_link_read
+	atf_add_test_case ipsec_route_link_replace
 	atf_add_test_case ipsec_route_guard
+	atf_add_test_case ipsec_route_transit
+	atf_add_test_case ipsec_route_transit_refuse
+	atf_add_test_case ipsec_route_transit_conflict
+	atf_add_test_case ipsec_route_transit_prepare
+	atf_add_test_case ipsec_route_transit_sync
+	atf_add_test_case ipsec_route_reservations
+	atf_add_test_case ipsec_route_reservation_undo
+	atf_add_test_case ipsec_route_sync_stale
+	atf_add_test_case ipsec_route_transit_sources
+	atf_add_test_case ipsec_route_transit_ids
+	atf_add_test_case ipsec_route_transit_registered
+	atf_add_test_case ipsec_route_transit_follow
+	atf_add_test_case ipsec_route_reserved_names
+	atf_add_test_case ipsec_route_stage
+	atf_add_test_case ipsec_route_prepare
+	atf_add_test_case ipsec_route_prepare_undo
+	atf_add_test_case ipsec_route_prepare_drift
+	atf_add_test_case ipsec_route_prepare_jail
+	atf_add_test_case ipsec_route_prepare_refuse
+	atf_add_test_case ipsec_route_stage_refuse
+	atf_add_test_case ipsec_route_stage_conflict
+	atf_add_test_case ipsec_route_stage_rollback
+	atf_add_test_case ipsec_route_stage_watch
+	atf_add_test_case ipsec_route_stage_jail
+	atf_add_test_case ipsec_route_stage_dual
+	atf_add_test_case ipsec_route_stage_sources
 	atf_add_test_case ipsec_route_jail
 	atf_add_test_case ipsec_route_dual
 	atf_add_test_case ipsec_route_refuse

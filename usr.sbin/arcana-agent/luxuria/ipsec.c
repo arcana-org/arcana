@@ -180,6 +180,10 @@ ipsec_check(const struct arc_job_spec *sp)
 	EVP_PKEY	*k;
 	int		 ways;
 
+	if ((sp->has_mtu || sp->has_fib || sp->has_tunnelfib) &&
+	    (sp->verb == NULL || (strcmp(sp->verb, "route-prepare") != 0 &&
+	    strcmp(sp->verb, "route-transit") != 0)))
+		return ("ipsec: MTU and FIBs require new interface preparation");
 	if (sp->verb == NULL)
 		return ("ipsec: say init, start, conn, unconn, child, unchild, "
 		    "up or down");
@@ -928,12 +932,98 @@ conn_text(struct work *w, const char *conn, const ucl_object_t *m)
 	    kids));
 }
 
+/*
+ * Child overlays belong to an external parent. A legacy edit reloads
+ * every connection, including pending operator configuration. Even
+ * without a legacy model, unconn can terminate an entire IKE by name.
+ * Look only at Arcana's reserved filenames and their first line.
+ */
+static bool
+reserved_routes(struct work *w, const char *name, bool overlay)
+{
+	struct dirent	*d;
+	struct stat	 sb;
+	const char	*path, *number;
+	char		 buf[160], conn[33], child[33], ifname[16], id[6];
+	DIR		*dir;
+	ssize_t		 n;
+	size_t		 len, seen;
+	int		 fd, file, end;
+	bool		 block;
+
+	path = sw_path(w, overlay ? "conf.d" : "arcana-routes");
+	if ((fd = scope_dirfd(w, path)) == -1)
+		return (errno != ENOENT);
+	if ((dir = fdopendir(fd)) == NULL) {
+		close(fd);
+		return (true);
+	}
+	seen = 0;
+	block = true;
+	for (;;) {
+		errno = 0;
+		if ((d = readdir(dir)) == NULL) {
+			block = errno != 0;
+			break;
+		}
+		if (++seen > 4096)
+			break;
+		number = d->d_name;
+		if (overlay) {
+			if (strncmp(number, "arcana.route.", 13) != 0)
+				continue;
+			number += 13;
+		}
+		len = strspn(number, "0123456789");
+		if (len == 0 || strcmp(number + len, ".conf") != 0)
+			continue;
+		if (len > 5 || (file = openat(fd, d->d_name, O_RDONLY |
+		    O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)) == -1)
+			break;
+		n = -1;
+		if (fstat(file, &sb) == 0 && S_ISREG(sb.st_mode) &&
+		    sb.st_nlink == 1 && (sb.st_mode & (S_IWGRP | S_IWOTH)) == 0)
+			n = read(file, buf, sizeof(buf) - 1);
+		close(file);
+		if (n <= 0 || memchr(buf, '\n', n) == NULL)
+			break;
+		buf[n] = '\0';
+		end = 0;
+		if (sscanf(buf, "# arcana route %32s %32s %15s %5[0-9]%n",
+		    conn, child, ifname, id, &end) != 4 || buf[end] != '\n' ||
+		    !conn_ok(conn) || !conn_ok(child) || strlen(id) != len ||
+		    memcmp(id, number, len) != 0)
+			break;
+		if (name == NULL) {
+			/* A reserved, empty include has no child to load. */
+			if (overlay || sb.st_size != end + 1)
+				break;
+		} else if (strcmp(name, conn) == 0 || strcmp(name, child) == 0)
+			break;
+	}
+	closedir(dir);
+	return (block);
+}
+
+static const char *
+legacy_guard(struct work *w, const char *name)
+{
+
+	if (reserved_routes(w, name, true) || reserved_routes(w, name, false))
+		return (name == NULL ?
+		    "a global reload could change a protected IPsec child" :
+		    "cannot exclude a protected IPsec connection or child");
+	return (NULL);
+}
+
 /* The daemon reads conf.d again: what was taken out is unloaded. */
 static int
 reload(struct work *w, const char **errp)
 {
 	struct execres	res;
 
+	if ((*errp = legacy_guard(w, NULL)) != NULL)
+		return (-1);
 	if (swanctl(w, &res, "--load-all", "--noprompt", NULL, NULL, NULL) ==
 	    0)
 		return (0);
@@ -1245,6 +1335,11 @@ do_ipsec_job(struct work *w, const struct arc_job_spec *sp,
 	}
 	if (strcmp(sp->verb, "start") == 0)
 		return (start_daemon(w, errp));
+	if ((*errp = legacy_guard(w, sp->conn)) != NULL)
+		return (-1);
+	if (strcmp(sp->verb, "up") != 0 && strcmp(sp->verb, "down") != 0 &&
+	    (*errp = legacy_guard(w, NULL)) != NULL)
+		return (-1);
 	if (strcmp(sp->verb, "conn") == 0)
 		return (do_conn(w, sp, change, errp));
 	if (strcmp(sp->verb, "unconn") == 0)
@@ -1296,6 +1391,8 @@ ipsec_end(struct work *w, const char *conn)
 	const char	*last;
 	size_t		 len;
 
+	if ((last = legacy_guard(w, conn)) != NULL)
+		return (last);
 	if (swanctl(w, &res, "--terminate", "--ike", conn, "--force", NULL) ==
 	    0)
 		return (NULL);
@@ -1347,6 +1444,8 @@ ipsec_toggle(struct work *w, const char *conn, bool up, const char **errp)
 {
 	struct execres	res;
 
+	if ((*errp = legacy_guard(w, conn)) != NULL)
+		return (-1);
 	if (swanctl(w, &res, up ? "--initiate" : "--terminate", up ? "--child" :
 	    "--ike", conn, "--timeout", up ? "20" : "10") != 0) {
 		*errp = not_running(&res) ? "strongSwan is not running" :

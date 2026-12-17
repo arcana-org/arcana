@@ -1259,7 +1259,7 @@ submodule arcana-jobs-kinds {
           presence
             "This kind of job.";
           description
-            "IPsec, strongSwan (destroys: verb=unconn|unchild|route-remove)";
+            "IPsec, strongSwan (destroys: verb=unconn|unchild|route-remove|route-unwatch)";
           leaf verb {
             type enumeration {
               enum init;
@@ -1273,6 +1273,11 @@ submodule arcana-jobs-kinds {
               enum route-add;
               enum route-remove;
               enum route-sync;
+              enum route-watch;
+              enum route-unwatch;
+              enum route-stage;
+              enum route-prepare;
+              enum route-transit;
             }
             mandatory true;
             description
@@ -1369,6 +1374,21 @@ submodule arcana-jobs-kinds {
             type string;
             description
               "The peer's identity";
+          }
+          leaf mtu {
+            type uint32;
+            description
+              "MTU";
+          }
+          leaf fib {
+            type uint32;
+            description
+              "Routing table";
+          }
+          leaf tunnelfib {
+            type uint32;
+            description
+              "Routing table of the tunnel's outer packets";
           }
           leaf persist {
             type boolean;

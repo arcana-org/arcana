@@ -281,6 +281,9 @@ module: arcana-jobs
     |  |     |  |     +---w start-action?    enumeration
     |  |     |  |     +---w local-id?        string
     |  |     |  |     +---w remote-id?       string
+    |  |     |  |     +---w mtu?             uint32
+    |  |     |  |     +---w fib?             uint32
+    |  |     |  |     +---w tunnelfib?       uint32
     |  |     |  |     +---w persist?         boolean
     |  |     |  +--:(pkg-install)
     |  |     |  |  +---w pkg-install!
@@ -690,6 +693,9 @@ module: arcana-jobs
        |  |  |  |     +---w start-action?    enumeration
        |  |  |  |     +---w local-id?        string
        |  |  |  |     +---w remote-id?       string
+       |  |  |  |     +---w mtu?             uint32
+       |  |  |  |     +---w fib?             uint32
+       |  |  |  |     +---w tunnelfib?       uint32
        |  |  |  |     +---w persist?         boolean
        |  |  |  +--:(pkg-install)
        |  |  |  |  +---w pkg-install!

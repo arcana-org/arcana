@@ -19,6 +19,7 @@
 
 #include <net/if.h>
 #include <net/if_dl.h>
+#include <net/if_ipsec.h>
 #include <net/if_types.h>
 #include <netinet/in.h>
 #include <netinet6/in6_var.h>
@@ -48,8 +49,7 @@ static const char	*ifq(struct work *, const char *, const char *,
 			    const char *);
 static bool		 host_is_up(const char *, bool *);
 static void		 host_current(const char *, unsigned int *, int *, int *,
-			    char *,
-			    size_t);
+			    char *, size_t, uint32_t *);
 
 static const struct {
 	unsigned int	 bit;
@@ -678,10 +678,10 @@ do_if_state(struct work *w, const char *ifname, bool up, const char **errp)
 	return (do_if_state_tracked(w, ifname, up, NULL, errp));
 }
 
-/* The MTU and the description an interface has now, here. */
+/* Read MTU and FIBs, and either the description or the IPsec reqid. */
 static void
 host_current(const char *ifname, unsigned int *mtup, int *fibp, int *tfibp,
-    char *descr, size_t len)
+    char *descr, size_t len, uint32_t *reqid)
 {
 	struct ifreq	ifr;
 	char		buf[256];
@@ -689,7 +689,10 @@ host_current(const char *ifname, unsigned int *mtup, int *fibp, int *tfibp,
 
 	*mtup = 0;
 	*fibp = *tfibp = -1;
-	descr[0] = '\0';
+	if (reqid != NULL)
+		*reqid = 0;
+	else
+		descr[0] = '\0';
 	if ((s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0)) == -1 &&
 	    (s = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0)) == -1)
 		return;
@@ -704,6 +707,13 @@ host_current(const char *ifname, unsigned int *mtup, int *fibp, int *tfibp,
 		*tfibp = (int)ifr.ifr_fib;
 	memset(&ifr, 0, sizeof(ifr));
 	strlcpy(ifr.ifr_name, ifname, sizeof(ifr.ifr_name));
+	if (reqid != NULL) {
+		ifr.ifr_data = (caddr_t)reqid;
+		if (ioctl(s, IPSECGREQID, &ifr) == -1)
+			*reqid = 0;
+		close(s);
+		return;
+	}
 	ifr.ifr_buffer.buffer = buf;
 	ifr.ifr_buffer.length = sizeof(buf);
 	if (ioctl(s, SIOCGIFDESCR, &ifr) == 0 && ifr.ifr_buffer.buffer == buf &&
@@ -1961,10 +1971,39 @@ routes_text(const char *fibs)
 	return (out);
 }
 
+/* A preparatory clone may not have addresses or be in use by any FIB. */
+static bool
+ipsec_unused(const char *ifname, const char *arg)
+{
+	struct ifaddrs	*head, *a;
+	const char	*err;
+	unsigned int	 idx;
+	bool		 found;
+
+	idx = (unsigned int)strtonum(arg, 1, UINT_MAX, &err);
+	if (err != NULL || if_nametoindex(ifname) != idx ||
+	    rt_if_unused(idx) != 0 || getifaddrs(&head) != 0)
+		return (false);
+	found = false;
+	for (a = head; a != NULL; a = a->ifa_next) {
+		if (strcmp(a->ifa_name, ifname) != 0)
+			continue;
+		if (a->ifa_addr == NULL || a->ifa_addr->sa_family != AF_LINK ||
+		    (a->ifa_flags & (IFF_UP | IFF_DRV_RUNNING)) != 0 ||
+		    ((struct sockaddr_dl *)(void *)a->ifa_addr)->sdl_index != idx) {
+			found = false;
+			break;
+		}
+		found = true;
+	}
+	freeifaddrs(head);
+	return (found && if_nametoindex(ifname) == idx);
+}
+
 /*
  * What the daemon asks of the interfaces in its own process, answered
  * as text: the same question is put to the helper when it is about a
- * jail.  what is interfaces (arg the family), exists, current, up,
+ * jail.  what is interfaces (arg the family), exists, current, ipsec-current, up,
  * prefix (arg the address), counters (arg the interfaces) or routes
  * (arg the FIBs).  malloc(3)ed; NULL when it cannot be told.
  */
@@ -1999,8 +2038,24 @@ ifq_text(const char *what, const char *ifname, const char *arg)
 		;
 	} else if (strcmp(what, "exists") == 0) {
 		out = strdup(if_nametoindex(ifname) != 0 ? "1" : "0");
+	} else if (strcmp(what, "ipsec-unused") == 0 && arg != NULL) {
+		if (ipsec_unused(ifname, arg))
+			out = strdup("unused");
+	} else if (strcmp(what, "ipsec-current") == 0) {
+		unsigned int	 idx;
+		uint32_t	 reqid;
+
+		/* The index is meaningful only in the selected VNET. */
+		idx = if_nametoindex(ifname);
+		host_current(ifname, &mtu, &fib, &tfib, NULL, 0, &reqid);
+		if (idx != 0 && idx == if_nametoindex(ifname) && reqid != 0 &&
+		    mtu != 0 && fib >= 0 && tfib >= 0 &&
+		    asprintf(&out, "%u %u %u %d %d", idx, reqid, mtu, fib,
+		    tfib) == -1)
+			out = NULL;
 	} else if (strcmp(what, "current") == 0) {
-		host_current(ifname, &mtu, &fib, &tfib, descr, sizeof(descr));
+		host_current(ifname, &mtu, &fib, &tfib, descr, sizeof(descr),
+		    NULL);
 		if (asprintf(&out, "%u\t%d\t%d\t%s", mtu, fib, tfib, descr) ==
 		    -1)
 			out = NULL;

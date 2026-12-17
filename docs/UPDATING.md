@@ -12,6 +12,148 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Agent 0.352.51
+
+The new `ipsec route-stage` can add one child to an existing IKEv2
+parent without editing its file or installing a marker. It requires an
+existing `ipsecN` with the matching reqid. The parent must have explicit
+IKE identities and be present both on disk and in strongSwan. The main
+`swanctl.conf` must include `conf.d/*.conf` once at top level. See
+[strongSwan configuration files](https://docs.strongswan.org/docs/latest/swanctl/swanctlDir.html)
+and [section merging](https://docs.strongswan.org/docs/latest/config/strongswanConf.html#_including_files).
+
+Preview a disjoint pair of selectors with this command.
+
+```sh
+arcanactl -n -s ipsec route-stage edge routed ipsec7 reqid 77 \
+    local-ts 10.0.1.0/24 remote-ts 10.0.2.0/24
+```
+
+For dual-stack transit use `0.0.0.0/0,::/0` explicitly on both sides and
+a separately selectable parent without sibling children. Use `-j JAIL`
+for a VNET. Replace `-n -s` with `-q -s -W 90` for separate confirmation.
+Check `arcanactl job ID` before `arcanactl job -w ID`. Until confirmation
+there is no new file. Cancellation, expiry or a change to the source
+inventory leaves the pending change unpublished. A confirmed job creates
+only `conf.d/arcana.route.77.conf`. After revoking any watch and stopping
+the child, `route-remove` can remove the unchanged file on confirmation.
+
+If the numbered interface does not yet exist in the target VNET, use
+`ipsec route-prepare`. It runs the same parent and selector checks as
+`route-stage`. Specify the MTU and both FIBs, including zero. Preview
+both interface commands and the proposed child with
+
+```sh
+arcanactl -n -s ipsec route-prepare edge routed ipsec7 reqid 77 \
+    local-ts 10.0.1.0/24 remote-ts 10.0.2.0/24 mtu 1380 fib 0 tunnelfib 2
+```
+
+Replace `-n -s` with `-q -s -W 90` to create the interface down and
+unbound. Inspect its random description and `arcanactl job ID` before
+`arcanactl job -w ID` publishes the child file. The interface stays down.
+The operator handles reload, activation and boot persistence. Arcana
+leaves `rc.conf` alone. A later `route-remove` leaves the interface intact.
+
+Cancellation or timeout removes the clone only while its index,
+description and settings match and it remains down, unbound and free
+of addresses, referring routes and active strongSwan children. The kernel
+does not lock the interface across the checks and deletion. Avoid concurrent
+interface and routing edits. A refused rollback or agent crash
+can leave a clone behind. Inspect it before manual cleanup. This path
+has yet to be verified in a privileged FreeBSD lab.
+
+### Dedicated IKE for dual-stack transit
+
+Use `ipsec route-transit` to stage a **new** parent when narrower GRE
+selectors would overlap a full-range child. This form requires the same
+existing top-level `include conf.d/*.conf`. It never adopts a parent,
+rewrites an existing child, reloads the daemon or installs a route.
+
+```sh
+arcanactl -n -s ipsec route-transit transit internet ipsec7 reqid 77 \
+    local %any remote 192.0.2.9 \
+    local-id transit-a.invalid remote-id transit-b.invalid \
+    local-ts 0.0.0.0/0,::/0 remote-ts 0.0.0.0/0,::/0 \
+    mtu 1380 fib 0 tunnelfib 2
+```
+
+Omit the final three settings together for an existing interface with
+the same reqid. At most one endpoint can be `%any`. A responder can use
+a fixed local address and `remote %any`. The two explicit DNS-style IKE
+identities must differ from each other and from the corresponding IDs
+of all other connections and active SAs. Unrelated peers may also have
+literal address identities. Ambiguous identities block publication.
+The daemon must already have suitable credentials on each peer.
+Arcana adds no keys, certificates or trust settings. A preview cannot
+prove that authentication will succeed.
+
+Confirmation publishes the dedicated IKEv2 parent and its only child
+as one file. It specifies `unique = keep`, `auth = pubkey` on each side,
+a fixed reqid, `policies = no` and `start_action = none`. Once loaded,
+a responder can still accept a connection. See the
+[strongSwan connection settings](https://docs.strongswan.org/docs/latest/swanctl/swanctlConf.html).
+Keep rollout on hold. The
+[daemon's connection listing](https://github.com/strongswan/strongswan/blob/master/src/libcharon/plugins/vici/vici_query.c)
+does not establish the child's effective policy settings, configured
+reqid or absence of a global kernel route. A matching installed ESP
+child is required for synchronization. `route-remove` requires this
+dedicated parent to be unloaded and its SAs gone. It leaves the interface
+in place.
+
+While a reserved or generated route file is present, the agent blocks
+legacy IPsec edits that require a global reload in that VNET. It also
+blocks legacy up/down operations on the protected names, including an
+inverse requested after the reservation appeared.
+
+### Configuration checks and endpoint watches
+
+The scanner accepts a restricted, multiline configuration with a single
+definition per parent, ordinary local and remote authentication blocks
+and simple sibling CIDRs. It refuses references, nested includes, unsafe
+files and ambiguous definitions. The check covers the selected configuration
+directory only. It cannot detect other configurations loaded via an
+alternate path or verify both peers. Do not mix this mode with a reserved
+include for the same reqid. File changes leave the daemon alone. An outside
+reload can consume a confirmed file. Keep the parent, identities and
+configuration path stable until removal.
+
+Endpoint updates are opt-in for an existing `ipsecN` interface and
+managed child include. Loading the configuration and bringing up the
+child are still outside these jobs. Generated overlays are checked
+against their source tree again during synchronization and enrollment. Keep rollout on hold pending the
+[remaining IPsec work](TODO.md). No connection is enrolled on upgrade.
+
+Preview enrollment with `arcanactl -n -s ipsec route-watch edge routed ipsec7 reqid 77`.
+Use `-j JAIL` for a VNET jail. Both IKE identities must be explicit and
+the matching ESP tunnel must already be installed. For separate
+confirmation, replace `-n -s` with `-q -s -W 90`. Check the initial
+endpoint change before confirming with `arcanactl job -w ID`. Cancellation
+or timeout attempts to undo that change and leaves no registration.
+
+Confirmed watches persist in the host's private
+`/usr/local/etc/arcana/ipsec-watch.conf` (up to 32 entries). The agent
+checks at startup, every 30 seconds by default, on host address and
+PF_KEY notifications and on strongSwan IKE and CHILD_SA events.
+The agent subscribes in each enrolled VNET. Events trigger fresh SA
+reads. Their contents never supply addresses. If the event stream fails,
+polling continues while the agent tries to reconnect. Use
+`--ipsec-vici off` to rely on polling and kernel notifications.
+Set `--ipsec-watch 0` to suspend checks and
+new enrollment. Use `--ipsec-watch-file` to select a different host file.
+
+A scoped helper verifies the interface index, reqid, MTU and both FIBs.
+A missing FIB in the interface listing counts as zero only if the kernel
+reports zero. A changed index blocks confirmation or endpoint rollback.
+The agent records the index in the digest of the last verified endpoints.
+An independent tunnel edit or change of index, jail root, IKE identities
+or managed include, or an interruption between a tunnel change and
+saving its digest suspends
+updates for that registration. Inspect the live tunnel and installed SAs
+before resuming. Before editing the include, syncing manually, removing
+the child or enrolling again, confirm `arcanactl -s ipsec route-unwatch edge routed ipsec7 reqid 77`
+with the original jail selection. This removes only the host registration,
+even if the jail is offline. The live endpoints stay in place.
+
 ## Agent 0.352.50
 
 The new `ipsec route-add`, `route-remove` and `route-sync` jobs work with
@@ -42,8 +184,8 @@ routes. The owner must stop the dedicated child before staging removal
 and reload after confirmation.
 
 Run `arcanactl -n -s ipsec route-sync edge routed ipsec7 reqid 77` to
-preview the live endpoint change. Arrange event-driven and periodic
-syncs after activation. Arcana installs no watcher. Verify the endpoints,
+preview the live endpoint change. This command runs once. For automatic
+updates see Agent 0.352.51 above. Verify the endpoints,
 FIBs and MTU independently. Use `arcanactl -n job-cancel ID` to preview
 rollback. Cancellation or timeout attempts to restore the previous file
 or endpoints if the job's result is still in place. Compare the final

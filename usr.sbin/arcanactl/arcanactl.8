@@ -3,7 +3,7 @@
 .\"
 .\" Copyright (c) 2026 Pouria Mousavizadeh Tehrani <pouria@FreeBSD.org>
 .\"
-.Dd December 17, 2026
+.Dd December 18, 2026
 .Dt ARCANACTL 8
 .Os
 .Sh NAME
@@ -147,7 +147,9 @@ Only
 .Cm kmod , reboot , pkg-upgrade , pkg-install , pkg-audit-fetch ,
 .Cm pkg-bootstrap , instance-restart ,
 .Cm sslproxy Pq not Cm conf ,
-.Cm ipsec route-add , ipsec route-remove , ipsec route-sync ,
+.Cm ipsec route-add , ipsec route-stage , ipsec route-prepare ,
+.Cm ipsec route-transit , ipsec route-remove , ipsec route-sync ,
+.Cm ipsec route-watch , ipsec route-unwatch ,
 .Cm zfs snapshot , zfs destroy , zpool scrub , zpool scrub-stop
 and
 .Cm job-cancel
@@ -3534,7 +3536,8 @@ For dual-stack transit, specify
 explicitly for both lists on a dedicated IKEv2 connection without
 other children.
 Arcana requires explicit local and remote IKE identities for this pair
-and rejects indistinguishable loaded connections.
+and rejects indistinguishable loaded connections or active IKE SAs,
+including ones that survived a configuration reload.
 Verify that both peers distinguish its IKE identities from the connection
 carrying GRE.
 The local reqid and
@@ -3545,7 +3548,7 @@ The child has
 .Li start_action = none .
 Arcana adds no routes and leaves policy installation to the interface.
 .Pp
-These three route commands accept
+All IPsec route commands accept
 .Fl n
 for preview and require
 .Fl s
@@ -3566,8 +3569,123 @@ only if the job's result is still in place.
 Check the final job state and compare the file or interface with the
 original.
 The timer does not survive agent failure or restart.
+.Pp
+A reserved include or generated route file in this VNET blocks older
+IPsec commands that reload all connections.
+The older
+.Cm ipsec up
+and
+.Cm ipsec down
+commands also refuse the protected parent and child names.
+This protection extends to a pending job's inverse.
+.It Cm ipsec route-stage Ar conn child interface Cm reqid Ar n Cm local-ts Ar list Cm remote-ts Ar list
+Extend one operator-managed IKEv2 connection with a separate file.
+The selector, existing interface and safe job requirements of
+.Cm route-add
+apply.
+This form requires no reserved marker.
+The main
+.Pa swanctl.conf
+must contain exactly one top-level
+.Li include conf.d/*.conf
+and the selected parent must have explicit local and remote IKE
+identities matching the loaded connection.
+The agent checks inactive configurations in that directory as well.
+It accepts simple multiline definitions and rejects inheritance,
+nested includes and ambiguous or unsupported syntax.
+Check other configuration paths separately.
+.Pp
+With reqid 77 the agent creates
+.Pa conf.d/arcana.route.77.conf
+only after confirmation, after rechecking the original files, active
+connections, policies, SAs and interface.
+The file extends just the named parent's children.
+No credential, parent file, daemon state or route is changed.
+Use
+.Fl q
+for a separate confirmation.
+Cancellation or expiry before confirmation discards the proposal.
+.It Cm ipsec route-prepare Ar conn child interface Cm reqid Ar n Cm local-ts Ar list Cm remote-ts Ar list Cm mtu Ar n Cm fib Ar n Cm tunnelfib Ar n
+Use the checks of
+.Cm route-stage
+with a new, numbered
+.Li ipsec Ns Ar N
+interface.
+The name must be free in the selected VNET.
+Specify the MTU and both FIBs, even when a FIB is zero.
+Preview creation and configuration with
+.Fl n Fl s .
+With
+.Fl q Fl s Fl W Li 90 ,
+the job creates a down interface without tunnel endpoints and sets
+a random description to identify it.
+The child file remains unpublished while the job waits.
+Inspect the interface and
+.Cm job Ar id
+before confirming with
+.Cm job Fl w Ar id .
+Confirmation publishes the child file and leaves the interface down.
+The job leaves the daemon and
+.Pa rc.conf
+unchanged.
+.Pp
+Cancellation or timeout destroys the clone only if its index,
+description and settings still match and it remains down, unbound,
+without addresses, referring routes or active strongSwan children.
+These checks cannot exclude a concurrent change by another administrator.
+If the checks are inconclusive or the agent crashes, inspect the
+interface before removing it manually.
+.Cm route-remove
+removes only the child file and leaves the clone in place.
+.It Cm ipsec route-transit Ar conn child interface Cm reqid Ar n Cm local Ar address Cm remote Ar address Cm local-id Ar id Cm remote-id Ar id Cm local-ts Ar list Cm remote-ts Ar list Oo Cm mtu Ar n Cm fib Ar n Cm tunnelfib Ar n Oc
+Stage a new dedicated IKEv2 connection with one ESP tunnel child in
+a separate file named for the reqid, for example
+.Pa conf.d/arcana.route.77.conf .
+Use the existing interface as for
+.Cm route-stage ,
+or specify the MTU and both FIBs to create a down interface as for
+.Cm route-prepare .
+The same top-level include, ownership checks and confirmation rules apply.
+Specify
+.Li 0.0.0.0/0,::/0
+for each list.
+Use literal addresses of the same family.
+One may be
+.Li %any
+for a roaming initiator or a responder with a dynamic peer.
+.Pp
+Use different, explicit DNS-style IKE identities on the two sides.
+Both must be separate from the corresponding identities of existing
+connections and SAs.
+The agent accepts explicit DNS-style or literal address identities
+on those other connections.
+The new parent uses public-key authentication and
+.Li unique = keep .
+Both peers must already have suitable credentials and trust settings.
+The agent neither selects credential files nor tests authentication.
+It checks the selected configuration directory and daemon, not the
+peer or the effective kernel policy table.
+.Pp
+Confirmation publishes the file without loading it.
+.Li start_action = none
+prevents automatic initiation but does not prevent responding after a load.
+Do not activate until both peers have verified IKE selection, the
+absence of global policies and routes, and continued GRE operation.
 .It Cm ipsec route-remove Ar conn child interface Cm reqid Ar n
-Restore the marker alone in the unchanged child include.
+For a child added by
+.Cm route-stage
+or
+.Cm route-prepare ,
+remove only the unchanged generated file on confirmation.
+For
+.Cm route-transit ,
+the file contains both the dedicated parent and child.
+Removal requires that the parent is no longer loaded and no matching
+SAs remain.
+It does not destroy the interface.
+For
+.Cm route-add ,
+restore the marker alone in the unchanged child include.
 First stop the dedicated child through its owner.
 An active SA prevents removal.
 Neither staging nor rollback reloads strongSwan.
@@ -3578,17 +3696,54 @@ Verify the other SAs after the reload.
 Set only the live tunnel ends from the established IKE SA with the
 matching installed ESP child.
 The loaded and negotiated selectors must match the include.
+For a generated file, the source tree must still pass its ownership checks.
 Use the local address in the VNET, even behind NAT.
-Check the RUNNING flag and read back the endpoints, MTU, FIB and tunnel FIB.
+Check the RUNNING flag and read back the endpoints.
+The agent verifies the interface index, reqid, MTU and both FIBs in the
+target VNET, including default FIBs omitted by
+.Xr ifconfig 8 .
+An incomplete read blocks the change.
+Confirmation and rollback refuse to modify a different interface index.
 If the original local address disappeared, rollback may leave the old
 tunnel offline and report failure.
 The endpoint source is strongSwan's VICI listing.
 This check does not independently verify the kernel SAs or traffic flow.
 Missing SAs or conflicting installed endpoints leave the tunnel alone.
 Retry after rekey or reconnect.
-Arrange to run this command after address or SA changes and periodically
-to recover from missed events.
-No watcher is installed.
+This command runs once.
+.It Cm ipsec route-watch Ar conn child interface Cm reqid Ar n
+Perform an initial
+.Cm route-sync
+and, on confirmation, keep the tunnel ends up to date.
+The managed include, explicit local and remote IKE identities and a
+matching installed ESP tunnel are required.
+Use
+.Fl j
+for a VNET jail.
+Cancellation or timeout before confirmation leaves the tunnel
+unenrolled and attempts to undo the initial endpoint change.
+.Pp
+Confirmed watches survive agent restarts.
+The agent checks at startup, periodically and after host address,
+kernel IPsec or strongSwan events.
+Each check reads the current SAs in the target VNET.
+A change to the interface index, jail root, IKE identities or include,
+or an independent change to the tunnel endpoints, prevents updates.
+Inspect the live state before removing the registration and enrolling
+again.
+See
+.Xr arcana-agent 8
+for the interval and registration file.
+.It Cm ipsec route-unwatch Ar conn child interface Cm reqid Ar n
+Remove the registration before a manual
+.Cm route-sync ,
+editing the managed include, changing identities or enrolling the
+tunnel again.
+Use the original
+.Fl j
+selection even if that jail is offline.
+Only the host's registration changes.
+The current tunnel ends, child and SAs stay in place.
 .It Cm ipsec unconn | up | down Ar name
 Take the connection away, its security associations ended first; start
 them; end them.

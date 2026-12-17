@@ -40,6 +40,8 @@
  * spaces, are there when the host has none of the name, so that the
  * tests' documents may name a host's network card (vtnet0) on a host
  * whose cards are called otherwise.
+ * FAKE_IPSEC_IOCTL instead isolates a single scope-helper invocation:
+ * its only interface is ipsec7 and its datagram socket is /dev/null.
  *
  * And sysctl(3)'s reads of the values FAKESYSCTL names, as
  * "net.add_addr_allfibs=0 kern.hostname=lab" (separated by spaces): the
@@ -95,6 +97,7 @@
 #include <sys/user.h>
 
 #include <net/if.h>
+#include <net/if_ipsec.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/ip_fw.h>
@@ -1126,13 +1129,34 @@ fake_if_index(const char *ifname)
 	return (0);
 }
 
+/* Check the preload on an invocation without an interface query first. */
+static void __attribute__((constructor))
+ipsec_probe(void)
+{
+	const char	*mode;
+
+	mode = getenv("FAKE_IPSEC_IOCTL");
+	if (mode != NULL && strcmp(mode, "probe") == 0)
+		_exit(73);
+}
+
 /* The host's interface, or one FAKEIFS names: an index past the host's. */
 unsigned int
 if_nametoindex(const char *ifname)
 {
+	static unsigned int reads;
 	unsigned int	(*realf)(const char *);
 	unsigned int	 idx;
+	const char	*mode;
 
+	if ((mode = getenv("FAKE_IPSEC_IOCTL")) != NULL) {
+		if (strcmp(ifname, "ipsec7") != 0 ||
+		    strcmp(mode, "missing") == 0) {
+			errno = ENXIO;
+			return (0);
+		}
+		return (strcmp(mode, "index") == 0 && reads++ != 0 ? 18 : 17);
+	}
 	if ((realf = (unsigned int (*)(const char *))dlsym(RTLD_NEXT,
 	    "if_nametoindex")) != NULL && (idx = realf(ifname)) != 0)
 		return (idx);
@@ -1158,13 +1182,60 @@ fake_if_value(const char *dir, const char *name, const char *field, char *buf,
 	return (read);
 }
 
+static int ipsec_fd = -1;
+
+/* Even an unsuccessful query may have touched its output buffer. */
+static int
+ipsec_ioctl(const char *mode, int fd, unsigned long request, struct ifreq *ifr)
+{
+	const char	*field;
+	uint32_t	 reqid;
+
+	if (fd < 0 || fd != ipsec_fd || ifr == NULL ||
+	    strncmp(ifr->ifr_name, "ipsec7", IFNAMSIZ) != 0) {
+		errno = ENXIO;
+		return (-1);
+	}
+	switch (request) {
+	case SIOCGIFMTU:
+		field = "mtu";
+		ifr->ifr_mtu = 1380;
+		break;
+	case SIOCGIFFIB:
+		field = "fib";
+		ifr->ifr_fib = strcmp(mode, "zero") == 0 ? 0 : 1;
+		break;
+	case SIOCGTUNFIB:
+		field = "tunnelfib";
+		ifr->ifr_fib = strcmp(mode, "zero") == 0 ? 0 : 2;
+		break;
+	case IPSECGREQID:
+		field = "reqid";
+		if (ifr->ifr_data == NULL) {
+			errno = EFAULT;
+			return (-1);
+		}
+		reqid = strcmp(mode, "unbound") == 0 ? 0 : 77;
+		memcpy(ifr->ifr_data, &reqid, sizeof(reqid));
+		break;
+	default:
+		errno = ENOTTY;
+		return (-1);
+	}
+	if (strcmp(mode, field) == 0) {
+		errno = EIO;
+		return (-1);
+	}
+	return (0);
+}
+
 int
 ioctl(int fd, unsigned long request, ...)
 {
 	typedef int ioctl_fn(int, unsigned long, ...);
 	ioctl_fn	*real;
 	struct ifreq	*ifr;
-	const char	*dir;
+	const char	*dir, *mode;
 	void		*arg;
 	va_list		 ap;
 	char		 buf[256];
@@ -1172,6 +1243,8 @@ ioctl(int fd, unsigned long request, ...)
 	va_start(ap, request);
 	arg = va_arg(ap, void *);
 	va_end(ap);
+	if ((mode = getenv("FAKE_IPSEC_IOCTL")) != NULL)
+		return (ipsec_ioctl(mode, fd, request, arg));
 	real = (ioctl_fn *)dlsym(RTLD_NEXT, "ioctl");
 	if (real == NULL) {
 		errno = ENOSYS;
@@ -1527,8 +1600,20 @@ int
 socket(int domain, int type, int protocol)
 {
 	socket_fn	*realf;
+	const char	*mode;
 	int		 fd;
 
+	if ((mode = getenv("FAKE_IPSEC_IOCTL")) != NULL) {
+		if ((domain != AF_INET && domain != AF_INET6) ||
+		    type != (SOCK_DGRAM | SOCK_CLOEXEC) || protocol != 0 ||
+		    strcmp(mode, "socket") == 0 ||
+		    (domain == AF_INET && strcmp(mode, "inet6") == 0)) {
+			errno = EAFNOSUPPORT;
+			return (-1);
+		}
+		ipsec_fd = open(_PATH_DEVNULL, O_RDWR | O_CLOEXEC);
+		return (ipsec_fd);
+	}
 	if (getenv("FAKEIPFW") != NULL && domain == AF_INET &&
 	    (type & ~(SOCK_CLOEXEC | SOCK_NONBLOCK)) == SOCK_RAW &&
 	    protocol == IPPROTO_RAW) {
@@ -2400,6 +2485,29 @@ fsync(int fd)
 
 	if ((sync = (int (*)(int))real("fsync")) == NULL)
 		return (-1);
+	if (getenv("FAKE_IPSEC_OVERLAY_SYNC") != NULL &&
+	    fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) &&
+	    unlinkat(fd, "reserve-during-sync", 0) == 0) {
+		marker = open("swanctl/arcana-routes/77.conf",
+		    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+		if (marker == -1)
+			return (-1);
+		(void)write(marker, "# external\n", 11);
+		close(marker);
+	}
+	if (getenv("FAKE_IPSEC_OVERLAY_SYNC") != NULL &&
+	    fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) &&
+	    unlinkat(fd, "fail-overlay-sync", 0) == 0) {
+		errno = EIO;
+		return (-1);
+	}
+	if (getenv("FAKE_IPSEC_WATCH_SYNC") != NULL &&
+	    fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) &&
+	    faccessat(fd, "ipsec-watch.conf", F_OK, 0) == 0 &&
+	    unlinkat(fd, "fail-watch-directory-sync", 0) == 0) {
+		errno = EIO;
+		return (-1);
+	}
 	if (getenv("FAKE_SPARSE_RC_REPLACE") != NULL &&
 	    file_is(fd, ".rc.conf.", true) &&
 	    unlink("edit-sparse-during-save") == 0) {

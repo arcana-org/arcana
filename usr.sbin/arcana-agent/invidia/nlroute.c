@@ -59,6 +59,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -521,33 +523,45 @@ route_rows(struct rl *c, struct snl_state *ss, struct nlmsghdr *hdr)
 	}
 }
 
+/* Include RTA_TABLE even for FIB 0: its absence can mean all FIBs. */
 static int
-routes(struct rl *c, struct snl_state *ss, int af, uint32_t fib)
+rt_dump_start(struct snl_state *ss, uint32_t fib, int af, uint32_t *seq)
 {
 	struct {
 		struct nlmsghdr	hdr;
-		struct rtmsg	rtmsg;
-		struct nlattr	nla_fib;
+		struct rtmsg	rtm;
+		struct nlattr	nla;
 		uint32_t	fib;
-	}			 msg;
-	struct snl_errmsg_data	 e = { 0 };
-	struct nlmsghdr		*hdr;
+	} msg;
 
 	memset(&msg, 0, sizeof(msg));
 	msg.hdr.nlmsg_type = RTM_GETROUTE;
 	msg.hdr.nlmsg_flags = NLM_F_DUMP | NLM_F_REQUEST;
-	msg.hdr.nlmsg_seq = snl_get_seq(ss);
+	*seq = snl_get_seq(ss);
+	msg.hdr.nlmsg_seq = *seq;
 	msg.hdr.nlmsg_len = sizeof(msg);
-	msg.rtmsg.rtm_family = (unsigned char)af;
-	msg.nla_fib.nla_len = sizeof(struct nlattr) + sizeof(uint32_t);
-	msg.nla_fib.nla_type = RTA_TABLE;
+	msg.rtm.rtm_family = (unsigned char)af;
+	msg.nla.nla_len = sizeof(struct nlattr) + sizeof(uint32_t);
+	msg.nla.nla_type = RTA_TABLE;
 	msg.fib = fib;
-	if (!snl_send_message(ss, &msg.hdr)) {
-		fprintf(stderr, "netlink: %s\n", strerror(errno));
+	if (!snl_send_message(ss, &msg.hdr))
+		return (errno != 0 ? errno : EIO);
+	return (0);
+}
+
+static int
+routes(struct rl *c, struct snl_state *ss, int af, uint32_t fib)
+{
+	struct snl_errmsg_data	 e = { 0 };
+	struct nlmsghdr		*hdr;
+	uint32_t		 seq;
+	int			 error;
+
+	if ((error = rt_dump_start(ss, fib, af, &seq)) != 0) {
+		fprintf(stderr, "netlink: %s\n", strerror(error));
 		return (1);
 	}
-	while ((hdr = snl_read_reply_multi(ss, msg.hdr.nlmsg_seq, &e)) !=
-	    NULL) {
+	while ((hdr = snl_read_reply_multi(ss, seq, &e)) != NULL) {
 		route_rows(c, ss, hdr);
 		snl_clear_lb(ss);
 	}
@@ -1384,6 +1398,7 @@ watch_read(struct watched *wd)
 		case NL_RTM_NEWADDR:
 		case NL_RTM_DELADDR:
 			watch_addr(wd, hdr, hdr->nlmsg_type == NL_RTM_DELADDR);
+			ipsec_watch_wake();
 			break;
 		}
 		snl_clear_lb(&wd->ss);
@@ -1636,36 +1651,21 @@ route_watch_start(void)
 int
 rt_count(int fib, int af, uint32_t *np)
 {
-	struct {
-		struct nlmsghdr	hdr;
-		struct rtmsg	rtm;
-		struct nlattr	nla;
-		uint32_t	fib;
-	} msg;
-	struct snl_errmsg_data e = { 0 };
-	struct snl_state ss;
-	struct nlmsghdr *hdr;
-	const struct rtmsg *rtm;
-	uint32_t n = 0;
+	struct snl_errmsg_data	 e = { 0 };
+	struct snl_state	 ss;
+	struct nlmsghdr		*hdr;
+	const struct rtmsg	*rtm;
+	uint32_t		 n, seq;
+	int			 error;
 
-	*np = 0;
+	*np = n = 0;
 	if (!snl_init(&ss, NETLINK_ROUTE))
 		return (errno != 0 ? errno : EIO);
-	memset(&msg, 0, sizeof(msg));
-	msg.hdr.nlmsg_type = RTM_GETROUTE;
-	msg.hdr.nlmsg_flags = NLM_F_DUMP | NLM_F_REQUEST;
-	msg.hdr.nlmsg_seq = snl_get_seq(&ss);
-	msg.hdr.nlmsg_len = sizeof(msg);
-	msg.rtm.rtm_family = af;
-	msg.nla.nla_len = sizeof(struct nlattr) + sizeof(uint32_t);
-	msg.nla.nla_type = RTA_TABLE;
-	msg.fib = (uint32_t)fib;
-	if (!snl_send_message(&ss, &msg.hdr)) {
+	if ((error = rt_dump_start(&ss, (uint32_t)fib, af, &seq)) != 0) {
 		snl_free(&ss);
-		return (errno != 0 ? errno : EIO);
+		return (error);
 	}
-	while ((hdr = snl_read_reply_multi(&ss, msg.hdr.nlmsg_seq, &e)) !=
-	    NULL) {
+	while ((hdr = snl_read_reply_multi(&ss, seq, &e)) != NULL) {
 		rtm = (const struct rtmsg *)(const void *)(hdr + 1);
 		if (hdr->nlmsg_type == RTM_NEWROUTE && hdr->nlmsg_len >=
 		    NLMSG_LENGTH(sizeof(*rtm)) && rtm->rtm_family == af)
@@ -1677,4 +1677,206 @@ rt_count(int fib, int af, uint32_t *np)
 		return (e.error);
 	*np = n;
 	return (0);
+}
+
+/*
+ * A display parser may ignore a malformed tail or replace a repeated
+ * attribute. For a destroy guard require one explicit FIB and exactly
+ * one output interface or one complete array of inline next hops.
+ * An unresolved nexthop ID alone is insufficient. Ignore nonpath data.
+ */
+static int
+rt_path_attrs(struct snl_state *ss, char *p, size_t left, uint32_t fib,
+    uint32_t index, const struct rtmsg *rtm)
+{
+	struct nlattr		*a;
+	struct rtnexthop	*nh;
+	char			*data;
+	size_t			 len, step;
+	uint32_t		 value;
+	int			 error;
+	bool			 dst, table, path;
+
+	dst = table = path = false;
+	while (left != 0) {
+		a = (struct nlattr *)(void *)p;
+		if (left < sizeof(*a) || a->nla_len < sizeof(*a) ||
+		    (step = NLA_ALIGN((size_t)a->nla_len)) > left)
+			return (EPROTO);
+		p += step;
+		left -= step;
+		switch (NLA_TYPE(a)) {
+		case NL_RTA_DST:
+			if (rtm == NULL || dst || (size_t)NLA_DATA_LEN(a) !=
+			    (rtm->rtm_family == AF_INET ? sizeof(struct in_addr) :
+			    sizeof(struct in6_addr)))
+				return (EPROTO);
+			dst = true;
+			break;
+		case NL_RTA_TABLE:
+			if (rtm == NULL || table || a->nla_type != NL_RTA_TABLE ||
+			    !snl_attr_get_uint32(ss, a, NULL, &value) ||
+			    value != fib)
+				return (EPROTO);
+			table = true;
+			break;
+		case NL_RTA_OIF:
+			if (rtm == NULL || path || a->nla_type != NL_RTA_OIF ||
+			    !snl_attr_get_uint32(ss, a, NULL, &value) ||
+			    value == 0 || value > INT_MAX)
+				return (EPROTO);
+			if (value == index)
+				return (EBUSY);
+			path = true;
+			break;
+		case NL_RTA_MULTIPATH:
+			if (rtm == NULL || path || NLA_DATA_LEN(a) == 0 ||
+			    (a->nla_type & NLA_F_NET_BYTEORDER) != 0)
+				return (EPROTO);
+			path = true;
+			data = NLA_DATA(a);
+			len = NLA_DATA_LEN(a);
+			while (len != 0) {
+				nh = (struct rtnexthop *)(void *)data;
+				if (len < sizeof(*nh) ||
+				    nh->rtnh_len < sizeof(*nh) ||
+				    (step = RTNH_ALIGN((size_t)nh->rtnh_len)) >
+				    len || nh->rtnh_ifindex <= 0 ||
+				    (nh->rtnh_flags & RTNH_F_UNRESOLVED) != 0)
+					return (EPROTO);
+				if ((uint32_t)nh->rtnh_ifindex == index)
+					return (EBUSY);
+				error = rt_path_attrs(ss, data + sizeof(*nh),
+				    nh->rtnh_len - sizeof(*nh), fib, index, NULL);
+				if (error != 0)
+					return (error);
+				data += step;
+				len -= step;
+			}
+			break;
+		}
+	}
+	if (rtm != NULL && (!table || !path || (!dst && rtm->rtm_dst_len != 0)))
+		return (EPROTO);
+	return (0);
+}
+
+static int
+rt_check_oif(struct snl_state *ss, struct nlmsghdr *hdr, int af, uint32_t fib,
+    uint32_t index)
+{
+	const struct rtmsg *rtm;
+
+	if (hdr->nlmsg_type != RTM_NEWROUTE ||
+	    (hdr->nlmsg_flags & (NLM_F_MULTI | NLM_F_DUMP_INTR)) != NLM_F_MULTI ||
+	    hdr->nlmsg_len < NLMSG_LENGTH(sizeof(*rtm)))
+		return (EPROTO);
+	rtm = NLMSG_DATA(hdr);
+	if (rtm->rtm_family != af || rtm->rtm_src_len != 0 ||
+	    rtm->rtm_dst_len > (af == AF_INET ? 32 : 128) ||
+	    (rtm->rtm_flags & RTNH_F_UNRESOLVED) != 0 ||
+	    (rtm->rtm_table != 0 && rtm->rtm_table != fib) ||
+	    rtm->rtm_type == RTN_UNSPEC || rtm->rtm_type > RTN_MAX)
+		return (EPROTO);
+	return (rt_path_attrs(ss, (char *)NLMSG_DATA(hdr) + sizeof(*rtm),
+	    NLMSG_PAYLOAD(hdr, sizeof(*rtm)), fib, index, rtm));
+}
+
+/*
+ * A partial read, truncation, overrun, unrelated reply, interrupted dump
+ * or even an ACK without an explicit successful DONE cannot authorize a
+ * destroy. Use snl's buffer but check recvmsg flags and all message sizes.
+ */
+static int
+rt_check_dump(struct snl_state *ss, int fib, int af, uint32_t index,
+    uint64_t deadline)
+{
+	struct sockaddr_nl	 peer;
+	struct nlmsghdr		*hdr;
+	struct pollfd		 pfd = { .fd = ss->fd, .events = POLLIN };
+	struct iovec		 iov = { .iov_base = ss->buf,
+				     .iov_len = ss->bufsize };
+	struct msghdr		 msg;
+	uint64_t		 now;
+	ssize_t			 n;
+	size_t			 off, step;
+	uint32_t		 seq;
+	int			 error, status;
+
+	if ((error = rt_dump_start(ss, (uint32_t)fib, af, &seq)) != 0)
+		return (error);
+	for (;;) {
+		now = now_us();
+		if (now >= deadline)
+			return (ETIMEDOUT);
+		error = poll(&pfd, 1, (int)((deadline - now + 999) / 1000));
+		if (error < 0)
+			return (errno != 0 ? errno : EIO);
+		if (error == 0 || pfd.revents != POLLIN)
+			return (error == 0 ? ETIMEDOUT : EIO);
+		memset(&peer, 0, sizeof(peer));
+		memset(&msg, 0, sizeof(msg));
+		msg.msg_name = &peer;
+		msg.msg_namelen = sizeof(peer);
+		msg.msg_iov = &iov;
+		msg.msg_iovlen = 1;
+		n = recvmsg(ss->fd, &msg, MSG_DONTWAIT);
+		if (n < 0)
+			return (errno != 0 ? errno : EIO);
+		if (n == 0 || (size_t)n > ss->bufsize ||
+		    (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0 ||
+		    msg.msg_namelen != sizeof(peer) ||
+		    peer.nl_family != AF_NETLINK || peer.nl_pid != 0)
+			return (EPROTO);
+		for (off = 0; off < (size_t)n; off += step) {
+			hdr = (struct nlmsghdr *)(void *)(ss->buf + off);
+			if (!NLMSG_OK(hdr, (size_t)n - off) ||
+			    (step = NLMSG_ALIGN((size_t)hdr->nlmsg_len)) >
+			    (size_t)n - off || hdr->nlmsg_seq != seq ||
+			    (hdr->nlmsg_flags & NLM_F_DUMP_INTR) != 0)
+				return (EPROTO);
+			if (hdr->nlmsg_type == NLMSG_DONE) {
+				if (off + step != (size_t)n || hdr->nlmsg_len !=
+				    NLMSG_LENGTH(sizeof(status)))
+					return (EPROTO);
+				memcpy(&status, NLMSG_DATA(hdr), sizeof(status));
+				return (status == 0 ? 0 : EIO);
+			}
+			error = rt_check_oif(ss, hdr, af, (uint32_t)fib, index);
+			if (error != 0)
+				return (error);
+		}
+	}
+}
+
+/* A point-in-time refusal check only. NLM_F_ATOMIC is ignored on FreeBSD. */
+int
+rt_if_unused(uint32_t index)
+{
+	struct snl_state	 ss;
+	uint64_t		 deadline;
+	size_t			 len;
+	int			 fib, count, after, error;
+
+	len = sizeof(count);
+	if (index == 0 ||
+	    sysctlbyname("net.fibs", &count, &len, NULL, 0) != 0 ||
+	    len != sizeof(count) || count < 1 || count > 65536)
+		return (EINVAL);
+	if (!snl_init(&ss, NETLINK_ROUTE))
+		return (errno != 0 ? errno : EIO);
+	deadline = now_us() + JAIL_READ_SEC * 1000000ULL;
+	error = 0;
+	for (fib = 0; fib < count && error == 0; fib++) {
+		error = rt_check_dump(&ss, fib, AF_INET, index, deadline);
+		if (error == 0)
+			error = rt_check_dump(&ss, fib, AF_INET6, index, deadline);
+	}
+	snl_free(&ss);
+	len = sizeof(after);
+	if (error == 0 &&
+	    (sysctlbyname("net.fibs", &after, &len, NULL, 0) != 0 ||
+	    len != sizeof(after) || count != after || now_us() >= deadline))
+		error = EAGAIN;
+	return (error);
 }

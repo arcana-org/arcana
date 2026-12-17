@@ -181,6 +181,8 @@ struct opts {
 	const char	*own_bin;	/* this program as it runs: its helpers of the host's */
 	const char	*wg_bin;
 	const char	*wg_dir;	/* where wg-quick(8) reads from */
+	const char	*ipsec_watch_file;
+	int		 ipsec_watch_s;
 	const char	*swanctl_bin;
 	const char	*squid_bin;	/* squid(8): the proxies, a plugin */
 	const char	*cicap_bin;	/* c-icap: malware scanning, a plugin */
@@ -1025,6 +1027,7 @@ bool		 if_exists(struct work *, const char *);
 const char	*if_counters_text(struct work *, const char *);
 const char	*fib_routes_text(struct work *, const char *);
 int		 rt_count(int, int, uint32_t *);
+int		 rt_if_unused(uint32_t);
 const char	*if_json(struct work *);
 int		 if_snapshot(struct work *, const char *, struct ucl_object_s **);
 int		 if_recreate(struct work *, const char *, const struct ucl_object_s *, int,
@@ -1167,6 +1170,8 @@ const char	*ipsec_check(const struct arc_job_spec *);
 enum {
 	IPSEC_CONF, IPSEC_MODEL, IPSEC_PEER, IPSEC_NFILES
 };
+void		 ipsec_watch_start(void);
+void		 ipsec_watch_wake(void);
 struct ipsec_route_change;
 struct ipsec_change {
 	struct ipsec_route_change *route;

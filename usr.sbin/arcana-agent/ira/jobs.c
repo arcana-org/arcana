@@ -35,6 +35,7 @@
 
 #include "agent.h"
 #include "collect.h"
+#include "../luxuria/ipsec_route.h"
 
 #define	SERVICE_VARS_MAX	40	/* safe service changes in a jail */
 #define	JOBS_KEPT	64	/* finished jobs remembered */
@@ -171,6 +172,10 @@ static bool
 scoped(const struct arc_job_spec *sp)
 {
 
+	/* Revocation edits only the host registry, even for a stopped jail. */
+	if (sp->kind == ARC_JOB_KIND_IPSEC && sp->verb != NULL &&
+	    strcmp(sp->verb, "route-unwatch") == 0)
+		return (false);
 	return ((sp->kind >= ARC_JOB_KIND_IF_ADDRESS && sp->kind <=
 	    ARC_JOB_KIND_BIRD) || sp->kind == ARC_JOB_KIND_IPFW || sp->kind ==
 	    ARC_JOB_KIND_BRIDGE || sp->kind == ARC_JOB_KIND_GENEVE ||
@@ -719,11 +724,13 @@ static const char *
 await_confirm(struct qjob *j)
 {
 	struct timespec	ts;
-	bool		confirmed, rejected, stopping;
+	bool		confirmed, rejected, stopping, publish;
 	const char	*why;
 	int		step;
 
-	step = step_begin(&j->w, STEP_DAEMON, "safe mode",
+	publish = ipsec_route_pending(j->ipsec_change.route);
+	step = step_begin(&j->w, STEP_DAEMON, "safe mode", publish ?
+	    "pending publication, waiting %d s for confirmation" :
 	    "the change is made; waiting %d s to hear from the client again",
 	    safe_wait(&j->spec));
 	clock_gettime(CLOCK_REALTIME, &ts);
@@ -742,7 +749,9 @@ await_confirm(struct qjob *j)
 	yang_changed(YANG_JOBS);
 	pthread_mutex_unlock(&jobs_lock);
 	if (confirmed && !rejected) {
-		step_end(&j->w, step, true, "confirmed: it stays (the timer "
+		step_end(&j->w, step, true, publish ?
+		    "confirmation received, rechecking before publication "
+		    "(the timer was %d s)" : "confirmed: it stays (the timer "
 		    "was %d s)", safe_wait(&j->spec));
 		logmsg(LOG_INFO, "job %ju: %s: confirmed", (uintmax_t)j->id,
 		    j->title);
@@ -1631,6 +1640,11 @@ confirm_apply(struct qjob *j)
 		    j->ipsec_change.route, true);
 		return (e == NULL ? NULL : undo(j, e));
 	}
+	if (j->spec.kind == ARC_JOB_KIND_IPSEC &&
+	    (strcmp(j->spec.verb, "up") == 0 ||
+	    strcmp(j->spec.verb, "down") == 0) &&
+	    undo_jail_scope(&j->w, "IPsec connection change", &e) != 0)
+		return (e);
 	if (j->spec.kind == ARC_JOB_KIND_IPSEC && strcmp(j->spec.verb,
 	    "unconn") == 0) {
 		if (undo_jail_scope(&j->w, "IPsec connection removal", &e) != 0)
@@ -1971,9 +1985,13 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 			}
 			break;
 		}
-		if (strcmp(sp->verb, "up") == 0 || strcmp(sp->verb, "down") == 0)
-			rc = ipsec_toggle(w, sp->conn, sp->verb[0] == 'd', &e);
-		else {
+		if (strcmp(sp->verb, "up") == 0 ||
+		    strcmp(sp->verb, "down") == 0) {
+			rc = undo_jail_scope(w, "IPsec connection change", &e);
+			if (rc == 0)
+				rc = ipsec_toggle(w, sp->conn,
+				    sp->verb[0] == 'd', &e);
+		} else {
 			rc = undo_files_back(j, w, &e);
 			/* The files are beneath the captured root. Check the
 			 * live jail before talking to its daemon by ID. */

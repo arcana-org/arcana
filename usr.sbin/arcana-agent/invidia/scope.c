@@ -62,6 +62,7 @@
 #include <unistd.h>
 
 #include "agent.h"
+#include "../luxuria/ipsec_socket.h"
 
 /*
  * Have w work in the jail named, when one is: it must be running and
@@ -519,6 +520,54 @@ helper_unix_socket(int jid, const char *path)
 {
 
 	return (helper_socket(jid, "unix-socket", path));
+}
+
+/*
+ * Connect to the local VICI event socket.  For a jail, even the first
+ * lookup of the socket belongs in the helper, after jail_attach(2).
+ * SCM_RIGHTS preserves O_NONBLOCK and helper_socket_st uses MSG_CMSG_CLOEXEC.
+ */
+int
+ipsec_event_socket(int jid, const char *path)
+{
+	struct sockaddr_un	sun;
+	struct stat		before, after;
+	int			fd, error;
+
+	if (jid < 0 || path == NULL || path[0] != '/') {
+		errno = EINVAL;
+		return (-1);
+	}
+	memset(&sun, 0, sizeof(sun));
+	if (strlcpy(sun.sun_path, path, sizeof(sun.sun_path)) >=
+	    sizeof(sun.sun_path)) {
+		errno = ENAMETOOLONG;
+		return (-1);
+	}
+	if (jid > 0)
+		return (helper_socket_st(jid, "ipsec-event-socket", path, NULL));
+	if (lstat(path, &before) == -1)
+		return (-1);
+	if (!S_ISSOCK(before.st_mode)) {
+		errno = ENOTSOCK;
+		return (-1);
+	}
+	sun.sun_family = AF_UNIX;
+	sun.sun_len = sizeof(sun);
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (fd == -1)
+		return (-1);
+	if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) == -1 ||
+	    lstat(path, &after) == -1)
+		error = errno;
+	else if (!S_ISSOCK(after.st_mode) || before.st_dev != after.st_dev ||
+	    before.st_ino != after.st_ino)
+		error = ESTALE;
+	else
+		return (fd);
+	close(fd);
+	errno = error;
+	return (-1);
 }
 
 /*
@@ -1298,6 +1347,16 @@ scope_helper(int argc, char **argv)
 			return (1);
 		}
 		return (fd_send(fd));
+	}
+	if (strcmp(argv[1], "ipsec-event-socket") == 0 && argc == 3 &&
+	    jid > 0) {
+		int	fd, rc;
+
+		if ((fd = ipsec_event_socket(0, argv[2])) == -1)
+			return (1);
+		rc = fd_send(fd);
+		close(fd);
+		return (rc);
 	}
 	/* A unix socket of the jail's connected to: the path as the jail
 	 * has it, which reaches nothing out of it. */

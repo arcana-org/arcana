@@ -4,25 +4,43 @@
 
 ### High priority — Arcana-only route-based IPsec deployment
 
-The current jobs stage a reserved child include and reconcile an existing
-interface on request. Keep rollout on hold until Arcana covers all four
-steps below and the complete sequence passes in disposable VNETs.
+For an existing external IKEv2 parent and interface, `ipsec route-stage`
+can extend a verified `conf.d` configuration with one file on confirmation.
+It checks loaded and dormant children and reqids in the supported source
+tree. `route-prepare` can create a new down interface, set a fixed reqid,
+MTU and both FIBs and stage that same child. Cancellation checks the
+interface identity, competing configuration, addresses and route use
+before undoing the clone. It leaves boot settings alone. `route-add`
+still supports a previously reserved include. `route-transit` can stage a
+new IKEv2 parent with a dynamic endpoint and a single dual-stack child.
+It requires distinct DNS-style IDs, existing public-key credentials and
+the standard `conf.d` include. It does not load or initiate the IKE.
+Reconcile an installed child once with `route-sync` or enroll it with `route-watch`.
+Confirmed watches survive agent restarts. The agent checks at startup,
+periodically, on host address and PF_KEY hints, and on strongSwan VICI
+events in the selected VNET. Keep rollout on hold until Arcana covers
+all four steps below and the complete sequence passes in disposable VNETs.
 
-- Provision a separately selectable IKEv2 parent for dual-stack transit
-  with dynamic endpoints on either side. Reuse operator-managed credential
-  references without exporting or changing secrets. Prove peer selection
+- Verify the staged transit parent against both peers' existing public-key
+  identities without exporting or changing secrets. Prove peer selection
   during initial negotiation, rekey, roam and reconnect with GRE active.
-- Reserve and inventory the fixed reqid across active and inactive
-  configurations. Provision the interface, marker and exactly one
-  child include with consent, preview and rollback. Preserve owner settings.
+  Refuse activation if the existing credentials cannot distinguish the
+  two IKE connections or the effective include path cannot be verified.
+- Persist and bring up the dedicated interface safely. Verify the unbound
+  clone on a real kernel and protect against external changes between the
+  final check and deletion. Add recovery for interrupted creation and
+  verified removal after confirmation. Check for inactive bindings
+  outside the standard configuration tree and validate the effective
+  strongSwan source path. Keep refusing unverified includes and inheritance.
 - Activate and remove only the intended child. Verify the effective
   policies, SAD, SPD, routes and existing GRE SAs on both peers. Verify
   routed IPv4 and IPv6, OSPFv3 and BFD and restore daemon and file state
   on failure, including interrupted operations.
-- Subscribe to SA and address changes, coalesce events and reconcile on
-  startup and periodically. Re-read the installed pair in the right VNET.
-  Exercise CGNAT, renumbering, missed events and rollback when the old
-  local address has disappeared.
+- Verify event delivery and reconciliation on two FreeBSD peers through
+  restarts, rekey, CGNAT, renumbering, lost subscriptions and jail
+  replacement. Exercise rollback after the old local address disappears.
+  Verify explicit re-enrollment after an independent tunnel edit or a
+  crash between changing the endpoints and publishing their digest.
 
 ### Other work
 

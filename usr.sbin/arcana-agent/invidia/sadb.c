@@ -252,6 +252,7 @@ static void
 news_one(struct news *nw, const struct sadb_msg *r, size_t len)
 {
 
+	ipsec_watch_wake();
 	if (r->sadb_msg_type == SADB_EXPIRE)
 		expired(nw->w, r, len);
 	else if (r->sadb_msg_type == SADB_ACQUIRE)
