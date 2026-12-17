@@ -12,6 +12,16 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Agent 0.352.49
+
+Safe, persistent CARP jobs check the numbered boot aliases and module
+list before changing the live interface. Use `arcanactl -n -s -p carp`
+with the intended action to preview the boot changes. Cancellation,
+timeout and failed saves restore only the assignments the job attempted
+in each file. Later edits are preserved and conflicts reported.
+A conflicting saved VHID or an assignment that cannot be restored
+safely prevents the change.
+
 ## Agent 0.352.48
 
 Safe IPFW rule and table jobs now track each required module setting

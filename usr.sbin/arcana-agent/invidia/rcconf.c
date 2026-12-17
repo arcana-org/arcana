@@ -955,6 +955,7 @@ service_boot_read(struct work *w, const char *file, const char *key,
     const char **value, bool missing_ok, bool may_remove)
 {
 	struct work		 read;
+	struct stat		 sb;
 	struct vc_file		 f;
 	const struct vc_assign	*a;
 	const char		*raw, *line;
@@ -968,7 +969,7 @@ service_boot_read(struct work *w, const char *file, const char *key,
 	read.jail = w->jail;
 	read.jid = w->jid;
 	read.jroot = w->jroot;
-	buf = scope_slurp(&read, file, &length);
+	buf = scope_slurp_stat(&read, file, &length, &sb);
 	if (buf == NULL) {
 		rc = missing_ok && errno == ENOENT ? 0 : -1;
 		work_free(&read);
@@ -1494,11 +1495,71 @@ rc_alias_sparse_undo(struct work *w, const struct rc_alias_change *change,
 	return (rc_alias_sparse_edit(w, saved, true, errp));
 }
 
+/*
+ * CARP options can precede the address, including a pass word that
+ * itself looks like an IP address. Never remove a whole assignment
+ * when it also contains another address or belongs to another VHID.
+ */
+static enum rc_alias_match
+rc_carp_match(struct work *w, const char *line, const char *addr,
+    const char *vhid)
+{
+	unsigned char	 ip[sizeof(struct in6_addr)], want[sizeof(ip)];
+	char		*p, *word;
+	const char	*owner;
+	int		 af, got, count;
+	bool		 match, skip, ambiguous;
+
+	af = rc_alias_numeric(addr, want);
+	if (af == AF_UNSPEC)
+		return (RC_ALIAS_AMBIGUOUS);
+	owner = NULL;
+	count = 0;
+	match = skip = ambiguous = false;
+	p = wstrdup(w, line);
+	while ((word = strsep(&p, " \t")) != NULL) {
+		if (*word == '\0')
+			continue;
+		if (skip) {
+			skip = false;
+			continue;
+		}
+		if (strcmp(word, "pass") == 0) {
+			skip = true;
+			continue;
+		}
+		if (strcmp(word, "vhid") == 0) {
+			if (owner != NULL || p == NULL)
+				ambiguous = true;
+			if (p != NULL) {
+				p += strspn(p, " \t");
+				owner = strsep(&p, " \t");
+			}
+			continue;
+		}
+		got = rc_alias_numeric(word, ip);
+		if (got == AF_UNSPEC)
+			continue;
+		count++;
+		if (got == af && memcmp(ip, want, af == AF_INET ?
+		    sizeof(struct in_addr) : sizeof(ip)) == 0) {
+			match = true;
+			if (strchr(word, '%') != NULL)
+				ambiguous = true;
+		}
+	}
+	if (!match)
+		return (RC_ALIAS_NO_MATCH);
+	if (skip || ambiguous || count != 1 || !rc_same(owner, vhid))
+		return (RC_ALIAS_AMBIGUOUS);
+	return (RC_ALIAS_STANDALONE);
+}
+
 /* Plan edits to the contiguous slots. Boot may read beyond a missing slot. */
 static int
 rc_alias_plan(struct work *w, const char *ifname, const char *af,
     const char *addr, const char *spec, bool remove, bool tracked,
-    struct rc_alias_change *change, const char **errp)
+    const char *vhid, struct rc_alias_change *change, const char **errp)
 {
 	struct rc_alias_slot	*slot;
 	struct rc_alias_remove	*saved;
@@ -1511,15 +1572,42 @@ rc_alias_plan(struct work *w, const char *ifname, const char *af,
 	at = -1;
 	for (n = 0; n < ALIAS_MAX; n++) {
 		names[n] = wfmt(w, "ifconfig_%s_alias%d", ifname, n);
-		if (!tracked)
+		if (!tracked && vhid == NULL)
 			v = rc_get(w, names[n]);
-		else if (rc_read(w, names[n], &v, errp) != 0)
+		else if (rc_read(w, names[n], &v, errp) != 0) {
+			if (vhid != NULL)
+				*errp = wfmt(w, "%s could not be read for rollback",
+				    names[n]);
 			return (-1);
+		}
 		values[n] = v;
 		if (v == NULL || v[0] == '\0')
 			break;
-		if (!(remove && tracked) && at == -1 && has_word(v, addr))
-			at = n;
+		if (remove && tracked)
+			continue;
+		if (vhid == NULL) {
+			if (at == -1 && has_word(v, addr))
+				at = n;
+			continue;
+		}
+		switch (rc_carp_match(w, v, addr, vhid)) {
+		case RC_ALIAS_NO_MATCH:
+			continue;
+		case RC_ALIAS_STANDALONE:
+			if (at == -1) {
+				at = n;
+				continue;
+			}
+			/* FALLTHROUGH */
+		default:
+			*errp = wfmt(w, "%s does not identify a unique saved "
+			    "CARP address for vhid %s", names[n], vhid);
+			return (-1);
+		}
+	}
+	if (vhid != NULL && n == ALIAS_MAX) {
+		*errp = "too many aliases in rc.conf";
+		return (-1);
 	}
 	if (remove && tracked) {
 		saved = wcalloc(w, 1, sizeof(*saved));
@@ -1678,13 +1766,26 @@ rc_alias_write(struct work *w, struct rc_alias_change *change, bool recheck,
 	return (0);
 }
 
+/* CARP uses the numbered alias edits with per-file boot rollback. */
+int
+rc_carp_alias_plan(struct work *w, const struct arc_job_spec *sp,
+    const char *af, const char *spec, struct rc_alias_change *change,
+    const char **errp)
+{
+	const char	*addr;
+
+	addr = wstrndup(w, sp->address, strcspn(sp->address, "/"));
+	return (rc_alias_plan(w, sp->interface, af, addr, spec, spec == NULL,
+	    false, carp_vhid_of(sp), change, errp));
+}
+
 int
 rc_alias_remove_prepare(struct work *w, const char *ifname, const char *addr,
     struct rc_alias_change *change, const char **errp)
 {
 
-	return (rc_alias_plan(w, ifname, NULL, addr, NULL, true, true, change,
-	    errp));
+	return (rc_alias_plan(w, ifname, NULL, addr, NULL, true, true, NULL,
+	    change, errp));
 }
 
 int
@@ -1707,8 +1808,8 @@ rc_alias_tracked(struct work *w, const char *ifname, const char *af,
 
 	if (!tracked)
 		change = &plan;
-	if (rc_alias_plan(w, ifname, af, addr, spec, remove, tracked, change,
-	    errp) != 0)
+	if (rc_alias_plan(w, ifname, af, addr, spec, remove, tracked, NULL,
+	    change, errp) != 0)
 		return (-1);
 	return (rc_alias_write(w, change, false, errp));
 }

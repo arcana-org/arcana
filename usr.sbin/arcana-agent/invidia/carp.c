@@ -684,7 +684,8 @@ vh_set(struct work *w, const struct arc_job_spec *sp, const char **errp)
  * replaced where it is and added where it is not.
  */
 static int
-rc_vh(struct work *w, const struct arc_job_spec *sp, const char **errp)
+rc_vh(struct work *w, const struct arc_job_spec *sp,
+    struct rc_alias_change *plan, const char **errp)
 {
 	static const struct {
 		const char	*arg, *word;
@@ -692,17 +693,26 @@ rc_vh(struct work *w, const struct arc_job_spec *sp, const char **errp)
 		{ "advbase", "advbase" }, { "advskew", "advskew" },
 		{ "prio", "vrrpprio" }, { "interval", "vrrpinterval" },
 	};
-	const char	*line, *v, *tok, *vh, *ifname;
+	struct rc_alias_slot *slot;
+	const char	*line, *v, *tok, *vh, *ifname, *key;
 	char		*out;
 	size_t		 i, k, len;
 	int		 n;
-	bool		 found, skip;
+	bool		 skip;
 
 	vh = arg_of(sp, "vhid");
 	ifname = rc_ifname(w, sp->interface);
+	if (plan != NULL)
+		plan->slots = wcalloc(w, 64, sizeof(*plan->slots));
 	for (n = 0; n < 64; n++) {
-		line = rc_get(w, wfmt(w, "ifconfig_%s_alias%d", ifname, n));
-		if (line == NULL)
+		key = wfmt(w, "ifconfig_%s_alias%d", ifname, n);
+		if (plan == NULL)
+			line = rc_get(w, key);
+		else if (rc_read(w, key, &line, errp) != 0) {
+			*errp = wfmt(w, "%s could not be read for rollback", key);
+			return (-1);
+		}
+		if (line == NULL || line[0] == '\0')
 			break;
 		if (strstr(line, wfmt(w, "vhid %s ", vh)) == NULL)
 			continue;
@@ -752,10 +762,19 @@ rc_vh(struct work *w, const struct arc_job_spec *sp, const char **errp)
 					    sp->preshared_key);
 			}
 		}
-		found = strcmp(out, line) != 0;
-		if (found && rc_set(w, wfmt(w, "ifconfig_%s_alias%d",
-		    ifname, n), "=", out, errp) != 0)
+		if (strcmp(out, line) == 0)
+			continue;
+		if (plan != NULL) {
+			slot = &plan->slots[plan->nslots++];
+			slot->saved.key = key;
+			slot->effective = line;
+			slot->assigned = out;
+		} else if (rc_set(w, key, "=", out, errp) != 0)
 			return (-1);
+	}
+	if (plan != NULL && n == 64) {
+		*errp = "too many aliases in rc.conf";
+		return (-1);
 	}
 	return (0);
 }
@@ -890,6 +909,136 @@ carp_back(struct work *w, const struct arc_job_spec *sp, const char *words,
 	return (0);
 }
 
+static const char *
+carp_prefix(struct work *w, const char *addr)
+{
+
+	if (strchr(addr, '/') != NULL)
+		return (addr);
+	return (wfmt(w, "%s/%d", addr, strchr(addr, ':') != NULL ? 128 : 32));
+}
+
+static const char *
+carp_alias_spec(struct work *w, const struct arc_job_spec *sp, const char *addr)
+{
+	const char	*spec, *v;
+
+	spec = wfmt(w, "vhid %s", carp_vhid_of(sp));
+	if ((v = arg_of(sp, "version")) != NULL && strcmp(v, "3") == 0)
+		spec = wfmt(w, "%s carpver 3", spec);
+	if ((v = arg_of(sp, "advbase")) != NULL)
+		spec = wfmt(w, "%s advbase %s", spec, v);
+	if ((v = arg_of(sp, "advskew")) != NULL)
+		spec = wfmt(w, "%s advskew %s", spec, v);
+	if ((v = arg_of(sp, "prio")) != NULL)
+		spec = wfmt(w, "%s vrrpprio %s", spec, v);
+	if ((v = arg_of(sp, "interval")) != NULL)
+		spec = wfmt(w, "%s vrrpinterval %s", spec, v);
+	if (sp->preshared_key != NULL && sp->preshared_key[0] != '\0')
+		spec = wfmt(w, "%s pass %s", spec, sp->preshared_key);
+	return (wfmt(w, "%s %s", spec, addr));
+}
+
+struct carp_boot {
+	struct service_boot_change	 files;
+	struct arc_variable		*vars;
+	size_t				 n;
+};
+
+/*
+ * Plan only assignments this job needs, before changing the VHID. The
+ * service boot helpers track each attempted write in its original file.
+ */
+int
+carp_boot_prepare(struct work *w, const struct arc_job_spec *sp,
+    struct carp_boot **result, const char **errp)
+{
+	struct rc_alias_change	 plan = { 0 };
+	struct rc_alias_slot	*slot;
+	struct carp_boot	*boot;
+	const char		*addr, *af, *spec, *list, *after, *now, *key;
+	size_t			 i;
+	int			 rc;
+	bool			 add;
+
+	add = strcmp(sp->verb, "add") == 0;
+	list = after = NULL;
+	exec_set_secret(true);
+	if (strcmp(sp->verb, "set") == 0)
+		rc = rc_vh(w, sp, &plan, errp);
+	else {
+		addr = carp_prefix(w, sp->address);
+		af = strchr(addr, ':') != NULL ? "inet6" : "inet";
+		spec = add ? carp_alias_spec(w, sp, addr) : NULL;
+		rc = rc_carp_alias_plan(w, sp, af, spec, &plan, errp);
+	}
+	if (rc == 0 && add) {
+		rc = rc_read(w, "kld_list", &list, errp);
+		if (rc == 0)
+			after = rc_list_append(w, list, "carp");
+		else
+			*errp = "kld_list could not be read for rollback";
+	}
+	exec_set_secret(false);
+	exec_set_hide(NULL);
+	if (rc != 0) {
+		*errp = wfmt(w, "not changed: %s", *errp);
+		return (-1);
+	}
+	boot = wcalloc(w, 1, sizeof(*boot));
+	boot->vars = wcalloc(w, plan.nslots + 1, sizeof(*boot->vars));
+	for (i = 0; i < plan.nslots; i++) {
+		slot = &plan.slots[i];
+		boot->vars[boot->n++] = (struct arc_variable){
+		    .key = slot->saved.key, .value = slot->assigned,
+		    .remove = slot->assigned == NULL };
+	}
+	if (add && !rc_same(list, after))
+		boot->vars[boot->n++] = (struct arc_variable){
+		    .key = "kld_list", .value = after };
+	if (boot->n != 0 && service_boot_prepare(w, &boot->files,
+	    boot->vars, boot->n, errp) != 0)
+		return (-1);
+	/* The value used to plan an edit must still describe its snapshot. */
+	for (i = 0; i < boot->n; i++) {
+		key = boot->vars[i].key;
+		exec_set_secret(true);
+		rc = rc_read(w, key, &now, errp);
+		exec_set_secret(false);
+		if (rc != 0 || !rc_same(now, i < plan.nslots ?
+		    plan.slots[i].effective : list) ||
+		    !rc_value_ok(boot->vars[i].value)) {
+			*errp = wfmt(w, "not changed: %s could not be verified "
+			    "for the CARP change", key);
+			return (-1);
+		}
+	}
+	*result = boot;
+	return (0);
+}
+
+static int
+carp_boot_apply(struct work *w, struct carp_boot *boot, const char **errp)
+{
+	const struct arc_variable	*v;
+	size_t				 i;
+
+	for (i = 0; i < boot->n; i++) {
+		v = &boot->vars[i];
+		if (service_boot_apply(w, &boot->files, v->key, v->value,
+		    errp) != 0)
+			return (-1);
+	}
+	return (0);
+}
+
+int
+carp_boot_undo(struct work *w, struct carp_boot *boot, const char **errp)
+{
+
+	return (boot == NULL ? 0 : service_boot_undo(w, &boot->files, errp));
+}
+
 /*
  * add: the vhid made or changed, then the address under it; set: the
  * vhid changed; remove: an address of it taken off, the vhid going with
@@ -898,35 +1047,41 @@ carp_back(struct work *w, const struct arc_job_spec *sp, const char *words,
  * at boot with carp in kld_list.
  */
 static int	carp_do(struct work *, const struct arc_job_spec *,
-			    bool *, bool *, const char **);
+			    struct carp_boot *, bool *, bool *, const char **);
 
 /*
  * The key is in no trace: the programs' words have it hidden, and what
  * they say of rc.conf, which holds it, is not kept.
  */
 int
-do_carp(struct work *w, const struct arc_job_spec *sp, bool *changed,
-    bool *added, const char **errp)
+do_carp(struct work *w, const struct arc_job_spec *sp, struct carp_boot *boot,
+    bool *changed, bool *added, const char **errp)
 {
 	int	rc;
 
-	exec_set_hide(sp->preshared_key);
-	exec_set_secret(sp->persist);
 	*changed = false;
 	*added = false;
-	rc = carp_do(w, sp, changed, added, errp);
+	/* A preview goes straight to the job without undo_prepare(). */
+	if (w->dry && sp->safe && sp->persist) {
+		if ((*errp = carp_check(sp)) != NULL ||
+		    carp_boot_prepare(w, sp, &boot, errp) != 0)
+			return (-1);
+	}
+	exec_set_hide(sp->preshared_key);
+	exec_set_secret(sp->persist);
+	rc = carp_do(w, sp, boot, changed, added, errp);
 	exec_set_secret(false);
 	exec_set_hide(NULL);
 	return (rc);
 }
 
 static int
-carp_do(struct work *w, const struct arc_job_spec *sp, bool *changed,
-    bool *added, const char **errp)
+carp_do(struct work *w, const struct arc_job_spec *sp, struct carp_boot *boot,
+    bool *changed, bool *added, const char **errp)
 {
 	struct execres	 res;
-	const char	*addr, *vh, *spec, *v;
-	char		*argv[8], *slash;
+	const char	*addr, *vh, *spec;
+	char		*argv[8];
 	int		 af;
 
 	if ((*errp = carp_check(sp)) != NULL)
@@ -946,6 +1101,8 @@ carp_do(struct work *w, const struct arc_job_spec *sp, bool *changed,
 		*changed = true;
 		if (!sp->persist)
 			return (0);
+		if (boot != NULL)
+			return (carp_boot_apply(w, boot, errp));
 		addr = wstrndup(w, sp->address, strcspn(sp->address, "/"));
 		return (rc_alias(w, sp->interface, strchr(addr, ':') != NULL ?
 		    "inet6" : "inet", addr, NULL, true, errp));
@@ -953,13 +1110,13 @@ carp_do(struct work *w, const struct arc_job_spec *sp, bool *changed,
 	if (vh_set(w, sp, errp) != 0)
 		return (-1);
 	*changed = true;
-	if (strcmp(sp->verb, "set") == 0)
-		return (sp->persist ? rc_vh(w, sp, errp) : 0);
+	if (strcmp(sp->verb, "set") == 0) {
+		if (boot != NULL)
+			return (carp_boot_apply(w, boot, errp));
+		return (sp->persist ? rc_vh(w, sp, NULL, errp) : 0);
+	}
 	/* add */
-	addr = sp->address;
-	if ((slash = strchr(addr, '/')) == NULL)
-		addr = wfmt(w, "%s/%d", addr, strchr(addr, ':') != NULL ? 128 :
-		    32);
+	addr = carp_prefix(w, sp->address);
 	af = strchr(addr, ':') != NULL ? AF_INET6 : AF_INET;
 	argv[0] = (char *)(uintptr_t)opts.ifconfig_bin;
 	argv[1] = (char *)(uintptr_t)sp->interface;
@@ -976,20 +1133,9 @@ carp_do(struct work *w, const struct arc_job_spec *sp, bool *changed,
 	*added = true;
 	if (!sp->persist)
 		return (0);
-	spec = wfmt(w, "vhid %s", vh);
-	if ((v = arg_of(sp, "version")) != NULL && strcmp(v, "3") == 0)
-		spec = wfmt(w, "%s carpver 3", spec);
-	if ((v = arg_of(sp, "advbase")) != NULL)
-		spec = wfmt(w, "%s advbase %s", spec, v);
-	if ((v = arg_of(sp, "advskew")) != NULL)
-		spec = wfmt(w, "%s advskew %s", spec, v);
-	if ((v = arg_of(sp, "prio")) != NULL)
-		spec = wfmt(w, "%s vrrpprio %s", spec, v);
-	if ((v = arg_of(sp, "interval")) != NULL)
-		spec = wfmt(w, "%s vrrpinterval %s", spec, v);
-	if (sp->preshared_key != NULL && sp->preshared_key[0] != '\0')
-		spec = wfmt(w, "%s pass %s", spec, sp->preshared_key);
-	spec = wfmt(w, "%s %s", spec, addr);
+	if (boot != NULL)
+		return (carp_boot_apply(w, boot, errp));
+	spec = carp_alias_spec(w, sp, addr);
 	if (rc_alias(w, sp->interface, af == AF_INET ? "inet" : "inet6",
 	    wstrndup(w, addr, strcspn(addr, "/")), spec, false, errp) != 0 ||
 	    rc_set(w, "kld_list", "+=", "carp", errp) != 0) {

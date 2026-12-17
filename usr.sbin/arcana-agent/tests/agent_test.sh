@@ -142,7 +142,8 @@ if [ "\$*" = '-n ifconfig_lo0_alias0' ] && [ -f $(pwd)/fail-carp-read ]; then
 	echo "could not read saved CARP alias" >&2
 	exit 1
 fi
-if [ "\$1" = 'kld_list+=carp' ] && [ -f $(pwd)/fail-carp-keep ]; then
+if [ -f $(pwd)/fail-carp-keep ] &&
+    { [ "\$1" = 'kld_list+=carp' ] || [ "\$1" = 'kld_list=if_bridge carp' ]; }; then
 	echo "could not update kld_list" >&2
 	exit 1
 fi
@@ -185,8 +186,18 @@ case "\$1" in
 	put "\$key" "\$new" ;;
 *=*)	key=\${1%%=*}; val=\${1#*=}
 	touch "\$conf"
-	grep -v "^\$key=" "\$conf" > "\$conf.new"
-	printf '%s="%s"\n' "\$key" "\$val" >> "\$conf.new"
+	# Updating a CARP assignment in place leaves unrelated lines in order.
+	case "\$val" in
+	"inet vhid "*|"inet6 vhid "*)
+		awk -v k="\$key" -v v="\$val" -F= '
+		    \$1 == k { print k "=\"" v "\""; seen=1; next }
+		    { print }
+		    END { if (!seen) print k "=\"" v "\"" }
+		' "\$conf" > "\$conf.new" ;;
+	*)
+		grep -v "^\$key=" "\$conf" > "\$conf.new"
+		printf '%s="%s"\n' "\$key" "\$val" >> "\$conf.new" ;;
+	esac
 	mv "\$conf.new" "\$conf"; echo "\$key: \$val" ;;
 *)	exit 1 ;;
 esac
@@ -17824,7 +17835,7 @@ service_layers_setup()
 #!/bin/sh
 [ "$1" = -j ] || exec ./fake-sysrc.original "$@"
 case "$*" in
-*sshd_*|*rc_conf_files*) ;;
+*sshd_*|*ifconfig_lo0_alias*|*rc_conf_files*) ;;
 *) exec ./fake-sysrc.original "$@" ;;
 esac
 printf '%s\n' "$*" >> layer-ops
@@ -32987,10 +32998,8 @@ safe_carp_head()
 {
 	atf_set "descr" "carp(4) in safe mode: a vhid set, and an address of it taken off, not confirmed: the vhid's words and key as they were (read by the helper beforehand), the address under it again, rc.conf's alias lines back; the key in no trace"
 }
-safe_carp_body()
+safe_carp_setup()
 {
-	local id
-
 	cat > fake-ifconfig <<EOS
 #!/bin/sh
 echo "\$*" >> $(pwd)/ifconfig.log
@@ -33014,6 +33023,13 @@ EOS
 	    >> rc.conf
 	cp rc.conf rc.was
 	printf 'kld_list="if_bridge"\n' > rc.defaults
+}
+
+safe_carp_body()
+{
+	local id
+
+	safe_carp_setup
 	# A read failure cannot stand for an absent saved alias.
 	touch fail-carp-read
 	: > carp.log
@@ -33107,6 +33123,243 @@ EOS
 	atf_check cmp vh.was carp.vh.lo0.3
 }
 safe_carp_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_carp_alias_edit cleanup
+safe_carp_alias_edit_head()
+{
+	atf_set descr 'Cancelling a CARP set preserves unrelated boot aliases'
+}
+safe_carp_alias_edit_body()
+{
+	local id
+
+	safe_carp_setup
+	atf_check -o save:q.out "$JGC" -q -s -p -W 30 -c "$SOCK" carp set lo0 \
+	    vhid=3 advskew=40
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the CARP set did not reach confirmation"
+	atf_check -o match:'vhid 3 advskew 40' cat rc.conf
+	sed -i '' 's/vhid 4 pass/vhid 4 advskew 80 pass/' rc.conf
+	echo 'ifconfig_lo0_alias2="inet 10.0.0.200/24"' >> rc.conf
+	sed 's/advskew 40/advskew 20/' rc.conf | sort > expected
+	: > sysrc.log
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:': undone' -o not-match:'sekrit|other-key' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check cmp vh.was carp.vh.lo0.3
+	atf_check -o file:expected sort rc.conf
+	atf_check -o not-match:'ifconfig_lo0_alias[12](=|$)' cat sysrc.log
+}
+safe_carp_alias_edit_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_carp_boot_conflict cleanup
+safe_carp_boot_conflict_head()
+{
+	atf_set descr 'CARP rollback checks changed entries and restores independent boot writes'
+}
+safe_carp_boot_conflict_body()
+{
+	local id op key
+
+	safe_carp_setup
+	for op in set add remove; do
+		cp rc.was rc.conf
+		case "$op" in
+		set)
+			key=ifconfig_lo0_alias0
+			set -- set lo0 vhid=3 advskew=40 ;;
+		add)
+			key=kld_list
+			set -- add lo0 10.0.0.102/24 vhid=3 advskew=60 ;;
+		remove)
+			key=ifconfig_lo0_alias1
+			set -- remove lo0 10.0.0.100 vhid=3 ;;
+		esac
+		atf_check -o save:q.out "$JGC" -q -s -p -W 30 -c "$SOCK" carp "$@"
+		id=$(queued_id q.out)
+		wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+		    atf_fail "CARP $op did not reach confirmation"
+		case "$op" in
+		set) atf_check -o match:'vhid 3 advskew 40' cat rc.conf ;;
+		add) atf_check -o match:'^kld_list="if_bridge carp"$' \
+		    -o match:'^ifconfig_lo0_alias2=.*10.0.0.102' cat rc.conf ;;
+		remove) atf_check -o not-match:'^ifconfig_lo0_alias1=' \
+		    -o match:'^ifconfig_lo0_alias0=.*vhid 4 ' cat rc.conf ;;
+		esac
+		sed -i '' "/^$key=/d" rc.conf
+		if [ "$op" = add ]; then
+			echo 'kld_list="if_bridge carp if_vlan"' > override
+		else
+			echo "$key=\"inet vhid 7 pass later-key 10.0.0.200/24\"" > override
+		fi
+		cat override >> rc.conf
+		cp rc.conf pending
+		cp carp.vh.lo0.3 live
+		{ grep -v "^$key=" rc.was; cat override; } | sort > expected
+		atf_check -o match:"undo would fail: .*$key changed" \
+		    -o not-match:'sekrit|other-key|later-key' \
+		    "$JGC" -n -c "$SOCK" job-cancel "$id"
+		atf_check cmp pending rc.conf
+		atf_check cmp live carp.vh.lo0.3
+		atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+		atf_check -s exit:1 -o match:"could not be undone: .*$key changed" \
+		    -o not-match:'sekrit|other-key|later-key' \
+		    "$JGC" -c "$SOCK" job -w "$id"
+		atf_check -o file:expected sort rc.conf
+		atf_check -o match:'advskew=20' cat carp.vh.lo0.3
+	done
+}
+safe_carp_boot_conflict_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_carp_failed_save cleanup
+safe_carp_failed_save_head()
+{
+	atf_set descr 'A CARP boot write can fail after writing, alongside an unrelated edit'
+}
+safe_carp_failed_save_body()
+{
+	safe_carp_setup
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOS'
+#!/bin/sh
+./fake-sysrc.original "$@" || exit $?
+case "$*" in
+*kld_list*=*carp)
+	sed -i '' 's/vhid 4 pass/vhid 4 advskew 80 pass/' rc.conf
+	echo "failed after saving modules" >&2
+	exit 1 ;;
+esac
+EOS
+	chmod +x fake-sysrc
+	sed 's/vhid 4 pass/vhid 4 advskew 80 pass/' rc.was | sort > expected
+	atf_check -s exit:1 -o match:'failed after saving modules: undone' \
+	    -o not-match:'sekrit|other-key' \
+	    "$JGC" -s -p -c "$SOCK" carp add lo0 10.0.0.102/24 vhid=3 advskew=60
+	atf_check -o match:'^lo0 inet 10.0.0.102 -alias$' cat ifconfig.log
+	atf_check cmp vh.was carp.vh.lo0.3
+	atf_check -o file:expected sort rc.conf
+}
+safe_carp_failed_save_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_carp_boot_guard cleanup
+safe_carp_boot_guard_head()
+{
+	atf_set descr 'A safe CARP preview and removal both refuse a saved address of another VHID'
+}
+safe_carp_boot_guard_body()
+{
+	safe_carp_setup
+	sed -i '' 's/vhid 3 /vhid 5 /' rc.conf
+	cp rc.conf different
+	: > ifconfig.log
+	: > carp.log
+	atf_check -o match:'would fail: .*CARP address for vhid 3' \
+	    -o not-match:'sekrit|other-key' "$JGC" -n -s -p -c "$SOCK" \
+	    carp remove lo0 10.0.0.100 vhid=3
+	atf_check -s exit:1 -o match:'not changed: .*CARP address for vhid 3' \
+	    -o not-match:'sekrit|other-key' "$JGC" -s -p -c "$SOCK" \
+	    carp remove lo0 10.0.0.100 vhid=3
+	atf_check -o empty cat ifconfig.log carp.log
+	atf_check cmp different rc.conf
+	atf_check cmp vh.was carp.vh.lo0.3
+
+	# Removing a value from a computed assignment would discard its source.
+	cp rc.was rc.conf
+	sed -i '' 's/advskew 20/advskew $skew/' rc.conf
+	cp rc.conf computed
+	atf_check -s exit:1 -o match:'not changed: .*cannot be put back' \
+	    -o not-match:'sekrit|other-key' "$JGC" -s -p -c "$SOCK" \
+	    carp set lo0 vhid=3 advskew=80
+	atf_check -o empty cat ifconfig.log carp.log
+	atf_check cmp computed rc.conf
+}
+safe_carp_boot_guard_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_carp_boot_address cleanup
+safe_carp_boot_address_head()
+{
+	atf_set descr 'CARP matches the saved address numerically and skips address-like keys'
+}
+safe_carp_boot_address_body()
+{
+	local id
+
+	safe_carp_setup
+	printf '2001:db8::1/64\n' > carp.addr.lo0.3.2001:db8::1
+	printf 'ifconfig_lo0_alias0="inet6 vhid 3 pass 2001:db8::1 2001:db8::2/64"\n' \
+	    > rc.conf
+	printf 'ifconfig_lo0_alias1="inet6 vhid 3 2001:0db8:0:0::1/64"\n' >> rc.conf
+	cp rc.conf saved
+	atf_check -o not-match:'would fail' -o match:'-x ifconfig_lo0_alias1' \
+	    -o not-match:'ifconfig_lo0_alias0=' "$JGC" -n -s -p -c "$SOCK" \
+	    carp remove lo0 2001:db8::1 vhid=3
+	atf_check cmp saved rc.conf
+	atf_check test ! -s ifconfig.log
+	atf_check -o save:q.out "$JGC" -q -s -p -W 30 -c "$SOCK" \
+	    carp remove lo0 2001:db8::1 vhid=3
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the CARP removal did not reach confirmation"
+	atf_check -o file:rc.conf head -1 saved
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:': undone' "$JGC" -c "$SOCK" job -w "$id"
+	atf_check cmp saved rc.conf
+}
+safe_carp_boot_address_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_carp_jail_layers cleanup
+safe_carp_jail_layers_head()
+{
+	atf_set descr 'CARP restores a jailed boot assignment in its original file beneath a later override'
+}
+safe_carp_jail_layers_body()
+{
+	local id
+
+	service_layers_setup
+	printf 'version=2 advbase=1 advskew=20 prio=100 interval=100\n\n' > carp.vh.lo0.3
+	cp carp.vh.lo0.3 vh.was
+	cp rc.conf host.before
+	printf 'ifconfig_lo0_alias0="inet vhid 3 advskew 20 10.0.0.100/24"\n' \
+	    > jroot/etc/rc.conf
+	cp jroot/etc/rc.conf primary
+	atf_check -o save:q.out "$JGC" -q -s -p -W 30 -j edge -c "$SOCK" \
+	    carp set lo0 vhid=3 advskew=40
+	id=$(queued_id q.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the jailed CARP set did not settle"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	atf_check -o match:'vhid 3 advskew 40' cat jroot/etc/rc.conf
+	printf 'ifconfig_lo0_alias0="inet vhid 3 advskew 90 10.0.0.100/24"\n' \
+	    > jroot/etc/rc.conf.local
+	cp jroot/etc/rc.conf.local override
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:': undone' "$JGC" -c "$SOCK" job -w "$id"
+	atf_check cmp primary jroot/etc/rc.conf
+	atf_check cmp override jroot/etc/rc.conf.local
+	atf_check cmp host.before rc.conf
+	atf_check cmp vh.was carp.vh.lo0.3
+}
+safe_carp_jail_layers_cleanup()
 {
 	stop_daemon
 }
@@ -37402,7 +37655,13 @@ atf_init_test_cases()
 	atf_add_test_case jail_allow_restarted
 	atf_add_test_case carp
 	atf_add_test_case safe_carp
+	atf_add_test_case safe_carp_alias_edit
+	atf_add_test_case safe_carp_boot_conflict
+	atf_add_test_case safe_carp_failed_save
 	atf_add_test_case safe_carp_jail_replaced
+	atf_add_test_case safe_carp_boot_guard
+	atf_add_test_case safe_carp_boot_address
+	atf_add_test_case safe_carp_jail_layers
 	atf_add_test_case safe_ipfw_table
 	atf_add_test_case safe_ipfw_modules_failed_save
 	atf_add_test_case safe_ipfw_modules_conflict

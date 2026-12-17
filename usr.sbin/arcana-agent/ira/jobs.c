@@ -36,6 +36,7 @@
 #include "agent.h"
 #include "collect.h"
 
+#define	SERVICE_VARS_MAX	40	/* safe service changes in a jail */
 #define	JOBS_KEPT	64	/* finished jobs remembered */
 
 struct qjob {
@@ -62,6 +63,7 @@ struct qjob {
 	struct arc_variable	 vnet_bridge;
 	const char		*vnet_bridge_after;
 	struct kmod_change	 kmod_change;
+	struct carp_boot	*carp_boot;
 	const char		*undo_carp;	/* carp: the vhid's words */
 	const char		*undo_carp_addr;	/* live prefix of a CARP address */
 	struct addr_state	 undo_addr;	/* if-set addressing: as it was */
@@ -99,8 +101,7 @@ struct qjob {
 		bool		 had;
 	}			 undo_files[4];
 	int			 undo_nfiles;
-	struct arc_variable	 undo_rc[40];	/* rc.conf as it was */
-	size_t			 undo_nrc;
+	struct arc_variable	 undo_clones;	/* cloned_interfaces */
 	ucl_object_t		*undo_if;	/* if-destroy: as it was */
 	bool			 undo_none;	/* it changed nothing: as it was */
 	bool			 if_state_failed;	/* a live change was attempted */
@@ -956,7 +957,6 @@ undo_forget(struct qjob *j)
 		    j->sysfile_change.periodic_len);
 		j->sysfile_change.periodic_after = NULL;
 	}
-	j->undo_nrc = 0;
 	if (j->undo_rca != NULL) {
 		service_job_forget(j->undo_rca);
 		j->undo_rca = NULL;
@@ -1068,9 +1068,8 @@ undo_destroy_rc_prepare(struct qjob *j)
 		    "through sysrc");
 	}
 	j->if_destroy_list_after = wadopt(w, after);
-	j->undo_rc[0] = (struct arc_variable){ .key = "cloned_interfaces",
+	j->undo_clones = (struct arc_variable){ .key = "cloned_interfaces",
 	    .value = override };
-	j->undo_nrc = 1;
 	return (NULL);
 }
 
@@ -1322,10 +1321,10 @@ undo_prepare(struct qjob *j)
 		 * are (the host's are service_job_rc()'s files). */
 		if (!jailed(sp))
 			break;
-		if (sp->variables.n > nitems(j->undo_rc))
+		if (sp->variables.n > SERVICE_VARS_MAX)
 			return (wfmt(&j->w, "not changed: a safe change of a "
-			    "jail's service puts back %zu variables at most",
-			    nitems(j->undo_rc)));
+			    "jail's service puts back %d variables at most",
+			    SERVICE_VARS_MAX));
 		return (service_boot_prepare(&j->w, &j->service_boot_change,
 		    sp->variables.v, sp->variables.n, &e) == 0 ? NULL : e);
 	case ARC_JOB_KIND_IPFW:
@@ -1421,45 +1420,9 @@ undo_prepare(struct qjob *j)
 			return (wfmt(&j->w, "not changed: vhid %s is not on %s",
 			    carp_vhid_of(sp), sp->interface));
 		}
-		if (sp->persist) {
-			struct arc_variable	*r;
-			const char		*ifname, *value;
-			size_t			 n;
-			int			 rc;
-
-			/* Its lines hold the key: read as a secret. */
-			ifname = rc_ifname(&j->w, sp->interface);
-			rc = 0;
-			exec_set_secret(true);
-			for (n = 0; n < nitems(j->undo_rc) - 1; n++) {
-				r = &j->undo_rc[j->undo_nrc];
-				r->key = wfmt(&j->w, "ifconfig_%s_alias%zu",
-				    ifname, n);
-				rc = rc_read(&j->w, r->key, &r->value, &e);
-				if (rc != 0)
-					break;
-				j->undo_nrc++;
-				if (r->value == NULL || r->value[0] == '\0')
-					break;
-			}
-			if (rc == 0 && add && n < nitems(j->undo_rc) - 1) {
-				r = &j->undo_rc[j->undo_nrc];
-				r->key = "kld_list";
-				rc = rc_read_override(&j->w, r->key, &value,
-				    &r->value, &e);
-				if (rc == 0)
-					j->undo_nrc++;
-			}
-			exec_set_secret(false);
-			if (rc != 0)
-				return (wfmt(&j->w, "not changed: %s could not "
-				    "be read for rollback", r->key));
-			if (n == nitems(j->undo_rc) - 1)
-				return (wfmt(&j->w, "not changed: %s has more "
-				    "alias lines in rc.conf than a safe change "
-				    "puts back (%zu)", sp->interface,
-				    nitems(j->undo_rc) - 2));
-		}
+		if (sp->persist && carp_boot_prepare(&j->w, sp, &j->carp_boot,
+		    &e) != 0)
+			return (e);
 		break;
 	}
 	case ARC_JOB_KIND_IF_SET:
@@ -1948,7 +1911,7 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 			break;
 		rc = undo_if_destroy_live(j, w, &e);
 		if ((j->if_destroy_change.flags & IF_DESTROY_CLONE_LIST) != 0 &&
-		    rc_restore_raw_override(w, &j->undo_rc[0],
+		    rc_restore_raw_override(w, &j->undo_clones,
 		    j->if_destroy_list_after, NULL, "interface removal",
 		    &ce) != 0) {
 			if (rc == 0)
@@ -2067,17 +2030,9 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 		if (rc == 0 && j->undo_carp != NULL)
 			rc = carp_back(w, sp, j->undo_carp, j->undo_secret,
 			    j->undo_carp_addr, &e);
-		/* An add reaches rc.conf only after adding the alias. */
-		if (sp->persist && (j->undo_carp_added ||
-		    strcmp(sp->verb, "add") != 0)) {
-			/* rc.conf's lines hold the key: in no trace. */
-			exec_set_hide(j->undo_secret);
-			if (rc_restore_vars(w, j->undo_rc, j->undo_nrc, &ce) != 0) {
-				e = e != NULL ? wfmt(w, "%s; and %s", e, ce) :
-				    ce;
-				rc = -1;
-			}
-			exec_set_hide(NULL);
+		if (carp_boot_undo(w, j->carp_boot, &ce) != 0) {
+			e = e != NULL ? wfmt(w, "%s; and %s", e, ce) : ce;
+			rc = -1;
 		}
 		break;
 	}
@@ -2314,7 +2269,8 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 		bool	changed;
 
 		error = NULL;
-		ok = do_carp(w, sp, &changed, &j->undo_carp_added, &error) == 0;
+		ok = do_carp(w, sp, j->carp_boot, &changed, &j->undo_carp_added,
+		    &error) == 0;
 		if (!ok && sp->safe && changed && !w->dry)
 			error = undo(j, error);
 		break;

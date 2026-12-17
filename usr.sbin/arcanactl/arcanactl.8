@@ -2040,6 +2040,18 @@ asks for the vhid's key, which is never an argument.
 With
 .Fl p
 kept for a boot too.
+With
+.Fl s
+and
+.Fl p ,
+preview and execution check the numbered boot aliases up to the first
+missing or empty entry.
+An add also checks
+.Va kld_list .
+A conflicting saved vhid or an assignment that cannot be restored
+prevents the change.
+Rollback checks each attempted assignment in its original boot file,
+preserves later edits and reports conflicts.
 .It Cm jailconf Cm make Ar jail file Oo Ar dataset snapshot Cm clone | send Ar path Oc Oo Cm start Oc | Cm edit Ar jail file | Cm remove Ar jail Oo Ar dataset Oc | Cm defaults Ar file | Cm template Ar name file | Cm untemplate Ar name | Cm files
 A jail made from a file of its own, its dataset cloned or sent from a
 snapshot, and started; changed; taken away, with its dataset; the

@@ -795,8 +795,12 @@ int		 carp_back(struct work *, const struct arc_job_spec *,
 		    const char *, const char *, const char *, const char **);
 const char	*carp_check(const struct arc_job_spec *);
 const char	*carp_vhid_of(const struct arc_job_spec *);
+struct carp_boot;
+int		 carp_boot_prepare(struct work *, const struct arc_job_spec *,
+		    struct carp_boot **, const char **);
+int		 carp_boot_undo(struct work *, struct carp_boot *, const char **);
 int		 do_carp(struct work *, const struct arc_job_spec *,
-		    bool *, bool *, const char **);
+		    struct carp_boot *, bool *, bool *, const char **);
 /* invidia/neigh.c: a neighbour set by hand, or taken away */
 const char	*neigh_check(const struct arc_job_spec *);
 int		 do_neigh(struct work *, const struct arc_job_spec *,
@@ -1112,6 +1116,9 @@ int		 rc_alias(struct work *, const char *, const char *,
 		    const char *, const char *, bool, const char **);
 int		 rc_alias_tracked(struct work *, const char *, const char *,
 		    const char *, const char *, bool, struct rc_alias_change *,
+		    const char **);
+int		 rc_carp_alias_plan(struct work *, const struct arc_job_spec *,
+		    const char *, const char *, struct rc_alias_change *,
 		    const char **);
 int		 rc_alias_remove_prepare(struct work *, const char *,
 		    const char *, struct rc_alias_change *, const char **);

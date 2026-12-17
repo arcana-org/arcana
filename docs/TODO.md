@@ -995,6 +995,13 @@ Written and tested with stand-ins only:
   `agent_test:safe_carp` also checks that rollback restores the boot
   aliases and the prior `kld_list` override independently of a live
   failure, while keeping keys out of the job report.
+  The safe_carp_alias_edit, safe_carp_boot_conflict, safe_carp_failed_save
+  and safe_carp_jail_layers fixtures check attempted writes in each boot
+  file, changes made during confirmation and a failure after writing.
+  The safe_carp_boot_guard and safe_carp_boot_address cases check a
+  conflicting saved VHID, an expression, an address-shaped pass word and
+  equivalent IPv6 spellings in the numbered aliases. These checks cover
+  the contiguous alias list, not entries beyond a numbering gap.
 - Safe service settings in a jail restore completed writes after a
   refusal and stop before writing if the saved settings cannot be read.
   `agent_test:services_jail` checks a rejected write, a rejected removal,
