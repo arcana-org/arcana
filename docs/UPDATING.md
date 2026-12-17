@@ -12,6 +12,12 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Console 0.495.49
+
+The dashboard opens a single settings dialog for the selected widget.
+Its title and the **•••** button name the widget. Only **Add widget**
+lists other panels. Status refreshes preserve unfinished size edits.
+
 ## Agent 0.352.46
 
 The kernel log reader checks the full overlap of consecutive reads

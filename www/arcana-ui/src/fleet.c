@@ -248,6 +248,7 @@ struct dashboard_request {
 };
 
 static unsigned int widget_selection;
+static unsigned int panel_options;	/* one widget, DW_ALL for the picker */
 static bool widgets_loaded;
 static double dashboard_fetched;
 
@@ -313,6 +314,7 @@ layout_load(void)
 	ucl_object_t *o;
 
 	widgets_loaded = true;
+	panel_options = 0;
 	editing = positioned = layout_unsaved = previewing = false;
 	/* Fall back to the earlier standalone visibility preference. */
 	widget_selection = DW_SUMMARY | DW_HOSTS | DW_TOPOLOGY;
@@ -496,6 +498,7 @@ layout_form(const ucl_object_t *f, unsigned int flags)
 
 	if (op == NULL)
 		return;
+	panel_options = 0;
 	/* Pointer deltas are absolute from pointerdown. Replaying from
 	 * there makes reversing direction and cancelling lossless. */
 	if (previewing) {
@@ -509,7 +512,9 @@ layout_form(const ucl_object_t *f, unsigned int flags)
 	}
 	if (!editing)
 		return;
-	if (strcmp(op, "cancel") == 0)
+	if (strcmp(op, "picker") == 0 && flags != DW_ALL)
+		panel_options = DW_ALL;
+	else if (strcmp(op, "cancel") == 0)
 		layout_load();
 	else if (strcmp(op, "save") == 0)
 		layout_save();
@@ -539,6 +544,10 @@ layout_form(const ucl_object_t *f, unsigned int flags)
 			}
 			if ((flags & bit) == 0 || !positioned)
 				return;
+			if (strcmp(op, "options") == 0) {
+				panel_options = bit;
+				return;
+			}
 			if (strcmp(op, "remove") == 0) {
 				widget_selection &= ~bit;
 				layout_place(widget_selection, 0, true);
@@ -578,14 +587,27 @@ panel_controls(struct html *h, size_t i)
 	    "<span aria-hidden=\"true\">⠿</span><b>%s</b>"
 	    "<small>%d × %d</small></button>"
 	    "<button type=\"button\" class=\"panel-options\" "
-	    "popovertarget=\"options-%s\" aria-label=\"Settings for %s\" "
-	    "title=\"Widget settings\">•••</button></div>",
-	    label, label, p->w, p->h, name, label);
-	h_fmt(h, "<div popover id=\"options-%s\" class=\"panel-menu\">"
-	    "<header><strong>%s</strong><button class=\"ghost small\" "
-	    "popovertarget=\"options-%s\" popovertargetaction=\"hide\" "
+	    "data-layout=\"options\" data-id=\"%s\" aria-haspopup=\"dialog\" "
+	    "aria-label=\"Settings for %s\" title=\"%s settings\">•••</button>"
+	    "</div><button type=\"button\" class=\"panel-resize\" "
+	    "data-panel=\"resize\" aria-label=\"Resize %s with arrow keys\" "
+	    "title=\"Drag to resize or use arrow keys\"></button>",
+	    label, label, p->w, p->h, name, label, label, label);
+}
+
+/* Only the active widget gets a form. Keep it outside the scrolling grid. */
+static void
+panel_dialog(struct html *h, size_t i)
+{
+	const char *name = widgets[i].name, *label = widgets[i].label;
+	const struct panel_box *p = &panel[i];
+
+	h_fmt(h, "<dialog id=\"options-%s\" class=\"panel-menu\" "
+	    "aria-labelledby=\"panel-title\"><header>"
+	    "<strong id=\"panel-title\">%s settings</strong>"
+	    "<button class=\"ghost small\" data-layout=\"close\" "
 	    "aria-label=\"Close settings\">×</button></header>"
-	    "<form data-form=\"dashboard-layout\">"
+	    "<form data-form=\"dashboard-layout\" aria-labelledby=\"panel-title\">"
 	    "<input type=\"hidden\" name=\"op\" value=\"size\">"
 	    "<input type=\"hidden\" name=\"id\" value=\"%s\">"
 	    "<div class=\"panel-fields\"><label>Width in columns"
@@ -593,7 +615,7 @@ panel_controls(struct html *h, size_t i)
 	    "max=\"24\" value=\"%d\"></label><label>Height in rows"
 	    "<input type=\"number\" required name=\"height\" min=\"3\" "
 	    "max=\"80\" value=\"%d\"></label></div>",
-	    name, label, name, name, p->w, p->h);
+	    name, label, name, p->w, p->h);
 	h_raw(h, "<div class=\"panel-presets\">"
 	    "<button type=\"button\" data-columns=\"6\">Quarter</button>"
 	    "<button type=\"button\" data-columns=\"8\">Third</button>"
@@ -602,9 +624,7 @@ panel_controls(struct html *h, size_t i)
 	h_fmt(h, "<footer><button class=\"ghost small\" type=\"button\" "
 	    "data-layout=\"remove\" data-id=\"%s\">Remove widget</button>"
 	    "<button type=\"submit\" class=\"primary small\">Apply size</button>"
-	    "</footer></form></div><button type=\"button\" class=\"panel-resize\" "
-	    "data-panel=\"resize\" aria-label=\"Resize %s with arrow keys\" "
-	    "title=\"Drag to resize or use arrow keys\"></button>", name, label);
+	    "</footer></form></dialog>", name);
 }
 
 static void
@@ -772,19 +792,25 @@ widget_settings(struct html *h, unsigned int flags)
 		    "data-layout=\"edit\">Edit layout</button></div>");
 		return;
 	}
-	if (flags != DW_ALL) {
-		h_raw(h, "<button class=\"ghost small\" popovertarget=\"add-panel\">"
-		    "+ Add widget</button><div popover id=\"add-panel\" "
-		    "class=\"panel-menu\"><header><strong>Add widget</strong>"
-		    "<button class=\"ghost small\" popovertarget=\"add-panel\" "
-		    "popovertargetaction=\"hide\" aria-label=\"Close\">×</button>"
-		    "</header>");
+	if (flags != DW_ALL)
+		h_raw(h, "<button class=\"ghost small\" data-layout=\"picker\" "
+		    "aria-haspopup=\"dialog\">+ Add widget</button>");
+	if (panel_options == DW_ALL && flags != DW_ALL) {
+		h_raw(h, "<dialog id=\"add-panel\" class=\"panel-menu\" "
+		    "aria-labelledby=\"panel-title\"><header>"
+		    "<strong id=\"panel-title\">Add widget</strong>"
+		    "<button class=\"ghost small\" data-layout=\"close\" "
+		    "aria-label=\"Close\">×</button></header>");
 		for (size_t i = 0; i < nitems(widgets); i++)
 			if ((flags & widgets[i].bit) == 0)
 				h_fmt(h, "<button class=\"ghost\" data-layout=\"add\" "
 				    "data-id=\"%s\">%s <span>+</span></button>",
 				    widgets[i].name, widgets[i].label);
-		h_raw(h, "</div>");
+		h_raw(h, "</dialog>");
+	} else if (panel_options & flags) {
+		for (size_t i = 0; i < nitems(widgets); i++)
+			if (panel_options == widgets[i].bit)
+				panel_dialog(h, i);
 	}
 	if (positioned && flags != 0)
 		h_raw(h, "<button class=\"ghost small\" data-layout=\"compact\">"

@@ -210,11 +210,19 @@ ATF_TC_BODY(reflow, tc)
 	ATF_REQUIRE_EQ(panel[3].y, 11);
 	widget_open(&h, DW_ROUTING);
 	ATF_REQUIRE(strstr(h.s, "Settings for Routing neighbors") != NULL);
+	ATF_REQUIRE(strstr(h.s, "<form") == NULL);
+	free(h_take(&h));
+	edit("{\"op\":\"options\",\"id\":\"routing\"}");
+	widget_settings(&h, widget_flags());
+	ATF_REQUIRE(strstr(h.s, "Routing neighbors settings") != NULL);
+	ATF_REQUIRE(strstr(h.s, "Link quality") == NULL);
+	ATF_REQUIRE(strstr(h.s, "data-layout=\"add\"") == NULL);
 	ATF_REQUIRE(strstr(h.s, "Remove widget") != NULL);
 	free(h_take(&h));
 	edit("{\"op\":\"remove\",\"id\":\"routing\"}");
 	ATF_REQUIRE_EQ(panel[3].y, 0);
 	ATF_REQUIRE_EQ(widget_flags(), DW_QUALITY);
+	edit("{\"op\":\"picker\"}");
 	widget_settings(&h, widget_flags());
 	ATF_REQUIRE(strstr(h.s, "Add widget") != NULL);
 	ATF_REQUIRE(strstr(h.s, "Routing neighbors") != NULL);
@@ -240,6 +248,44 @@ ATF_TC_BODY(reflow, tc)
 	ATF_REQUIRE_EQ(panel[4].y, 0);
 }
 
+ATF_TC(options);
+ATF_TC_HEAD(options, tc)
+{
+	atf_tc_set_md_var(tc, "descr", "Only the selected widget owns a settings form");
+}
+ATF_TC_BODY(options, tc)
+{
+	struct html h = { 0 };
+	char command[96], title[96];
+	const char *form;
+
+	edit("{\"op\":\"edit\"}");
+	edit("{\"op\":\"add\",\"id\":\"quality\"}");
+	edit("{\"op\":\"add\",\"id\":\"routing\"}");
+	ATF_REQUIRE_EQ(widget_flags(), DW_ALL);
+	for (size_t i = 0; i < nitems(widgets); i++) {
+		snprintf(command, sizeof(command),
+		    "{\"op\":\"options\",\"id\":\"%s\"}", widgets[i].name);
+		edit(command);
+		widget_settings(&h, widget_flags());
+		snprintf(title, sizeof(title), "%s settings", widgets[i].label);
+		ATF_REQUIRE(strstr(h.s, title) != NULL);
+		for (size_t k = 0; k < nitems(widgets); k++) {
+			if (i != k)
+				ATF_REQUIRE(strstr(h.s, widgets[k].label) == NULL);
+			widget_open(&h, widgets[k].bit);
+		}
+		form = strstr(h.s, "<form");
+		ATF_REQUIRE(form != NULL);
+		ATF_REQUIRE(strstr(form + 1, "<form") == NULL);
+		free(h_take(&h));
+		edit("{\"op\":\"close\"}");
+		widget_settings(&h, widget_flags());
+		ATF_REQUIRE(strstr(h.s, "<form") == NULL);
+		free(h_take(&h));
+	}
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, neighbors);
@@ -247,5 +293,6 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, sizes);
 	ATF_TP_ADD_TC(tp, grid);
 	ATF_TP_ADD_TC(tp, reflow);
+	ATF_TP_ADD_TC(tp, options);
 	return (atf_no_error());
 }

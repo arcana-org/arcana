@@ -1136,6 +1136,11 @@ addToLibrary({
 				var tag = from.tagName, i, was, now;
 
 				arcBusy.redraw(from, to);
+				/* A polling redraw must not dismiss the open editor
+				 * or replace unsaved size fields. */
+				if (tag === "DIALOG" && from.open && from.id === to.id &&
+				    from.classList.contains("panel-menu"))
+					return (false);
 				/* An element the page draws into itself, a
 				 * WebGL canvas: kept as it is. */
 				if (from.hasAttribute("data-keep"))
@@ -1228,34 +1233,46 @@ addToLibrary({
 		function panelSend(data) {
 			act("submit:dashboard-layout", "", JSON.stringify(data));
 		}
-		document.addEventListener("beforetoggle", function (e) {
-			var form;
-
-			if (e.newState === "open" && e.target.matches(".panel-menu")) {
-				form = e.target.querySelector("form");
-				if (form)
-					form.reset();
+		document.addEventListener("cancel", function (e) {
+			if (e.target.matches("dialog.panel-menu")) {
+				e.preventDefault();
+				e.target.close();
+				panelSend({ op: "close" });
 			}
 		}, true);
 		document.addEventListener("click", function (e) {
-			var b = e.target.closest("[data-layout]"), data, menu,
+			var b = e.target.closest("[data-layout]"), data, menu, rect,
 			    preset = e.target.closest(".panel-presets button");
 
+			if (e.target.matches("dialog.panel-menu")) {
+				rect = e.target.getBoundingClientRect();
+				if (e.clientX < rect.left || e.clientX > rect.right ||
+				    e.clientY < rect.top || e.clientY > rect.bottom) {
+					e.target.close();
+					panelSend({ op: "close" });
+				}
+				return;
+			}
 			if (preset) {
 				preset.form.elements.width.value = preset.dataset.columns;
 				return;
 			}
 			if (!b)
 				return;
-			menu = b.closest("[popover]");
+			menu = b.closest("dialog.panel-menu");
 			if (menu)
-				menu.hidePopover();
+				menu.close();
 			data = { op: b.dataset.layout, id: b.dataset.id };
 			if (data.op === "edit")
 				document.querySelectorAll(".dashboard-slot").forEach(function (p) {
 					data[p.dataset.widget] = Math.ceil((p.offsetHeight + 8) / 32);
 				});
 			panelSend(data);
+			if (data.op === "options" || data.op === "picker") {
+				menu = document.querySelector(".layout-tools dialog.panel-menu");
+				if (menu && !menu.open)
+					menu.showModal();
+			}
 			if (data.op === "add") {
 				b = document.getElementById("panel-" + data.id);
 				if (b) {
@@ -1475,7 +1492,7 @@ addToLibrary({
 			if (f._arcBusy > 0)
 				return;
 			if (f.getAttribute("data-form") === "dashboard-layout")
-				f.closest("[popover]").hidePopover();
+				f.closest("dialog.panel-menu").close();
 			o.__submit = e.submitter && e.submitter.value ?
 			    e.submitter.value : "";
 			/* Of the buttons, only the one pressed says anything. */
