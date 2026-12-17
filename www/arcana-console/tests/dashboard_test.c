@@ -8,10 +8,20 @@
 
 struct app app;
 static const char *target, *size;
+static char *layout, layout_key[192];
+static bool storage_blocked;
 
 void
 arc_store_set(const char *key, const char *value)
 {
+	if (strstr(key, "arc_dashboard_layout:") == key) {
+		if (storage_blocked)
+			return;
+		strlcpy(layout_key, key, sizeof(layout_key));
+		free(layout);
+		layout = strdup(value);
+		return;
+	}
 	ATF_REQUIRE(strstr(key, "arc_dashboard_size:") == key);
 	size = value;
 }
@@ -21,9 +31,11 @@ arc_store_get(const char *key)
 {
 	const char *v;
 
-	v = strstr(key, "arc_dashboard_ospf:") == key ? target :
+	v = strcmp(key, "arc_dashboard_widgets:fixture") == 0 ? "24" :
+	    strcmp(key, layout_key) == 0 ? layout :
+	    strstr(key, "arc_dashboard_ospf:") == key ? target :
 	    strstr(key, "arc_dashboard_size:") == key ? size : NULL;
-	return (v != NULL ? strdup(v) : NULL);
+	return (strdup(v != NULL ? v : ""));
 }
 
 ATF_TC(neighbors);
@@ -100,10 +112,80 @@ ATF_TC_BODY(sizes, tc)
 	free(h_take(&h));
 }
 
+static void
+edit(const char *json)
+{
+	ucl_object_t *f = json_parse(json);
+
+	ATF_REQUIRE(f != NULL);
+	layout_form(f, DW_QUALITY | DW_ROUTING);
+	ucl_object_unref(f);
+}
+
+ATF_TC(grid);
+ATF_TC_HEAD(grid, tc)
+{
+	atf_tc_set_md_var(tc, "descr", "Move, resize, cancel and restore panels per fleet");
+}
+ATF_TC_BODY(grid, tc)
+{
+	struct html h = { 0 };
+
+	strlcpy(app.user, "fixture", sizeof(app.user));
+	ATF_REQUIRE_EQ(widget_flags(), DW_QUALITY | DW_ROUTING);
+	edit("{\"op\":\"edit\",\"quality\":5,\"routing\":8}");
+	edit("{\"op\":\"resize\",\"id\":\"quality\",\"dx\":-7,\"dy\":2}");
+	edit("{\"op\":\"move\",\"id\":\"quality\",\"dx\":19,\"dy\":0}");
+	ATF_REQUIRE_EQ(panel[3].x, 19);
+	ATF_REQUIRE_EQ(panel[3].w, 5);
+	ATF_REQUIRE_EQ(panel[3].h, 7);
+	ATF_REQUIRE_EQ(panel[4].y, 7);
+	widget_open(&h, DW_QUALITY);
+	ATF_REQUIRE(strstr(h.s, "data-panel=\"move\"") != NULL);
+	ATF_REQUIRE(strstr(h.s, "data-panel=\"resize\"") != NULL);
+	free(h_take(&h));
+	ATF_REQUIRE(layout == NULL);
+	storage_blocked = true;
+	edit("{\"op\":\"save\"}");
+	ATF_REQUIRE(editing);
+	widget_settings(&h, DW_QUALITY | DW_ROUTING);
+	ATF_REQUIRE(strstr(h.s, "Could not save") != NULL);
+	free(h_take(&h));
+	storage_blocked = false;
+	edit("{\"op\":\"save\"}");
+	ATF_REQUIRE(!editing);
+	ATF_REQUIRE(layout != NULL);
+	edit("{\"op\":\"edit\"}");
+	edit("{\"op\":\"move\",\"id\":\"quality\",\"dx\":-200,\"dy\":0}");
+	ATF_REQUIRE_EQ(panel[3].x, 0);
+	edit("{\"op\":\"compact\"}");
+	ATF_REQUIRE_EQ(panel[4].y, 0);
+	edit("{\"op\":\"resize\",\"id\":\"routing\",\"dx\":-20,\"dy\":-20}");
+	ATF_REQUIRE_EQ(panel[4].w, 3);
+	ATF_REQUIRE_EQ(panel[4].h, 3);
+	edit("{\"op\":\"cancel\"}");
+	ATF_REQUIRE_EQ(panel[3].x, 19);
+	strlcpy(app.tenant, "other", sizeof(app.tenant));
+	layout_load();
+	ATF_REQUIRE_EQ(panel[3].w, 0);
+	app.tenant[0] = '\0';
+	layout_load();
+	ATF_REQUIRE_EQ(panel[3].w, 5);
+	edit("{\"op\":\"edit\"}");
+	edit("{\"op\":\"reset\"}");
+	edit("{\"op\":\"save\"}");
+	ATF_REQUIRE_EQ(panel[3].w, 0);
+	free(layout);
+	layout = strdup("{\"quality\":{\"x\":1,\"y\":0,\"w\":24,\"h\":-3}}");
+	layout_load();
+	ATF_REQUIRE_EQ(panel[3].w, 0);
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, neighbors);
 	ATF_TP_ADD_TC(tp, quality);
 	ATF_TP_ADD_TC(tp, sizes);
+	ATF_TP_ADD_TC(tp, grid);
 	return (atf_no_error());
 }

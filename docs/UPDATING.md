@@ -12,6 +12,20 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Console 0.495.47
+
+Choose **Dashboard → Edit layout**. Drag a panel header to move it or
+its bottom-right corner to resize it. Each handle also accepts arrow
+keys. Panels snap to a 24-column grid with 32-pixel row spacing. A
+panel you move takes priority and overlapping panels move down.
+**Compact** closes vertical gaps. **Configure widgets** shows or hides
+panels.
+
+**Save layout** keeps positions and sizes for this user and fleet in
+this browser. **Cancel** discards the draft. **Reset layout** followed
+by **Save layout** restores the earlier size presets and default order.
+Narrow displays stack saved panels in reading order outside edit mode.
+
 ## Agent 0.352.45
 
 Safe IPFW table jobs check that the saved rules still match what the

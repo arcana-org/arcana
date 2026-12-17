@@ -232,7 +232,7 @@ static const struct {
 	{ DW_HOSTS, "hosts", "Host cards" },
 	{ DW_TOPOLOGY, "topology", "Topology" },
 	{ DW_QUALITY, "quality", "Link quality" },
-	{ DW_ROUTING, "routing", "BGP and OSPF neighbors" },
+	{ DW_ROUTING, "routing", "Routing neighbors" },
 };
 
 enum dashboard_source { DASH_QUALITY, DASH_ROUTING, DASH_SOURCES };
@@ -283,17 +283,233 @@ widget_size(size_t i, bool height, const ucl_object_t *form)
 	return (picked);
 }
 
+/*
+ * A layout belongs to this browser, user and fleet. Keep edits in the
+ * page until Save, including across refreshes of the dashboard data.
+ * Coordinates start at zero, a row is 32 CSS pixels including the gap.
+ */
+struct panel_box {
+	int x, y, w, h;
+};
+static struct panel_box panel[nitems(widgets)];
+static char panel_key[192];
+static bool editing, positioned, layout_unsaved;
+
+static int
+bounded(int64_t n, int low, int high)
+{
+	return (n < low ? low : n > high ? high : (int)n);
+}
+
+static void
+layout_key_for_user(char *key)
+{
+	snprintf(key, sizeof(panel_key), "arc_dashboard_layout:%zu:%s:%s",
+	    strlen(app.user), app.user, app.tenant);
+}
+
+static void
+layout_load(void)
+{
+	char *s;
+	ucl_object_t *o;
+
+	editing = positioned = layout_unsaved = false;
+	memset(panel, 0, sizeof(panel));
+	layout_key_for_user(panel_key);
+	s = arc_store_get(panel_key);
+	o = json_parse(s);
+	free(s);
+	if (o == NULL)
+		return;
+	for (size_t i = 0; i < nitems(panel); i++) {
+		const ucl_object_t *v = jget(o, widgets[i].name);
+		int64_t x = jint(v, "x", -1), y = jint(v, "y", -1);
+		int64_t w = jint(v, "w", -1), h = jint(v, "h", -1);
+
+		if (w < 3 || w > 24 || h < 3 || h > 80 ||
+		    x < 0 || x > 24 - w || y < 0 || y > 512)
+			continue;
+		panel[i] = (struct panel_box){ x, y, w, h };
+		positioned = true;
+	}
+	ucl_object_unref(o);
+}
+
+static void
+layout_save(void)
+{
+	struct html h = { 0 };
+	char *saved;
+
+	h_raw(&h, "{");
+	for (size_t i = 0; i < nitems(panel); i++) {
+		const struct panel_box *p = &panel[i];
+
+		if (p->w != 0)
+			h_fmt(&h, "%s\"%s\":{\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d}",
+			    h.len == 1 ? "" : ",", widgets[i].name, p->x, p->y,
+			    p->w, p->h);
+	}
+	h_raw(&h, "}");
+	arc_store_set(panel_key, h.s);
+	saved = arc_store_get(panel_key);
+	layout_unsaved = saved == NULL || strcmp(saved, h.s) != 0;
+	free(saved);
+	free(h_take(&h));
+	editing = layout_unsaved;
+}
+
+/* Place the panel just moved first. Preserve the order of the others
+ * and push only colliding panels down. Compact also closes vertical gaps. */
+static void
+layout_place(unsigned int flags, unsigned int first, bool compact)
+{
+	unsigned int done = first & flags;
+
+	while ((flags & ~done) != 0) {
+		struct panel_box *p = NULL;
+		size_t pick = 0;
+		int y;
+
+		for (size_t i = 0; i < nitems(panel); i++) {
+			if ((widgets[i].bit & flags & ~done) == 0)
+				continue;
+			if (p == NULL || panel[i].y < p->y ||
+			    (panel[i].y == p->y && panel[i].x < p->x)) {
+				p = &panel[i];
+				pick = i;
+			}
+		}
+		if (p == NULL)
+			break;
+		if (compact)
+			p->y = 0;
+		do {
+			y = p->y;
+			for (size_t i = 0; i < nitems(panel); i++) {
+				const struct panel_box *q = &panel[i];
+
+				if ((widgets[i].bit & done) == 0)
+					continue;
+				if (p->x < q->x + q->w && q->x < p->x + p->w &&
+				    p->y < q->y + q->h && q->y < p->y + p->h)
+					p->y = q->y + q->h;
+			}
+		} while (y != p->y);
+		done |= widgets[pick].bit;
+	}
+}
+
+/* Start from the existing presets and the browser's measured heights.
+ * A newly enabled widget goes below an already customized layout. */
+static void
+layout_fill(unsigned int flags, const ucl_object_t *f)
+{
+	static const int order[] = { 0, 3, 4, 1, 2 };
+	int x = 0, y = 0, bottom = 0;
+
+	for (size_t i = 0; i < nitems(panel); i++)
+		if ((flags & widgets[i].bit) && panel[i].y + panel[i].h > bottom)
+			bottom = panel[i].y + panel[i].h;
+	for (size_t k = 0; k < nitems(order); k++) {
+		size_t i = order[k];
+		struct panel_box *p = &panel[i];
+		const char *width;
+
+		if ((flags & widgets[i].bit) == 0 || p->w != 0)
+			continue;
+		width = widget_size(i, false, NULL);
+		p->w = width == widths[1] ? 12 : width == widths[2] ? 8 : 24;
+		p->h = bounded(jint(f, widgets[i].name, i == 0 ? 4 : 9), 3, 80);
+		if (x + p->w > 24 || (x == 0 && y < bottom)) {
+			x = 0;
+			y = bottom;
+		}
+		p->x = x;
+		p->y = y;
+		x += p->w;
+		if (bottom < y + p->h)
+			bottom = y + p->h;
+	}
+	layout_place(flags, 0, false);
+	positioned = true;
+}
+
+static void
+layout_form(const ucl_object_t *f, unsigned int flags)
+{
+	const char *op = jstr(f, "op"), *id = jstr(f, "id");
+	int dx = bounded(jint(f, "dx", 0), -24, 24);
+	int dy = bounded(jint(f, "dy", 0), -160, 160);
+
+	if (op == NULL)
+		return;
+	if (strcmp(op, "edit") == 0) {
+		layout_fill(flags, f);
+		editing = true;
+		return;
+	}
+	if (!editing)
+		return;
+	if (strcmp(op, "cancel") == 0)
+		layout_load();
+	else if (strcmp(op, "save") == 0)
+		layout_save();
+	else if (strcmp(op, "reset") == 0) {
+		memset(panel, 0, sizeof(panel));
+		positioned = false;
+	} else if (positioned && strcmp(op, "compact") == 0)
+		layout_place(flags, 0, true);
+	else if (positioned && id != NULL) {
+		for (size_t i = 0; i < nitems(panel); i++) {
+			struct panel_box *p = &panel[i];
+
+			if ((flags & widgets[i].bit) == 0 ||
+			    strcmp(id, widgets[i].name) != 0)
+				continue;
+			if (strcmp(op, "resize") == 0) {
+				p->w = bounded(p->w + dx, 3, 24 - p->x);
+				p->h = bounded(p->h + dy, 3, 80);
+			} else if (strcmp(op, "move") == 0) {
+				p->x = bounded(p->x + dx, 0, 24 - p->w);
+				p->y = bounded(p->y + dy, 0, 160);
+			} else
+				return;
+			layout_place(flags, widgets[i].bit, false);
+			break;
+		}
+	}
+}
+
 static void
 widget_open(struct html *h, unsigned int bit)
 {
+	for (size_t i = 0; i < nitems(widgets); i++) {
+		const struct panel_box *p = &panel[i];
 
-	for (size_t i = 0; i < nitems(widgets); i++)
-		if (widgets[i].bit == bit) {
-			h_fmt(h, "<div class=\"dashboard-slot width-%s height-%s\" "
-			    "data-widget=\"%s\">", widget_size(i, false, NULL),
-			    widget_size(i, true, NULL), widgets[i].name);
-			break;
-		}
+		if (widgets[i].bit != bit)
+			continue;
+		h_fmt(h, "<div class=\"dashboard-slot width-%s height-%s\" "
+		    "data-widget=\"%s\"", widget_size(i, false, NULL),
+		    widget_size(i, true, NULL), widgets[i].name);
+		if (positioned)
+			h_fmt(h, " style=\"--px:%d;--py:%d;--pw:%d;--ph:%d;"
+			    "order:%d\"", p->x, p->y, p->w, p->h, p->y * 24 + p->x);
+		h_raw(h, ">");
+		if (editing && positioned)
+			h_fmt(h, "<button type=\"button\" class=\"panel-move\" "
+			    "data-panel=\"move\" aria-label=\"Move %s with arrow keys\">"
+			    "<span aria-hidden=\"true\">⠿</span><b>%s</b>"
+			    "<small>%d × %d</small></button>"
+			    "<button type=\"button\" class=\"panel-resize\" "
+			    "data-panel=\"resize\" aria-label=\"Resize %s with arrow keys\" "
+			    "title=\"Drag to resize or use arrow keys\"></button>",
+			    widgets[i].label, widgets[i].label, p->w, p->h,
+			    widgets[i].label);
+		h_raw(h, "<div class=\"panel-content\">");
+		break;
+	}
 }
 
 static void
@@ -319,31 +535,46 @@ ospf_target_parse(const char *value)
 static unsigned int
 widget_flags(void)
 {
-	char key[128], *s, *end;
+	char key[192], *s, *end;
 	unsigned long flags;
 
-	if (!widgets_loaded) {
+	layout_key_for_user(key);
+	if (!widgets_loaded || strcmp(key, panel_key) != 0) {
+		layout_load();
 		widgets_loaded = true;
 		widget_selection = DW_SUMMARY | DW_HOSTS | DW_TOPOLOGY;
-		snprintf(key, sizeof(key), "arc_dashboard_widgets:%s", app.user);
-		if ((s = arc_store_get(key)) != NULL) {
+		snprintf(key, sizeof(key), "arc_dashboard_widgets:%zu:%s:%s",
+		    strlen(app.user), app.user, app.tenant);
+		s = arc_store_get(key);
+		if (s == NULL || *s == '\0') {
+			free(s);
+			snprintf(key, sizeof(key), "arc_dashboard_widgets:%s", app.user);
+			s = arc_store_get(key);
+		}
+		if (s != NULL) {
 			flags = strtoul(s, &end, 10);
 			if (*end == '\0' && flags > 0 && flags <= DW_ALL)
 				widget_selection = (unsigned int)flags;
 			free(s);
 		}
 	}
+	if (positioned)
+		layout_fill(widget_selection, NULL);
 	return (widget_selection);
 }
 
 bool
 dashboard_form(const char *form, const ucl_object_t *f)
 {
-	char key[160], value[16];
+	char key[192], value[16];
 	const char *target;
 	unsigned int flags = 0;
 	int expected;
 
+	if (strcmp(form, "dashboard-layout") == 0) {
+		layout_form(f, widget_flags());
+		return (true);
+	}
 	if (strcmp(form, "dashboard-ospf-target") == 0) {
 		target = jstr(f, "expected");
 		expected = ospf_target_parse(target);
@@ -373,7 +604,8 @@ dashboard_form(const char *form, const ucl_object_t *f)
 		(void)widget_size(i, false, f);
 		(void)widget_size(i, true, f);
 	}
-	snprintf(key, sizeof(key), "arc_dashboard_widgets:%s", app.user);
+	snprintf(key, sizeof(key), "arc_dashboard_widgets:%zu:%s:%s",
+	    strlen(app.user), app.user, app.tenant);
 	snprintf(value, sizeof(value), "%u", flags);
 	arc_store_set(key, value);
 	dashboard_fetched = 0;
@@ -459,13 +691,37 @@ widget_settings(struct html *h, unsigned int flags)
 	static const char *const width_labels[] = { "Full", "Half", "Third" };
 	static const char *const height_labels[] = { "Fit content", "Short", "Medium" };
 
-	h_raw(h, "<details class=\"dashboard-widgets\"><summary>Configure widgets"
-	    "</summary><form data-form=\"dashboard-widgets\"><div class=\"widget-sizes\">"
-	    "<b>Show</b><b>Width</b><b>Height</b>");
+	h_raw(h, "<div class=\"layout-tools\">");
+	if (editing) {
+		h_raw(h, "<button class=\"primary small\" data-layout=\"save\">"
+		    "Save layout</button><button class=\"ghost small\" "
+		    "data-layout=\"cancel\">Cancel</button>");
+		if (positioned)
+			h_raw(h, "<button class=\"ghost small\" data-layout=\"compact\">"
+			    "Compact</button><button class=\"ghost small\" "
+			    "data-layout=\"reset\">Reset layout</button>"
+			    "<span>Drag a header to move or a corner to resize. "
+			    "Arrow keys work on either handle.</span>");
+		else
+			h_raw(h, "<span>Save to restore preset sizes and order.</span>");
+		if (layout_unsaved)
+			h_raw(h, "<span role=\"alert\">Could not save the layout. "
+			    "Check browser storage and try again.</span>");
+		h_raw(h, "</div>");
+		return;
+	}
+	h_raw(h, "<button type=\"button\" class=\"primary small\" "
+	    "data-layout=\"edit\">Edit layout</button>"
+	    "<details class=\"dashboard-widgets\"><summary>Configure widgets"
+	    "</summary><form data-form=\"dashboard-widgets\">");
+	h_raw(h, positioned ? "<div class=\"widget-options\">" :
+	    "<div class=\"widget-sizes\"><b>Show</b><b>Width</b><b>Height</b>");
 	for (size_t i = 0; i < nitems(widgets); i++) {
 		h_fmt(h, "<label><input type=\"checkbox\" name=\"%s\"%s> %s</label>",
 		    widgets[i].name, (flags & widgets[i].bit) != 0 ? " checked" : "",
 		    widgets[i].label);
+		if (positioned)
+			continue;
 		for (int k = 0; k < 2; k++) {
 			const char *const *choices = k ? heights : widths;
 			const char *selected = widget_size(i, k != 0, NULL);
@@ -481,7 +737,7 @@ widget_settings(struct html *h, unsigned int flags)
 		}
 	}
 	h_raw(h, "</div><button class=\"primary small\" type=\"submit\">"
-	    "Save widgets</button></form></details>");
+	    "Save widgets</button></form></details></div>");
 }
 
 static void
@@ -678,7 +934,19 @@ view_fleet(struct html *h)
 		    "</button>", behind, behind == 1 ? "" : "s");
 	h_raw(h, "</div></div></section>");
 	widget_settings(h, flags);
-	h_raw(h, "<div class=\"dashboard-grid\">");
+	if (hosts != 0 && (flags & (DW_HOSTS | DW_TOPOLOGY)) != 0) {
+		h_raw(h, "<div class=\"fleet-filter\"><label for=\"fleet-filter\">"
+		    "Filter hosts</label><input id=\"fleet-filter\" type=\"search\" "
+		    "data-input=\"fleet-filter\" maxlength=\"127\" "
+		    "placeholder=\"Name or address\"");
+		h_attr(h, "value", app.fleet_filter);
+		h_raw(h, "><button class=\"ghost small\" data-act=\"fleet-filter-clear\" "
+		    "type=\"button\">Clear</button>");
+		h_fmt(h, "<span class=\"dim\" role=\"status\">%d of %d hosts</span></div>",
+		    matches, hosts);
+	}
+	h_fmt(h, "<div class=\"dashboard-grid%s%s\">",
+	    positioned ? " positioned" : "", editing && positioned ? " editing" : "");
 	if ((flags & DW_SUMMARY) != 0) {
 		widget_open(h, DW_SUMMARY);
 		h_raw(h, "<div class=\"tiles\">");
@@ -692,7 +960,7 @@ view_fleet(struct html *h)
 		tile(h, buf, "jails running", "ok");
 		snprintf(buf, sizeof(buf), "%d", app.nops);
 		tile(h, buf, "tasks this session", "");
-		h_raw(h, "</div></div>");
+		h_raw(h, "</div></div></div>");
 	}
 	if (hosts == 0) {
 		h_raw(h, "</div><p>No network hosts on the dashboard.</p>"
@@ -704,28 +972,19 @@ view_fleet(struct html *h)
 	if ((flags & DW_QUALITY) != 0) {
 		widget_open(h, DW_QUALITY);
 		widget_quality(h);
-		h_raw(h, "</div>");
+		h_raw(h, "</div></div>");
 	}
 	if ((flags & DW_ROUTING) != 0) {
 		widget_open(h, DW_ROUTING);
 		widget_routing(h);
-		h_raw(h, "</div>");
+		h_raw(h, "</div></div>");
 	}
 	if ((flags & (DW_HOSTS | DW_TOPOLOGY)) == 0) {
 		h_raw(h, "</div>");
 		return;
 	}
-	h_raw(h, "<div class=\"fleet-filter\"><label for=\"fleet-filter\">"
-	    "Filter hosts</label><input id=\"fleet-filter\" type=\"search\" "
-	    "data-input=\"fleet-filter\" maxlength=\"127\" "
-	    "placeholder=\"Name or address\"");
-	h_attr(h, "value", app.fleet_filter);
-	h_raw(h, "><button class=\"ghost small\" data-act=\"fleet-filter-clear\" "
-	    "type=\"button\">Clear</button>");
-	h_fmt(h, "<span class=\"dim\" role=\"status\">%d of %d hosts</span></div>",
-	    matches, hosts);
 	if (matches == 0) {
-		h_raw(h, "<p>No hosts match the filter.</p></div>");
+		h_raw(h, "</div><p>No hosts match the filter.</p>");
 		return;
 	}
 	if ((flags & DW_HOSTS) != 0) {
@@ -817,7 +1076,7 @@ view_fleet(struct html *h)
 			}
 			h_raw(h, "</article>");
 		}
-		h_raw(h, "</div></div>");
+		h_raw(h, "</div></div></div>");
 	}
 	if ((flags & DW_TOPOLOGY) == 0) {
 		h_raw(h, "</div>");
@@ -844,7 +1103,7 @@ view_fleet(struct html *h)
 		if (shown[i])
 			row += topology(h, &app.servers[i], 1, row, T_PAD +
 			    T_NODE_H / 2, true);
-	h_raw(h, "</div></div></div></div>");
+	h_raw(h, "</div></div></div></div></div>");
 }
 
 /* A host's summary: usage, what it holds, and its jails as a graph. */

@@ -1221,6 +1221,122 @@ addToLibrary({
 		}
 
 		arcPlug.init();
+		/* The page owns the dashboard layout. Measure once on entry
+		 * and send a snapped delta on release, keeping pointer motion
+		 * out of the page's render and polling paths. */
+		var panelDrag = null;
+
+		function panelSend(data) {
+			act("submit:dashboard-layout", "", JSON.stringify(data));
+		}
+		document.addEventListener("click", function (e) {
+			var b = e.target.closest("[data-layout]"), data;
+
+			if (!b)
+				return;
+			data = { op: b.dataset.layout };
+			if (data.op === "edit")
+				document.querySelectorAll(".dashboard-slot").forEach(function (p) {
+					data[p.dataset.widget] = Math.ceil((p.offsetHeight + 8) / 32);
+				});
+			panelSend(data);
+		});
+		function panelEnd(commit) {
+			var d = panelDrag;
+
+			if (!d)
+				return;
+			panelDrag = null;
+			d.guide.remove();
+			if (commit && d.handle.isConnected && (d.dx || d.dy))
+				panelSend({ op: d.op, id: d.id, dx: d.dx, dy: d.dy });
+		}
+		document.addEventListener("pointerdown", function (e) {
+			var t = e.target.closest("[data-panel]"), p, g, guide;
+
+			if (!t || e.button !== 0 || panelDrag)
+				return;
+			p = t.closest(".dashboard-slot");
+			g = p.parentElement;
+			e.preventDefault();
+			t.setPointerCapture(e.pointerId);
+			guide = document.createElement("div");
+			guide.className = "panel-guide";
+			guide.setAttribute("aria-hidden", "true");
+			document.body.appendChild(guide);
+			panelDrag = { handle: t, pointer: e.pointerId, guide: guide,
+			    id: p.dataset.widget, op: t.dataset.panel, grid: g,
+			    left: e.clientX, top: e.clientY, dx: 0, dy: 0,
+			    x: Number(p.style.getPropertyValue("--px")),
+			    y: Number(p.style.getPropertyValue("--py")),
+			    w: Number(p.style.getPropertyValue("--pw")),
+			    h: Number(p.style.getPropertyValue("--ph")) };
+			panelMotion(e);
+		});
+		function panelMotion(e) {
+			var d = panelDrag, r, step, dx, dy, x, y, w, h, s;
+
+			if (!d || d.pointer !== e.pointerId)
+				return;
+			r = d.grid.getBoundingClientRect();
+			step = (r.width + 8) / 24;
+			x = d.x;
+			y = d.y;
+			w = d.w;
+			h = d.h;
+			dx = Math.round((e.clientX - d.left) / step);
+			dy = Math.round((e.clientY - d.top) / 32);
+			if (d.op === "resize") {
+				w = clamp(w + dx, 3, 24 - x);
+				h = clamp(h + dy, 3, 80);
+			} else {
+				x = clamp(x + dx, 0, 24 - w);
+				y = clamp(y + dy, 0, 160);
+			}
+			d.dx = x - d.x + w - d.w;
+			d.dy = y - d.y + h - d.h;
+			s = d.guide.style;
+			s.left = r.left + x * step + "px";
+			s.top = r.top + y * 32 + "px";
+			s.width = w * step - 8 + "px";
+			s.height = h * 32 - 8 + "px";
+			d.guide.textContent = w + " × " + h;
+		}
+		window.addEventListener("pointermove", panelMotion);
+		window.addEventListener("pointerup", function (e) {
+			if (panelDrag && panelDrag.pointer === e.pointerId) {
+				panelMotion(e);
+				panelEnd(true);
+			}
+		});
+		["pointercancel", "lostpointercapture"].forEach(function (name) {
+			window.addEventListener(name, function (e) {
+				if (panelDrag && panelDrag.pointer === e.pointerId)
+					panelEnd(false);
+			});
+		});
+		window.addEventListener("blur", function () { panelEnd(false); });
+		document.addEventListener("keydown", function (e) {
+			var t = e.target.closest("[data-panel]"), delta;
+
+			if (e.key === "Escape" && panelDrag) {
+				e.preventDefault();
+				e.stopImmediatePropagation();
+				panelEnd(false);
+				return;
+			}
+			if (!t || e.altKey || e.metaKey || e.ctrlKey)
+				return;
+			delta = { ArrowLeft: [-1, 0], ArrowRight: [1, 0],
+			    ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+			if (!delta)
+				return;
+			e.preventDefault();
+			e.stopImmediatePropagation();
+			panelSend({ op: t.dataset.panel,
+			    id: t.closest(".dashboard-slot").dataset.widget,
+			    dx: delta[0], dy: delta[1] });
+		}, true);
 		document.addEventListener("click", function (e) {
 			var t = e.target.closest("[data-act]"), more, c, rail,
 			    burger, dest;
