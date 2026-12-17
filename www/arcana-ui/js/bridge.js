@@ -1221,25 +1221,48 @@ addToLibrary({
 		}
 
 		arcPlug.init();
-		/* The page owns the dashboard layout. Measure once on entry
-		 * and send a snapped delta on release, keeping pointer motion
-		 * out of the page's render and polling paths. */
+		/* The page places every widget, including during a drag. Send
+		 * a preview only when crossing a grid line. */
 		var panelDrag = null;
 
 		function panelSend(data) {
 			act("submit:dashboard-layout", "", JSON.stringify(data));
 		}
-		document.addEventListener("click", function (e) {
-			var b = e.target.closest("[data-layout]"), data;
+		document.addEventListener("beforetoggle", function (e) {
+			var form;
 
+			if (e.newState === "open" && e.target.matches(".panel-menu")) {
+				form = e.target.querySelector("form");
+				if (form)
+					form.reset();
+			}
+		}, true);
+		document.addEventListener("click", function (e) {
+			var b = e.target.closest("[data-layout]"), data, menu,
+			    preset = e.target.closest(".panel-presets button");
+
+			if (preset) {
+				preset.form.elements.width.value = preset.dataset.columns;
+				return;
+			}
 			if (!b)
 				return;
-			data = { op: b.dataset.layout };
+			menu = b.closest("[popover]");
+			if (menu)
+				menu.hidePopover();
+			data = { op: b.dataset.layout, id: b.dataset.id };
 			if (data.op === "edit")
 				document.querySelectorAll(".dashboard-slot").forEach(function (p) {
 					data[p.dataset.widget] = Math.ceil((p.offsetHeight + 8) / 32);
 				});
 			panelSend(data);
+			if (data.op === "add") {
+				b = document.getElementById("panel-" + data.id);
+				if (b) {
+					b.scrollIntoView({ block: "nearest" });
+					b.querySelector(".panel-move").focus({ preventScroll: true });
+				}
+			}
 		});
 		function panelEnd(commit) {
 			var d = panelDrag;
@@ -1248,8 +1271,12 @@ addToLibrary({
 				return;
 			panelDrag = null;
 			d.guide.remove();
+			if (!d.preview)
+				return;
 			if (commit && d.handle.isConnected && (d.dx || d.dy))
 				panelSend({ op: d.op, id: d.id, dx: d.dx, dy: d.dy });
+			else
+				panelSend({ op: "abort" });
 		}
 		document.addEventListener("pointerdown", function (e) {
 			var t = e.target.closest("[data-panel]"), p, g, guide;
@@ -1291,13 +1318,20 @@ addToLibrary({
 				h = clamp(h + dy, 3, 80);
 			} else {
 				x = clamp(x + dx, 0, 24 - w);
-				y = clamp(y + dy, 0, 160);
+				y = clamp(y + dy, 0, 512 - h);
 			}
-			d.dx = x - d.x + w - d.w;
-			d.dy = y - d.y + h - d.h;
+			dx = x - d.x + w - d.w;
+			dy = y - d.y + h - d.h;
+			if (dx !== d.dx || dy !== d.dy) {
+				d.dx = dx;
+				d.dy = dy;
+				d.preview = true;
+				panelSend(dx || dy ? { op: d.op, id: d.id, dx: dx,
+				    dy: dy, preview: true } : { op: "abort" });
+			}
 			s = d.guide.style;
 			s.left = r.left + x * step + "px";
-			s.top = r.top + y * 32 + "px";
+			s.top = d.grid.getBoundingClientRect().top + y * 32 + "px";
 			s.width = w * step - 8 + "px";
 			s.height = h * 32 - 8 + "px";
 			d.guide.textContent = w + " × " + h;
@@ -1440,6 +1474,8 @@ addToLibrary({
 			/* Sent, and not answered yet: not sent again. */
 			if (f._arcBusy > 0)
 				return;
+			if (f.getAttribute("data-form") === "dashboard-layout")
+				f.closest("[popover]").hidePopover();
 			o.__submit = e.submitter && e.submitter.value ?
 			    e.submitter.value : "";
 			/* Of the buttons, only the one pressed says anything. */

@@ -96,19 +96,18 @@ ATF_TC_HEAD(sizes, tc)
 ATF_TC_BODY(sizes, tc)
 {
 	struct html h = { 0 };
-	ucl_object_t *form;
 
-	form = json_parse("{\"summary-size\":\"third\"}");
-	(void)widget_size(0, false, form);
-	ucl_object_unref(form);
-	widget_settings(&h, DW_ALL);
-	ATF_REQUIRE(strstr(h.s, "name=\"quality-size\"") != NULL);
-	ATF_REQUIRE(strstr(h.s, "value=\"third\" selected") != NULL);
+	size = "third";
+	widget_open(&h, DW_SUMMARY);
+	ATF_REQUIRE(strstr(h.s, "width-third") != NULL);
 	free(h_take(&h));
 	size = "invalid";
-	widget_settings(&h, DW_ALL);
-	ATF_REQUIRE(strstr(h.s, "value=\"half\" selected") != NULL);
+	widget_open(&h, DW_QUALITY);
+	ATF_REQUIRE(strstr(h.s, "width-half") != NULL);
 	ATF_REQUIRE(strstr(h.s, "invalid") == NULL);
+	free(h_take(&h));
+	widget_settings(&h, DW_ALL);
+	ATF_REQUIRE(strstr(h.s, "Configure widgets") == NULL);
 	free(h_take(&h));
 }
 
@@ -118,7 +117,7 @@ edit(const char *json)
 	ucl_object_t *f = json_parse(json);
 
 	ATF_REQUIRE(f != NULL);
-	layout_form(f, DW_QUALITY | DW_ROUTING);
+	layout_form(f, widget_flags());
 	ucl_object_unref(f);
 }
 
@@ -139,7 +138,8 @@ ATF_TC_BODY(grid, tc)
 	ATF_REQUIRE_EQ(panel[3].x, 19);
 	ATF_REQUIRE_EQ(panel[3].w, 5);
 	ATF_REQUIRE_EQ(panel[3].h, 7);
-	ATF_REQUIRE_EQ(panel[4].y, 7);
+	ATF_REQUIRE_EQ(panel[4].y, 0);
+	ATF_REQUIRE_EQ(panel[4].x, 7);
 	widget_open(&h, DW_QUALITY);
 	ATF_REQUIRE(strstr(h.s, "data-panel=\"move\"") != NULL);
 	ATF_REQUIRE(strstr(h.s, "data-panel=\"resize\"") != NULL);
@@ -181,11 +181,71 @@ ATF_TC_BODY(grid, tc)
 	ATF_REQUIRE_EQ(panel[3].w, 0);
 }
 
+ATF_TC(reflow);
+ATF_TC_HEAD(reflow, tc)
+{
+	atf_tc_set_md_var(tc, "descr", "Preview a drag from its starting layout and close gaps on removal");
+}
+ATF_TC_BODY(reflow, tc)
+{
+	struct html h = { 0 };
+
+	strlcpy(app.user, "fixture", sizeof(app.user));
+	edit("{\"op\":\"edit\",\"quality\":5,\"routing\":8}");
+	edit("{\"op\":\"move\",\"id\":\"quality\",\"dx\":12,\"preview\":true}");
+	ATF_REQUIRE_EQ(panel[3].x, 12);
+	ATF_REQUIRE_EQ(panel[4].x, 0);
+	ATF_REQUIRE_EQ(panel[4].y, 0);
+	edit("{\"op\":\"move\",\"id\":\"quality\",\"dx\":4,\"preview\":true}");
+	ATF_REQUIRE_EQ(panel[3].x, 4);
+	ATF_REQUIRE_EQ(panel[4].y, 5);
+	edit("{\"op\":\"abort\"}");
+	ATF_REQUIRE_EQ(panel[3].x, 0);
+	ATF_REQUIRE_EQ(panel[4].x, 12);
+	ATF_REQUIRE_EQ(panel[4].y, 0);
+	edit("{\"op\":\"size\",\"id\":\"routing\",\"width\":\"24\",\"height\":\"11\"}");
+	ATF_REQUIRE_EQ(panel[4].w, 24);
+	ATF_REQUIRE_EQ(panel[4].h, 11);
+	ATF_REQUIRE_EQ(panel[4].x, 0);
+	ATF_REQUIRE_EQ(panel[3].y, 11);
+	widget_open(&h, DW_ROUTING);
+	ATF_REQUIRE(strstr(h.s, "Settings for Routing neighbors") != NULL);
+	ATF_REQUIRE(strstr(h.s, "Remove widget") != NULL);
+	free(h_take(&h));
+	edit("{\"op\":\"remove\",\"id\":\"routing\"}");
+	ATF_REQUIRE_EQ(panel[3].y, 0);
+	ATF_REQUIRE_EQ(widget_flags(), DW_QUALITY);
+	widget_settings(&h, widget_flags());
+	ATF_REQUIRE(strstr(h.s, "Add widget") != NULL);
+	ATF_REQUIRE(strstr(h.s, "Routing neighbors") != NULL);
+	ATF_REQUIRE(strstr(h.s, "Link quality") == NULL);
+	free(h_take(&h));
+	edit("{\"op\":\"add\",\"id\":\"summary\"}");
+	ATF_REQUIRE_EQ(widget_flags(), DW_SUMMARY | DW_QUALITY);
+	ATF_REQUIRE(layout == NULL);
+	edit("{\"op\":\"cancel\"}");
+	ATF_REQUIRE_EQ(widget_flags(), DW_QUALITY | DW_ROUTING);
+	edit("{\"op\":\"edit\"}");
+	edit("{\"op\":\"remove\",\"id\":\"routing\"}");
+	edit("{\"op\":\"add\",\"id\":\"hosts\"}");
+	edit("{\"op\":\"save\"}");
+	widgets_loaded = false;
+	ATF_REQUIRE_EQ(widget_flags(), DW_HOSTS | DW_QUALITY);
+	edit("{\"op\":\"edit\"}");
+	edit("{\"op\":\"remove\",\"id\":\"hosts\"}");
+	edit("{\"op\":\"remove\",\"id\":\"quality\"}");
+	ATF_REQUIRE_EQ(widget_flags(), 0);
+	edit("{\"op\":\"add\",\"id\":\"routing\"}");
+	ATF_REQUIRE_EQ(widget_flags(), DW_ROUTING);
+	ATF_REQUIRE_EQ(panel[4].y, 0);
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, neighbors);
 	ATF_TP_ADD_TC(tp, quality);
 	ATF_TP_ADD_TC(tp, sizes);
 	ATF_TP_ADD_TC(tp, grid);
+	ATF_TP_ADD_TC(tp, reflow);
 	return (atf_no_error());
 }

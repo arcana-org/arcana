@@ -1252,7 +1252,7 @@ form.settings dl.kv { font-size: .74rem; }
 	margin: 0 0 .5rem;
 }
 .fleet-host-facts span:first-child { color: var(--c); }
-.layout-tools, .widget-options {
+.layout-tools {
 	display: flex;
 	align-items: center;
 	flex-wrap: wrap;
@@ -1260,19 +1260,53 @@ form.settings dl.kv { font-size: .74rem; }
 	margin: 0 0 .8rem;
 }
 .layout-tools > span { color: var(--fg-2); font-size: .82rem; }
-.dashboard-widgets { min-width: 0; max-width: 100%; }
-.dashboard-widgets summary { cursor: pointer; }
-.widget-options { margin-top: .8rem; }
-.widget-sizes {
-	display: grid;
-	grid-template-columns: minmax(0, 1fr) minmax(5rem, 7rem) minmax(6rem, 9rem);
-	align-items: center;
-	gap: .45rem .75rem;
-	max-width: 38rem;
-	margin: .8rem 0;
+.layout-tools.editing {
+	position: sticky;
+	top: 0;
+	z-index: 4;
+	padding: .45rem 0;
+	background: var(--bg);
+	border-bottom: 1px solid var(--line);
 }
-.widget-sizes b { color: var(--dim); font-size: .8rem; }
-.widget-sizes select { width: 100%; min-width: 0; }
+.dashboard-grid.editing > .dashboard-slot { scroll-margin-top: 5rem; }
+/* A top-layer menu stays usable even in a three-column widget. */
+.panel-menu {
+	width: min(21rem, calc(100vw - 2rem));
+	max-height: calc(100dvh - 2rem);
+	overflow: auto;
+	margin: auto;
+	padding: 1rem;
+	background: var(--panel);
+	color: var(--fg);
+	border: 1px solid var(--line-2);
+	border-radius: 10px;
+	box-shadow: 0 12px 48px rgb(0 0 0 / .35);
+}
+.panel-menu::backdrop { background: rgb(0 0 0 / .32); }
+.panel-menu header, .panel-menu footer, .panel-menu [data-layout="add"] {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: .5rem;
+}
+.panel-menu header { margin-bottom: .85rem; }
+.panel-menu footer { border-top: 1px solid var(--line); padding-top: .85rem; }
+.panel-menu [data-layout="remove"] { color: var(--red); }
+.panel-menu [data-layout="add"] { width: 100%; margin-top: .4rem; }
+.panel-menu [data-layout="add"] span { color: var(--cyan); }
+.panel-fields, .panel-presets {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: .6rem;
+}
+.panel-fields label { font-size: .8rem; color: var(--fg-2); }
+.panel-fields input { display: block; width: 100%; margin-top: .3rem; }
+.panel-presets {
+	grid-template-columns: repeat(4, minmax(0, 1fr));
+	gap: .25rem;
+	margin: .6rem 0 1rem;
+}
+.panel-presets button { padding: .35rem .1rem; font-size: .77rem; }
 .dashboard-grid {
 	display: grid;
 	grid-template-columns: repeat(6, minmax(0, 1fr));
@@ -1326,6 +1360,29 @@ form.settings dl.kv { font-size: .74rem; }
 	background: var(--panel);
 }
 .editing .dashboard-widget > h2, .editing .panel-content > h4 { display: none; }
+.panel-tools {
+	display: flex;
+	align-items: stretch;
+	container-type: inline-size;
+	flex-shrink: 0;
+	background: rgba(var(--accent-rgb), .11);
+}
+.panel-tools .panel-options {
+	padding: 0 .55rem;
+	color: var(--fg);
+	border: 0;
+	background: transparent;
+	cursor: pointer;
+}
+.panel-tools .panel-options:hover { background: var(--line-2); }
+@container (max-width: 13rem) {
+	.panel-tools .panel-move small { display: none; }
+}
+@container (max-width: 6rem) {
+	.panel-tools .panel-move { padding: 0; justify-content: center; gap: 0; }
+	.panel-tools .panel-move b { display: none; }
+	.panel-tools .panel-options { padding: 0 .15rem; }
+}
 .panel-move, .panel-resize {
 	border: 0;
 	border-radius: 0;
@@ -1335,6 +1392,8 @@ form.settings dl.kv { font-size: .74rem; }
 	background: rgba(var(--accent-rgb), .11);
 }
 .panel-move {
+	flex: 1;
+	min-width: 0;
 	display: flex;
 	align-items: center;
 	gap: .5rem;

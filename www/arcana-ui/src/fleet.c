@@ -256,10 +256,10 @@ static const char *const widths[] = { "full", "half", "third" };
 static const char *const heights[] = { "auto", "short", "medium" };
 
 static const char *
-widget_size(size_t i, bool height, const ucl_object_t *form)
+widget_size(size_t i, bool height)
 {
 	const char *const *choices = height ? heights : widths;
-	const char *v, *picked;
+	const char *picked;
 	char key[192], field[48], *saved = NULL;
 	bool compact = (widgets[i].bit & (DW_QUALITY | DW_ROUTING)) != 0;
 
@@ -267,16 +267,11 @@ widget_size(size_t i, bool height, const ucl_object_t *form)
 	    height ? "height" : "size");
 	snprintf(key, sizeof(key), "arc_dashboard_size:%zu:%s:%s:%s",
 	    strlen(app.user), app.user, app.tenant, field);
-	if (form == NULL)
-		v = saved = arc_store_get(key);
-	else
-		v = jstr(form, field);
+	saved = arc_store_get(key);
 	picked = choices[compact ? 1 : 0];
-	for (size_t k = 0; v != NULL && k < nitems(widths); k++)
-		if (strcmp(v, choices[k]) == 0) {
+	for (size_t k = 0; saved != NULL && k < nitems(widths); k++)
+		if (strcmp(saved, choices[k]) == 0) {
 			picked = choices[k];
-			if (form != NULL)
-				arc_store_set(key, picked);
 			break;
 		}
 	free(saved);
@@ -293,7 +288,8 @@ struct panel_box {
 };
 static struct panel_box panel[nitems(widgets)];
 static char panel_key[192];
-static bool editing, positioned, layout_unsaved;
+static bool editing, positioned, layout_unsaved, previewing;
+static struct panel_box drag_start[nitems(widgets)];
 
 static int
 bounded(int64_t n, int low, int high)
@@ -311,10 +307,29 @@ layout_key_for_user(char *key)
 static void
 layout_load(void)
 {
-	char *s;
+	char key[192], *s, *end;
+	unsigned long flags;
+	int64_t visible;
 	ucl_object_t *o;
 
-	editing = positioned = layout_unsaved = false;
+	widgets_loaded = true;
+	editing = positioned = layout_unsaved = previewing = false;
+	/* Fall back to the earlier standalone visibility preference. */
+	widget_selection = DW_SUMMARY | DW_HOSTS | DW_TOPOLOGY;
+	snprintf(key, sizeof(key), "arc_dashboard_widgets:%zu:%s:%s",
+	    strlen(app.user), app.user, app.tenant);
+	s = arc_store_get(key);
+	if (s == NULL || *s == '\0') {
+		free(s);
+		snprintf(key, sizeof(key), "arc_dashboard_widgets:%s", app.user);
+		s = arc_store_get(key);
+	}
+	if (s != NULL) {
+		flags = strtoul(s, &end, 10);
+		if (*end == '\0' && flags > 0 && flags <= DW_ALL)
+			widget_selection = (unsigned int)flags;
+		free(s);
+	}
 	memset(panel, 0, sizeof(panel));
 	layout_key_for_user(panel_key);
 	s = arc_store_get(panel_key);
@@ -322,6 +337,9 @@ layout_load(void)
 	free(s);
 	if (o == NULL)
 		return;
+	visible = jint(o, "visible", -1);
+	if (visible >= 0 && visible <= DW_ALL)
+		widget_selection = (unsigned int)visible;
 	for (size_t i = 0; i < nitems(panel); i++) {
 		const ucl_object_t *v = jget(o, widgets[i].name);
 		int64_t x = jint(v, "x", -1), y = jint(v, "y", -1);
@@ -342,13 +360,13 @@ layout_save(void)
 	struct html h = { 0 };
 	char *saved;
 
-	h_raw(&h, "{");
+	h_fmt(&h, "{\"visible\":%u", widget_selection);
 	for (size_t i = 0; i < nitems(panel); i++) {
 		const struct panel_box *p = &panel[i];
 
 		if (p->w != 0)
-			h_fmt(&h, "%s\"%s\":{\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d}",
-			    h.len == 1 ? "" : ",", widgets[i].name, p->x, p->y,
+			h_fmt(&h, ",\"%s\":{\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d}",
+			    widgets[i].name, p->x, p->y,
 			    p->w, p->h);
 	}
 	h_raw(&h, "}");
@@ -360,8 +378,52 @@ layout_save(void)
 	editing = layout_unsaved;
 }
 
-/* Place the panel just moved first. Preserve the order of the others
- * and push only colliding panels down. Compact also closes vertical gaps. */
+/* A free rectangle starts at the top or just below another panel.
+ * Keep the preferred column where possible, then try the nearest gap
+ * on that row. The dragged panel is already in the occupied set. */
+static int
+panel_floor(const struct panel_box *p, unsigned int done)
+{
+	int y = p->y, next;
+
+	do {
+		next = y;
+		for (size_t i = 0; i < nitems(panel); i++) {
+			const struct panel_box *q = &panel[i];
+
+			if ((widgets[i].bit & done) == 0)
+				continue;
+			if (p->x < q->x + q->w && q->x < p->x + p->w &&
+			    y < q->y + q->h && q->y < y + p->h &&
+			    q->y + q->h > next)
+				next = q->y + q->h;
+		}
+		if (next == y)
+			return (y);
+		y = next;
+	} while (true);
+}
+
+static void
+panel_fit(struct panel_box *p, unsigned int done)
+{
+	struct panel_box candidate = *p;
+	int origin = p->x;
+
+	p->y = 0;
+	p->y = panel_floor(p, done);
+	if (p->y == 0)
+		return;
+	for (int x = 0; x <= 24 - p->w; x++) {
+		candidate.x = x;
+		candidate.y = 0;
+		candidate.y = panel_floor(&candidate, done);
+		if (candidate.y < p->y || (candidate.y == p->y &&
+		    abs(x - origin) < abs(p->x - origin)))
+			*p = candidate;
+	}
+}
+
 static void
 layout_place(unsigned int flags, unsigned int first, bool compact)
 {
@@ -370,7 +432,6 @@ layout_place(unsigned int flags, unsigned int first, bool compact)
 	while ((flags & ~done) != 0) {
 		struct panel_box *p = NULL;
 		size_t pick = 0;
-		int y;
 
 		for (size_t i = 0; i < nitems(panel); i++) {
 			if ((widgets[i].bit & flags & ~done) == 0)
@@ -384,19 +445,9 @@ layout_place(unsigned int flags, unsigned int first, bool compact)
 		if (p == NULL)
 			break;
 		if (compact)
-			p->y = 0;
-		do {
-			y = p->y;
-			for (size_t i = 0; i < nitems(panel); i++) {
-				const struct panel_box *q = &panel[i];
-
-				if ((widgets[i].bit & done) == 0)
-					continue;
-				if (p->x < q->x + q->w && q->x < p->x + p->w &&
-				    p->y < q->y + q->h && q->y < p->y + p->h)
-					p->y = q->y + q->h;
-			}
-		} while (y != p->y);
+			panel_fit(p, done);
+		else
+			p->y = panel_floor(p, done);
 		done |= widgets[pick].bit;
 	}
 }
@@ -419,7 +470,7 @@ layout_fill(unsigned int flags, const ucl_object_t *f)
 
 		if ((flags & widgets[i].bit) == 0 || p->w != 0)
 			continue;
-		width = widget_size(i, false, NULL);
+		width = widget_size(i, false);
 		p->w = width == widths[1] ? 12 : width == widths[2] ? 8 : 24;
 		p->h = bounded(jint(f, widgets[i].name, i == 0 ? 4 : 9), 3, 80);
 		if (x + p->w > 24 || (x == 0 && y < bottom)) {
@@ -441,10 +492,16 @@ layout_form(const ucl_object_t *f, unsigned int flags)
 {
 	const char *op = jstr(f, "op"), *id = jstr(f, "id");
 	int dx = bounded(jint(f, "dx", 0), -24, 24);
-	int dy = bounded(jint(f, "dy", 0), -160, 160);
+	int dy = bounded(jint(f, "dy", 0), -512, 512);
 
 	if (op == NULL)
 		return;
+	/* Pointer deltas are absolute from pointerdown. Replaying from
+	 * there makes reversing direction and cancelling lossless. */
+	if (previewing) {
+		memcpy(panel, drag_start, sizeof(panel));
+		previewing = false;
+	}
 	if (strcmp(op, "edit") == 0) {
 		layout_fill(flags, f);
 		editing = true;
@@ -461,25 +518,93 @@ layout_form(const ucl_object_t *f, unsigned int flags)
 		positioned = false;
 	} else if (positioned && strcmp(op, "compact") == 0)
 		layout_place(flags, 0, true);
-	else if (positioned && id != NULL) {
+	else if (id != NULL) {
 		for (size_t i = 0; i < nitems(panel); i++) {
 			struct panel_box *p = &panel[i];
+			unsigned int bit = widgets[i].bit;
 
-			if ((flags & widgets[i].bit) == 0 ||
-			    strcmp(id, widgets[i].name) != 0)
+			if (strcmp(id, widgets[i].name) != 0)
 				continue;
-			if (strcmp(op, "resize") == 0) {
+			if (strcmp(op, "add") == 0 && (flags & bit) == 0) {
+				widget_selection |= bit;
+				if (!positioned)
+					layout_fill(flags, NULL);
+				if (p->w == 0) {
+					p->w = (bit & (DW_QUALITY | DW_ROUTING)) ? 12 : 24;
+					p->h = bit == DW_SUMMARY ? 4 : 9;
+				}
+				panel_fit(p, flags);
+				dashboard_fetched = 0;
+				return;
+			}
+			if ((flags & bit) == 0 || !positioned)
+				return;
+			if (strcmp(op, "remove") == 0) {
+				widget_selection &= ~bit;
+				layout_place(widget_selection, 0, true);
+				return;
+			}
+			if (jbool(f, "preview")) {
+				memcpy(drag_start, panel, sizeof(panel));
+				previewing = true;
+			}
+			if (strcmp(op, "size") == 0) {
+				p->w = bounded(jint(f, "width", p->w), 3, 24);
+				p->h = bounded(jint(f, "height", p->h), 3, 80);
+				p->x = bounded(p->x, 0, 24 - p->w);
+			} else if (strcmp(op, "resize") == 0) {
 				p->w = bounded(p->w + dx, 3, 24 - p->x);
 				p->h = bounded(p->h + dy, 3, 80);
 			} else if (strcmp(op, "move") == 0) {
 				p->x = bounded(p->x + dx, 0, 24 - p->w);
-				p->y = bounded(p->y + dy, 0, 160);
+				p->y = bounded(p->y + dy, 0, 512 - p->h);
 			} else
 				return;
-			layout_place(flags, widgets[i].bit, false);
+			layout_place(flags, bit, true);
 			break;
 		}
 	}
+}
+
+static void
+panel_controls(struct html *h, size_t i)
+{
+	const char *name = widgets[i].name, *label = widgets[i].label;
+	const struct panel_box *p = &panel[i];
+
+	h_fmt(h, "<div class=\"panel-tools\"><button type=\"button\" "
+	    "class=\"panel-move\" data-panel=\"move\" "
+	    "aria-label=\"Move %s with arrow keys\">"
+	    "<span aria-hidden=\"true\">⠿</span><b>%s</b>"
+	    "<small>%d × %d</small></button>"
+	    "<button type=\"button\" class=\"panel-options\" "
+	    "popovertarget=\"options-%s\" aria-label=\"Settings for %s\" "
+	    "title=\"Widget settings\">•••</button></div>",
+	    label, label, p->w, p->h, name, label);
+	h_fmt(h, "<div popover id=\"options-%s\" class=\"panel-menu\">"
+	    "<header><strong>%s</strong><button class=\"ghost small\" "
+	    "popovertarget=\"options-%s\" popovertargetaction=\"hide\" "
+	    "aria-label=\"Close settings\">×</button></header>"
+	    "<form data-form=\"dashboard-layout\">"
+	    "<input type=\"hidden\" name=\"op\" value=\"size\">"
+	    "<input type=\"hidden\" name=\"id\" value=\"%s\">"
+	    "<div class=\"panel-fields\"><label>Width in columns"
+	    "<input type=\"number\" required name=\"width\" min=\"3\" "
+	    "max=\"24\" value=\"%d\"></label><label>Height in rows"
+	    "<input type=\"number\" required name=\"height\" min=\"3\" "
+	    "max=\"80\" value=\"%d\"></label></div>",
+	    name, label, name, name, p->w, p->h);
+	h_raw(h, "<div class=\"panel-presets\">"
+	    "<button type=\"button\" data-columns=\"6\">Quarter</button>"
+	    "<button type=\"button\" data-columns=\"8\">Third</button>"
+	    "<button type=\"button\" data-columns=\"12\">Half</button>"
+	    "<button type=\"button\" data-columns=\"24\">Full</button></div>");
+	h_fmt(h, "<footer><button class=\"ghost small\" type=\"button\" "
+	    "data-layout=\"remove\" data-id=\"%s\">Remove widget</button>"
+	    "<button type=\"submit\" class=\"primary small\">Apply size</button>"
+	    "</footer></form></div><button type=\"button\" class=\"panel-resize\" "
+	    "data-panel=\"resize\" aria-label=\"Resize %s with arrow keys\" "
+	    "title=\"Drag to resize or use arrow keys\"></button>", name, label);
 }
 
 static void
@@ -491,22 +616,14 @@ widget_open(struct html *h, unsigned int bit)
 		if (widgets[i].bit != bit)
 			continue;
 		h_fmt(h, "<div class=\"dashboard-slot width-%s height-%s\" "
-		    "data-widget=\"%s\"", widget_size(i, false, NULL),
-		    widget_size(i, true, NULL), widgets[i].name);
+		    "id=\"panel-%s\" data-widget=\"%s\"", widget_size(i, false),
+		    widget_size(i, true), widgets[i].name, widgets[i].name);
 		if (positioned)
 			h_fmt(h, " style=\"--px:%d;--py:%d;--pw:%d;--ph:%d;"
 			    "order:%d\"", p->x, p->y, p->w, p->h, p->y * 24 + p->x);
 		h_raw(h, ">");
 		if (editing && positioned)
-			h_fmt(h, "<button type=\"button\" class=\"panel-move\" "
-			    "data-panel=\"move\" aria-label=\"Move %s with arrow keys\">"
-			    "<span aria-hidden=\"true\">⠿</span><b>%s</b>"
-			    "<small>%d × %d</small></button>"
-			    "<button type=\"button\" class=\"panel-resize\" "
-			    "data-panel=\"resize\" aria-label=\"Resize %s with arrow keys\" "
-			    "title=\"Drag to resize or use arrow keys\"></button>",
-			    widgets[i].label, widgets[i].label, p->w, p->h,
-			    widgets[i].label);
+			panel_controls(h, i);
 		h_raw(h, "<div class=\"panel-content\">");
 		break;
 	}
@@ -535,29 +652,11 @@ ospf_target_parse(const char *value)
 static unsigned int
 widget_flags(void)
 {
-	char key[192], *s, *end;
-	unsigned long flags;
+	char key[192];
 
 	layout_key_for_user(key);
-	if (!widgets_loaded || strcmp(key, panel_key) != 0) {
+	if (!widgets_loaded || strcmp(key, panel_key) != 0)
 		layout_load();
-		widgets_loaded = true;
-		widget_selection = DW_SUMMARY | DW_HOSTS | DW_TOPOLOGY;
-		snprintf(key, sizeof(key), "arc_dashboard_widgets:%zu:%s:%s",
-		    strlen(app.user), app.user, app.tenant);
-		s = arc_store_get(key);
-		if (s == NULL || *s == '\0') {
-			free(s);
-			snprintf(key, sizeof(key), "arc_dashboard_widgets:%s", app.user);
-			s = arc_store_get(key);
-		}
-		if (s != NULL) {
-			flags = strtoul(s, &end, 10);
-			if (*end == '\0' && flags > 0 && flags <= DW_ALL)
-				widget_selection = (unsigned int)flags;
-			free(s);
-		}
-	}
 	if (positioned)
 		layout_fill(widget_selection, NULL);
 	return (widget_selection);
@@ -568,7 +667,6 @@ dashboard_form(const char *form, const ucl_object_t *f)
 {
 	char key[192], value[16];
 	const char *target;
-	unsigned int flags = 0;
 	int expected;
 
 	if (strcmp(form, "dashboard-layout") == 0) {
@@ -589,28 +687,7 @@ dashboard_form(const char *form, const ucl_object_t *f)
 		arc_store_set(key, value);
 		return (true);
 	}
-	if (strcmp(form, "dashboard-widgets") != 0)
-		return (false);
-	for (size_t i = 0; i < nitems(widgets); i++)
-		if (jbool(f, widgets[i].name))
-			flags |= widgets[i].bit;
-	if (flags == 0) {
-		toast(true, "Choose at least one dashboard widget");
-		return (true);
-	}
-	widget_selection = flags;
-	widgets_loaded = true;
-	for (size_t i = 0; i < nitems(widgets); i++) {
-		(void)widget_size(i, false, f);
-		(void)widget_size(i, true, f);
-	}
-	snprintf(key, sizeof(key), "arc_dashboard_widgets:%zu:%s:%s",
-	    strlen(app.user), app.user, app.tenant);
-	snprintf(value, sizeof(value), "%u", flags);
-	arc_store_set(key, value);
-	dashboard_fetched = 0;
-	dashboard_tick(arc_now());
-	return (true);
+	return (false);
 }
 
 static struct dashboard_host *
@@ -688,56 +765,42 @@ dashboard_tick(double now)
 static void
 widget_settings(struct html *h, unsigned int flags)
 {
-	static const char *const width_labels[] = { "Full", "Half", "Third" };
-	static const char *const height_labels[] = { "Fit content", "Short", "Medium" };
-
-	h_raw(h, "<div class=\"layout-tools\">");
-	if (editing) {
-		h_raw(h, "<button class=\"primary small\" data-layout=\"save\">"
-		    "Save layout</button><button class=\"ghost small\" "
-		    "data-layout=\"cancel\">Cancel</button>");
-		if (positioned)
-			h_raw(h, "<button class=\"ghost small\" data-layout=\"compact\">"
-			    "Compact</button><button class=\"ghost small\" "
-			    "data-layout=\"reset\">Reset layout</button>"
-			    "<span>Drag a header to move or a corner to resize. "
-			    "Arrow keys work on either handle.</span>");
-		else
-			h_raw(h, "<span>Save to restore preset sizes and order.</span>");
-		if (layout_unsaved)
-			h_raw(h, "<span role=\"alert\">Could not save the layout. "
-			    "Check browser storage and try again.</span>");
-		h_raw(h, "</div>");
+	h_raw(h, editing ? "<div class=\"layout-tools editing\">" :
+	    "<div class=\"layout-tools\">");
+	if (!editing) {
+		h_raw(h, "<button type=\"button\" class=\"primary small\" "
+		    "data-layout=\"edit\">Edit layout</button></div>");
 		return;
 	}
-	h_raw(h, "<button type=\"button\" class=\"primary small\" "
-	    "data-layout=\"edit\">Edit layout</button>"
-	    "<details class=\"dashboard-widgets\"><summary>Configure widgets"
-	    "</summary><form data-form=\"dashboard-widgets\">");
-	h_raw(h, positioned ? "<div class=\"widget-options\">" :
-	    "<div class=\"widget-sizes\"><b>Show</b><b>Width</b><b>Height</b>");
-	for (size_t i = 0; i < nitems(widgets); i++) {
-		h_fmt(h, "<label><input type=\"checkbox\" name=\"%s\"%s> %s</label>",
-		    widgets[i].name, (flags & widgets[i].bit) != 0 ? " checked" : "",
-		    widgets[i].label);
-		if (positioned)
-			continue;
-		for (int k = 0; k < 2; k++) {
-			const char *const *choices = k ? heights : widths;
-			const char *selected = widget_size(i, k != 0, NULL);
-
-			h_fmt(h, "<select name=\"%s-%s\" aria-label=\"%s %s\">",
-			    widgets[i].name, k ? "height" : "size",
-			    widgets[i].label, k ? "height" : "width");
-			for (size_t j = 0; j < nitems(widths); j++)
-				h_fmt(h, "<option value=\"%s\"%s>%s</option>",
-				    choices[j], selected == choices[j] ? " selected" :
-				    "", k ? height_labels[j] : width_labels[j]);
-			h_raw(h, "</select>");
-		}
+	if (flags != DW_ALL) {
+		h_raw(h, "<button class=\"ghost small\" popovertarget=\"add-panel\">"
+		    "+ Add widget</button><div popover id=\"add-panel\" "
+		    "class=\"panel-menu\"><header><strong>Add widget</strong>"
+		    "<button class=\"ghost small\" popovertarget=\"add-panel\" "
+		    "popovertargetaction=\"hide\" aria-label=\"Close\">×</button>"
+		    "</header>");
+		for (size_t i = 0; i < nitems(widgets); i++)
+			if ((flags & widgets[i].bit) == 0)
+				h_fmt(h, "<button class=\"ghost\" data-layout=\"add\" "
+				    "data-id=\"%s\">%s <span>+</span></button>",
+				    widgets[i].name, widgets[i].label);
+		h_raw(h, "</div>");
 	}
-	h_raw(h, "</div><button class=\"primary small\" type=\"submit\">"
-	    "Save widgets</button></form></details></div>");
+	if (positioned && flags != 0)
+		h_raw(h, "<button class=\"ghost small\" data-layout=\"compact\">"
+		    "Compact</button><button class=\"ghost small\" "
+		    "data-layout=\"reset\">Reset layout</button>");
+	h_raw(h, "<button class=\"ghost small\" data-layout=\"cancel\">Cancel"
+	    "</button><button class=\"primary small\" data-layout=\"save\">"
+	    "Save layout</button>");
+	if (layout_unsaved)
+		h_raw(h, "<span role=\"alert\">Could not save the layout. "
+		    "Check browser storage and try again.</span>");
+	else if (flags != 0 && positioned)
+		h_raw(h, "<span>Drag a header or corner. Use ••• for size and removal.</span>");
+	else if (flags != 0)
+		h_raw(h, "<span>Save to restore preset sizes and order.</span>");
+	h_raw(h, "</div>");
 }
 
 static void
@@ -934,6 +997,9 @@ view_fleet(struct html *h)
 		    "</button>", behind, behind == 1 ? "" : "s");
 	h_raw(h, "</div></div></section>");
 	widget_settings(h, flags);
+	if (flags == 0)
+		h_raw(h, editing ? "<p>Add a widget to start your dashboard.</p>" :
+		    "<p>Choose Edit layout to add your first widget.</p>");
 	if (hosts != 0 && (flags & (DW_HOSTS | DW_TOPOLOGY)) != 0) {
 		h_raw(h, "<div class=\"fleet-filter\"><label for=\"fleet-filter\">"
 		    "Filter hosts</label><input id=\"fleet-filter\" type=\"search\" "
@@ -962,7 +1028,7 @@ view_fleet(struct html *h)
 		tile(h, buf, "tasks this session", "");
 		h_raw(h, "</div></div></div>");
 	}
-	if (hosts == 0) {
+	if (hosts == 0 && !editing) {
 		h_raw(h, "</div><p>No network hosts on the dashboard.</p>"
 		    "<button class=\"primary\" data-act=\"enrol\">Enrol a host</button> "
 		    "<button class=\"ghost\" data-act=\"select-devices\">Open Devices"
@@ -983,7 +1049,7 @@ view_fleet(struct html *h)
 		h_raw(h, "</div>");
 		return;
 	}
-	if (matches == 0) {
+	if (matches == 0 && !editing) {
 		h_raw(h, "</div><p>No hosts match the filter.</p>");
 		return;
 	}

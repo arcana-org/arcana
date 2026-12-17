@@ -12,6 +12,18 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Console 0.495.48
+
+In **Dashboard → Edit layout**, neighboring widgets now move as you
+drag or resize a panel. They fill available space beside it or below
+it. Escape cancels the current drag. Use **Add widget** to bring in a
+hidden panel. Each widget’s **•••** menu offers width presets, exact
+width and height, and **Remove widget**. Removing a panel closes gaps.
+
+**Save layout** stores visibility, sizes and positions together in this
+browser for the current user and fleet. **Cancel** discards all three
+changes. Existing layouts and widget choices load automatically.
+
 ## Console 0.495.47
 
 Choose **Dashboard → Edit layout**. Drag a panel header to move it or
