@@ -2091,25 +2091,20 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 		if (strcmp(sp->verb, "apply") == 0)
 			e = ipfw_settle(w, false);
 		else if (strcmp(sp->verb, "add") == 0 ||
-		    strcmp(sp->verb, "managed-add") == 0) {
+		    strcmp(sp->verb, "managed-add") == 0 ||
+		    strcmp(sp->verb, "table") == 0) {
 			const struct ipfw_job_change	*change;
 			const char			*ce;
 
 			change = &j->firewall_change;
-			if (change->live)
+			if (change->live && strcmp(sp->verb, "table") == 0)
+				e = ipfw_table_undo(w, sp, j->undo_value);
+			else if (change->live)
 				e = ipfw_add_undo(w, change,
 				    strtol(sp->names.v[0], NULL, 10));
 			if (change->kept != NULL &&
 			    undo_ipfw_kept(j, w, &ce) != 0)
 				e = e != NULL ? wfmt(w, "%s. %s", e, ce) : ce;
-		} else if (strcmp(sp->verb, "table") == 0) {
-			const char	*ce;
-
-			/* Restore the table and the kept file independently. */
-			e = ipfw_table_undo(w, sp, j->undo_value);
-			if (sp->persist && undo_files_back(j, w, &ce) != 0)
-				e = e != NULL ? wfmt(w, "%s; and %s", e, ce) :
-				    ce;
 		} else {
 			struct arc_job_spec	 back;
 			const char		*ce;
@@ -2120,7 +2115,7 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 				back.safe = back.persist = false;
 				back.verb = j->firewall_change.was_on ?
 				    "enable" : "disable";
-				(void)do_ipfw_job(w, &back, NULL, NULL, &held, &e);
+				(void)do_ipfw_job(w, &back, NULL, &held, &e);
 			}
 			if (undo_ipfw_boot(j, w, &ce) != 0)
 				e = e != NULL ? wfmt(w, "%s; and %s", e, ce) :
@@ -2438,7 +2433,7 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 		break;
 	case ARC_JOB_KIND_IPFW:
 		error = NULL;
-		ok = do_ipfw_job(w, sp, j->undo_value, sp->safe && !w->dry ?
+		ok = do_ipfw_job(w, sp, sp->safe && !w->dry ?
 		    &j->firewall_change : NULL, heldp, &error) == 0;
 		break;
 	case ARC_JOB_KIND_PROCESS:

@@ -33163,7 +33163,7 @@ safe_ipfw_table_head()
 }
 safe_ipfw_table_body()
 {
-	local id
+	local id op
 
 	# ipfw(8)'s tables, each a file of ./tbl: its entries, key and
 	# value; what it refuses as ipfw does; what it is told logged.
@@ -33237,15 +33237,77 @@ EOS
 	mkdir -p fw/ipfw.rules.arcana-old
 	printf 'table T46 add 192.0.2.7/32 42\n' > fw/ipfw.rules
 	cp fw/ipfw.rules kept.was
-	atf_check -s exit:1 -o match:'live change undone' \
+	atf_check -s exit:1 -o match:'ipfw.rules: .*: undone' \
 	    "$JGC" -s -p -c "$SOCK" ipfw table T46 add 10.9.9.9 7
 	atf_check -o inline:'10.0.0.0/8 0\n192.0.2.7/32 42\n' sort tbl/T46
 	atf_check cmp kept.was fw/ipfw.rules
-	atf_check -s exit:1 -o match:'live change undone' \
+	atf_check -s exit:1 -o match:'ipfw.rules: .*: undone' \
 	    "$JGC" -s -p -c "$SOCK" ipfw table T46 delete 192.0.2.7
 	atf_check -o inline:'10.0.0.0/8 0\n192.0.2.7/32 42\n' sort tbl/T46
 	atf_check cmp kept.was fw/ipfw.rules
 	rmdir fw/ipfw.rules.arcana-old
+	# A later edit belongs to the administrator, even when the live
+	# entry can still be put back. Check both kept-file writers.
+	for op in add delete; do
+		cp kept.was fw/ipfw.rules
+		if [ "$op" = add ]; then
+			set -- add 10.9.9.9 7
+		else
+			set -- delete 192.0.2.7
+		fi
+		atf_check -o save:q.out "$JGC" -q -s -p -W 30 -c "$SOCK" \
+		    ipfw table T46 "$@"
+		id=$(queued_id q.out)
+		wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+		    atf_fail "table $op did not reach confirmation"
+		printf '# saved by the administrator\n' >> fw/ipfw.rules
+		cp fw/ipfw.rules kept.edited
+		cp tbl/T46 live.pending
+		atf_check -o match:'undo would fail: .*kept rules changed' \
+		    "$JGC" -n -c "$SOCK" job-cancel "$id"
+		atf_check cmp live.pending tbl/T46
+		atf_check cmp kept.edited fw/ipfw.rules
+		atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+		wait_match "^ *$id (failed|cancelled)" "$JGC" -c "$SOCK" jobs ||
+		    atf_fail "table $op did not finish rollback"
+		atf_check -s exit:1 -o match:'could not be undone: .*kept rules changed' \
+		    "$JGC" -c "$SOCK" job "$id"
+		atf_check cmp kept.edited fw/ipfw.rules
+		atf_check -o file:T46.was sort tbl/T46
+	done
+	# No kept line matched. A file created while waiting must survive.
+	rm fw/ipfw.rules
+	atf_check -o save:q.out "$JGC" -q -s -p -W 30 -c "$SOCK" \
+	    ipfw table T46 delete 192.0.2.7
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "table delete did not reach confirmation"
+	cp kept.was fw/ipfw.rules
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	wait_match "^ *$id (failed|cancelled)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "table delete did not finish rollback"
+	atf_check -s exit:1 -o match:': undone' "$JGC" -c "$SOCK" job "$id"
+	atf_check cmp kept.was fw/ipfw.rules
+	atf_check -o file:T46.was sort tbl/T46
+	# The rules file was replaced before a required boot setting failed.
+	printf 'add 01700 nat 1 ip from any to any\n' >> fw/ipfw.rules
+	cp fw/ipfw.rules kept.nat
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOS'
+#!/bin/sh
+if [ "$*" = 'firewall_nat_enable=YES' ]; then
+	echo "boot NAT setting refused" >&2
+	exit 1
+fi
+exec "${0%/*}/fake-sysrc.original" "$@"
+EOS
+	chmod +x fake-sysrc
+	atf_check -s exit:1 -o match:'boot NAT setting refused: undone' \
+	    "$JGC" -s -p -c "$SOCK" ipfw table T46 add 10.9.9.9 7
+	atf_check cmp kept.nat fw/ipfw.rules
+	atf_check -o file:T46.was sort tbl/T46
+	mv -f fake-sysrc.original fake-sysrc
+	cp kept.was fw/ipfw.rules
 	atf_check -o match:'confirmed: it stays' "$JGC" -s -p -c "$SOCK" \
 	    ipfw table T46 delete 192.0.2.7
 	atf_check -o not-match:'192.0.2.7' cat tbl/T46 fw/ipfw.rules

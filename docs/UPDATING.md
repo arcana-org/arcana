@@ -12,6 +12,13 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Agent 0.352.45
+
+Safe IPFW table jobs check that the saved rules still match what the
+job wrote before restoring them. A later edit is reported and preserved.
+Rollback still attempts the live undo independently. A failed boot
+module setting after a save now triggers rollback too.
+
 ## Console 0.495.46 and Agent 0.352.44
 
 Dashboard widget settings now include width and height. Link quality

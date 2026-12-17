@@ -2030,8 +2030,7 @@ struct ipfw_job_change {
 const char	*ipfw_add_confirm(struct work *, const struct ipfw_job_change *);
 const char	*ipfw_add_undo(struct work *, const struct ipfw_job_change *, long);
 int		 do_ipfw_job(struct work *, const struct arc_job_spec *,
-		    const char *, struct ipfw_job_change *, bool *,
-		    const char **);
+		    struct ipfw_job_change *, bool *, const char **);
 const char	*ipfw_settle(struct work *, bool);
 /*
  * The threat feeds' tables (invidia/feeds.c): a feed's prefixes made an

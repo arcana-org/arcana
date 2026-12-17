@@ -957,7 +957,9 @@ Written and tested with stand-ins only:
   the restored configuration after a termination failure during rollback.
 - Safe ipfw table jobs restore the boot rules file even when the
   kernel refuses the live undo. `agent_test:safe_ipfw_table` checks
-  the file, the live entry and the job error after that refusal.
+  the file, the live entry and the job error after that refusal. A
+  failed module setting rolls back a completed save. Cancellation
+  preserves later edits and files the job did not write.
 - Firewall Apply stops before swapping the running rules when the
   staging set cannot be cleared or a staged threat-feed table fails.
   `agent_test:firewall_apply` and `firewall_feeds` check those refusals,

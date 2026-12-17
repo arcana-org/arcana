@@ -3318,7 +3318,8 @@ ipfw_settle(struct work *w, bool keep)
 
 /* A line that is not a rule, at the head of the kept file, once. */
 static int
-kept_line(struct work *w, const char *line, const char **errp)
+kept_line(struct work *w, const char *line, struct ipfw_job_change *change,
+    const char **errp)
 {
 	char	*old, *out, *p, *l;
 	size_t	 len;
@@ -3385,7 +3386,7 @@ kept_line(struct work *w, const char *line, const char **errp)
 		out = wfmt(w, "%.*s%s%s\n%s", (int)(at - old), old, at > old &&
 		    at[-1] != '\n' ? "\n" : "", line, at);
 	}
-	rc = file_write(w, out, strlen(out), errp);
+	rc = file_write_tracked(w, out, strlen(out), change, errp);
 	pthread_mutex_unlock(&file_lock);
 	return (rc);
 }
@@ -3399,7 +3400,7 @@ kept_line(struct work *w, const char *line, const char **errp)
  */
 static int
 kept_forget(struct work *w, const char *const words[], size_t n,
-    const char **errp)
+    struct ipfw_job_change *change, const char **errp)
 {
 	char	*old, *out, *p, *l, *obj, *entry;
 	size_t	 len, olen, elen;
@@ -3463,7 +3464,7 @@ kept_forget(struct work *w, const char *const words[], size_t n,
 				strlcat(out, "\n", len + 1);
 		}
 	}
-	rc = any ? file_write(w, out, strlen(out), errp) : 0;
+	rc = any ? file_write_tracked(w, out, strlen(out), change, errp) : 0;
 	pthread_mutex_unlock(&file_lock);
 	return (rc);
 }
@@ -4177,13 +4178,11 @@ ipfw_add_undo(struct work *w, const struct ipfw_job_change *change, long num)
 
 /*
  * Do the job.  *heldp says an apply left the old rules to be settled.
- * undo_value is the old value of an entry deleted in safe mode.
- * change tracks completed safe rule additions and firewall switches.
+ * change tracks completed safe rule, table and firewall switch changes.
  */
 int
 do_ipfw_job(struct work *w, const struct arc_job_spec *sp,
-    const char *undo_value, struct ipfw_job_change *change, bool *heldp,
-    const char **errp)
+    struct ipfw_job_change *change, bool *heldp, const char **errp)
 {
 	const char	*verb, *undo_error, *argvv[IPFW_WORDS + 4];
 	struct execres	 res;
@@ -4318,6 +4317,8 @@ do_ipfw_job(struct work *w, const struct arc_job_spec *sp,
 			    said, strcspn(said, "\n"))));
 			return (-1);
 		}
+		if (change != NULL)
+			change->live = true;
 		if (!sp->persist)
 			return (0);
 		/* Undone: so are the kept lines it had made. */
@@ -4327,7 +4328,7 @@ do_ipfw_job(struct work *w, const struct arc_job_spec *sp,
 			argvv[0] = verb;
 			for (i = 0; i < sp->names.n && i < IPFW_WORDS + 2; i++)
 				argvv[i + 1] = sp->names.v[i];
-			rc = kept_forget(w, argvv, i + 1, errp);
+			rc = kept_forget(w, argvv, i + 1, change, errp);
 		} else {
 			/* Kept: the same words, a line of the kept file. */
 			rule = wcalloc(w, len, 1);
@@ -4336,13 +4337,7 @@ do_ipfw_job(struct work *w, const struct arc_job_spec *sp,
 				strlcat(rule, " ", len);
 				strlcat(rule, sp->names.v[i], len);
 			}
-			rc = kept_line(w, rule, errp);
-		}
-		if (rc != 0 && sp->safe && !w->dry) {
-			undo_error = ipfw_table_undo(w, sp, undo_value);
-			*errp = undo_error == NULL ? wfmt(w, "%s (live change "
-			    "undone)", *errp) : wfmt(w, "%s. Live rollback "
-			    "failed with %s", *errp, undo_error);
+			rc = kept_line(w, rule, change, errp);
 		}
 		return (rc);
 	}
