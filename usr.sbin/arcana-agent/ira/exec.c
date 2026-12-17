@@ -239,6 +239,19 @@ exec_set_fds(int in, int out)
  * while this is set: it has keys in it, and a trace is read far away.
  */
 static _Thread_local bool	exec_secret;
+static _Thread_local bool	exec_private;
+
+/* Suppress diagnostics too, e.g. when a daemon can echo identities. */
+int
+run_read_private(struct work *w, char *const argv[], struct execres *res)
+{
+	int	rc;
+
+	exec_private = true;
+	rc = run_read_max(w, argv, res, ARC_MAX_JSON);
+	exec_private = false;
+	return (rc);
+}
 
 void
 exec_set_secret(bool on)
@@ -591,6 +604,7 @@ run_exec_capture(struct work *w, char *const argv[], struct execres *res,
 
 	memset(res, 0, sizeof(*res));
 	targv = trace_argv(w, argv, &secret);
+	secret |= exec_private;
 	cmdline = wvis(w, targv[0]);
 	for (i = 1; targv[i] != NULL; i++)
 		cmdline = wfmt(w, "%s %s", cmdline, wvis(w, targv[i]));

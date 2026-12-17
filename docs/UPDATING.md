@@ -12,6 +12,45 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Agent 0.352.50
+
+The new `ipsec route-add`, `route-remove` and `route-sync` jobs work with
+operator-managed IKEv2 connections, including dynamic `%any` endpoints.
+These jobs alone are insufficient for unattended deployment.
+The remaining prerequisites are tracked in the high-priority IPsec
+section of [TODO.md](TODO.md). Updating Arcana leaves existing configurations alone. Before use, reserve
+a unique child name and fixed reqid (1–16383), prepare the matching
+`ipsecN` interface and add the marker file and child include described in
+`arcanactl(8)` on each peer. Check inactive configurations separately.
+
+For routed IPv4 and IPv6 transit, use a dedicated connection without
+sibling children. Check that each peer selects it by distinct IKE
+identities. Overlapping GRE selectors can match during negotiation
+regardless of the local reqid or `policies = no`. Preview the explicit
+dual-stack pair with a command like this one.
+
+```sh
+arcanactl -n -s ipsec route-add edge routed ipsec7 reqid 77 \
+    local-ts 0.0.0.0/0,::/0 remote-ts 0.0.0.0/0,::/0
+```
+
+For separate confirmation, replace `-n -s` with `-q -s -W 90`. Inspect
+the include and `arcanactl job ID` before `arcanactl job -w ID`. After
+confirmation the owner can reload and initiate just the new child.
+Check GRE and routed SAs on both peers through rekey. Arcana installs no
+routes. The owner must stop the dedicated child before staging removal
+and reload after confirmation.
+
+Run `arcanactl -n -s ipsec route-sync edge routed ipsec7 reqid 77` to
+preview the live endpoint change. Arrange event-driven and periodic
+syncs after activation. Arcana installs no watcher. Verify the endpoints,
+FIBs and MTU independently. Use `arcanactl -n job-cancel ID` to preview
+rollback. Cancellation or timeout attempts to restore the previous file
+or endpoints if the job's result is still in place. Compare the final
+state against the original and check the job for conflicts. The timer
+does not survive agent restart. After activation the owner must also
+reverse any daemon changes and verify the SAs.
+
 ## Agent 0.352.49
 
 Safe, persistent CARP jobs check the numbered boot aliases and module

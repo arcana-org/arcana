@@ -2,6 +2,30 @@
 
 ## To do
 
+### High priority — Arcana-only route-based IPsec deployment
+
+The current jobs stage a reserved child include and reconcile an existing
+interface on request. Keep rollout on hold until Arcana covers all four
+steps below and the complete sequence passes in disposable VNETs.
+
+- Provision a separately selectable IKEv2 parent for dual-stack transit
+  with dynamic endpoints on either side. Reuse operator-managed credential
+  references without exporting or changing secrets. Prove peer selection
+  during initial negotiation, rekey, roam and reconnect with GRE active.
+- Reserve and inventory the fixed reqid across active and inactive
+  configurations. Provision the interface, marker and exactly one
+  child include with consent, preview and rollback. Preserve owner settings.
+- Activate and remove only the intended child. Verify the effective
+  policies, SAD, SPD, routes and existing GRE SAs on both peers. Verify
+  routed IPv4 and IPv6, OSPFv3 and BFD and restore daemon and file state
+  on failure, including interrupted operations.
+- Subscribe to SA and address changes, coalesce events and reconcile on
+  startup and periodically. Re-read the installed pair in the right VNET.
+  Exercise CGNAT, renumbering, missed events and rollback when the old
+  local address has disappeared.
+
+### Other work
+
 - Verify the unified WebAuthn sign-in on physical devices: a discoverable
   YubiKey, a phone passkey used locally and from a nearby computer, and
   a non-discoverable security key with an explicitly entered username.

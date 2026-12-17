@@ -1242,6 +1242,8 @@ undo_prepare(struct qjob *j)
 		}
 		break;
 	case ARC_JOB_KIND_IPSEC:
+		if (ipsec_route(sp))
+			break;
 		/* A connection's files as they are (or are not), to go back
 		 * before the daemon reads them again; up and down are each
 		 * other's undo. */
@@ -1622,6 +1624,13 @@ confirm_apply(struct qjob *j)
 		e = ipfw_add_confirm(&j->w, &j->firewall_change);
 		return (e == NULL ? NULL : undo(j, e));
 	}
+	if (j->ipsec_change.route != NULL) {
+		if (undo_jail_scope(&j->w, "IPsec route", &e) != 0)
+			return (e);
+		e = ipsec_route_finish(&j->w, &j->spec,
+		    j->ipsec_change.route, true);
+		return (e == NULL ? NULL : undo(j, e));
+	}
 	if (j->spec.kind == ARC_JOB_KIND_IPSEC && strcmp(j->spec.verb,
 	    "unconn") == 0) {
 		if (undo_jail_scope(&j->w, "IPsec connection removal", &e) != 0)
@@ -1953,6 +1962,15 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 		rc = cron_undo(w, sp, &j->undo_cron, &e);
 		break;
 	case ARC_JOB_KIND_IPSEC:
+		if (ipsec_route(sp)) {
+			rc = undo_jail_scope(w, "IPsec route", &e);
+			if (rc == 0) {
+				e = ipsec_route_finish(w, sp,
+				    j->ipsec_change.route, false);
+				rc = e == NULL ? 0 : -1;
+			}
+			break;
+		}
 		if (strcmp(sp->verb, "up") == 0 || strcmp(sp->verb, "down") == 0)
 			rc = ipsec_toggle(w, sp->conn, sp->verb[0] == 'd', &e);
 		else {
@@ -2490,8 +2508,12 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 		break;
 	case ARC_JOB_KIND_IPSEC:
 		error = NULL;
-		ok = do_ipsec_job(w, sp, sp->safe ? &j->ipsec_change : NULL,
-		    &error) == 0;
+		if (ipsec_route(sp)) {
+			error = ipsec_route_run(w, sp, &j->ipsec_change.route);
+			ok = error == NULL;
+		} else
+			ok = do_ipsec_job(w, sp, sp->safe ? &j->ipsec_change :
+			    NULL, &error) == 0;
 		break;
 	case ARC_JOB_KIND_BRIDGE:
 	case ARC_JOB_KIND_GENEVE:
@@ -2661,7 +2683,7 @@ run(struct qjob *j, bool no_change_lock)
 			error = "out of memory";
 		go = false;
 	} else if (!ok && go && sp->safe && (j->if_set_changes != 0 ||
-	    j->if_state_failed ||
+	    j->if_state_failed || j->ipsec_change.route != NULL ||
 	    j->sysctl_change.live || j->wg_change.flags != 0 ||
 	    j->wg_change.attempted != 0 ||
 	    j->if_destroy_change.flags != 0 ||
@@ -3436,6 +3458,10 @@ dry_refusal(struct work *w, const struct arc_job_spec *sp, bool undo)
 	case ARC_JOB_KIND_CRON:
 		/* Its undo is its file or crontab put back, said too. */
 		return (NULL);
+	case ARC_JOB_KIND_IPSEC:
+		if (ipsec_route(sp))
+			return (NULL);
+		break;
 	case ARC_JOB_KIND_IPFW:
 		/* Add checks the target's parser. Apply stops before staging. */
 		if (sp->verb != NULL && (strcmp(sp->verb, "add") == 0 ||

@@ -10117,6 +10117,506 @@ network_more_cleanup()
 	stop_daemon
 }
 
+# The parent and its keys are outside the agent's write set.  Reserve
+# one include, scoped inside the existing connection's children section.
+ipsec_route_fixture()
+{
+	mkdir -p swanctl/arcana-routes swanctl/conf.d
+	slot=swanctl/arcana-routes/77.conf
+	echo '# arcana route edge routed ipsec7 77' > "$slot"
+	cp "$slot" empty
+	echo 'gre { mode = tunnel } # operator-owned' > swanctl/conf.d/edge.conf
+	cp swanctl/conf.d/edge.conf parent
+	cat > conns <<'EOF'
+list-conn event {
+  edge {
+    version = IKEv2
+    local-1 {
+      id = local.invalid
+    }
+    remote-1 {
+      id = peer.invalid
+    }
+    local_addrs = [
+      %any
+    ]
+    remote_addrs = [
+      192.0.2.9
+    ]
+    children {
+      gre {
+        mode = TUNNEL
+        local-ts = [
+          192.0.2.2/32[gre]
+        ]
+        remote-ts = [
+          198.51.100.9/32[gre]
+        ]
+      }
+    }
+  }
+}
+list-conns reply {
+}
+EOF
+	printf 'list-sas reply {\n}\n' > sas
+	cat > fake-swanctl <<'EOF'
+#!/bin/sh
+echo "$*" >> reads
+case "$*" in
+"--list-conns --pretty") cat conns ;;
+"--list-sas --pretty") cat sas ;;
+"--list-pols --pretty") printf 'list-policies reply {\n}\n' ;;
+*) exit 1 ;;
+esac
+EOF
+	cat > fake-ifconfig <<'EOF'
+#!/bin/sh
+if [ "$*" = "-a" ]; then
+	echo 'wan0: flags=1<UP> metric 0 mtu 1500'
+	echo '	inet 100.64.1.2 netmask 0xffffff00'
+	echo '	inet6 2001:db8::2 prefixlen 64'
+	if [ -s tunnel ] && [ ! -f offline ]; then
+		echo 'ipsec7: flags=41<UP,RUNNING> metric 0 mtu 1380'
+	else
+		echo 'ipsec7: flags=1<UP> metric 0 mtu 1380'
+	fi
+	echo '	reqid: 77'
+	echo '	fib: 1'
+	echo '	tunnelfib: 2'
+	cat tunnel
+	[ ! -f extra ] || cat extra
+	exit 0
+fi
+echo "$*" >> writes
+[ "$1" = ipsec7 ] || exit 1
+[ ! -f ignore ] || exit 0
+case "$2" in
+inet|inet6) printf '\ttunnel %s %s --> %s\n' "$2" "$4" "$5" > tunnel ;;
+-tunnel) : > tunnel ;;
+*) exit 1 ;;
+esac
+if [ -f fail_once ]; then mv fail_once failed; exit 1; fi
+EOF
+	chmod +x fake-swanctl fake-ifconfig
+	: > tunnel
+	: > writes
+	start_daemon
+	set_route="ipsec route-add edge routed ipsec7 reqid 77 local-ts 10.0.1.0/24 remote-ts 10.0.2.0/24"
+	sync_route="ipsec route-sync edge routed ipsec7 reqid 77"
+	del_route="ipsec route-remove edge routed ipsec7 reqid 77"
+}
+
+ipsec_route_sa()
+{
+	sed -i '' '/children {/a\
+      routed {\
+        mode = TUNNEL\
+        local-ts = [\
+          10.0.1.0/24\
+        ]\
+        remote-ts = [\
+          10.0.2.0/24\
+        ]\
+      }
+' conns
+	cat > sas <<'EOF'
+list-sa event {
+  edge {
+    uniqueid = 12
+    state = ESTABLISHED
+    local-host = 100.64.1.2
+    remote-host = 192.0.2.9
+    local-id = local.invalid
+    remote-id = peer.invalid
+    child-sas {
+      routed-29 {
+        name = routed
+        reqid = 77
+        state = INSTALLED
+        mode = TUNNEL
+        protocol = ESP
+        local-ts = [
+          10.0.1.0/24
+        ]
+        remote-ts = [
+          10.0.2.0/24
+        ]
+      }
+    }
+  }
+}
+list-sas reply {
+}
+EOF
+}
+
+atf_test_case ipsec_route cleanup
+ipsec_route_head()
+{
+	atf_set descr "An opt-in child include leaves external IKE settings and policies alone"
+}
+ipsec_route_body()
+{
+	ipsec_route_fixture
+	atf_check -o match:'policies = no' -o match:'10.0.2.0/24' \
+	    "$JGC" -n -s -c "$SOCK" $set_route
+	atf_check cmp empty "$slot"
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $set_route
+	atf_check -o match:'reqid = 77' -o match:'policies = no' \
+	    -o match:'start_action = none' -o not-match:'0.0.0.0/0|::/0|connections|auth' cat "$slot"
+	cp "$slot" staged
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $set_route
+	atf_check -o save:q.out "$JGC" -s -q -c "$SOCK" $del_route
+	atf_check -s exit:1 -o match:'not confirmed.*undone' "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check cmp staged "$slot"
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $del_route
+	atf_check cmp empty "$slot"
+	echo '# operator edit' >> "$slot"
+	cp "$slot" changed
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $set_route
+	atf_check cmp changed "$slot"
+	atf_check cmp parent swanctl/conf.d/edge.conf
+	atf_check -o empty cat writes
+	atf_check -o not-match:'load|initiate|terminate' cat reads
+}
+ipsec_route_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_sync cleanup
+ipsec_route_sync_head()
+{
+	atf_set descr "Reconcile tunnel ends from installed ESP and check effects and rollback"
+}
+ipsec_route_sync_body()
+{
+	ipsec_route_fixture
+	atf_check -o ignore "$JGC" -s -c "$SOCK" $set_route
+	ipsec_route_sa
+	atf_check -o match:'ipsec7 inet tunnel 100.64.1.2 192.0.2.9' -o not-match:'peer.invalid' \
+	    "$JGC" -s -n -c "$SOCK" $sync_route
+	atf_check -o empty cat writes
+	touch ignore
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $sync_route
+	mv ignore fail_once
+	atf_check -s exit:1 -o match:'undone' -e ignore "$JGC" -s -c "$SOCK" $sync_route
+	atf_check -o empty cat tunnel
+	touch offline
+	atf_check -s exit:1 -o match:'undone' "$JGC" -s -c "$SOCK" $sync_route
+	atf_check -o empty cat tunnel
+	mv offline online
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $sync_route
+	atf_check -o match:'inet 100.64.1.2 --> 192.0.2.9' cat tunnel
+	: > writes
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $sync_route
+	atf_check -o empty cat writes
+	sed -i '' -e 's/100.64.1.2/2001:db8::2/' -e 's/192.0.2.9/2001:db8::9/' sas
+	sed -i '' -e 's/%any/2001:db8::2/' -e 's/192.0.2.9/%any/' conns
+	atf_check -o save:q.out "$JGC" -s -q -W 30 -c "$SOCK" $sync_route
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs || atf_fail "no change"
+	atf_check -o match:'inet6 2001:db8::2 --> 2001:db8::9' cat tunnel
+	atf_check -o match:'inet tunnel 100.64.1.2' "$JGC" -n -c "$SOCK" job-cancel "$id"
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'undone' "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o match:'inet 100.64.1.2 --> 192.0.2.9' cat tunnel
+	atf_check -o not-match:'fib|mtu|route|destroy' cat writes
+	atf_check -o not-match:'load|initiate|terminate' cat reads
+}
+ipsec_route_sync_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_refuse cleanup
+ipsec_route_refuse_head()
+{
+	atf_set descr "No default, ambiguous, stale, or foreign ipsec change"
+}
+ipsec_route_refuse_body()
+{
+	ipsec_route_fixture
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -c "$SOCK" $set_route
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" \
+	    ipsec route-add edge routed ipsec7 reqid 77 local-ts ::/0 remote-ts ::/0
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" \
+	    ipsec route-add edge routed ipsec7 reqid 77 local-ts 0.0.0.0/0 remote-ts 10.0.0.0/8
+	printf 'ipsec8: flags=1<UP> metric 0 mtu 1400\n\treqid: 77\n' > extra
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $set_route
+	mv extra collision
+	atf_check cmp empty "$slot"
+	cp conns original
+	ipsec_route_sa
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $set_route
+	mv conns loaded
+	cp original conns
+	sed -i '' 's/routed/another/g' sas
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $set_route
+	atf_check cmp empty "$slot"
+	printf 'list-sas reply {\n}\n' > sas
+	atf_check -o ignore "$JGC" -s -c "$SOCK" $set_route
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $sync_route
+	ipsec_route_sa
+	cp sas installed
+	cp "$slot" staged
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $del_route
+	atf_check cmp staged "$slot"
+	for expr in 's/ESTABLISHED/DELETING/' 's/INSTALLED/REKEYED/' \
+	    's/reqid = 77/reqid = 78/' 's/protocol = ESP/protocol = AH/' \
+	    's/100.64.1.2/192.0.2.43/' 's/192.0.2.9/127.0.0.1/' \
+	    's/mode = TUNNEL/mode = TRANSPORT/' 's/edge {/other {/' \
+	    '/list-sas reply/,$d'; do
+		sed "$expr" installed > sas
+		atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $sync_route
+	done
+	sed '/list-sas reply/,$d' installed > rekey
+	sed 's/192.0.2.9/192.0.2.10/' installed | cat rekey - > sas
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $sync_route
+	atf_check -o empty cat writes
+	cat rekey installed > sas
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $sync_route
+	sed 's/192.0.2.9/192.0.2.11/' installed > sas
+	atf_check -o save:q.out "$JGC" -s -q -W 30 -c "$SOCK" $sync_route
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs || atf_fail "no change"
+	cp installed sas
+	atf_check -s exit:1 -o match:'undone' "$JGC" -c "$SOCK" job -w "$id"
+	atf_check -o match:'192.0.2.9$' cat tunnel
+	sed 's/192.0.2.9/192.0.2.10/' installed > sas
+	atf_check -o save:q.out "$JGC" -s -q -W 30 -c "$SOCK" $sync_route
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs || atf_fail "no change"
+	sed -i '' 's/192.0.2.10/192.0.2.15/' tunnel
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'interface changed' "$JGC" -c "$SOCK" job "$(safe_settled)"
+	atf_check -o match:'192.0.2.15$' cat tunnel
+	atf_check cmp parent swanctl/conf.d/edge.conf
+}
+ipsec_route_refuse_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_dual cleanup
+ipsec_route_dual_head()
+{
+	atf_set descr "Dual-stack transit requires isolation from overlapping policy children"
+}
+ipsec_route_dual_body()
+{
+	local both dual
+
+	ipsec_route_fixture
+	both=0.0.0.0/0,::/0
+	dual="ipsec route-add edge routed ipsec7 reqid 77 local-ts $both remote-ts $both"
+	# Every GRE TS intersects an unrestricted pair. A reqid is local.
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $dual
+	atf_check cmp empty "$slot"
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" \
+	    ipsec route-add edge routed ipsec7 reqid 77 local-ts 192.0.2.0/24 remote-ts 198.51.100.0/24
+	# Two names with the same identities do not isolate IKE.
+	sed -e 's/edge {/policy {/' -e '/list-conns reply/,$d' conns > policy
+	sed '/^      gre {/,/^      }/d' conns > transit
+	cat policy transit > conns
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $dual
+	sed -i '' 's/peer.invalid/other.invalid/' policy
+	cat policy transit > conns
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" \
+	    ipsec route-add edge routed ipsec7 reqid 77 local-ts "$both" remote-ts ::/0
+	atf_check -o match:'policies = no' -o match:'0.0.0.0/0,::/0' \
+	    "$JGC" -n -c "$SOCK" $dual
+	atf_check cmp empty "$slot"
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $dual
+	atf_check -o match:"local_ts = $both" -o match:"remote_ts = $both" \
+	    -o match:'reqid = 77' -o match:'policies = no' cat "$slot"
+	cp transit conns
+	ipsec_route_sa
+	cat policy conns > combined
+	mv combined conns
+	# Loaded and negotiated selectors must both be exact, never narrowed.
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $sync_route
+	for f in conns sas; do
+		sed -i '' 's@10\.0\.[12]\.0/24@0.0.0.0/0\
+          ::/0@' "$f"
+	done
+	sed -e 's/edge {/policy {/' -e 's/peer.invalid/other.invalid/' \
+	    -e 's/routed/gre/g' -e 's/reqid = 77/reqid = 91/' \
+	    -e 's@0.0.0.0/0@192.0.2.2/32[gre]@' -e '/::\/0/d' \
+	    -e '/list-sas reply/,$d' sas > gre-active
+	cat gre-active sas > good
+	sed 's/peer.invalid/other.invalid/' good > sas
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $sync_route
+	cp good sas
+	sed -i '' 's@0.0.0.0/0@192.0.2.9/32[gre]@' sas
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $sync_route
+	atf_check -o empty cat writes
+	cp good sas
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $sync_route
+	atf_check cmp good sas
+	atf_check -o inline:'ipsec7 inet tunnel 100.64.1.2 192.0.2.9\n' cat writes
+	atf_check -o not-match:'load|initiate|terminate' cat reads
+	atf_check cmp parent swanctl/conf.d/edge.conf
+}
+ipsec_route_dual_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_guard cleanup
+ipsec_route_guard_head()
+{
+	atf_set descr "A trap policy reserves its reqid, reads stay private and undo preserves a concurrent include edit"
+}
+ipsec_route_guard_body()
+{
+	local id
+
+	ipsec_route_fixture
+	mv fake-swanctl read-swanctl
+	cat > fake-swanctl <<'EOF'
+#!/bin/sh
+if [ -f refuse ]; then
+	echo fixture-private-identity
+	echo fixture-private-diagnostic >&2
+	exit 1
+fi
+if [ "$*" = "--list-pols --pretty" ]; then
+	cat policies
+	exit 0
+fi
+exec ./read-swanctl "$@"
+EOF
+	chmod +x fake-swanctl
+	touch refuse
+	atf_check -o match:'cannot verify loaded' -o not-match:'fixture-private' \
+	    "$JGC" -n -s -c "$SOCK" $set_route
+	atf_check -s exit:1 -o match:'cannot verify loaded' \
+	    -o not-match:'fixture-private' "$JGC" -t -s -c "$SOCK" $set_route
+	atf_check -s exit:1 -o match:'fake-swanctl' -o not-match:'fixture-private' \
+	    "$JGC" -t -c "$SOCK" job 1
+	mv refuse refused
+	cat > policies <<'EOF'
+list-policy event {
+  other/guard {
+    child = guard
+    reqid = 77
+    ike = other
+    mode = TUNNEL
+  }
+}
+list-policies reply {
+}
+EOF
+	atf_check -s exit:1 -o match:'reqid used by a policy' \
+	    "$JGC" -s -c "$SOCK" $set_route
+	atf_check cmp empty "$slot"
+	sed -i '' 's/reqid = 77/reqid = 78/' policies
+	atf_check -o save:q.out "$JGC" -s -q -W 30 -c "$SOCK" $set_route
+	id=$(queued_id q.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the include change did not start"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	atf_check -o match:'policies = no' cat "$slot"
+	echo '# independent edit' >> "$slot"
+	cp "$slot" edited
+	atf_check -o match:'include changed' "$JGC" -n -c "$SOCK" job-cancel "$id"
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: .*include changed' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check cmp edited "$slot"
+	atf_check cmp parent swanctl/conf.d/edge.conf
+	atf_check -o empty cat writes
+}
+ipsec_route_guard_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_jail cleanup
+ipsec_route_jail_head()
+{
+	atf_set descr "A child and tunnel belong to one VNET, even when its jail ID is reused"
+}
+ipsec_route_jail_body()
+{
+	local dir id root
+
+	ipsec_route_fixture
+	for dir in vpn sibling replacement; do
+		root="$(pwd)/$dir"
+		mkdir -p "$root$(pwd)"
+		cp -R swanctl "$root$(pwd)/"
+		cp conns sas tunnel writes "$root/"
+		: > "$root/reads"
+	done
+	printf 'vpn 4 new %s/vpn\nsibling 5 new %s/sibling\n' \
+	    "$(pwd)" "$(pwd)" > jails
+	# Run the fixture's programs inside the selected fake jail directory.
+	# A host call or wrong jail fails the test even if it only reads.
+	mv fake-ifconfig read-link
+	mv fake-swanctl read-swanctl
+	cat > fake-ifconfig <<'EOF'
+#!/bin/sh
+echo "ifconfig $*" >> commands
+[ "$1" = -j ] || exit 1
+root=$(awk -v jid="$2" '$2 == jid { print $4; exit }' jails)
+shift 2
+cmd="$(pwd)/read-link"
+[ -n "$root" ] && cd "$root" || exit 1
+exec "$cmd" "$@"
+EOF
+	cat > fake-jexec <<'EOF'
+#!/bin/sh
+echo "jexec $*" >> commands
+[ "$2" = "$(pwd)/fake-swanctl" ] || exit 1
+root=$(awk -v jid="$1" '$2 == jid { print $4; exit }' jails)
+shift 2
+cmd="$(pwd)/read-swanctl"
+[ -n "$root" ] && cd "$root" || exit 1
+exec "$cmd" "$@"
+EOF
+	cat > fake-swanctl <<'EOF'
+#!/bin/sh
+echo "host $*" >> commands
+exit 1
+EOF
+	chmod +x fake-jexec fake-ifconfig fake-swanctl
+	atf_check -o match:'done' "$JGC" -j vpn -s -c "$SOCK" $set_route
+	atf_check -o match:'policies = no' cat "vpn$(pwd)/$slot"
+	ipsec_route_sa
+	cp conns sas vpn/
+	atf_check -o save:q.out "$JGC" -j vpn -s -q -W 30 -c "$SOCK" $sync_route
+	id=$(queued_id q.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the VNET change did not start"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	atf_check -o inline:'ipsec7 inet tunnel 100.64.1.2 192.0.2.9\n' cat vpn/writes
+	atf_check -o match:'^jexec 4 .*fake-swanctl --list-sas --pretty$' \
+	    -o match:'^ifconfig -j 4 ipsec7 inet tunnel' cat commands
+	atf_check -s exit:1 grep -Ev '^(jexec 4 |ifconfig -j 4 )' commands
+	# Reuse the name and numeric JID but change the captured root.  Even
+	# a read of the replacement network during undo would be wrong.
+	cp commands before
+	sed -i '' 's,/vpn$,/replacement,' jails
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: .*jail vpn changed' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check cmp before commands
+	atf_check cmp empty "$slot"
+	atf_check -o empty cat writes tunnel
+	for dir in sibling replacement; do
+		atf_check cmp empty "$dir$(pwd)/$slot"
+		atf_check -o empty cat "$dir/reads" "$dir/writes" "$dir/tunnel"
+	done
+}
+ipsec_route_jail_cleanup()
+{
+	stop_daemon
+}
+
+
 atf_test_case ipsec cleanup
 ipsec_head()
 {
@@ -37843,6 +38343,12 @@ atf_init_test_cases()
 	atf_add_test_case service_config
 	atf_add_test_case network
 	atf_add_test_case network_route_hyphen
+	atf_add_test_case ipsec_route
+	atf_add_test_case ipsec_route_sync
+	atf_add_test_case ipsec_route_guard
+	atf_add_test_case ipsec_route_jail
+	atf_add_test_case ipsec_route_dual
+	atf_add_test_case ipsec_route_refuse
 	atf_add_test_case ipsec
 	atf_add_test_case packages
 	atf_add_test_case pkg_bootstrap

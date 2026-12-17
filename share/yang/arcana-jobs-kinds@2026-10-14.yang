@@ -1259,7 +1259,7 @@ submodule arcana-jobs-kinds {
           presence
             "This kind of job.";
           description
-            "IPsec, strongSwan (destroys: verb=unconn|unchild)";
+            "IPsec, strongSwan (destroys: verb=unconn|unchild|route-remove)";
           leaf verb {
             type enumeration {
               enum init;
@@ -1270,6 +1270,9 @@ submodule arcana-jobs-kinds {
               enum unchild;
               enum up;
               enum down;
+              enum route-add;
+              enum route-remove;
+              enum route-sync;
             }
             mandatory true;
             description
@@ -1279,6 +1282,11 @@ submodule arcana-jobs-kinds {
             type string;
             description
               "Jail";
+          }
+          leaf interface {
+            type string;
+            description
+              "Interface";
           }
           leaf conn {
             type string;

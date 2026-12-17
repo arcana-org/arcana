@@ -246,6 +246,8 @@ usage(void)
 	    "    ipsec child conn name tunnel | transport [reqid n] [local-ts list]\n"
 	    "        [remote-ts list] [start start | trap | none]\n"
 	    "    ipsec unchild conn name\n"
+	    "    -s ipsec route-add conn child ipsecN reqid n local-ts cidr remote-ts cidr\n"
+	    "    -s ipsec route-remove | route-sync conn child ipsecN reqid n\n"
 	    "    ipsec unconn | up | down name\n"
 	    "    bird enable | disable | restart | reload protocol\n"
 	    "    bird configure\n"
@@ -8387,6 +8389,27 @@ cmd_ipsec(cbl_conn *conn, int argc, char **argv)
 			usage();
 		return (submit(conn, &sp));
 	}
+	if (strcmp(argv[1], "route-add") == 0 ||
+	    strcmp(argv[1], "route-remove") == 0 ||
+	    strcmp(argv[1], "route-sync") == 0) {
+		if (argc != (strcmp(argv[1], "route-add") == 0 ? 11 : 7) ||
+		    strcmp(argv[5], "reqid") != 0)
+			usage();
+		sp.child = argv[3];
+		sp.interface = argv[4];
+		sp.has_reqid = true;
+		sp.reqid = (uint32_t)strtonum(argv[6], 1, 16383, &errstr);
+		if (errstr != NULL)
+			xo_errx(2, "reqid %s: %s", argv[6], errstr);
+		if (argc == 11) {
+			if (strcmp(argv[7], "local-ts") != 0 ||
+			    strcmp(argv[9], "remote-ts") != 0)
+				usage();
+			sp.local_ts = argv[8];
+			sp.remote_ts = argv[10];
+		}
+		return (submit(conn, &sp));
+	}
 	if (strcmp(argv[1], "unchild") == 0) {
 		if (argc != 4)
 			usage();
@@ -8914,7 +8937,8 @@ main(int argc, char *argv[])
 		    "pkg-audit-fetch", "pkg-bootstrap", "instance-restart",
 		    "sslproxy", "zfs",
 		    "zpool", "signal", "renice", "crashes", "cron", "smtpd",
-		    "nfs", "jailconf", "allow", "wg", "ipfw", "carp", "ng" };
+		    "nfs", "jailconf", "allow", "wg", "ipfw", "ipsec",
+		    "carp", "ng" };
 
 		for (i = 0; i < (int)nitems(dryable); i++)
 			if (strcmp(argv[0], dryable[i]) == 0)
@@ -8923,6 +8947,9 @@ main(int argc, char *argv[])
 		 * the cores' list, the jails' files, the kept rules) is no
 		 * job. */
 		if (i == (int)nitems(dryable) || (strcmp(argv[0],
+		    "ipsec") == 0 && (argc < 2 || (strcmp(argv[1],
+		    "route-add") != 0 && strcmp(argv[1], "route-remove") != 0 &&
+		    strcmp(argv[1], "route-sync") != 0))) || (strcmp(argv[0],
 		    "sysctl") == 0 && (argc != 2 || strchr(argv[1],
 		    '=') == NULL)) || (strcmp(argv[0], "kmod") == 0 &&
 		    argc != 3) || ((strcmp(argv[0], "cron") == 0 ||

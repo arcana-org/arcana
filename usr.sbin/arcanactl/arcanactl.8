@@ -147,6 +147,7 @@ Only
 .Cm kmod , reboot , pkg-upgrade , pkg-install , pkg-audit-fetch ,
 .Cm pkg-bootstrap , instance-restart ,
 .Cm sslproxy Pq not Cm conf ,
+.Cm ipsec route-add , ipsec route-remove , ipsec route-sync ,
 .Cm zfs snapshot , zfs destroy , zpool scrub , zpool scrub-stop
 and
 .Cm job-cancel
@@ -3076,7 +3077,8 @@ action;
 waits until it has finished, confirming a change made in safe mode
 .Pq its Ic confirm action .
 .It Cm job-cancel Ar id
-Take a job that has not started out of the queue, its
+Take a job that has not started out of the queue, or request rollback of
+a safe change waiting for confirmation, with its
 .Ic cancel
 action.
 .It Cm job-follow Ar id step
@@ -3492,6 +3494,101 @@ added or changed: the mode, the traffic, the reqid and how it starts
 are the child's own.
 .It Cm ipsec unchild Ar conn name
 The child taken away.
+.It Cm ipsec route-add Ar conn child interface Cm reqid Ar n Cm local-ts Ar list Cm remote-ts Ar list
+Stage one ESP tunnel child under an existing, operator-managed IKEv2
+connection, including one with a
+.Li %any
+endpoint.
+The parent, credentials and other children stay with the operator.
+Use an existing
+.Xr ipsec 4
+interface with a fixed reqid from 1 to 16383.
+Reserve the child name and reqid in the target VNET, including inactive
+configurations that the running daemon cannot report.
+.Pp
+For example, for connection
+.Li edge ,
+child
+.Li routed
+and interface
+.Li ipsec7 ,
+create
+.Pa /usr/local/etc/swanctl/arcana-routes/77.conf
+as a regular file with one link, writable only by its owner.
+Initially the file must contain only this line and its terminating newline.
+.Bd -literal -offset indent
+# arcana route edge routed ipsec7 77
+.Ed
+.Pp
+Inside the existing connection's
+.Li children
+section, include the file once.
+.Bd -literal -offset indent
+include /usr/local/etc/swanctl/arcana-routes/77.conf
+.Ed
+.Pp
+Use one non-default network in CIDR notation on each side, of the same
+address family and disjoint from sibling traffic selectors.
+For dual-stack transit, specify
+.Li 0.0.0.0/0,::/0
+explicitly for both lists on a dedicated IKEv2 connection without
+other children.
+Arcana requires explicit local and remote IKE identities for this pair
+and rejects indistinguishable loaded connections.
+Verify that both peers distinguish its IKE identities from the connection
+carrying GRE.
+The local reqid and
+.Li policies = no
+do not distinguish overlapping selectors during peer negotiation.
+Check both initial negotiation and rekey.
+The child has
+.Li start_action = none .
+Arcana adds no routes and leaves policy installation to the interface.
+.Pp
+These three route commands accept
+.Fl n
+for preview and require
+.Fl s
+for changes.
+With
+.Fl q Fl s Fl W Ar seconds ,
+inspect the result with
+.Cm job Ar id
+and confirm with
+.Cm job Fl w Ar id .
+Without
+.Fl q ,
+waiting confirms automatically.
+Preview rollback with
+.Fl n Cm job-cancel Ar id .
+Cancellation or timeout restores the previous include or tunnel ends
+only if the job's result is still in place.
+Check the final job state and compare the file or interface with the
+original.
+The timer does not survive agent failure or restart.
+.It Cm ipsec route-remove Ar conn child interface Cm reqid Ar n
+Restore the marker alone in the unchanged child include.
+First stop the dedicated child through its owner.
+An active SA prevents removal.
+Neither staging nor rollback reloads strongSwan.
+After confirming an include change, the owner must reload the
+configuration and, for an addition, initiate the new child on one peer.
+Verify the other SAs after the reload.
+.It Cm ipsec route-sync Ar conn child interface Cm reqid Ar n
+Set only the live tunnel ends from the established IKE SA with the
+matching installed ESP child.
+The loaded and negotiated selectors must match the include.
+Use the local address in the VNET, even behind NAT.
+Check the RUNNING flag and read back the endpoints, MTU, FIB and tunnel FIB.
+If the original local address disappeared, rollback may leave the old
+tunnel offline and report failure.
+The endpoint source is strongSwan's VICI listing.
+This check does not independently verify the kernel SAs or traffic flow.
+Missing SAs or conflicting installed endpoints leave the tunnel alone.
+Retry after rekey or reconnect.
+Arrange to run this command after address or SA changes and periodically
+to recover from missed events.
+No watcher is installed.
 .It Cm ipsec unconn | up | down Ar name
 Take the connection away, its security associations ended first; start
 them; end them.
@@ -3633,8 +3730,8 @@ printed before the change, with
 .Xr wg-quick 8 Ns 's
 file and the
 .Pa rc.conf
-variables as they were, and an IPsec connection or child made, changed
-or taken away, whose files go back as they were before the daemon reads
+variables as they were, and an Arcana-owned IPsec connection or child
+made, changed or taken away, whose files go back before the daemon reads
 them again (a connection that was new has its SAs ended first), and
 .Cm up
 and

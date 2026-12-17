@@ -47,6 +47,7 @@
 #include <openssl/x509v3.h>
 
 #include "agent.h"
+#include "ipsec_route.h"
 
 static char	*bio_text(struct work *, BIO *);
 static ucl_object_t *model_load(struct work *, const char *);
@@ -184,6 +185,11 @@ ipsec_check(const struct arc_job_spec *sp)
 		    "up or down");
 	if (strcmp(sp->verb, "init") == 0 || strcmp(sp->verb, "start") == 0)
 		return (NULL);
+	if (ipsec_route(sp)) {
+		if (!conn_ok(sp->conn) || !conn_ok(sp->child))
+			return ("ipsec: invalid connection or child name");
+		return (ipsec_route_check(sp));
+	}
 	if (strcmp(sp->verb, "conn") != 0 && strcmp(sp->verb, "unconn") !=
 	    0 && strcmp(sp->verb, "child") != 0 && strcmp(sp->verb,
 	    "unchild") != 0 && strcmp(sp->verb, "up") != 0 && strcmp(sp->verb,
@@ -318,8 +324,8 @@ named(const ucl_object_t *o)
  * answers: what each holds is appended to arr, with its name, and its
  * section kids (children, child-sas) as the array "children".
  */
-static void
-pretty(struct work *w, const char *out, const char *event, ucl_object_t *arr,
+bool
+ipsec_pretty(struct work *w, const char *out, const char *event, ucl_object_t *arr,
     const char *kids)
 {
 	ucl_object_t		*stack[16], *o, *list, *items, *cur;
@@ -327,9 +333,12 @@ pretty(struct work *w, const char *out, const char *event, ucl_object_t *arr,
 	ucl_object_iter_t	 it;
 	char			*text, *line, *eq, *key, *val, *end;
 	int			 depth;
+	bool			 complete, valid;
 
 	text = wstrdup(w, out != NULL ? out : "");
 	depth = 0;
+	complete = false;
+	valid = true;
 	list = NULL;
 	while ((line = strsep(&text, "\n")) != NULL) {
 		line += strspn(line, " \t");
@@ -338,6 +347,8 @@ pretty(struct work *w, const char *out, const char *event, ucl_object_t *arr,
 			*--end = '\0';
 		if (line[0] == '\0')
 			continue;
+		if (complete)
+			valid = false;
 		if (list != NULL) {
 			if (strcmp(line, "]") == 0)
 				list = NULL;
@@ -347,8 +358,10 @@ pretty(struct work *w, const char *out, const char *event, ucl_object_t *arr,
 			continue;
 		}
 		if (strcmp(line, "}") == 0) {
-			if (depth == 0)
+			if (depth == 0) {
+				valid = false;
 				continue;
+			}
 			o = stack[--depth];
 			if (depth > 0)
 				continue;
@@ -372,7 +385,14 @@ pretty(struct work *w, const char *out, const char *event, ucl_object_t *arr,
 					    cur));
 				}
 				ucl_object_unref(items);
-			}
+			} else if (strcmp(ucl_object_tostring_forced(
+			    ucl_object_lookup(o, "\x01")), strcmp(event,
+			    "list-sa event") == 0 ? "list-sas reply" :
+			    strcmp(event, "list-policy event") == 0 ?
+			    "list-policies reply" : "list-conns reply") == 0)
+				complete = true;
+			else
+				valid = false;
 			ucl_object_unref(o);
 			continue;
 		}
@@ -381,7 +401,7 @@ pretty(struct work *w, const char *out, const char *event, ucl_object_t *arr,
 			while (end > line && end[-1] == ' ')
 				*--end = '\0';
 			if (depth == (int)nitems(stack))
-				return;
+				break;
 			o = ucl_object_typed_new(UCL_OBJECT);
 			if (depth == 0)
 				put(o, "\x01", ucl_object_fromstring(line));
@@ -391,10 +411,14 @@ pretty(struct work *w, const char *out, const char *event, ucl_object_t *arr,
 			stack[depth++] = o;
 			continue;
 		}
-		if (depth == 0 || (eq = strstr(line, " = ")) == NULL)
+		if (depth == 0 || (eq = strstr(line, " = ")) == NULL) {
+			valid = false;
 			continue;
+		}
 		*eq = '\0';
 		key = line;
+		if (ucl_object_lookup(stack[depth - 1], key) != NULL)
+			valid = false;
 		val = eq + 3;
 		if (strcmp(val, "[") == 0) {
 			list = ucl_object_typed_new(UCL_ARRAY);
@@ -403,15 +427,20 @@ pretty(struct work *w, const char *out, const char *event, ucl_object_t *arr,
 			put(stack[depth - 1], key, ucl_object_typed_new(
 			    UCL_ARRAY));
 		else if (val[0] != '\0' && val[strspn(val, "0123456789")] ==
-		    '\0' && strlen(val) < 19 && strstr(key, "spi") == NULL)
+		    '\0' && strlen(val) < 19 && strstr(key, "spi") == NULL &&
+		    strcmp(key, "name") != 0 && strcmp(key, "child") != 0 &&
+		    strcmp(key, "ike") != 0 && strcmp(key, "id") != 0 &&
+		    strcmp(key, "local-id") != 0 && strcmp(key, "remote-id") != 0)
 			put(stack[depth - 1], key, ucl_object_fromint(
 			    strtoll(val, NULL, 10)));
 		else
 			put(stack[depth - 1], key, ucl_object_fromstring(val));
 	}
 	/* Cut short: what was open is let go. */
+	valid = valid && complete && depth == 0 && list == NULL;
 	while (depth > 0)
 		ucl_object_unref(stack[--depth]);
+	return (valid);
 }
 
 /* The host's own public key, in base64; NULL when it has none. */
@@ -481,10 +510,12 @@ do_ipsec(struct work *w, struct net_rsp *rsp)
 		}
 		running = false;
 	} else {
-		pretty(w, res.out, "list-conn event", conns, "children");
+		(void)ipsec_pretty(w, res.out, "list-conn event", conns,
+		    "children");
 		if (swanctl(w, &res, "--list-sas", "--pretty", NULL, NULL,
 		    NULL) == 0)
-			pretty(w, res.out, "list-sa event", sas, "child-sas");
+			(void)ipsec_pretty(w, res.out, "list-sa event", sas,
+			    "child-sas");
 	}
 	/* Who each side is, and whether arcana wrote it. */
 	it = NULL;

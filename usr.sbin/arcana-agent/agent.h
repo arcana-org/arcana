@@ -435,6 +435,7 @@ struct execres {
 
 int		 run_exec(struct work *, char *const [], struct execres *);
 int		 run_read(struct work *, char *const [], struct execres *);
+int		 run_read_private(struct work *, char *const [], struct execres *);
 int		 run_read_max(struct work *, char *const [],
 		    struct execres *, size_t);
 bool		 pid_alive(pid_t);
@@ -1166,11 +1167,19 @@ const char	*ipsec_check(const struct arc_job_spec *);
 enum {
 	IPSEC_CONF, IPSEC_MODEL, IPSEC_PEER, IPSEC_NFILES
 };
+struct ipsec_route_change;
 struct ipsec_change {
+	struct ipsec_route_change *route;
 	const char	*after[IPSEC_NFILES];	/* NULL for a removed file */
 	bool		 changed[IPSEC_NFILES];
 	bool		 reload_attempted;
 };
+bool		 ipsec_route(const struct arc_job_spec *);
+const char	*ipsec_route_check(const struct arc_job_spec *);
+const char	*ipsec_route_run(struct work *, const struct arc_job_spec *,
+		    struct ipsec_route_change **);
+const char	*ipsec_route_finish(struct work *, const struct arc_job_spec *,
+		    const struct ipsec_route_change *, bool);
 int		 do_ipsec_job(struct work *, const struct arc_job_spec *,
 		    struct ipsec_change *, const char **);
 void		 ipsec_conn_files(struct work *, const char *, const char **,
