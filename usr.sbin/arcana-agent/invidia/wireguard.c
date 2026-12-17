@@ -28,6 +28,7 @@
 #include <unistd.h>
 
 #include <openssl/evp.h>
+#include <openssl/sha.h>
 
 #include "agent.h"
 
@@ -532,6 +533,106 @@ wg_keep_rc(struct work *w, const char *ifname, bool safe, const char **errp)
 	return (0);
 }
 
+/* Keep only a digest of the installed configuration while waiting. */
+static unsigned char *
+wg_digest(struct work *w, const char *text, size_t len)
+{
+	unsigned char	*md;
+
+	md = wmalloc(w, SHA256_DIGEST_LENGTH);
+	SHA256((const unsigned char *)text, len, md);
+	return (md);
+}
+
+static bool
+wg_matches(const char *text, size_t len, const unsigned char *digest)
+{
+	unsigned char	 md[SHA256_DIGEST_LENGTH];
+
+	SHA256((const unsigned char *)text, len, md);
+	return (timingsafe_bcmp(md, digest, sizeof(md)) == 0);
+}
+
+/* Both the base service and wg-quick install a private file. */
+static int
+wg_write_conf(struct work *w, const char *path, const char *text,
+    struct wg_change *change, const char **errp)
+{
+	size_t	 len;
+	int	 rc;
+
+	len = strlen(text);
+	if (change->conf_before != NULL) {
+		change->conf_digest = wg_digest(w, text, len);
+		rc = scope_replace_guarded(w, path, text, len, 0600,
+		    change->conf_before);
+	} else
+		rc = scope_replace(w, path, text, len, 0600, NULL);
+	if (rc != 0) {
+		if (errno == ESTALE || errno == EEXIST)
+			*errp = wfmt(w, "%s changed before the WireGuard save", path);
+		else
+			*errp = wfmt(w, "%s: %s", path, strerror(errno));
+		return (-1);
+	}
+	change->flags |= WG_CONF;
+	return (0);
+}
+
+/* Inspect the file even in a preview. Never put its contents in a step. */
+int
+wg_undo_file(struct work *w, const struct wg_change *change, const char *path,
+    const char *old, size_t oldlen, const char **errp)
+{
+	struct stat	 sb;
+	char		*text;
+	size_t		 len;
+	int		 step, e, rc;
+	bool		 before, after;
+
+	step = step_begin(w, STEP_FILE, old == NULL ? "remove" : "write",
+	    "%s, as it was", path);
+	text = scope_slurp_stat(w, path, &len, &sb);
+	if (text == NULL && errno != ENOENT) {
+		e = errno;
+		*errp = wfmt(w, "%s could not be checked for rollback (%s)",
+		    path, strerror(e));
+		goto fail;
+	}
+	before = text == NULL ? old == NULL : old != NULL && oldlen == len &&
+	    (sb.st_mode & ALLPERMS) == (change->conf_before->st_mode & ALLPERMS) &&
+	    timingsafe_bcmp(old, text, len) == 0;
+	after = text != NULL && (sb.st_mode & ALLPERMS) == 0600 &&
+	    wg_matches(text, len, change->conf_digest);
+	if (text != NULL)
+		explicit_bzero(text, len);
+	if (before) {
+		step_end(w, step, true, "already as it was");
+		return (0);
+	}
+	if (!after) {
+		e = EBUSY;
+		*errp = wfmt(w, "%s changed since the WireGuard edit", path);
+		goto fail;
+	}
+	if (work_dry(w, step))
+		return (0);
+	rc = old == NULL ? scope_unlink_checked(w, path, &sb) :
+	    scope_replace_guarded(w, path, old, oldlen,
+	    change->conf_before->st_mode & ALLPERMS, &sb);
+	if (rc == 0) {
+		step_end(w, step, true, NULL);
+		return (0);
+	}
+	e = errno;
+	*errp = wfmt(w, "%s: %s", path, strerror(e));
+fail:
+	step_end(w, step, false, "%s", *errp);
+	if (!w->dry)
+		undo_report(path, e, *errp);
+	return (-1);
+}
+
 /*
  * The interface as it is now, written for wg-quick(8): what wg(8)
  * showconf prints, and after its first line the addresses and the MTU,
@@ -541,13 +642,12 @@ static int
 wg_save(struct work *w, const char *ifname, bool safe, struct wg_change *change,
     const char **errp)
 {
-	struct execres		 res;
 	struct ucl_parser	*p;
 	ucl_object_t		*top;
 	const ucl_object_t	*o, *a, *v, *pl;
 	ucl_object_iter_t	 it, ait;
 	const char		*nl, *json;
-	char			*argv[4], *path, *extra, *text;
+	char			*shown, *path, *extra, *text;
 	int			 rc, step;
 
 	/*
@@ -561,22 +661,11 @@ wg_save(struct work *w, const char *ifname, bool safe, struct wg_change *change,
 		    "addresses and MTU", conf_path(w, ifname), ifname));
 		return (wg_keep_rc(w, ifname, safe, errp));
 	}
-	argv[0] = (char *)(uintptr_t)opts.wg_bin;
-	argv[1] = (char *)(uintptr_t)"showconf";
-	argv[2] = (char *)(uintptr_t)ifname;
-	argv[3] = NULL;
-	exec_set_secret(true);
-	rc = run_exec(w, argv, &res);
-	exec_set_secret(false);
-	if (rc != 0 || res.out == NULL || (nl = strchr(res.out, '\n')) ==
-	    NULL) {
-		*errp = wtext(w, exec_error(w, &res, "wg showconf"));
+	if (wg_showconf(w, ifname, &shown, errp) != 0)
 		return (-1);
-	}
-	if (res.truncated) {
-		*errp = "wg showconf: output was truncated";
-		return (-1);
-	}
+	nl = strchr(shown, '\n');
+	if (safe)
+		change->live_digest = wg_digest(w, shown, strlen(shown));
 	/* Its addresses and its MTU, as the interfaces are told. */
 	extra = wstrdup(w, "");
 	if ((json = if_json(w)) != NULL) {
@@ -614,14 +703,15 @@ wg_save(struct work *w, const char *ifname, bool safe, struct wg_change *change,
 
 	path = conf_path(w, ifname);
 	step = step_begin(w, STEP_FILE, "write", "%s", path);
-	text = wfmt(w, "%.*s%s%s", (int)(nl + 1 - res.out), res.out, extra,
-	    nl + 1);
-	if (scope_replace(w, path, text, strlen(text), 0600, NULL) == -1) {
-		step_end(w, step, false, "%s", strerror(errno));
-		*errp = wfmt(w, "%s: %s", path, strerror(errno));
+	text = wfmt(w, "%.*s%s%s", (int)(nl + 1 - shown), shown, extra, nl + 1);
+	explicit_bzero(shown, strlen(shown));
+	free(shown);
+	rc = wg_write_conf(w, path, text, change, errp);
+	explicit_bzero(text, strlen(text));
+	if (rc != 0) {
+		step_end(w, step, false, "%s", *errp);
 		return (-1);
 	}
-	change->flags |= WG_CONF;
 	step_end(w, step, true, "for wg-quick(8), mode 0600");
 	if (safe)
 		return (wg_boot_apply(w, change, errp));
@@ -669,19 +759,18 @@ wg_native_save(struct work *w, const char *name, struct wg_change *change,
 	}
 	if (wg_showconf(w, name, &text, errp) != 0)
 		return (-1);
+	if (change->conf_before != NULL)
+		change->live_digest = wg_digest(w, text, strlen(text));
 	rc = wg_boot_apply(w, change, errp);
 	if (rc == 0) {
 		step = step_begin(w, STEP_FILE, "write", "%s", path);
-		rc = scope_replace(w, path, text, strlen(text), 0600, NULL);
-		if (rc == 0)
-			change->flags |= WG_CONF;
-		else
-			*errp = wfmt(w, "%s: %s", path, strerror(errno));
+		rc = wg_write_conf(w, path, text, change, errp);
 		step_end(w, step, rc == 0, "%s", rc != 0 ? *errp : "mode 0600");
 	}
 	explicit_bzero(text, strlen(text));
 	free(text);
-	if (rc != 0)
+	/* Safe jobs restore all attempted settings at the job boundary. */
+	if (rc != 0 && change->conf_before == NULL)
 		(void)wg_boot_undo(w, change, &ignored);
 	return (rc);
 }
@@ -790,6 +879,16 @@ do_wg(struct work *w, const struct arc_job_spec *sp, struct wg_change *change,
 			return (-1);
 	}
 	rc = wg_live(w, sp, change, errp);
+	if (rc == 0 && sp->safe && !sp->persist &&
+	    (change->flags & WG_LIVE) != 0) {
+		char	*now;
+
+		if (wg_showconf(w, sp->interface, &now, errp) != 0)
+			return (-1);
+		change->live_digest = wg_digest(w, now, strlen(now));
+		explicit_bzero(now, strlen(now));
+		free(now);
+	}
 	if (rc == 0 && sp->persist)
 		rc = wg_base() ? wg_native_save(w, sp->interface, change, errp) :
 		    wg_save(w, sp->interface, sp->safe, change, errp);
@@ -829,22 +928,59 @@ wg_showconf(struct work *w, const char *ifname, char **textp,
 	argv[2] = (char *)(uintptr_t)ifname;
 	argv[3] = NULL;
 	exec_set_secret(true);
-	rc = run_exec(w, argv, &res);
+	rc = run_read(w, argv, &res);
 	exec_set_secret(false);
-	if (rc != 0 || res.out == NULL) {
+	*textp = NULL;
+	if (rc != 0 || res.out == NULL)
 		*errp = wtext(w, exec_error(w, &res, "wg showconf"));
-		return (-1);
-	}
-	if (res.truncated) {
+	else if (res.truncated)
 		*errp = "wg showconf: output was truncated";
-		return (-1);
-	}
-	if ((*textp = strndup(res.out, res.outlen)) == NULL) {
+	else if (strncmp(res.out, "[Interface]\n", 12) != 0 ||
+	    res.out[res.outlen - 1] != '\n' || strlen(res.out) != res.outlen)
+		*errp = "wg showconf: incomplete configuration";
+	else if ((*textp = strndup(res.out, res.outlen)) == NULL) {
 		work_oom(w);
 		*errp = "out of memory";
-		return (-1);
 	}
-	return (0);
+	if (res.out != NULL)
+		explicit_bzero((void *)(uintptr_t)res.out, res.outlen);
+	return (*textp == NULL ? -1 : 0);
+}
+
+/*
+ * syncconf replaces all peers. A queued job must still own the complete
+ * configuration. An immediate failed change can lack a post-change read.
+ */
+int
+wg_undo_live(struct work *w, const struct wg_change *change, const char *name,
+    const char *old, const char **errp)
+{
+	char	*now;
+	size_t	 len;
+	bool	 before, after;
+
+	if (change->live_digest != NULL) {
+		if (wg_showconf(w, name, &now, errp) != 0)
+			return (-1);
+		len = strlen(now);
+		before = len == strlen(old) && timingsafe_bcmp(now, old, len) == 0;
+		after = wg_matches(now, len, change->live_digest);
+		explicit_bzero(now, len);
+		free(now);
+		if (before)
+			return (0);
+		if (!after) {
+			*errp = "the live WireGuard configuration changed after the job";
+			return (-1);
+		}
+	}
+	if (w->dry) {
+		(void)work_dry(w, step_begin(w, STEP_EXEC, "wg",
+		    "syncconf %s: the key, the port and the peers as they were",
+		    name));
+		return (0);
+	}
+	return (wg_syncconf(w, name, old, errp));
 }
 
 /*

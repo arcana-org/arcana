@@ -12,6 +12,14 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Agent 0.352.59
+
+Use `arcanactl -n job-cancel ID` to check a pending WireGuard rollback.
+The agent checks the complete `wg showconf` output and the saved file
+separately before restoring them. A later peer change, including a roaming
+endpoint, can prevent a full sync. Review any reported conflict in the
+target jail or host. Unchanged parts can still be restored.
+
 ## Agent 0.352.58 and Console 0.495.51
 
 ### GRE over UDP and UDPspeeder

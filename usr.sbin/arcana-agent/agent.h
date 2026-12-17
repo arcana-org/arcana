@@ -1146,6 +1146,8 @@ enum wg_changes {
 	WG_CONF = 1 << 1,
 };
 struct wg_change {
+	struct stat		*conf_before;	/* zero mode if absent */
+	unsigned char		*conf_digest, *live_digest;
 	struct wg_boot_setting	*boot;
 	size_t			 nboot;
 	size_t			 attempted;
@@ -1158,6 +1160,10 @@ int		 do_wg(struct work *, const struct arc_job_spec *,
 int		 wg_boot_prepare(struct work *, const char *, struct wg_change *,
 		    const char **);
 int		 wg_boot_undo(struct work *, const struct wg_change *, const char **);
+int		 wg_undo_live(struct work *, const struct wg_change *,
+		    const char *, const char *, const char **);
+int		 wg_undo_file(struct work *, const struct wg_change *,
+		    const char *, const char *, size_t, const char **);
 void		 wg_forget(struct work *, const char *);
 char		*wg_conf_path(struct work *, const char *);
 int		 wg_showconf(struct work *, const char *, char **, const char **);
@@ -2250,6 +2256,10 @@ char		*scope_slurp_stat(struct work *, const char *, size_t *,
 char		*scope_slurp(struct work *, const char *, size_t *);
 int		 scope_replace(struct work *, const char *, const char *,
 		    size_t, mode_t, const char *);
+int		 scope_replace_guarded(struct work *, const char *, const char *,
+		    size_t, mode_t, const struct stat *);
+int		 scope_unlink_checked(struct work *, const char *,
+		    const struct stat *);
 int		 scope_replace_checked(struct work *, const char *, const char *,
 		    size_t, const struct stat *);
 int		 file_replace(const char *, const char *, size_t, mode_t);

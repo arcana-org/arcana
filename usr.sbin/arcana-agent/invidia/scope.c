@@ -1051,6 +1051,16 @@ scope_mkdirs(struct work *w, const char *dir)
 	return (*c != '\0' ? -1 : 0);
 }
 
+static bool
+same_file_version(const struct stat *a, const struct stat *b)
+{
+
+	return (a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+	    a->st_size == b->st_size &&
+	    timespeccmp(&a->st_mtim, &b->st_mtim, ==) &&
+	    timespeccmp(&a->st_ctim, &b->st_ctim, ==));
+}
+
 /*
  * text in base's place in the directory dfd: written beside it, synced,
  * moved over it and the directory synced, so that it is whole or as it
@@ -1071,7 +1081,7 @@ replace_at(int dfd, const char *base, const char *text, size_t len,
 
 	there = fstatat(dfd, base, &sb, AT_SYMLINK_NOFOLLOW) == 0 &&
 	    S_ISREG(sb.st_mode);
-	if (mode == 0)
+	if (mode == 0 && before == NULL)
 		mode = there ? sb.st_mode & 07777 : 0600;
 	snprintf(tmp, sizeof(tmp), ".%.200s.%08x", base, arc4random());
 	if ((fd = openat(dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW |
@@ -1113,11 +1123,16 @@ replace_at(int dfd, const char *base, const char *text, size_t len,
 		} else if (errno != ENOENT)
 			goto fail;
 	}
+	/* A zero mode records an absent path. Publish without replacing. */
+	if (before != NULL && before->st_mode == 0) {
+		if (linkat(dfd, tmp, dfd, base, 0) == -1)
+			goto fail;
+		(void)unlinkat(dfd, tmp, 0);
+		(void)fsync(dfd);
+		return (0);
+	}
 	if (before != NULL && (fstatat(dfd, base, &sb, AT_SYMLINK_NOFOLLOW) !=
-	    0 || before->st_dev != sb.st_dev || before->st_ino != sb.st_ino ||
-	    before->st_size != sb.st_size ||
-	    timespeccmp(&before->st_mtim, &sb.st_mtim, !=) ||
-	    timespeccmp(&before->st_ctim, &sb.st_ctim, !=))) {
+	    0 || !same_file_version(before, &sb))) {
 		errno = ESTALE;
 		goto fail;
 	}
@@ -1166,13 +1181,51 @@ scope_replace(struct work *w, const char *path, const char *text, size_t len,
 	return (scope_replace_version(w, path, text, len, mode, keep, NULL));
 }
 
+/* A checked save with an explicit mode, including a file first created. */
+int
+scope_replace_guarded(struct work *w, const char *path, const char *text,
+    size_t len, mode_t mode, const struct stat *before)
+{
+
+	return (scope_replace_version(w, path, text, len, mode, NULL, before));
+}
+
+/* Only remove the file that was read, even if its name is replaced. */
+int
+scope_unlink_checked(struct work *w, const char *path, const struct stat *before)
+{
+	struct stat	 sb;
+	const char	*base;
+	int		 dfd, fd, rc, e;
+
+	if ((dfd = scope_open_dir(w, path, &base)) == -1)
+		return (-1);
+	fd = openat(dfd, base, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	rc = -1;
+	if (fd != -1 && fstat(fd, &sb) == 0) {
+		if (!same_file_version(before, &sb))
+			errno = ESTALE;
+		else if (w->dry)
+			rc = 0;
+		else
+			rc = funlinkat(dfd, base, fd, 0);
+	}
+	e = errno;
+	if (fd != -1)
+		close(fd);
+	close(dfd);
+	errno = e;
+	return (rc);
+}
+
 /* Recheck the read version immediately before publishing the new file. */
 int
 scope_replace_checked(struct work *w, const char *path, const char *text,
     size_t len, const struct stat *before)
 {
 
-	return (scope_replace_version(w, path, text, len, 0, NULL, before));
+	return (scope_replace_guarded(w, path, text, len,
+	    before->st_mode & ALLPERMS, before));
 }
 
 /*

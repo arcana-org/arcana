@@ -1026,6 +1026,9 @@ Written and tested with stand-ins only:
   a vnet jail and a boot settings failure after the file was written.
   Cancellation checks that the same jail still owns its ID and root
   before restoring peers, the wg-quick file or boot settings.
+  Cancellation preview and rollback check the saved file and the complete
+  live configuration independently. The `safe_wg_*` tests cover a changed
+  file during save, a later peer, and file edits, mode changes and links.
 - Safe interface deletion snapshots all clone variables it removes.
   `agent_test:safe_if_destroy` checks alias restoration, a failed boot
   cleanup after live deletion, and a refusal when a jail's interface

@@ -14596,6 +14596,7 @@ case "\$1 \$2 \$3" in
 	printf 'wg0\t%s\t(none)\t192.0.2.9:51820\t10.9.9.2/32,fd00::2/128\t1700000000\t1024\t2048\t25\n' $PEER
 	printf 'wg1\t(none)\t(none)\t0\toff\n' ;;
 "show wg0 private-key") echo "\$key" ;;
+"showconf wg9 ") printf '[Interface]\n' ;;
 "showconf wg0 ")
 	printf '[Interface]\nListenPort = 51820\nPrivateKey = %s\n\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.9.9.2/32\n' "\$key" $PEER ;;
 "set wg0 private-key") cp "\$4" \$d/wg.key; ls -la "\$4" | cut -c1-10 > \$d/wg.keymode ;;
@@ -16621,10 +16622,8 @@ safe_wireguard_head()
 {
 	atf_set "descr" "A WireGuard change in safe mode is put back with wg syncconf from what showconf printed before; wg-quick's file and rc.conf as they were; the key never in the trace"
 }
-safe_wireguard_body()
+safe_wireguard_setup()
 {
-	local id r replacement
-
 	PEER='xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg='
 	mkdir wg
 	printf '#!/bin/sh\necho "$*" >> %s/ifconfig.log\n' "$(pwd)" > fake-ifconfig
@@ -16647,10 +16646,14 @@ case "\$1 \$2 \$3" in
 	cat \$d/peers ;;
 "set wg0 peer")
 	printf '\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.9.9.2/32\n' "\$4" >> \$d/peers
+	if [ -f \$d/edit-during-wg ]; then
+		echo '# operator edit' > \$d/wg/wg0.conf
+	fi
 	if [ -f \$d/disable-during-wg ]; then
 		"\$d/fake-sysrc.original" wireguard_enable=NO >/dev/null || exit 1
 	fi ;;
 "syncconf wg0 "*) cp "\$3" \$d/sync.got; ls -la "\$3" | cut -c1-10 > \$d/sync.mode; grep -v 'PrivateKey\|ListenPort\|Interface' "\$3" > \$d/peers ;;
+"showconf wg8 ") printf '[Interface]\nPrivateKey = PARTIAL' ;;
 "showconf wg9 ") echo "Unable to access interface: No such device" >&2; exit 1 ;;
 esac
 exit 0
@@ -16659,6 +16662,13 @@ EOS
 	: > peers
 	DAEMON_ARGS="-k $(pwd)/fake-wg -o $(pwd)/wg"
 	start_daemon
+}
+
+safe_wireguard_body()
+{
+	local id r replacement
+
+	safe_wireguard_setup
 
 	# Confirmed: it stays.
 	atf_check -o match:'done' -o match:'confirmed: it stays' \
@@ -16891,6 +16901,27 @@ EOF
 	atf_check cmp wg0.before wg/wg0.conf
 	rm fail-save
 
+	# Preview reads the selected jail. A later file edit there survives
+	# cancellation, independently of the peer and boot restorations.
+	safe_wg_pending -p -j gateway
+	: > wg.log
+	cp peers pending
+	atf_check -o match:'syncconf wg0' -o not-match:'SECRETKEY' \
+	    "$JGC" -n -c "$SOCK" job-cancel "$id"
+	atf_check cmp pending peers
+	atf_check -o not-match:'^syncconf ' cat wg.log
+	echo '# later jail edit' > "$r$(pwd)/wg/wg0.conf"
+	atf_check -o match:'undo would fail: .*changed since the WireGuard edit' \
+	    "$JGC" -n -c "$SOCK" job-cancel "$id"
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'could not be undone: .*changed since the WireGuard edit' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check -o inline:'# later jail edit\n' cat "$r$(pwd)/wg/wg0.conf"
+	atf_check -o empty cat peers
+	atf_check cmp jail.rc.before "$r/etc/rc.conf"
+	atf_check cmp wg0.before wg/wg0.conf
+	cp jail.wg.before "$r$(pwd)/wg/wg0.conf"
+
 	# A queued rollback belongs to the jail where the change ran.
 	atf_check -o save:q.out "$JGC" -q -s -p -W 60 -j gateway -c "$SOCK" \
 	    wg wg0 peer $PEER
@@ -16917,11 +16948,152 @@ EOF
 	atf_check cmp jail.rc.before "$replacement/etc/rc.conf"
 
 	# One wg cannot show is not changed.
+	atf_check -s exit:1 -o match:'incomplete configuration' -o not-match:'PARTIAL' \
+	    "$JGC" -s -c "$SOCK" wg wg8 peer $PEER
+	atf_check -o not-match:'set wg8' cat wg.log
 	atf_check -s exit:1 -o match:'not changed: wg9 could not be read, so it could not be put back' \
 	    "$JGC" -s -c "$SOCK" wg wg9 peer $PEER
 	atf_check -o not-match:'set wg9' cat wg.log
 }
 safe_wireguard_cleanup()
+{
+	stop_daemon
+}
+
+safe_wg_pending()
+{
+	atf_check -o save:q.out "$JGC" -q -s -W 45 -c "$SOCK" "$@" wg wg0 peer "$PEER"
+	id=$(queued_id q.out)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail 'the WireGuard change did not settle'
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+}
+
+atf_test_case safe_wg_file_conflict cleanup
+safe_wg_file_conflict_head()
+{
+	atf_set descr 'A safe WireGuard job only restores the file and permissions it wrote'
+}
+safe_wg_file_conflict_body()
+{
+	local id scenario reason
+
+	safe_wireguard_setup
+	cp rc.conf rc.before
+	for scenario in create edit mode missing link; do
+		rm -f wg/wg0.conf
+		if [ "$scenario" != create ]; then
+			printf '[Interface]\nPrivateKey = OLDKEY\n' > wg/wg0.conf
+			chmod 600 wg/wg0.conf
+		fi
+		safe_wg_pending -p
+		atf_check -o inline:'600\n' stat -f %Lp wg/wg0.conf
+		reason='changed since the WireGuard edit'
+		case "$scenario" in
+		create|edit) printf '[Interface]\nPrivateKey = LATERKEY\n' > wg/wg0.conf ;;
+		mode) chmod 640 wg/wg0.conf ;;
+		missing) rm wg/wg0.conf ;;
+		link)
+			mv wg/wg0.conf other
+			ln -s ../other wg/wg0.conf
+			reason='could not be checked' ;;
+		esac
+		cp -Rp wg "saved.$scenario"
+		cp peers pending
+		cp rc.conf rc.pending
+		: > wg.log
+		atf_check -o match:"undo would fail: .*$reason" \
+		    -o not-match:'SECRETKEY|OLDKEY|LATERKEY' "$JGC" -n -c "$SOCK" job-cancel "$id"
+		atf_check cmp peers pending
+		atf_check cmp rc.conf rc.pending
+		atf_check -o not-match:'^syncconf' cat wg.log
+		atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+		atf_check -s exit:1 -o match:"could not be undone: .*$reason" \
+		    -o not-match:'SECRETKEY|OLDKEY|LATERKEY' "$JGC" -c "$SOCK" job -w "$id"
+		atf_check -o empty cat peers
+		atf_check cmp rc.conf rc.before
+		case "$scenario" in
+		missing) atf_check test ! -e wg/wg0.conf ;;
+		link) atf_check test -L wg/wg0.conf ;;
+		*) atf_check cmp "saved.$scenario/wg0.conf" wg/wg0.conf ;;
+		esac
+		if [ "$scenario" = mode ]; then
+			atf_check -o inline:'640\n' stat -f %Lp wg/wg0.conf
+		fi
+	done
+	# A symbolic link already present must stop the job before wg set.
+	: > wg.log
+	atf_check -s exit:1 -o match:'not changed: .*wg0.conf could not be read' \
+	    "$JGC" -s -p -c "$SOCK" wg wg0 peer "$PEER"
+	atf_check -o not-match:'^set ' cat wg.log
+	atf_check test -L wg/wg0.conf
+	atf_check -o not-match:'SECRETKEY|OLDKEY|LATERKEY' cat daemon.out
+}
+safe_wg_file_conflict_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_wg_live_conflict cleanup
+safe_wg_live_conflict_head()
+{
+	atf_set descr 'A whole WireGuard sync must not discard a later peer'
+}
+safe_wg_live_conflict_body()
+{
+	local id keep
+
+	safe_wireguard_setup
+	printf '[Interface]\nPrivateKey = OLDKEY\n' > wg/wg0.conf
+	chmod 640 wg/wg0.conf
+	cp wg/wg0.conf file.before
+	cp rc.conf rc.before
+	for keep in '' -p; do
+		: > peers
+		safe_wg_pending $keep
+		printf '\n[Peer]\nPublicKey = INDEPENDENT\n' >> peers
+		cp peers after
+		: > wg.log
+		atf_check -o match:'undo would fail: .*live WireGuard configuration changed' \
+		    -o not-match:'SECRETKEY|INDEPENDENT|OLDKEY' "$JGC" -n -c "$SOCK" job-cancel "$id"
+		atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+		atf_check -s exit:1 -o match:'could not be undone: .*live WireGuard configuration changed' \
+		    -o not-match:'SECRETKEY|INDEPENDENT|OLDKEY' "$JGC" -c "$SOCK" job -w "$id"
+		atf_check -o not-match:'^syncconf ' cat wg.log
+		atf_check cmp after peers
+		atf_check cmp file.before wg/wg0.conf
+		atf_check -o inline:'640\n' stat -f %Lp wg/wg0.conf
+		atf_check cmp rc.before rc.conf
+	done
+}
+safe_wg_live_conflict_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case safe_wg_changed_before_save cleanup
+safe_wg_changed_before_save_head()
+{
+	atf_set descr 'A configuration created or edited during wg set is preserved'
+}
+safe_wg_changed_before_save_body()
+{
+	local scenario
+
+	safe_wireguard_setup
+	cp rc.conf rc.before
+	touch edit-during-wg
+	for scenario in absent existing; do
+		rm -f wg/wg0.conf
+		[ "$scenario" = absent ] || echo '# original' > wg/wg0.conf
+		atf_check -s exit:1 -o match:'changed before the WireGuard save.*undone' \
+		    -o not-match:'SECRETKEY|LATERKEY' "$JGC" -s -p -c "$SOCK" wg wg0 peer "$PEER"
+		atf_check -o inline:'# operator edit\n' cat wg/wg0.conf
+		atf_check -o empty cat peers
+		atf_check cmp rc.conf rc.before
+	done
+}
+safe_wg_changed_before_save_cleanup()
 {
 	stop_daemon
 }
@@ -42013,6 +42185,9 @@ atf_init_test_cases()
 	atf_add_test_case safe_route_ecmp
 	atf_add_test_case safe_bird
 	atf_add_test_case safe_wireguard
+	atf_add_test_case safe_wg_changed_before_save
+	atf_add_test_case safe_wg_file_conflict
+	atf_add_test_case safe_wg_live_conflict
 	atf_add_test_case safe_ipsec
 	atf_add_test_case safe_ipsec_remove_refused
 	atf_add_test_case safe_ipsec_switch_refused

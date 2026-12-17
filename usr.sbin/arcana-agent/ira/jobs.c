@@ -800,10 +800,14 @@ undo_snap_file(struct qjob *j, const char *path)
 	f->len = 0;
 	f->mode = 0;
 	if (j->spec.kind == ARC_JOB_KIND_SYSFILE ||
-	    j->spec.kind == ARC_JOB_KIND_IPFW) {
+	    j->spec.kind == ARC_JOB_KIND_IPFW ||
+	    j->spec.kind == ARC_JOB_KIND_WIREGUARD) {
 		text = scope_slurp_stat(&j->w, path, &len, &sb);
-		if (text != NULL)
+		if (text != NULL) {
 			f->mode = sb.st_mode & ALLPERMS;
+			if (j->spec.kind == ARC_JOB_KIND_WIREGUARD)
+				*j->wg_change.conf_before = sb;
+		}
 	} else {
 		/* Its mode, for the undo to put back with the text. */
 		if ((dfd = scope_open_dir(&j->w, path, &base)) != -1) {
@@ -1095,6 +1099,7 @@ undo_wg_prepare(struct qjob *j)
 	if (!j->spec.persist)
 		return (NULL);
 	path = wg_conf_path(w, ifname);
+	j->wg_change.conf_before = wcalloc(w, 1, sizeof(struct stat));
 	if (!undo_snap_file(j, path))
 		return (wfmt(w, "not changed: %s could not be read, so it "
 		    "could not be put back: %s", path, strerror(errno)));
@@ -1785,10 +1790,12 @@ undo_wg(struct qjob *j, struct work *w, const char **errp)
 	if ((change->flags != 0 || change->attempted != 0) &&
 	    undo_jail_scope(w, "WireGuard change", errp) != 0)
 		return (-1);
-	if ((change->flags & WG_LIVE) != 0 && wg_syncconf(w,
+	if ((change->flags & WG_LIVE) != 0 && wg_undo_live(w, change,
 	    j->spec.interface, j->undo_secret, errp) != 0)
 		rc = -1;
-	if ((change->flags & WG_CONF) != 0 && undo_files_back(j, w, &e) != 0) {
+	if ((change->flags & WG_CONF) != 0 && wg_undo_file(w, change,
+	    j->undo_files[0].path, j->undo_files[0].text,
+	    j->undo_files[0].len, &e) != 0) {
 		if (rc == 0)
 			*errp = e;
 		rc = -1;
@@ -3464,7 +3471,6 @@ dry_refusal(struct work *w, const struct arc_job_spec *sp, bool undo)
 	case ARC_JOB_KIND_JAIL_CONF:
 	case ARC_JOB_KIND_JAIL_ALLOW:
 	case ARC_JOB_KIND_IF_SET:
-	case ARC_JOB_KIND_WIREGUARD:
 		if (undo)
 			break;
 		return (NULL);
@@ -3472,6 +3478,9 @@ dry_refusal(struct work *w, const struct arc_job_spec *sp, bool undo)
 	case ARC_JOB_KIND_RTADVD:
 		if (!undo)
 			break;
+		return (NULL);
+	case ARC_JOB_KIND_WIREGUARD:
+		/* Read only showconf and the files. Never stage a sync. */
 		return (NULL);
 	case ARC_JOB_KIND_CRON:
 		/* Its undo is its file or crontab put back, said too. */

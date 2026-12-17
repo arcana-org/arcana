@@ -3502,6 +3502,13 @@ Add the peer whose public key is
 or change it.
 .It Cm wg Ar interface Cm unpeer Ar key
 Remove a peer.
+.Pp
+For a pending safe WireGuard job,
+.Fl n Cm job-cancel Ar id
+checks the live configuration, saved file and boot settings without
+writing them.
+A later change to any peer can prevent a full sync.
+Rollback still attempts to restore the unchanged parts.
 .It Cm ipsec init
 Give the host an IPsec key of its own, ECDSA P-256, made there, when it
 has none; its private half never leaves the host, and
