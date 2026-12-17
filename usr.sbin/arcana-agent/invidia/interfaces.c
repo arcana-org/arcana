@@ -48,7 +48,7 @@ static bool		 parse_addr(struct work *, const char *, int *,
 static const char	*ifq(struct work *, const char *, const char *,
 			    const char *);
 static bool		 host_is_up(const char *, bool *);
-static void		 host_current(const char *, unsigned int *, int *, int *,
+static bool		 host_current(const char *, unsigned int *, int *, int *,
 			    char *, size_t, uint32_t *);
 
 static const struct {
@@ -679,13 +679,13 @@ do_if_state(struct work *w, const char *ifname, bool up, const char **errp)
 }
 
 /* Read MTU and FIBs, and either the description or the IPsec reqid. */
-static void
+static bool
 host_current(const char *ifname, unsigned int *mtup, int *fibp, int *tfibp,
     char *descr, size_t len, uint32_t *reqid)
 {
 	struct ifreq	ifr;
 	char		buf[256];
-	int		s;
+	int		ok, s;
 
 	*mtup = 0;
 	*fibp = *tfibp = -1;
@@ -695,7 +695,7 @@ host_current(const char *ifname, unsigned int *mtup, int *fibp, int *tfibp,
 		descr[0] = '\0';
 	if ((s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0)) == -1 &&
 	    (s = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0)) == -1)
-		return;
+		return (false);
 	memset(&ifr, 0, sizeof(ifr));
 	strlcpy(ifr.ifr_name, ifname, sizeof(ifr.ifr_name));
 	if (ioctl(s, SIOCGIFMTU, &ifr) == 0)
@@ -709,10 +709,10 @@ host_current(const char *ifname, unsigned int *mtup, int *fibp, int *tfibp,
 	strlcpy(ifr.ifr_name, ifname, sizeof(ifr.ifr_name));
 	if (reqid != NULL) {
 		ifr.ifr_data = (caddr_t)reqid;
-		if (ioctl(s, IPSECGREQID, &ifr) == -1)
-			*reqid = 0;
+		/* Zero is a valid read on a fresh, unbound FreeBSD clone. */
+		ok = ioctl(s, IPSECGREQID, &ifr);
 		close(s);
-		return;
+		return (ok == 0);
 	}
 	ifr.ifr_buffer.buffer = buf;
 	ifr.ifr_buffer.length = sizeof(buf);
@@ -720,6 +720,7 @@ host_current(const char *ifname, unsigned int *mtup, int *fibp, int *tfibp,
 	    ifr.ifr_buffer.length > 1)
 		strlcpy(descr, buf, len);
 	close(s);
+	return (true);
 }
 
 /* A description is printable, and nothing rc.conf would read as more. */
@@ -2047,15 +2048,15 @@ ifq_text(const char *what, const char *ifname, const char *arg)
 
 		/* The index is meaningful only in the selected VNET. */
 		idx = if_nametoindex(ifname);
-		host_current(ifname, &mtu, &fib, &tfib, NULL, 0, &reqid);
-		if (idx != 0 && idx == if_nametoindex(ifname) && reqid != 0 &&
+		if (idx != 0 && host_current(ifname, &mtu, &fib, &tfib,
+		    NULL, 0, &reqid) && idx == if_nametoindex(ifname) &&
 		    mtu != 0 && fib >= 0 && tfib >= 0 &&
 		    asprintf(&out, "%u %u %u %d %d", idx, reqid, mtu, fib,
 		    tfib) == -1)
 			out = NULL;
 	} else if (strcmp(what, "current") == 0) {
-		host_current(ifname, &mtu, &fib, &tfib, descr, sizeof(descr),
-		    NULL);
+		(void)host_current(ifname, &mtu, &fib, &tfib, descr,
+		    sizeof(descr), NULL);
 		if (asprintf(&out, "%u\t%d\t%d\t%s", mtu, fib, tfib, descr) ==
 		    -1)
 			out = NULL;

@@ -11,9 +11,12 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 
+#include <net/if.h>
+
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -23,7 +26,7 @@
 #include "ipsec_overlay.h"
 #include "ipsec_sources.h"
 
-#define	MAX_FILES	128
+#define	MAX_FILES	IPSEC_BOOT_MAX
 #define	MAX_BYTES	(2 * 1024 * 1024)
 #define	MAX_ENTRIES	1024
 
@@ -46,6 +49,29 @@ version(const struct stat *a, const struct stat *b)
 	return (a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
 	    a->st_size == b->st_size && timespeccmp(&a->st_ctim,
 	    &b->st_ctim, ==) && timespeccmp(&a->st_mtim, &b->st_mtim, ==));
+}
+
+/* The wildcard includes every managed file, even one whose interface
+ * is normally supplied by its operator. Its header reserves that name
+ * while the interface is absent, including early in a reboot. */
+static bool
+separate_interface(const struct ipsec_inventory *inv, const char *name,
+    const char *text)
+{
+	char		 ifname[IFNAMSIZ], file[40];
+	unsigned	 id;
+	int		 end;
+
+	if (name == NULL || strncmp(name, "arcana.route.", 13) != 0)
+		return (true);
+	end = 0;
+	if (sscanf(text, "# arcana route %*32s %*32s %15s %5u%n",
+	    ifname, &id, &end) != 2 || end == 0 || text[end] != '\n' ||
+	    id == 0 || id > 16383)
+		return (false);
+	snprintf(file, sizeof(file), IPSEC_OVERLAY_NAME, id);
+	return (strcmp(file, name) == 0 && inv->spec->interface != NULL &&
+	    strcmp(ifname, inv->spec->interface) != 0);
 }
 
 /* A concurrent edit or replacement is cause to repeat the preview. */
@@ -93,6 +119,7 @@ source(struct work *w, struct ipsec_sources *db, struct ipsec_inventory *inv,
 	}
 	data[len] = '\0';
 	if (memchr(data, '\0', len) != NULL ||
+	    !separate_interface(inv, name, data) ||
 	    !ipsec_inventory_scan(inv, data, name == NULL) ||
 	    fstatat(dir, path, &after, AT_SYMLINK_NOFOLLOW) == -1 ||
 	    !version(&sb, &after))

@@ -6,9 +6,12 @@
 #define	_IPSEC_OVERLAY_H_
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #define	IPSEC_OVERLAY_NAME	"arcana.route.%u.conf"
+
+#define	IPSEC_BOOT_MAX	128
 
 struct work;
 struct ipsec_overlay;
@@ -19,6 +22,7 @@ struct ipsec_overlay;
  * Before removing a file the caller must validate its complete rendering.
  * Retain the snapshot even on an apply error for checked undo.
  */
+const char	*ipsec_overlay_ids(struct work *, uint32_t *, size_t *);
 const char	*ipsec_overlay_read(struct work *, uint32_t,
 		    struct ipsec_overlay **, const char **);
 int		 ipsec_overlay_dir(struct work *, const struct ipsec_overlay *);

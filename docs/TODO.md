@@ -13,34 +13,62 @@ interface identity, competing configuration, addresses and route use
 before undoing the clone. It leaves boot settings alone. `route-add`
 still supports a previously reserved include. `route-transit` can stage a
 new IKEv2 parent with a dynamic endpoint and a single dual-stack child.
-It requires distinct DNS-style IDs, existing public-key credentials and
-the standard `conf.d` include. It does not load or initiate the IKE.
+Staging requires distinct DNS-style IDs and the standard `conf.d` include.
+It does not load or initiate the IKE.
 Reconcile an installed child once with `route-sync` or enroll it with `route-watch`.
 Confirmed watches survive agent restarts. The agent checks at startup,
 periodically, on host address and PF_KEY hints, and on strongSwan VICI
-events in the selected VNET. Keep rollout on hold until Arcana covers
-all four steps below and the complete sequence passes in disposable VNETs.
+events in the selected VNET. In 0.352.52, an explicit `-p` on a new
+`route-transit` clone also records a down-only restore request in the
+generated file. No previous configuration opts in on upgrade.
 
-- Verify the staged transit parent against both peers' existing public-key
-  identities without exporting or changing secrets. Prove peer selection
-  during initial negotiation, rekey, roam and reconnect with GRE active.
-  Refuse activation if the existing credentials cannot distinguish the
-  two IKE connections or the effective include path cannot be verified.
-- Persist and bring up the dedicated interface safely. Verify the unbound
-  clone on a real kernel and protect against external changes between the
-  final check and deletion. Add recovery for interrupted creation and
-  verified removal after confirmation. Check for inactive bindings
-  outside the standard configuration tree and validate the effective
-  strongSwan source path. Keep refusing unverified includes and inheritance.
-- Activate and remove only the intended child. Verify the effective
-  policies, SAD, SPD, routes and existing GRE SAs on both peers. Verify
-  routed IPv4 and IPv6, OSPFv3 and BFD and restore daemon and file state
-  on failure, including interrupted operations.
-- Verify event delivery and reconciliation on two FreeBSD peers through
-  restarts, rekey, CGNAT, renumbering, lost subscriptions and jail
-  replacement. Exercise rollback after the old local address disappears.
-  Verify explicit re-enrollment after an independent tunnel edit or a
-  crash between changing the endpoints and publishing their digest.
+#### Disposable FreeBSD results
+
+Two private VNETs running strongSwan 6.2.0 used separate test-only certificates
+for GRE and transit, a static reqid range below the dynamic allocation
+base, and `install_routes = no`. The link had no external connectivity.
+The test harness loaded and unloaded one dedicated parent using VICI.
+Arcana staged the file and clone and followed the installed endpoints.
+
+- Routed IPv4 and IPv6 traffic crossed the same ESP child. OSPFv3
+  reached Full and BFD reached Up. Rekeying either child changed only
+  its own child ID on both peers. GRE packet counters advanced both ways.
+- Neither address family's routes changed during activation or endpoint
+  binding. After binding and after each rekey, `setkey -DPg` still showed
+  the original global selectors and `setkey -DPt` showed the four broad
+  policies only on the transit interface.
+- Removing the initiator's old IPv4 address triggered MOBIKE and automatic
+  reconciliation on both sides. The test re-established the transit IKE
+  after a disconnect and verified traffic again. Cancelling a sync after
+  address loss restored the previous inactive binding. Re-enrollment
+  recovered both traffic families and routing sessions.
+- Separate cancellation and expiry removed only the pending clones.
+  The one-shot boot helper restored both down interfaces and refused
+  to adopt an existing name. The opt-in native ATF case
+  `agent_root_test:ipsec_clone_vnet` checks the fresh kernel reqid, distinct
+  MTU and FIBs, interface indices and sibling isolation. It needs
+  `test_suites.FreeBSD.ipsec_vnet_lab=yes` in a disposable lab.
+
+#### Deployment gates
+
+- Keep activation blocked. The availability of dedicated identities on
+  both peers is unknown. Staging checks identity strings only. Verify
+  usable public-key identities separate from GRE, mutual trust, effective
+  include paths and reserved reqids without taking ownership of credentials.
+  A name or reqid alone cannot distinguish overlapping selectors during
+  negotiation.
+- Coordinate exclusive targeted IKE loading, activation and teardown.
+  The [VICI loader](https://github.com/strongswan/strongswan/blob/master/src/libcharon/plugins/vici/vici_config.c)
+  can replace an existing parent. The [swanctl connection loader](https://github.com/strongswan/strongswan/blob/master/src/swanctl/commands/load_conns.c)
+  can unload unrelated connections. Do not reload only the new file.
+  Verify SAD, SPD, both route families in all FIBs and GRE before and
+  after each transition, including ambiguous acknowledgments and crashes.
+- Orchestrate interface addressing and bring-up with verified rollback.
+  Test a full rc boot, interrupted creation, post-confirmation clone
+  removal, replacement detection and fresh watch enrollment after reboot.
+- Exercise actual CGNAT, lost subscriptions, multi-FIB payload routing,
+  and peer restarts.
+  Keep rollout on hold until the full path is proven with Arcana alone.
 
 ### Other work
 

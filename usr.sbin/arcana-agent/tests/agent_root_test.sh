@@ -2460,6 +2460,203 @@ uswe_vnet_cleanup()
 	true
 }
 
+# Recheck the kernel-assigned ID, random name, private empty root, peer
+# identity and independent network stack before using a recorded jail.
+ipsec_lab_jid()
+{
+	local side jid name root actual
+
+	side=$1
+	jid=$(cat "$side.jid") || return 1
+	case "$jid" in
+	''|0*|*[!0-9]*) return 1 ;;
+	esac
+	name=$(cat "$side.name") || return 1
+	root="$(pwd -P)/$name"
+	[ -d "$root" ] && [ ! -L "$root" ] || return 1
+	actual=$(jls -j "$jid" jid name path host.hostname vnet) || return 1
+	[ "$actual" = "$jid $name $root transit-$side.invalid new" ] || return 1
+	printf '%s\n' "$jid"
+}
+
+ipsec_lab_peer()
+{
+	local side name jid nfibs
+
+	side=$1
+	name=$(mktemp -d "arcit_${side}_XXXXXXXX") || atf_fail "no private root"
+	printf '%s\n' "$name" > "$side.name"
+	if jls -j "$name" jid >/dev/null 2>&1; then
+		atf_fail "lab name already in use"
+	fi
+	# A command-line definition never reads the system's jail.conf.
+	# -i emits just the new JID. The cleanup also runs on partial setup.
+	jail -ci name="$name" path="$(pwd -P)/$name" vnet persist \
+	    host.hostname="transit-$side.invalid" > "$side.jid" ||
+	    atf_fail "could not create the disposable VNET for peer $side"
+	jid=$(ipsec_lab_jid "$side") || atf_fail "unverified VNET for $side"
+	# net.fibs is per VNET. Never issue a write without -j and a checked
+	# nonzero JID, and do not decrease a larger existing value.
+	nfibs=$(sysctl -j "$jid" -n net.fibs) || atf_fail "missing VNET FIB count"
+	if [ "$nfibs" -lt 3 ]; then
+		atf_check -o ignore sysctl -j "$jid" net.fibs=3
+	fi
+	[ "$(sysctl -j "$jid" -n net.fibs)" -ge 3 ] ||
+	    atf_fail "peer $side needs three VNET-local FIBs"
+	atf_check -o not-match:'(^| )ipsec7( |$)' ifconfig -j "$jid" -n -l
+}
+
+ipsec_lab_check()
+{
+	local side jid tag mtu fib tfib idx
+
+	side=$1
+	mtu=$2
+	fib=$3
+	tfib=$4
+	jid=$(ipsec_lab_jid "$side") || atf_fail "peer $side changed"
+	tag="arcana-$(cat "$side.name")"
+	atf_check -o save:"$side.link" ifconfig -j "$jid" -n ipsec7
+	# Administrative UP alone is unsafe even without RUNNING. Do not
+	# infer the FIBs from missing output: zero and failed queries look
+	# the same in ifconfig. Require the independent ioctl read below.
+	atf_check -o match:'^ipsec7: flags=[[:xdigit:]]+<[^>]*POINTOPOINT' \
+	    -o not-match:'[<,](UP|RUNNING)[,>]' \
+	    -o not-match:'^[[:space:]]+(inet6?|tunnel)[[:space:]]' \
+	    -o match:"^[[:space:]]+description: $tag$" \
+	    -o match:'^[[:space:]]+reqid: 77$' cat "$side.link"
+	atf_check -o save:"$side.current" "$JGD" --scope-helper "$jid" \
+	    ipsec-current ipsec7 -
+	idx=$(awk 'NR == 1 { print $1 }' "$side.current")
+	case "$idx" in
+	''|0*|*[!0-9]*) atf_fail "unverified ifindex for $side" ;;
+	esac
+	atf_check -o inline:"$idx 77 $mtu $fib $tfib" cat "$side.current"
+	atf_check -o inline:'unused' "$JGD" --scope-helper "$jid" \
+	    ipsec-unused ipsec7 "$idx"
+}
+
+ipsec_lab_create()
+{
+	local side jid tag
+
+	side=$1
+	jid=$(ipsec_lab_jid "$side") || atf_fail "peer $side changed"
+	tag="arcana-$(cat "$side.name")"
+	# Keep create separate. FreeBSD may configure an existing interface
+	# when additional words follow create. -n suppresses module loading.
+	atf_check -o ignore ifconfig -j "$jid" -n ipsec7 create
+	: > "$side.created"
+	# The kernel may return zero or an automatically chosen reqid for
+	# the fresh clone. Record the index before assigning the fixed ID.
+	atf_check -o save:"$side.fresh" "$JGD" --scope-helper "$jid" \
+	    ipsec-current ipsec7 -
+	atf_check awk 'NF != 5 || $1 !~ /^[1-9][0-9]*$/ ||
+	    ($2 != 0 && $2 < 16384) { exit 1 }
+	    END { if (NR != 1) exit 1 }' "$side.fresh"
+	atf_check ifconfig -j "$jid" -n ipsec7 description "$tag" \
+	    reqid 77 mtu "$2" fib "$3" tunnelfib "$4" down
+	: > "$side.configured"
+	ipsec_lab_check "$@"
+	atf_check awk 'NR == 1 { idx = $1 } $1 != idx { exit 1 }' \
+	    "$side.fresh" "$side.current"
+}
+
+ipsec_lab_destroy()
+{
+	local side jid tag link
+
+	side=$1
+	jid=$(ipsec_lab_jid "$side") || return 1
+	[ -f "$side.created" ] || return 1
+	tag="arcana-$(cat "$side.name")"
+	link=$(ifconfig -j "$jid" -n ipsec7) || return 1
+	# A failed assignment may have left a new, untagged clone. Never
+	# delete an interface bearing an independent description.
+	if [ -f "$side.configured" ] ||
+	    printf '%s\n' "$link" | grep -q '^[[:space:]]*description:'; then
+		printf '%s\n' "$link" | grep -Eq "^[[:space:]]*description: $tag$" ||
+		    return 1
+	fi
+	if [ -s "$side.fresh" ]; then
+		"$JGD" --scope-helper "$jid" ipsec-current ipsec7 - > "$side.last" ||
+		    return 1
+		awk 'NR == 1 { idx = $1 } $1 != idx { exit 1 }
+		    END { if (NR != 2) exit 1 }' "$side.fresh" "$side.last" ||
+		    return 1
+	fi
+	ifconfig -j "$jid" -n ipsec7 destroy || return 1
+	mv "$side.created" "$side.destroyed" || return 1
+}
+
+atf_test_case ipsec_clone_vnet cleanup
+ipsec_clone_vnet_head()
+{
+	atf_set descr "Independent unbound ipsec clones share a reqid but retain distinct peer-local MTU and FIBs"
+	atf_set require.user root
+	atf_set is.exclusive true
+	atf_set timeout 90
+}
+ipsec_clone_vnet_body()
+{
+	local a b
+
+	[ "$(atf_config_get ipsec_vnet_lab no)" = yes ] ||
+	    atf_skip "requires an explicitly provisioned disposable VNET lab"
+	JGD=$(atf_config_get arcana-agent "$(atf_get_srcdir)/../arcana-agent")
+	[ -x "$JGD" ] || atf_fail "provide the agent built for this lab"
+	ipsec_lab_peer a
+	ipsec_lab_peer b
+	a=$(ipsec_lab_jid a) || atf_fail "peer a changed"
+	b=$(ipsec_lab_jid b) || atf_fail "peer b changed"
+	[ "$a" != "$b" ] || atf_fail "peers share a jail"
+
+	ipsec_lab_create a 1380 0 2
+	cp a.current a.before
+	atf_check -o not-match:'(^| )ipsec7( |$)' ifconfig -j "$b" -n -l
+	ipsec_lab_create b 1360 1 0
+	cp b.current b.before
+	ipsec_lab_check a 1380 0 2
+	atf_check cmp a.before a.current
+	ipsec_lab_destroy a || atf_fail "could not remove peer a's lab clone"
+	atf_check -o not-match:'(^| )ipsec7( |$)' ifconfig -j "$a" -n -l
+	ipsec_lab_check b 1360 1 0
+	atf_check cmp b.before b.current
+	ipsec_lab_destroy b || atf_fail "could not remove peer b's lab clone"
+	atf_check -o not-match:'(^| )ipsec7( |$)' ifconfig -j "$b" -n -l
+}
+
+# Tear down only a reverified jail. Leave a changed jail or an interface
+# of uncertain ownership alone and report it. -R bypasses system hooks.
+ipsec_lab_release()
+{
+	local side jid names
+
+	side=$1
+	[ -s "$side.jid" ] || return 0
+	jid=$(ipsec_lab_jid "$side") || return 1
+	names=$(ifconfig -j "$jid" -n -l) || return 1
+	case " $names " in
+	*" ipsec7 "*) ipsec_lab_destroy "$side" || return 1 ;;
+	esac
+	jid=$(ipsec_lab_jid "$side") || return 1
+	jail -R "$jid" || return 1
+}
+ipsec_clone_vnet_cleanup()
+{
+	local side rc
+
+	JGD=$(atf_config_get arcana-agent "$(atf_get_srcdir)/../arcana-agent")
+	rc=0
+	for side in b a; do
+		ipsec_lab_release "$side" || {
+			echo "check lab peer $side: cleanup refused or incomplete" >&2
+			rc=1
+		}
+	done
+	return "$rc"
+}
+
 atf_test_case ikeless_vnet cleanup
 ikeless_vnet_head()
 {
@@ -7749,6 +7946,7 @@ atf_init_test_cases()
 	atf_add_test_case acl_vnet
 	atf_add_test_case acl_actions_vnet
 	atf_add_test_case sadb_vnet
+	atf_add_test_case ipsec_clone_vnet
 	atf_add_test_case ikeless_vnet
 	atf_add_test_case uswe_vnet
 	atf_add_test_case pkg_lanes

@@ -3,7 +3,7 @@
 .\"
 .\" Copyright (c) 2026 Pouria Mousavizadeh Tehrani <pouria@FreeBSD.org>
 .\"
-.Dd December 17, 2026
+.Dd December 18, 2026
 .Dt ARCANA-AGENT 8
 .Os
 .Sh NAME
@@ -95,6 +95,9 @@
 .Op Fl -poudriere Ar poudriere
 .Op Fl -poudriere-etc Ar directory
 .Op Fl -rtadvctl Ar rtadvctl
+.Nm
+.Fl -ipsec-boot
+.Op Fl 5 Ar directory
 .Nm
 .Fl V
 .Sh DESCRIPTION
@@ -1061,6 +1064,38 @@ says what to put in the candidate, and its
 .Pa subscription-token
 action hands the host a token in it, for a console that knows its hosts by
 their tokens (web.conf's notif_auth) rather than their certificates.
+.It Fl -ipsec-boot
+Run once in the current network stack and exit.
+The
+.Pa arcana_ipsec
+startup script calls this after
+.Pa netif .
+It skips shared-stack jails.
+The helper scans generated
+.Pa conf.d/arcana.route.*.conf
+files under the selected swanctl directory.
+It validates the include tree before restoring explicit boot requests.
+It rejects unsafe files, conflicting claims and pre-existing interfaces.
+It creates each new interface down with the recorded reqid, MTU, FIB and
+tunnel FIB.
+It does not load or start strongSwan, attach to other jails, set tunnel
+endpoints, change routes or authorize a new watch.
+.Pp
+On failure the helper attempts to remove only the unused, tagged
+interfaces it created in this run.
+Inspect retained interfaces before retrying.
+Set
+.Va arcana_ipsec_enable
+to
+.Dq NO
+to disable this startup step.
+If the agent uses a custom
+.Fl 5
+directory, set
+.Va arcana_ipsec_swanctl_dir
+to the same absolute path at boot.
+The default is
+.Pa /usr/local/etc/swanctl .
 .It Fl -ipsec-watch Ar seconds
 Check the live endpoints of enrolled
 .Xr ipsec 4

@@ -10,6 +10,7 @@
 #include <sys/param.h>
 #include <sys/stat.h>
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -96,8 +97,12 @@ open_dir(struct work *w, struct directories *d, bool *missing)
 	while ((p = strsep(&path, "/")) != NULL) {
 		if (*p == '\0' || strcmp(p, ".") == 0)
 			continue;
-		if (strcmp(p, "..") == 0 || (next = openat(fd, p, flags)) == -1)
+		if (strcmp(p, "..") == 0)
 			goto fail;
+		if ((next = openat(fd, p, flags)) == -1) {
+			*missing = errno == ENOENT;
+			goto fail;
+		}
 		close(fd);
 		fd = next;
 		if (!directory(fd, &sb, true))
@@ -116,6 +121,55 @@ open_dir(struct work *w, struct directories *d, bool *missing)
 fail:
 	close(fd);
 	return (-1);
+}
+
+/* Boot scans only the managed namespace in the local stack. Verify
+ * directory stability and bound both the scan and the restore plan. */
+const char *
+ipsec_overlay_ids(struct work *w, uint32_t *ids, size_t *count)
+{
+	struct directories	 d;
+	struct dirent		*de;
+	struct stat		 sb;
+	DIR			*dir;
+	const char		*e, *file;
+	bool			 missing;
+	int			 fd;
+	unsigned		 seen, id;
+
+	*count = 0;
+	if ((fd = open_dir(w, &d, &missing)) == -1)
+		return (missing ? NULL : "unsafe IPsec boot directory");
+	if ((dir = fdopendir(fd)) == NULL) {
+		close(fd);
+		return ("cannot open IPsec boot directory");
+	}
+	e = "incomplete IPsec boot inventory";
+	seen = 0;
+	for (;;) {
+		errno = 0;
+		if ((de = readdir(dir)) == NULL) {
+			if (errno == 0 && fstat(fd, &sb) == 0 &&
+			    timespeccmp(&sb.st_mtim, &d.conf.st_mtim, ==) &&
+			    timespeccmp(&sb.st_ctim, &d.conf.st_ctim, ==))
+				e = NULL;
+			break;
+		}
+		if (++seen > 1024)
+			break;
+		file = de->d_name;
+		if (strncmp(file, "arcana.route.", 13) != 0 ||
+		    strcmp(file + strlen(file) - 5, ".conf") != 0)
+			continue;
+		if (*count == IPSEC_BOOT_MAX ||
+		    sscanf(file, "arcana.route.%5u.conf", &id) != 1 ||
+		    id == 0 || id > 16383 ||
+		    strcmp(file, wfmt(w, IPSEC_OVERLAY_NAME, id)) != 0)
+			break;
+		ids[(*count)++] = id;
+	}
+	closedir(dir);
+	return (w->oom ? "IPsec boot inventory exhausted memory" : e);
 }
 
 int

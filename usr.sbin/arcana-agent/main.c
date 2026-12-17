@@ -166,7 +166,7 @@ enum { OPT_ROOT = 1000, OPT_BIRD_WATCH, OPT_SCTP_ALSO, OPT_TELEGRAM_API,
     OPT_TERMINAL_IDLE, OPT_REPO_REACH, OPT_RC_SUBR, OPT_DEV, OPT_DEVD_PIPE,
     OPT_ALLOC_FAULT, OPT_TERMINAL_USERS, OPT_TERMINAL_GETENT,
     OPT_TERMINAL_NOLOGIN, OPT_TEST_UNREGISTER, OPT_CRONTAB,
-    OPT_IPSEC_WATCH_FILE, OPT_IPSEC_WATCH, OPT_IPSEC_VICI };
+    OPT_IPSEC_WATCH_FILE, OPT_IPSEC_WATCH, OPT_IPSEC_VICI, OPT_IPSEC_BOOT };
 static const struct option longopts[] = {
 	/* The system's files read and written under a directory: a test's
 	 * tree (config-export, config-apply). */
@@ -200,10 +200,11 @@ static const struct option longopts[] = {
 	/* Of hello's features, those named: an agent before the others,
 	 * as a test of what a console sends it has it. */
 	{ "features", required_argument, NULL, OPT_FEATURES },
-	/* How often BIRD's sessions are looked at for faults; 0, never. */
+	{ "ipsec-boot", no_argument, NULL, OPT_IPSEC_BOOT },
 	{ "ipsec-watch-file", required_argument, NULL, OPT_IPSEC_WATCH_FILE },
 	{ "ipsec-watch", required_argument, NULL, OPT_IPSEC_WATCH },
 	{ "ipsec-vici", required_argument, NULL, OPT_IPSEC_VICI },
+	/* How often BIRD's sessions are looked at for faults; 0, never. */
 	{ "bird-watch", required_argument, NULL, OPT_BIRD_WATCH },
 	{ "smtpd-watch", required_argument, NULL, OPT_SMTPD_WATCH },
 	/* rc.subr(8), /dev and devd(8)'s socket: stand-ins in the tests. */
@@ -331,7 +332,8 @@ usage(void)
 	    "                 [--terminal-users file] [--terminal-getent getent]\n"
 	    "                 [--terminal-nologin file]\n"
 	    "                 [--jobs-conf file] [--nacm file] [--build-user user]\n"
-	    "                 [--subscriptions file] [--features list]\n");
+	    "                 [--subscriptions file] [--features list]\n"
+	    "       arcana-agent --ipsec-boot [-5 swanctl-directory]\n");
 	exit(2);
 }
 
@@ -625,9 +627,10 @@ main(int argc, char *argv[])
 	pid_t		 other;
 	pthread_t	 tid;
 	sigset_t	 stopset;
-	bool		 network;
+	bool		 network, ipsec_boot;
 	int		 ch, i, nl, error;
 
+	ipsec_boot = false;
 	cafile = certfile = keyfile = vici = NULL;
 	pidpath = PATH_PIDFILE;
 	gid = (gid_t)-1;
@@ -773,6 +776,9 @@ main(int argc, char *argv[])
 			    &errstr);
 			if (errstr != NULL)
 				errx(1, "--repo-reach %s: %s", optarg, errstr);
+			break;
+		case OPT_IPSEC_BOOT:
+			ipsec_boot = true;
 			break;
 		case OPT_IPSEC_VICI:
 			if (strcmp(optarg, "off") != 0 && (optarg[0] != '/' ||
@@ -1069,6 +1075,8 @@ main(int argc, char *argv[])
 	 * have 022 again (agent_spawn()).
 	 */
 	(void)umask(077);
+	if (ipsec_boot)
+		return (ipsec_route_boot());
 	/* Before any thread: they all inherit the mask. */
 	sigemptyset(&stopset);
 	sigaddset(&stopset, SIGTERM);

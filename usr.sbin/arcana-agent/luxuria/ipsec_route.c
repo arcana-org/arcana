@@ -10,6 +10,7 @@
 #include <sys/param.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 
 #include <net/if.h>
 #include <net/if_ipsec.h>
@@ -66,6 +67,7 @@ struct ipsec_route_change {
 	const char		*local_id, *remote_id;
 	const char		*local_addr, *remote_addr;
 	bool			 new_parent;
+	unsigned		 boot_mtu, boot_fib, boot_tunnelfib;
 	const char		*path;
 	const char		*before;
 	const char		*after;
@@ -326,7 +328,9 @@ ipsec_route_check(const struct arc_job_spec *sp)
 	    (ifn[5] == '0' && ifn[6] != '\0')))
 		return ("ipsec: creation requires a numbered interface, "
 		    "MTU 1280..8192 and both FIBs");
-	if (sp->persist || sp->pubkey != NULL || sp->local_cert != NULL ||
+	if (sp->persist && (!transit(sp) || !preparing(sp)))
+		return ("ipsec: boot restore requires a new transit interface");
+	if (sp->pubkey != NULL || sp->local_cert != NULL ||
 	    sp->remote_cert != NULL || sp->remote_ca != NULL ||
 	    (!transit(sp) && (sp->local_id != NULL || sp->remote_id != NULL ||
 	    sp->tunnel_local != NULL || sp->tunnel_remote != NULL)) ||
@@ -356,6 +360,11 @@ fragment(struct work *w, const struct arc_job_spec *sp, const char *marker,
 {
 	const char	*head, *tail, *pad;
 
+	/* One private, checked publication owns both the child and its
+	 * opt-in boot parameters. No shell or rc.conf text is evaluated. */
+	if (r->boot_mtu != 0)
+		marker = wfmt(w, "%s# arcana boot mtu %u fib %u tunnelfib %u\n",
+		    marker, r->boot_mtu, r->boot_fib, r->boot_tunnelfib);
 	head = tail = pad = "";
 	if (r->overlay != NULL) {
 		head = r->new_parent ?
@@ -406,6 +415,14 @@ managed(struct work *w, const struct arc_job_spec *sp, const char *marker,
 		r->remote_addr = wstrdup(w, b);
 		r->local_id = wstrdup(w, lid);
 		r->remote_id = wstrdup(w, rid);
+	}
+	if ((p = strstr(r->before, "# arcana boot")) != NULL) {
+		if (!r->new_parent || sscanf(p, "# arcana boot mtu %4u "
+		    "fib %5u tunnelfib %5u", &r->boot_mtu, &r->boot_fib,
+		    &r->boot_tunnelfib) != 3 || r->boot_mtu < IPSEC_MTU_MIN ||
+		    r->boot_mtu > IPSEC_MTU_MAX || r->boot_fib > 65535 ||
+		    r->boot_tunnelfib > 65535)
+			return (false);
 	}
 	return (strcmp(r->before, fragment(w, sp, marker, r)) == 0);
 }
@@ -844,7 +861,7 @@ link_verify(struct work *w, const struct arc_job_spec *sp, struct link_state *ls
 	return (!w->oom && strcmp(res.out, expected) == 0);
 }
 
-enum link_query { LINK_BOUND, LINK_MISSING, LINK_CLONE };
+enum link_query { LINK_BOUND, LINK_MISSING, LINK_CLONE, LINK_OPTIONAL };
 
 /*
  * Use the same VNET for addresses, reqid ownership and readback.  A
@@ -906,8 +923,8 @@ link_scan(struct work *w, const struct arc_job_spec *sp, struct link_state *ls,
 		line += strspn(line, " \t");
 		if (strncmp(line, "reqid:", 6) == 0) {
 			if (sscanf(line, "reqid: %u %c", &id, &extra) != 1 ||
-			    (current && (bound || id == 0 ||
-			    (query == LINK_BOUND && id != sp->reqid))) ||
+			    (current && (bound ||
+			    (query != LINK_CLONE && id != sp->reqid))) ||
 			    (!current && id == sp->reqid))
 				return ("interface reqid mismatch or collision");
 			need_id = false;
@@ -954,7 +971,7 @@ link_scan(struct work *w, const struct arc_job_spec *sp, struct link_state *ls,
 		return ("IPsec target VNET changed during interface read");
 	if (!listed || need_id)
 		return ("incomplete IPsec interface inventory");
-	if (query == LINK_MISSING)
+	if (query == LINK_MISSING || (query == LINK_OPTIONAL && !found))
 		return (NULL);
 	if (!found || !bound)
 		return ("expected an existing ipsec interface with this reqid");
@@ -1362,6 +1379,11 @@ load_child(struct work *w, const struct arc_job_spec *sp,
 			r->remote_addr = sp->tunnel_remote;
 			r->local_id = sp->local_id;
 			r->remote_id = sp->remote_id;
+			if (sp->persist) {
+				r->boot_mtu = sp->mtu;
+				r->boot_fib = sp->fib;
+				r->boot_tunnelfib = sp->tunnelfib;
+			}
 		}
 	}
 	return (NULL);
@@ -1415,6 +1437,19 @@ owned_clone(struct work *w, const struct arc_job_spec *sp,
 	return (NULL);
 }
 
+static const char *
+clone_available(struct work *w, const struct arc_job_spec *sp)
+{
+	struct link_state	 now;
+	int			 count;
+
+	if (!same_vnet(w) || helper_sysctl_int(w->jid, "net.fibs", &count) != 0 ||
+	    count < 1 || sp->fib >= (unsigned)count ||
+	    sp->tunnelfib >= (unsigned)count)
+		return ("cannot verify both IPsec FIBs in the selected VNET");
+	return (link_scan(w, sp, &now, NULL, LINK_MISSING));
+}
+
 /* With extra arguments ifconfig can silently drop 'create' when a
  * competing creator wins the name. Issue a bare, exclusive create.
  * Refuse an unverifiable partial clone instead of destroying by name. */
@@ -1426,7 +1461,6 @@ prepare_clone(struct work *w, const struct arc_job_spec *sp,
 	struct link_state	 now;
 	const char		*e;
 	char			*name, *tag;
-	int			 count;
 	char			*create[] = { (char *)(uintptr_t)opts.ifconfig_bin,
 	    (char *)(uintptr_t)sp->interface, (char *)(uintptr_t)"create", NULL };
 	char			*configure[] = { create[0], create[1],
@@ -1436,18 +1470,15 @@ prepare_clone(struct work *w, const struct arc_job_spec *sp,
 	    wfmt(w, "%u", sp->fib), (char *)(uintptr_t)"tunnelfib",
 	    wfmt(w, "%u", sp->tunnelfib), (char *)(uintptr_t)"down", NULL };
 
-	if (!same_vnet(w) || helper_sysctl_int(w->jid, "net.fibs", &count) != 0 ||
-	    count < 1 || sp->fib >= (unsigned)count ||
-	    sp->tunnelfib >= (unsigned)count)
-		return ("cannot verify both IPsec FIBs in the selected VNET");
 	name = create[1];
 	tag = wfmt(w, "arcana-%08x%08x%08x%08x", arc4random(), arc4random(),
 	    arc4random(), arc4random());
 	configure[3] = tag;
-	if ((e = link_scan(w, sp, &now, NULL, LINK_MISSING)) != NULL)
+	if ((e = clone_available(w, sp)) != NULL)
 		return (e);
 	if (w->oom || !same_vnet(w))
 		return ("cannot prepare IPsec interface in this VNET");
+	exec_set_limit(JAIL_READ_SEC);
 	if (run_exec(w, create, &res) != 0) {
 		/* The tool can fail after creation. An uncertain result never
 		 * authorizes deletion or a claim that rollback succeeded. */
@@ -1462,7 +1493,10 @@ prepare_clone(struct work *w, const struct arc_job_spec *sp,
 		r->attempted = true;
 		r->tag = tag;
 		e = link_scan(w, sp, &r->initial, NULL, LINK_CLONE);
+		/* Until a reqid is set, a new interface may report zero
+		 * or an automatically assigned ID outside the manual range. */
 		if (e != NULL || !unbound(&r->initial) ||
+		    (r->initial.reqid != 0 && r->initial.reqid <= 16383) ||
 		    r->initial.description != NULL ||
 		    !unused(w, sp, r->initial.index) ||
 		    link_scan(w, sp, &now, NULL, LINK_CLONE) != NULL ||
@@ -1475,7 +1509,10 @@ prepare_clone(struct work *w, const struct arc_job_spec *sp,
 		r->old.fib = sp->fib;
 		r->old.tunnelfib = sp->tunnelfib;
 	}
-	if (!same_vnet(w) || run_exec(w, configure, &res) != 0)
+	if (!same_vnet(w))
+		return ("IPsec target VNET changed");
+	exec_set_limit(JAIL_READ_SEC);
+	if (run_exec(w, configure, &res) != 0)
 		return ("could not configure the new IPsec interface");
 	if (w->dry)
 		return (NULL);
@@ -1489,10 +1526,9 @@ prepare_clone(struct work *w, const struct arc_job_spec *sp,
 }
 
 static const char *
-undo_clone(struct work *w, const struct arc_job_spec *sp,
+destroy_clone(struct work *w, const struct arc_job_spec *sp,
     const struct ipsec_route_change *r)
 {
-	struct ipsec_route_change current;
 	struct execres		 res;
 	struct link_state	 gone;
 	const char		*e;
@@ -1504,24 +1540,189 @@ undo_clone(struct work *w, const struct arc_job_spec *sp,
 		    sp->interface));
 	if (!absent(w, include_path(w, sp)))
 		return ("reserved child include appeared, leaving interface alone");
-	current = *r;
-	if ((e = ipsec_overlay_finish(w, r->overlay, true)) != NULL ||
-	    (e = ipsec_sources_check(w, sp->reqid, r->overlay,
-	    r->sources)) != NULL || (e = external(w, sp)) != NULL ||
-	    (e = registration(w, sp, &current, NULL)) != NULL ||
-	    (e = connections(w, sp, &current, true)) != NULL ||
-	    (e = installed(w, sp, &current, NULL)) != NULL ||
-	    (e = owned_clone(w, sp, r)) != NULL)
+	if ((e = owned_clone(w, sp, r)) != NULL ||
+	    (e = ipsec_overlay_finish(w, r->overlay, true)) != NULL ||
+	    (e = sync_owner(w, sp, r)) != NULL)
 		return (e);
-	if (!same_vnet(w) || !absent(w, include_path(w, sp)) ||
-	    ipsec_overlay_finish(w, r->overlay, true) != NULL ||
-	    run_exec(w, argv, &res) != 0)
+	if (!same_vnet(w))
+		return ("IPsec target VNET changed");
+	exec_set_limit(JAIL_READ_SEC);
+	if (run_exec(w, argv, &res) != 0)
 		return ("could not undo the new IPsec interface");
 	if (w->dry)
 		return (NULL);
 	if (link_scan(w, sp, &gone, NULL, LINK_MISSING) != NULL)
 		return ("cannot verify removal of the new IPsec interface");
 	return (NULL);
+}
+
+static const char *
+undo_clone(struct work *w, const struct arc_job_spec *sp,
+    const struct ipsec_route_change *r)
+{
+	struct ipsec_route_change current;
+	const char		*e;
+
+	current = *r;
+	if ((e = ipsec_overlay_finish(w, r->overlay, true)) != NULL ||
+	    (e = ipsec_sources_check(w, sp->reqid, r->overlay,
+	    r->sources)) != NULL || (e = external(w, sp)) != NULL ||
+	    (e = registration(w, sp, &current, NULL)) != NULL ||
+	    (e = connections(w, sp, &current, true)) != NULL ||
+	    (e = installed(w, sp, &current, NULL)) != NULL)
+		return (e);
+	return (destroy_clone(w, sp, r));
+}
+
+struct boot_item {
+	struct arc_job_spec		spec;
+	struct ipsec_route_change	route;
+};
+
+/* The rc script and this one-shot helper both refuse a shared-stack jail.
+ * No VNET attachment, registration or daemon connection during boot. */
+static bool
+own_stack(void)
+{
+	size_t	 size;
+	int	 value;
+
+	size = sizeof(value);
+	if (sysctlbyname("security.jail.jailed", &value, &size, NULL, 0) == -1 ||
+	    size != sizeof(value))
+		return (false);
+	if (value == 0)
+		return (true);
+	return (value == 1 && sysctlbyname("security.jail.vnet", &value,
+	    &size, NULL, 0) == 0 && size == sizeof(value) && value == 1);
+}
+
+/* A marker alone confers no authority. Validate the complete generated
+ * IKE, the directory and the other source files just as at publication. */
+static const char *
+boot_plan(struct work *w, uint32_t id, struct boot_item *item)
+{
+	struct arc_job_spec		*sp;
+	struct ipsec_route_change	*r;
+	const char			*e, *marker;
+	char				 conn[33], child[33], name[16];
+	unsigned			 reqid;
+
+	sp = &item->spec;
+	r = &item->route;
+	if ((e = ipsec_overlay_read(w, id, &r->overlay, &r->before)) != NULL)
+		return (e);
+	if (r->before == NULL)
+		return ("IPsec boot file disappeared");
+	if (strstr(r->before, "# arcana boot") == NULL)
+		return (NULL);
+	if (sscanf(r->before, "# arcana route %32s %32s %15s %5u", conn,
+	    child, name, &reqid) != 4 || reqid != id)
+		return ("invalid IPsec boot marker");
+	sp->kind = ARC_JOB_KIND_IPSEC;
+	sp->verb = "route-transit";
+	sp->conn = wstrdup(w, conn);
+	sp->child = wstrdup(w, child);
+	sp->interface = wstrdup(w, name);
+	sp->has_reqid = sp->persist = sp->safe = true;
+	sp->reqid = id;
+	marker = wfmt(w, "# arcana route %s %s %s %u\n", conn, child, name, id);
+	if (!managed(w, sp, marker, r) || !r->new_parent || r->boot_mtu == 0)
+		return ("invalid or changed IPsec boot file");
+	sp->local_ts = r->local;
+	sp->remote_ts = r->remote;
+	sp->tunnel_local = r->local_addr;
+	sp->tunnel_remote = r->remote_addr;
+	sp->local_id = r->local_id;
+	sp->remote_id = r->remote_id;
+	sp->has_mtu = sp->has_fib = sp->has_tunnelfib = true;
+	sp->mtu = r->boot_mtu;
+	sp->fib = r->boot_fib;
+	sp->tunnelfib = r->boot_tunnelfib;
+	if ((e = ipsec_check(sp)) != NULL ||
+	    (e = ipsec_sources_read(w, sp, r->overlay, r->local_id,
+	    r->remote_id, true, &r->sources)) != NULL ||
+	    (e = sync_owner(w, sp, r)) != NULL)
+		return (e);
+	return (NULL);
+}
+
+static const char *
+restore_clones(struct work *w)
+{
+	struct boot_item		*items;
+	struct ipsec_route_change	*r;
+	struct arc_job_spec		*sp;
+	uint32_t			 ids[IPSEC_BOOT_MAX];
+	size_t				 n, i, j;
+	const char			*e;
+	bool				 left;
+
+	if (!own_stack())
+		return ("IPsec boot requires a private network stack");
+	if ((e = ipsec_overlay_ids(w, ids, &n)) != NULL || n == 0)
+		return (e);
+	items = wcalloc(w, n, sizeof(*items));
+	for (i = 0; i < n; i++) {
+		if ((e = boot_plan(w, ids[i], &items[i])) != NULL)
+			return (e);
+		if (items[i].route.boot_mtu == 0)
+			continue;
+		sp = &items[i].spec;
+		for (j = 0; j < i; j++)
+			if (items[j].route.boot_mtu != 0 &&
+			    strcmp(items[j].spec.interface, sp->interface) == 0)
+				return ("two IPsec boot files claim one interface");
+		if ((e = clone_available(w, sp)) != NULL)
+			return (e);
+	}
+	if (w->oom || work_oom_seen())
+		return ("out of memory preparing IPsec boot");
+	for (i = 0; i < n; i++) {
+		r = &items[i].route;
+		if (r->boot_mtu == 0)
+			continue;
+		sp = &items[i].spec;
+		if ((e = ipsec_overlay_finish(w, r->overlay, true)) != NULL ||
+		    (e = sync_owner(w, sp, r)) != NULL ||
+		    (e = prepare_clone(w, sp, r)) != NULL ||
+		    (e = owned_clone(w, sp, r)) != NULL ||
+		    (e = ipsec_overlay_finish(w, r->overlay, true)) != NULL ||
+		    (e = sync_owner(w, sp, r)) != NULL)
+			break;
+	}
+	if (w->oom || work_oom_seen()) {
+		w->oom = false;
+		work_oom_clear();
+		e = "out of memory restoring IPsec interfaces";
+		if (i == n)
+			i--;
+	} else if (i == n)
+		return (NULL);
+	/* Only this invocation's down, unused and exactly tagged clones.
+	 * Never consult a not-yet-started daemon or undo prior boot state. */
+	left = false;
+	for (j = i + 1; j != 0; j--) {
+		r = &items[j - 1].route;
+		if (r->attempted &&
+		    destroy_clone(w, &items[j - 1].spec, r) != NULL)
+			left = true;
+	}
+	return (left ? "IPsec boot incomplete, inspect retained interfaces" : e);
+}
+
+int
+ipsec_route_boot(void)
+{
+	struct work	 w;
+	const char	*error;
+
+	work_init(&w);
+	error = restore_clones(&w);
+	if (error != NULL)
+		fprintf(stderr, "arcana-agent: %s\n", error);
+	work_free(&w);
+	return (error != NULL);
 }
 
 /* A pending job is invisible to any operator reload. Recheck each input
@@ -1547,7 +1748,8 @@ publish_child(struct work *w, const struct arc_job_spec *sp,
 	    (e = registration(w, sp, &current, NULL)) != NULL ||
 	    (e = connections(w, sp, &current, adding(sp))) != NULL ||
 	    (e = installed(w, sp, &current, NULL)) != NULL ||
-	    (e = link_read(w, sp, &got, NULL)) != NULL)
+	    (e = link_scan(w, sp, &got, NULL, r->boot_mtu != 0 &&
+	    r->old.index == 0 ? LINK_MISSING : LINK_BOUND)) != NULL)
 		return (e);
 	if (r->tag != NULL && (e = owned_clone(w, sp, r)) != NULL)
 		return (e);
@@ -1562,6 +1764,9 @@ publish_child(struct work *w, const struct arc_job_spec *sp,
 	if (!absent(w, include_path(w, sp)))
 		return ("a reserved include appeared during publication");
 	if (r->tag != NULL && (e = owned_clone(w, sp, r)) != NULL)
+		return (e);
+	if (r->boot_mtu != 0 && r->old.index == 0 &&
+	    (e = link_scan(w, sp, &got, NULL, LINK_MISSING)) != NULL)
 		return (e);
 	return (ipsec_overlay_finish(w, r->overlay, true));
 }
@@ -1620,9 +1825,11 @@ route_run(struct work *w, const struct arc_job_spec *sp,
 			return (e);
 	}
 	if (!r->sync) {
-		if ((!preparing(sp) &&
-		    (e = link_read(w, sp, &r->old, NULL)) != NULL) ||
-		    (e = installed(w, sp, r, NULL)) != NULL)
+		/* A failed boot may leave only the checked reservation.
+		 * Require the same absence at publication, including the reqid. */
+		if ((!preparing(sp) && (e = link_scan(w, sp, &r->old, NULL,
+		    !add && r->boot_mtu != 0 ? LINK_OPTIONAL : LINK_BOUND)) !=
+		    NULL) || (e = installed(w, sp, r, NULL)) != NULL)
 			return (e);
 		r->after = add ? fragment(w, sp, marker, r) :
 		    r->overlay != NULL ? NULL : marker;
@@ -1644,6 +1851,9 @@ route_run(struct work *w, const struct arc_job_spec *sp,
 	    (e = link_read(w, sp, &r->old, &r->want.ends)) != NULL ||
 	    (e = still_installed(w, sp, r)) != NULL)
 		return (e);
+	if (r->boot_mtu != 0 && (r->boot_mtu != r->old.mtu ||
+	    r->boot_fib != r->old.fib || r->boot_tunnelfib != r->old.tunnelfib))
+		return ("transit MTU or FIB differs from boot configuration");
 	r->want.up = r->old.up;
 	r->want.reqid = r->old.reqid;
 	r->want.index = r->old.index;

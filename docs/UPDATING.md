@@ -12,6 +12,55 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Agent 0.352.52
+
+### Opt-in boot restoration for a new transit interface
+
+A newly created FreeBSD `ipsec` clone may initially report reqid zero.
+The agent now distinguishes that successful read from a failed ioctl.
+Configured tunnels still require the exact nonzero reqid.
+
+Use `-p` only with `route-transit` and an explicit new interface, MTU
+and both FIBs. This preview does not load or start the connection.
+
+```sh
+arcanactl -n -p -s ipsec route-transit transit internet ipsec7 reqid 77 \
+    local %any remote 192.0.2.9 \
+    local-id transit-a.invalid remote-id transit-b.invalid \
+    local-ts 0.0.0.0/0,::/0 remote-ts 0.0.0.0/0,::/0 \
+    mtu 1380 fib 0 tunnelfib 2
+```
+
+Confirmation publishes the boot request and the dedicated IKE together
+in one private file. The `arcana_ipsec` rc script runs after `netif` and
+`ldconfig`. The agent and script must be installed in the target network
+stack, including inside a VNET jail. The helper expects the standard
+swanctl directory and an existing top-level `include conf.d/*.conf`.
+For a nonstandard agent `-5` directory, set `arcana_ipsec_swanctl_dir`
+to the same absolute path in the target stack's rc configuration.
+Shared-stack jails are excluded. `arcana_ipsec_enable=NO` disables the
+boot helper. Existing unmarked files never request restoration.
+
+The helper creates only missing, down, unbound interfaces. It checks all
+boot requests before creating any clone and refuses competing claims.
+It does not edit `rc.conf` or start strongSwan. An error does not block a
+separately configured daemon from starting. A new interface index needs
+fresh enrollment. The agent refuses to update endpoints if the MTU
+or either FIB has drifted from the boot request. If restoration fails,
+inspect any reported retained clone. For an inactive, unloaded transit
+parent, `route-remove` can revoke an unchanged boot file even if the
+interface and reqid are absent. It never destroys a confirmed interface.
+
+Keep deployment gated on distinct usable identities for both peers, an
+exclusive owner for connection changes, and disjoint reqid allocation.
+A fixed child needs a single instance. Review
+[strongSwan's automatic reqid allocation](https://docs.strongswan.org/docs/latest/config/strongswanConf.html)
+before selecting a static ID. The agent does not alter global allocation
+or route settings. Verify global policy separately with `setkey -DPg`.
+FreeBSD creates per-interface policies when tunnel endpoints are bound.
+Check their interface names and reqids with `setkey -DPt`. An unfiltered
+policy dump combines both scopes. See the [deployment checks](TODO.md).
+
 ## Agent 0.352.51
 
 The new `ipsec route-stage` can add one child to an existing IKEv2
@@ -59,8 +108,8 @@ description and settings match and it remains down, unbound and free
 of addresses, referring routes and active strongSwan children. The kernel
 does not lock the interface across the checks and deletion. Avoid concurrent
 interface and routing edits. A refused rollback or agent crash
-can leave a clone behind. Inspect it before manual cleanup. This path
-has yet to be verified in a privileged FreeBSD lab.
+can leave a clone behind. Inspect it before manual cleanup. See the
+disposable FreeBSD lab results under [route-based IPsec](TODO.md).
 
 ### Dedicated IKE for dual-stack transit
 

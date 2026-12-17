@@ -131,6 +131,9 @@ its build jails there.
 Keep a change to an interface or a route in
 .Xr rc.conf 5
 as well, so that it is there after a boot.
+For
+.Cm ipsec route-transit ,
+record the new interface's boot settings in the private IPsec file instead.
 .It Fl n
 Run the change dry, as a job, by the agent's
 .Ic dry-run
@@ -3646,6 +3649,21 @@ Use the existing interface as for
 or specify the MTU and both FIBs to create a down interface as for
 .Cm route-prepare .
 The same top-level include, ownership checks and confirmation rules apply.
+With a new interface only,
+.Fl p
+also records the MTU and both FIBs for
+.Pa arcana_ipsec
+to restore at boot in this network stack.
+The helper must be installed and enabled inside the target VNET.
+It recreates the interface down and unbound.
+It leaves addresses, routes, activation and watch enrollment alone.
+A replacement interface requires fresh verification and enrollment.
+If the MTU or either FIB differs from the boot request,
+.Cm route-sync
+and
+.Cm route-watch
+refuse to update endpoints.
+.Pp
 Specify
 .Li 0.0.0.0/0,::/0
 for each list.
@@ -3682,16 +3700,25 @@ For
 the file contains both the dedicated parent and child.
 Removal requires that the parent is no longer loaded and no matching
 SAs remain.
-It does not destroy the interface.
+Removal revokes any boot request and leaves an existing interface intact.
+After a missed boot restore it can also remove a boot reservation if
+both the interface and reqid are still free at confirmation.
 For
 .Cm route-add ,
 restore the marker alone in the unchanged child include.
 First stop the dedicated child through its owner.
 An active SA prevents removal.
 Neither staging nor rollback reloads strongSwan.
-After confirming an include change, the owner must reload the
-configuration and, for an addition, initiate the new child on one peer.
-Verify the other SAs after the reload.
+The connection owner must coordinate loading and activation separately.
+Do not run
+.Cm swanctl Fl -load-conns Fl -file
+on just the generated file.
+Connections missing from the input can be unloaded.
+Check the other SAs, global policies
+.Pq Cm setkey Fl DPg ,
+interface policies
+.Pq Cm setkey Fl DPt
+and routes in each FIB before and after activation.
 .It Cm ipsec route-sync Ar conn child interface Cm reqid Ar n
 Set only the live tunnel ends from the established IKE SA with the
 matching installed ESP child.

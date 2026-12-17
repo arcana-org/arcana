@@ -28,13 +28,14 @@ LDFLAGS.unused_test+=	-Wl,--gc-sections
 # file of the case's, through libjail's jail_getv(3) preloaded.
 SUBDIR+=	libfakejail
 
-# Arcana's rc scripts for the FEC relays and for SSLproxy, as
-# agent_test.sh's relay_rc and sslproxy_rc run them under the real
-# rc.subr(8).
-${PACKAGE}FILES+=	arcana_relay arcana_sslproxy
-CLEANFILES+=	arcana_relay arcana_sslproxy
+# The relay and SSLproxy tests use the system rc.subr. The IPsec
+# test substitutes its own service environment and network stack.
+${PACKAGE}FILES+=	arcana_relay arcana_sslproxy arcana_ipsec
+CLEANFILES+=	arcana_relay arcana_sslproxy arcana_ipsec
 # bsd.progs.mk's all builds the programs alone.
-all: arcana_relay arcana_sslproxy
+all: arcana_relay arcana_sslproxy arcana_ipsec
+arcana_ipsec: ${.CURDIR}/../../../share/rc.d/arcana_ipsec
+	cp -f ${.ALLSRC} ${.TARGET}
 arcana_relay: ${.CURDIR}/../../../share/rc.d/arcana_relay
 	cp -f ${.ALLSRC} ${.TARGET}
 arcana_sslproxy: ${.CURDIR}/../../../share/rc.d/arcana_sslproxy

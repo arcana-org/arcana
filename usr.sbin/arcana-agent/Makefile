@@ -78,19 +78,23 @@ LDADD+=		-lfetch -ljail -lgeom -lmemstat -lprocstat -ldevstat -lnv -lutil -lpthr
 # (share/rc.d/arcana_relay, as it is) and SSLproxy's for SSL inspection
 # (share/rc.d/arcana_sslproxy).
 FILESGROUPS+=	RC
-RC=		arcana_agent.sh arcana_wireguard.sh ${ARC_TOP}/share/rc.d/arcana_relay \
+RC=		arcana_agent.sh arcana_wireguard.sh arcana_ipsec.sh \
+		${ARC_TOP}/share/rc.d/arcana_relay \
 		${ARC_TOP}/share/rc.d/arcana_sslproxy
 RCDIR=		${PREFIX}/etc/rc.d
 RCNAME_arcana_agent.sh=	arcana_agent
 RCNAME_arcana_wireguard.sh=	arcana_wireguard
+RCNAME_arcana_ipsec.sh=	arcana_ipsec
 RCMODE=		0555
-CLEANFILES+=	arcana_agent.sh arcana_wireguard.sh
+CLEANFILES+=	arcana_agent.sh arcana_wireguard.sh arcana_ipsec.sh
 arcana_agent.sh: arcana_agent.in
 	sed -e 's|%%PREFIX%%|${PREFIX}|g' ${.ALLSRC} > ${.TARGET}
 
 arcana_wireguard.sh: ${ARC_TOP}/share/rc.d/arcana_wireguard
 	sed -e 's|%%PREFIX%%|${PREFIX}|g' ${.ALLSRC} > ${.TARGET}
 
+arcana_ipsec.sh: ${ARC_TOP}/share/rc.d/arcana_ipsec
+	sed -e 's|%%PREFIX%%|${PREFIX}|g' ${.ALLSRC} > ${.TARGET}
 
 HAS_TESTS=
 SUBDIR.${MK_TESTS}+= tests

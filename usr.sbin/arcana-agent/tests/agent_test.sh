@@ -10378,7 +10378,10 @@ ipsec_route_ioctl_body()
 	done
 	atf_check -o inline:'17 77 1380 0 0' env LD_PRELOAD="$FJL" \
 	    FAKE_IPSEC_IOCTL=zero "$JGD" --scope-helper 0 ipsec-current ipsec7 -
-	for mode in socket mtu fib tunnelfib reqid unbound missing index; do
+	# A successful read can report zero until the new clone is bound.
+	atf_check -o inline:'17 0 1380 1 2' env LD_PRELOAD="$FJL" \
+	    FAKE_IPSEC_IOCTL=unbound "$JGD" --scope-helper 0 ipsec-current ipsec7 -
+	for mode in socket mtu fib tunnelfib reqid missing index; do
 		atf_check -s exit:1 -o empty env LD_PRELOAD="$FJL" \
 		    FAKE_IPSEC_IOCTL="$mode" "$JGD" --scope-helper 0 \
 		    ipsec-current ipsec7 -
@@ -10786,9 +10789,9 @@ case "$*" in
 		printf '84 78 1350 0 0' > ipsec-current
 		exit 1
 	fi
-	printf '17 16384 1400 0 0' > ipsec-current ;;
+	printf '17 0 1400 0 0' > ipsec-current ;;
 'ipsec7 description arcana-'*' reqid 77 mtu 1380 fib 0 tunnelfib 2 down')
-	[ "$#" = 12 ] && [ "$(cat ipsec-current)" = '17 16384 1400 0 0' ] &&
+	[ "$#" = 12 ] && [ "$(cat ipsec-current)" = '17 0 1400 0 0' ] &&
 	    [ ! -e ipsec-tag ] || exit 1
 	case "$3" in
 	arcana-|*[!a-zA-Z0-9_-]*) exit 1 ;;
@@ -11650,6 +11653,352 @@ ipsec_route_transit_follow_cleanup()
 	true
 }
 
+
+# Run only the one-shot restorer, after stopping the fixture daemon.
+# The helper, interfaces and all swanctl files belong to this case.
+ipsec_boot_run()
+{
+	: > writes
+	: > helper.log
+	atf_check -s "$1" -o save:boot.out -e save:boot.err \
+	    env FAKEJAIL="$(pwd)/jails" LD_PRELOAD="$FJL" \
+	    FAKESYSCTL="${lab_stack:-security.jail.jailed=0}" \
+	    "$JGD" --ipsec-boot -5 "$(pwd)/swanctl" \
+	    -I "$(pwd)/fake-ifconfig" -H "$(pwd)/fake-helper" \
+	    -r "$(pwd)/fake-swanctl" -y "$(pwd)/fake-sysrc" \
+	    -x "$(pwd)/fake-jexec" --ipsec-watch-file "$(pwd)/ipsec-watch.conf" \
+	    --ipsec-vici off --pfkey "$(pwd)/pfkey.sock"
+	atf_check -o not-match:'fixture-private-value|independent.invalid' \
+	    cat boot.out boot.err
+	atf_check -o empty cat reads sysrc.log
+	atf_check cmp boot-before rc.conf
+}
+
+ipsec_boot_save()
+{
+	atf_check -o match:'done' -o not-match:'fixture-private-value' \
+	    "$JGC" -t -p -s -c "$SOCK" $create
+	printf '# arcana route transit internet ipsec7 77\n# arcana boot mtu 1380 fib 0 tunnelfib 2\n' > markers
+	atf_check -o file:markers head -2 "$stage"
+	atf_check -o inline:'1\n' grep -c '^# arcana boot ' "$stage"
+	atf_check -o inline:'600\n' stat -f '%Lp' "$stage"
+	ipsec_transit_overlay
+	ipsec_prepare_unchanged
+	ipsec_transit_kept
+	cp -p "$stage" saved-overlay
+	stop_daemon
+	mv daemon.pid stopped.pid
+	# A reboot loses the live clone and its temporary ownership tag.
+	mv ipsec-current before-reboot
+	mv ipsec-tag previous-tag
+	: > reads
+	: > writes
+}
+
+atf_test_case ipsec_rc
+ipsec_rc_head()
+{
+	atf_set descr "IPsec boot checks the network stack and passes one swanctl path"
+}
+ipsec_rc_body()
+{
+	local script custom
+
+	script="$(atf_get_srcdir)/arcana_ipsec"
+	atf_check /bin/sh -n "$script"
+	# Exercise the template's start function. Neither rc.subr nor its
+	# configuration, sysctls or agent invocation may reach the host.
+	sed -e 's|^\. /etc/rc\.subr$|. ./rc.subr|' \
+	    -e 's|%%PREFIX%%|.|g' "$script" > rc-script
+	atf_check -o match:'^\. \./rc\.subr$' -o match:'\./sbin/arcana-agent' \
+	    -o not-match:'/etc/rc\.subr|/usr/local/sbin/arcana-agent|%%PREFIX%%' \
+	    cat rc-script
+	mkdir sbin
+	cat > sbin/arcana-agent <<'EOF'
+#!/bin/sh
+printf '%s\n' "$#" "$@" >> argv
+EOF
+	chmod +x sbin/arcana-agent
+	cat > rc.subr <<'EOF'
+SYSCTL_N=fixture_sysctl
+fixture_sysctl()
+{
+	[ "$#" = 1 ] && [ "$1" = security.jail.jailed ] || exit 64
+	printf 'jailed %s\n' "$JAILED" >> probes
+	printf '%s\n' "$JAILED"
+}
+check_jail()
+{
+	[ "$#" = 1 ] && [ "$1" = vnet ] || exit 64
+	printf 'vnet %s\n' "$VNET" >> probes
+	[ "$VNET" = yes ]
+}
+load_rc_config()
+{
+	[ "$1" = arcana_ipsec ] || exit 64
+	arcana_ipsec_svcj=YES
+	. ./rc.conf
+}
+run_rc_command()
+{
+	[ "$1" = start ] && [ "$rcvar" = arcana_ipsec_enable ] &&
+	    [ "$arcana_ipsec_svcj" = NO ] || exit 64
+	case "$arcana_ipsec_enable" in
+	YES) "$start_cmd" ;;
+	NO) return 0 ;;
+	*) exit 64 ;;
+	esac
+}
+warn() { echo "$*" >&2; }
+err() { exit "$1"; }
+EOF
+	: > rc.conf
+	: > probes
+	: > argv
+	atf_check env -i PATH=./sbin JAILED=0 /bin/sh ./rc-script start
+	atf_check -o inline:'jailed 0\n' cat probes
+	atf_check -o inline:'1\n--ipsec-boot\n' cat argv
+
+	echo 'arcana_ipsec_enable=NO' > rc.conf
+	: > probes
+	: > argv
+	atf_check env -i PATH=./sbin JAILED=0 /bin/sh ./rc-script start
+	atf_check -o empty cat probes argv
+
+	echo 'arcana_ipsec_enable=YES' > rc.conf
+	atf_check -s exit:1 -e ignore env -i PATH=./sbin JAILED=1 VNET=no \
+	    /bin/sh ./rc-script start
+	atf_check -o inline:'jailed 1\nvnet no\n' cat probes
+	atf_check -o empty cat argv
+	: > probes
+	atf_check env -i PATH=./sbin JAILED=1 VNET=yes /bin/sh ./rc-script start
+	atf_check -o inline:'jailed 1\nvnet yes\n' cat probes
+	atf_check -o inline:'1\n--ipsec-boot\n' cat argv
+
+	custom="$(pwd)/peer configurations/swanctl"
+	mkdir -p "$custom"
+	echo 'arcana_ipsec_swanctl_dir="peer configurations/swanctl"' > rc.conf
+	: > argv
+	atf_check -s exit:1 -e ignore env -i PATH=./sbin JAILED=0 \
+	    /bin/sh ./rc-script start
+	atf_check -o empty cat argv
+	printf 'arcana_ipsec_swanctl_dir="%s"\n' "$custom" > rc.conf
+	printf '3\n--ipsec-boot\n-5\n%s\n' "$custom" > expected
+	atf_check env -i PATH=./sbin JAILED=1 VNET=yes /bin/sh ./rc-script start
+	atf_check cmp expected argv
+}
+
+atf_test_case ipsec_route_transit_boot cleanup
+ipsec_route_transit_boot_head()
+{
+	atf_set descr "Only a confirmed persistent transit creation restores a down clone on boot"
+}
+ipsec_route_transit_boot_body()
+{
+	local id create
+
+	ipsec_transit_fixture prepare
+	create="$transit_route mtu 1380 fib 0 tunnelfib 2"
+	# Persistence cannot claim an interface supplied by the operator.
+	cp prior-link ipsec-current
+	atf_check -s not-exit:0 -o ignore -e ignore \
+	    "$JGC" -p -s -c "$SOCK" $transit_route
+	atf_check cmp prior-link ipsec-current
+	mv ipsec-current existing
+	atf_check -o match:'# arcana boot mtu 1380 fib 0 tunnelfib 2' \
+	    -o not-match:'would fail|fixture-private-value' \
+	    "$JGC" -n -p -s -c "$SOCK" $create
+	atf_check test ! -e "$stage"
+	atf_check test ! -e ipsec-current
+	atf_check -o empty cat writes
+	atf_check -o save:queued "$JGC" -p -s -q -W 30 -c "$SOCK" $create
+	id=$(queued_id queued)
+	wait_match "^ *$id (unconfirmed|failed)" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the persistent transit job did not run"
+	atf_check -o match:"^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs
+	atf_check test ! -e "$stage"
+	atf_check -o inline:'17 77 1380 0 2' cat ipsec-current
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'cancelled.*undone' "$JGC" -c "$SOCK" job -w "$id"
+	atf_check test ! -e "$stage"
+	atf_check test ! -e ipsec-current
+	atf_check test ! -e ipsec-tag
+	atf_check -o inline:'create\ndescription\ndestroy\n' awk '{print $2}' writes
+	ipsec_prepare_unchanged
+	ipsec_boot_save
+
+	# A complete ordinary overlay by itself is not a boot request.
+	sed '2d' saved-overlay > "$stage"
+	ipsec_boot_run exit:0
+	atf_check test ! -e ipsec-current
+	atf_check -o empty cat writes
+	cp -p saved-overlay "$stage"
+	ipsec_boot_run exit:0
+	atf_check -o inline:'17 77 1380 0 2' cat ipsec-current
+	atf_check -o match:'^0 ipsec-current ipsec7 -$' cat helper.log
+	printf 'ipsec7 create\nipsec7 description %s reqid 77 mtu 1380 fib 0 tunnelfib 2 down\n' \
+	    "$(cat ipsec-tag)" > expected
+	atf_check cmp expected writes
+	atf_check cmp saved-overlay "$stage"
+	atf_check test ! -e ipsec-watch.conf
+	ipsec_prepare_unchanged
+	ipsec_transit_kept
+}
+ipsec_route_transit_boot_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_transit_boot_refuse cleanup
+ipsec_route_transit_boot_refuse_head()
+{
+	atf_set descr "Boot rejects duplicate or edited transit intent and leaves foreign or drifted links untouched"
+}
+ipsec_route_transit_boot_refuse_body()
+{
+	local create second fault
+
+	ipsec_transit_fixture prepare
+	create="$transit_route mtu 1380 fib 0 tunnelfib 2"
+	ipsec_boot_save
+	# A second otherwise independent request would claim the same
+	# ipsec7. Catch it before either request issues a create.
+	second=swanctl/conf.d/arcana.route.78.conf
+	sed -e 's/transit/second/g' -e 's/internet/backup/g' \
+	    -e 's/77$/78/' -e 's/192\.0\.2\.9/192.0.2.19/' saved-overlay > "$second"
+	chmod 600 "$second"
+	cp "$second" duplicate
+	ipsec_boot_run not-exit:0
+	atf_check cmp duplicate "$second"
+	atf_check cmp saved-overlay "$stage"
+	atf_check test ! -e ipsec-current
+	atf_check -o empty cat writes
+	# Another operator-supplied interface is still reserved, even
+	# when the corresponding owner did not opt into boot creation.
+	sed '2d' duplicate > "$second"
+	ipsec_boot_run not-exit:0
+	atf_check test ! -e ipsec-current
+	atf_check -o empty cat writes
+	mv "$second" other-intent
+	for fault in marker policy foreign; do
+		case "$fault" in
+		marker) sed '2p' saved-overlay > "$stage" ;;
+		policy) sed 's/policies = no/policies = yes/' saved-overlay > "$stage" ;;
+		foreign) sed '1s/^# arcana route/# external route/' saved-overlay > "$stage" ;;
+		esac
+		cp "$stage" edited
+		ipsec_boot_run not-exit:0
+		atf_check cmp edited "$stage"
+		atf_check test ! -e ipsec-current
+		atf_check -o empty cat writes
+	done
+	cp -p saved-overlay "$stage"
+	lab_stack="security.jail.jailed=1 security.jail.vnet=0"
+	ipsec_boot_run not-exit:0
+	atf_check -o empty cat writes
+	lab_stack="security.jail.jailed=1 security.jail.vnet=1"
+	touch conflict
+	ipsec_boot_run not-exit:0
+	atf_check test ! -e ipsec-current
+	atf_check -o empty cat writes
+	mv conflict gone
+
+	# Matching reqid and tables cannot establish ownership. There is
+	# no permission to retag, lower, repair or destroy an existing link.
+	for fault in replacement mtu up; do
+		cp before-reboot ipsec-current
+		cp previous-tag ipsec-tag
+		case "$fault" in
+		replacement)
+			printf '18 77 1380 0 2' > ipsec-current
+			echo 'operator-owned' > ipsec-tag ;;
+		mtu) printf '17 77 1390 0 2' > ipsec-current ;;
+		up) touch activated ;;
+		esac
+		cp ipsec-current before
+		cp ipsec-tag tag
+		ipsec_boot_run not-exit:0
+		atf_check cmp before ipsec-current
+		atf_check cmp tag ipsec-tag
+		atf_check cmp saved-overlay "$stage"
+		atf_check -o empty cat writes
+	done
+	atf_check test -e activated
+	ipsec_prepare_unchanged
+	ipsec_transit_kept
+}
+ipsec_route_transit_boot_refuse_cleanup()
+{
+	stop_daemon
+}
+
+
+atf_test_case ipsec_route_transit_boot_undo cleanup
+ipsec_route_transit_boot_undo_head()
+{
+	atf_set descr "Boot rollback checks removal and reports a retained clone without touching the owner"
+}
+ipsec_route_transit_boot_undo_body()
+{
+	local create
+
+	ipsec_transit_fixture prepare
+	create="$transit_route mtu 1380 fib 0 tunnelfib 2"
+	ipsec_boot_save
+	touch fail-after
+	ipsec_boot_run not-exit:0
+	atf_check -o inline:'create\ndescription\ndestroy\n' awk '{print $2}' writes
+	atf_check test ! -e ipsec-current
+	atf_check cmp saved-overlay "$stage"
+	touch refuse-destroy
+	ipsec_boot_run not-exit:0
+	atf_check -o match:'inspect retained' cat boot.err
+	atf_check -o inline:'17 77 1380 0 2' cat ipsec-current
+	atf_check cmp saved-overlay "$stage"
+	ipsec_prepare_unchanged
+}
+ipsec_route_transit_boot_undo_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_route_transit_boot_recover cleanup
+ipsec_route_transit_boot_recover_head()
+{
+	atf_set descr "A down-only boot reservation can be revoked after a missed restore, with no intervening claim"
+}
+ipsec_route_transit_boot_recover_body()
+{
+	local create id
+
+	ipsec_transit_fixture prepare
+	create="$transit_route mtu 1380 fib 0 tunnelfib 2"
+	atf_check -o match:'done' "$JGC" -p -s -c "$SOCK" $create
+	cp "$stage" staged
+	mv ipsec-current before-reboot
+	mv ipsec-tag previous
+	: > writes
+	touch conflict
+	atf_check -s exit:1 -o ignore "$JGC" -s -c "$SOCK" $transit_remove
+	mv conflict gone
+	atf_check -o not-match:'would fail' -o match:'remove internet' \
+	    "$JGC" -n -s -c "$SOCK" $transit_remove
+	ipsec_stage_pending $transit_remove
+	cp before-reboot ipsec-current
+	atf_check -s exit:1 -o ignore "$JGC" -c "$SOCK" job -w "$id"
+	atf_check cmp staged "$stage"
+	atf_check cmp before-reboot ipsec-current
+	mv ipsec-current later
+	ipsec_stage_pending $transit_remove
+	atf_check -o match:'done' "$JGC" -c "$SOCK" job -w "$id"
+	atf_check test ! -e "$stage"
+	atf_check -o empty cat writes
+	ipsec_prepare_unchanged
+}
+ipsec_route_transit_boot_recover_cleanup()
+{
+	stop_daemon
+}
 
 atf_test_case ipsec_route_transit_registered cleanup
 ipsec_route_transit_registered_head()
@@ -40909,6 +41258,11 @@ atf_init_test_cases()
 	atf_add_test_case ipsec_route_transit_sources
 	atf_add_test_case ipsec_route_transit_ids
 	atf_add_test_case ipsec_route_transit_registered
+	atf_add_test_case ipsec_rc
+	atf_add_test_case ipsec_route_transit_boot
+	atf_add_test_case ipsec_route_transit_boot_refuse
+	atf_add_test_case ipsec_route_transit_boot_undo
+	atf_add_test_case ipsec_route_transit_boot_recover
 	atf_add_test_case ipsec_route_transit_follow
 	atf_add_test_case ipsec_route_reserved_names
 	atf_add_test_case ipsec_route_stage

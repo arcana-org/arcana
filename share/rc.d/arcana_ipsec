@@ -1,0 +1,41 @@
+#!/bin/sh
+#
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# PROVIDE: arcana_ipsec
+# REQUIRE: netif ldconfig
+# BEFORE: NETWORKING strongswan arcana_agent
+# KEYWORD: nojailvnet
+#
+# arcana_ipsec_enable (bool): Restore marked, down clones. Default YES.
+# arcana_ipsec_swanctl_dir (str): Absolute path matching the agent's -5.
+
+. /etc/rc.subr
+
+name=arcana_ipsec
+rcvar=arcana_ipsec_enable
+start_cmd=arcana_ipsec_start
+stop_cmd=:
+
+arcana_ipsec_start()
+{
+	# A direct service invocation bypasses rcorder's jail filtering.
+	case "$(${SYSCTL_N} security.jail.jailed)" in
+	0)	;;
+	1)	check_jail vnet || return 1 ;;
+	*)	return 1 ;;
+	esac
+	case "$arcana_ipsec_swanctl_dir" in
+	"")	set -- ;;
+	/*)	set -- -5 "$arcana_ipsec_swanctl_dir" ;;
+	*)	warn "arcana_ipsec_swanctl_dir must be absolute"
+		return 1 ;;
+	esac
+	"%%PREFIX%%/sbin/arcana-agent" --ipsec-boot "$@"
+}
+
+load_rc_config "$name"
+: "${arcana_ipsec_enable:=YES}"
+# Restore only explicitly marked clones in this network stack.
+arcana_ipsec_svcj=NO
+run_rc_command "$1"

@@ -1179,6 +1179,7 @@ struct ipsec_change {
 	bool		 changed[IPSEC_NFILES];
 	bool		 reload_attempted;
 };
+int		 ipsec_route_boot(void);
 bool		 ipsec_route(const struct arc_job_spec *);
 const char	*ipsec_route_check(const struct arc_job_spec *);
 const char	*ipsec_route_run(struct work *, const struct arc_job_spec *,
