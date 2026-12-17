@@ -1557,12 +1557,19 @@ messages are queued; 0, none.
 The agent looks every
 .Fl -smtpd-watch
 seconds.
-.It Cm monitor
+.It Cm monitor Op Cm summary | Cm after Ar seconds
 The tunnels measured outside SD-WAN, as JSON: each monitor with its
 address, interface, routing table, state (up, down, unknown, error),
-its probes sent and answered, the sample in progress and the samples
-kept, each the one-way delay (half the mean round trip), the delay
-variation and the loss of one interval, with the least and the most.
+its probes sent and answered, the sample in progress and the number kept.
+The default and
+.Cm summary
+leave out sample history and retain the current and last completed
+measurement intervals.
+.Cm after
+requests samples strictly after the given Unix time in seconds.
+For incremental reads, overlap the previous interval and discard repeated
+samples because timestamps have one-second resolution.
+Zero requests the available history, which can exceed the reply size limit.
 Nothing is changed.
 arcana-probe's
 .Ic read
@@ -2493,6 +2500,17 @@ keeping the first rule when none is kept keeps the kernel's set 0
 rules first, so that
 .Cm apply
 does not take them away.
+With
+.Fl n ,
+an add checks the expanded arguments with
+.Ql ipfw -n add
+in the target network and reports the proposed live and kept changes.
+Kernel acceptance can still depend on the objects available at execution.
+For a live add the preview shows the insertion position in the ordered
+.Ql ipfw -S list
+output, including rules from other sets.
+Safe jobs compare that listing after insertion and at confirmation.
+Rollback checks it against the original listing.
 .Cm delete
 takes the one rule of
 .Ar number
@@ -2531,7 +2549,35 @@ kernel has now; with
 also the kept rules; after
 .Cm keep
 only those.
-.It Cm ipfw apply Op Fl a Li ipfw-set1
+.It Cm ipfw managed-add Ar number Ar rule ...
+Add one rule to a firewall booted by a custom policy.
+This requires
+.Fl s
+and an unused number.
+The operator prepares a private regular file named by appending
+.Pa .managed
+to the kept rules path in the target.
+Its first line must be
+.Ql # arcana-managed-ipfw-v1 .
+The remaining lines are numbered ipfw add commands managed by Arcana.
+Arrange for the custom script to read the file with
+.Xr ipfw 8
+at the intended point during boot.
+Arcana does not edit, run, or check whether the script includes that file.
+Provide any necessary modules and objects in the boot policy.
+.Pp
+Use
+.Fl n
+to check the change first.
+With
+.Fl q ,
+inspect the live result and confirm the queued job separately with
+.Cm job Fl w Ar id .
+The file changes only on confirmation.
+An expired job removes the live addition.
+If the file changes while confirmation is pending, the job preserves
+that edit and attempts to undo the addition.
+.It Cm ipfw apply Op Fl a Li ipfw-custom-boot Op Fl a Li ipfw-set1
 Make the kept rules the whole ruleset without a gap: loaded into set 1
 while it is disabled, then swapped with set 0.
 With
@@ -2542,6 +2588,17 @@ Set 1 is the staging set: a rule there, or a table or NAT64 instance
 the agent did not leave there, is refused, named, unless
 .Fl a Li ipfw-set1
 accepts its deletion.
+Use
+.Fl n
+to inspect the configured boot source, compare the numbered rules in set 0
+with the kept file, and check staging prerequisites before applying.
+A custom boot script, or a separate rules file loaded by
+.Pa /etc/rc.firewall ,
+requires
+.Fl a Li ipfw-custom-boot .
+This acknowledges replacement of the running rules while that boot
+configuration remains in effect.
+The rule comparison excludes object definitions and dynamic state.
 .It Cm ipfw enable | disable | zero Op Ar number
 Turn the firewall on or off, with
 .Fl p

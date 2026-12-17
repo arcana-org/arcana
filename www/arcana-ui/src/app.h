@@ -1395,6 +1395,8 @@ struct netq {
 void		 net_yread(const char *, const struct netq *, bool, api_cb *,
 		    void *);
 void		 monitors_yread(const char *, api_cb *, void *);
+void		 monitors_recent(const char *, api_cb *, void *);
+double		 monitor_metric(const ucl_object_t *, int, const char *, bool *);
 const ucl_object_t *probe_conf(const ucl_object_t *, const char *,
 		    const char *, bool);
 ucl_object_t	*probe_target(const ucl_object_t *, const ucl_object_t *,

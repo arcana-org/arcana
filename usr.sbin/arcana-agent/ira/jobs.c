@@ -1644,6 +1644,12 @@ confirm_apply(struct qjob *j)
 	const char	*e;
 	int		 step;
 
+	if (j->spec.kind == ARC_JOB_KIND_IPFW && j->firewall_change.add != NULL) {
+		if (undo_jail_scope(&j->w, "firewall change", &e) != 0)
+			return (e);
+		e = ipfw_add_confirm(&j->w, &j->firewall_change);
+		return (e == NULL ? NULL : undo(j, e));
+	}
 	if (j->spec.kind == ARC_JOB_KIND_IPSEC && strcmp(j->spec.verb,
 	    "unconn") == 0) {
 		if (undo_jail_scope(&j->w, "IPsec connection removal", &e) != 0)
@@ -2084,14 +2090,15 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 		 */
 		if (strcmp(sp->verb, "apply") == 0)
 			e = ipfw_settle(w, false);
-		else if (strcmp(sp->verb, "add") == 0) {
+		else if (strcmp(sp->verb, "add") == 0 ||
+		    strcmp(sp->verb, "managed-add") == 0) {
 			const struct ipfw_job_change	*change;
 			const char			*ce;
 
 			change = &j->firewall_change;
 			if (change->live)
-				e = ipfw_unadd(w, strtol(sp->names.v[0], NULL, 10),
-				    change->rule);
+				e = ipfw_add_undo(w, change,
+				    strtol(sp->names.v[0], NULL, 10));
 			if (change->kept != NULL &&
 			    undo_ipfw_kept(j, w, &ce) != 0)
 				e = e != NULL ? wfmt(w, "%s. %s", e, ce) : ce;
@@ -3468,9 +3475,10 @@ dry_refusal(struct work *w, const struct arc_job_spec *sp, bool undo)
 		/* Its undo is its file or crontab put back, said too. */
 		return (NULL);
 	case ARC_JOB_KIND_IPFW:
-		/* An added rule's undo lists the live rules and previews
-		 * the script, saved file and module settings. */
-		if (undo && sp->verb != NULL && strcmp(sp->verb, "add") == 0)
+		/* Add checks the target's parser. Apply stops before staging. */
+		if (sp->verb != NULL && (strcmp(sp->verb, "add") == 0 ||
+		    strcmp(sp->verb, "managed-add") == 0 ||
+		    (!undo && strcmp(sp->verb, "apply") == 0)))
 			return (NULL);
 		/* A table's entries added or deleted, a table made: ipfw
 		 * said, the kept file's lines said; their undo the same. */

@@ -103,11 +103,11 @@ rc_raw_unavailable(struct work *w, const char *name, const char **errp)
 
 /* An unset variable has no value or diagnostic. */
 static int
-rc_read_mode(struct work *w, const char *name, const char *mode,
-    const char **value, const char **errp)
+rc_read_mode(struct work *w, const char *svc, const char *name,
+    const char *mode, const char **value, const char **errp)
 {
 	struct execres	 res;
-	char		*argv[5];
+	char		*argv[7];
 	size_t		 n;
 	bool		 raw = strcmp(mode, "-rn") == 0;
 
@@ -118,11 +118,16 @@ rc_read_mode(struct work *w, const char *name, const char *mode,
 		return (-1);
 	}
 
-	argv[0] = (char *)(uintptr_t)opts.sysrc_bin;
-	argv[1] = (char *)(uintptr_t)"-i";
-	argv[2] = (char *)(uintptr_t)mode;
-	argv[3] = (char *)(uintptr_t)name;
-	argv[4] = NULL;
+	n = 0;
+	argv[n++] = (char *)(uintptr_t)opts.sysrc_bin;
+	if (svc != NULL) {
+		argv[n++] = (char *)(uintptr_t)"-s";
+		argv[n++] = (char *)(uintptr_t)svc;
+	}
+	argv[n++] = (char *)(uintptr_t)"-i";
+	argv[n++] = (char *)(uintptr_t)mode;
+	argv[n++] = (char *)(uintptr_t)name;
+	argv[n] = NULL;
 	if (run_read(w, argv, &res) != 0) {
 		if (raw ? rc_raw_missing(&res) : rc_missing(&res))
 			return (0);
@@ -151,7 +156,16 @@ int
 rc_read(struct work *w, const char *name, const char **value, const char **errp)
 {
 
-	return (rc_read_mode(w, name, "-n", value, errp));
+	return (rc_read_mode(w, NULL, name, "-n", value, errp));
+}
+
+/* Include the service's rc.conf.d overrides in the target scope. */
+int
+rc_read_service(struct work *w, const char *svc, const char *name,
+    const char **value, const char **errp)
+{
+
+	return (rc_read_mode(w, svc, name, "-n", value, errp));
 }
 
 int
@@ -159,7 +173,7 @@ rc_read_raw(struct work *w, const char *name, const char **value,
     const char **errp)
 {
 
-	return (rc_read_mode(w, name, "-rn", value, errp));
+	return (rc_read_mode(w, NULL, name, "-rn", value, errp));
 }
 
 /* Find the file that defines the setting without reading its value. */
@@ -738,7 +752,7 @@ rc_alias_terminal(struct work *w, const char *key, const char *current,
 	const char	*fallback, *e;
 
 	*value = NULL;
-	if (rc_read_mode(w, key, "-Dn", &fallback, &e) != 0) {
+	if (rc_read_mode(w, NULL, key, "-Dn", &fallback, &e) != 0) {
 		*errp = wfmt(w, "could not read the default for %s: %s", key, e);
 		return (-1);
 	}
@@ -1382,7 +1396,7 @@ rc_alias_sparse_owner(struct work *w, const struct rc_alias_remove *remove,
 		*errp = wfmt(w, "the gap before %s is no longer missing", key);
 		return (-1);
 	}
-	if (rc_read_mode(w, key, "-Dn", &v, errp) != 0)
+	if (rc_read_mode(w, NULL, key, "-Dn", &v, errp) != 0)
 		return (-1);
 	if (v != NULL) {
 		*errp = wfmt(w, "%s has an inherited boot assignment", key);

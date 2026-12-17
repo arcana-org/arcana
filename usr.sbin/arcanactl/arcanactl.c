@@ -279,7 +279,8 @@ usage(void)
 	    "    smtpd\n"
 	    "    smtpd conf form.json | table name file | enable yes|no |\n"
 	    "        pause|resume mta|mda|smtp | schedule|remove id|all | update name\n"
-	    "    monitor | monitor set name=n [interface=if] [address=a] [name=value ...] |\n"
+	    "    monitor [summary | after seconds]\n"
+	    "    monitor set name=n [interface=if] [address=a] [name=value ...] |\n"
 	    "        monitor remove name=n\n"
 	    "    speeder\n"
 	    "    speeder conf name=value ... | fec x:y[,x:y...] |\n"
@@ -350,10 +351,11 @@ usage(void)
 	    "    geneve name create | set option value ...\n"
 	    "    geneve name flush [all]\n"
 	    "    ipfw [keep] add number rule ...\n"
+	    "    ipfw managed-add number rule ... (requires -s)\n"
 	    "    ipfw [keep] delete number\n"
 	    "    ipfw [keep] replace number new-number rule ...\n"
 	    "    ipfw alias name addr address ... | ports 80,443 | value word | delete\n"
-	    "    ipfw apply [-a ipfw-set1] | enable | disable | zero [number]\n"
+	    "    ipfw apply [-a ipfw-custom-boot] [-a ipfw-set1] | enable | disable | zero [number]\n"
 	    "    ipfw table | nat | nat64lsn | nat64stl | nat64clat | nptv6 | "
 	    "pipe |\n        queue | sched name word ...\n"
 	    "    ipfw rules [-r | -w file [-n]]\n"
@@ -6096,19 +6098,35 @@ cmd_smtpd(cbl_conn *conn, int argc, char **argv)
 	return (submit(conn, &sp));
 }
 
-/* monitor: the tunnels measured outside SD-WAN; with words, a job. */
+/* A cutoff beyond the samples makes a summary even on an older agent. */
+#define	MONITOR_LAST	253402300799LL	/* 9999-12-31T23:59:59Z */
+
 static int
 cmd_monitor(cbl_conn *conn, int argc, char **argv)
 {
 	struct arc_job_spec	 sp;
 	ucl_object_t		*data;
+	const char		*why;
+	uint64_t		 after;
 	char			 ebuf[256];
 	int			 error;
 
-	if (argc == 1) {
-		/* arcana-probe's read of the monitors. */
+	if (argc == 1 || strcmp(argv[1], "summary") == 0 ||
+	    strcmp(argv[1], "after") == 0) {
+		after = MONITOR_LAST;
+		if (argc > 1 && strcmp(argv[1], "after") == 0) {
+			if (argc != 3)
+				usage();
+			after = (uint64_t)strtonum(argv[2], 0, MONITOR_LAST,
+			    &why);
+			if (why != NULL)
+				xo_errx(1, "monitor: after %s: %s", txe(argv[2]),
+				    why);
+		} else if (argc > 2)
+			usage();
+		/* Filter before encoding the action reply, not on receipt. */
 		ytold_begin(conn);
-		error = ysdwan_monitors(conn, false, 0, &data, ebuf,
+		error = ysdwan_monitors(conn, true, after, &data, ebuf,
 		    sizeof(ebuf));
 		return (ydata_out("monitors", error, data, ebuf));
 	}
@@ -7588,7 +7606,7 @@ cmd_ipfw(cbl_conn *conn, int argc, char **argv)
 				break;
 			}
 	}
-	/* apply [-a ipfw-set1]: the warning the flush of set 1 asks. */
+	/* Apply can require separate boot-owner and staging warnings. */
 	if (strcmp(argv[1], "apply") == 0) {
 		optind = 1;
 		optreset = 1;
@@ -7605,7 +7623,7 @@ cmd_ipfw(cbl_conn *conn, int argc, char **argv)
 		sp.accept.n = naccepts;
 	}
 	sp.live = !keep;
-	sp.persist = keep || persist;
+	sp.persist = keep || persist || strcmp(sp.verb, "managed-add") == 0;
 	sp.safe = safe;
 	sp.jail = netjail;
 	return (submit(conn, &sp));

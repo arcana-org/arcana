@@ -129,8 +129,8 @@ monitor_of(const char *ifname, bool underlay)
 }
 
 /* The last whole sample's metric, else the interval's so far. */
-static double
-metric(const ucl_object_t *m, int col, const char *now_key, bool *has)
+double
+monitor_metric(const ucl_object_t *m, int col, const char *now_key, bool *has)
 {
 	const ucl_object_t	*sm, *last;
 	unsigned int		 n;
@@ -198,11 +198,11 @@ monitor_row(struct html *h, const char *ifname, const ucl_object_t *m)
 		h_raw(h, "</small>");
 	}
 	h_raw(h, "</td>");
-	v = metric(m, 1, "now.delay", &has);
+	v = monitor_metric(m, 1, "now.delay", &has);
 	ms_td(h, v, has, ucl_object_todouble(jget(m, "tca.delay")));
-	v = metric(m, 2, "now.ipdv", &has);
+	v = monitor_metric(m, 2, "now.ipdv", &has);
 	ms_td(h, v, has, ucl_object_todouble(jget(m, "tca.ipdv")));
-	v = metric(m, 3, "now.loss", &has);
+	v = monitor_metric(m, 3, "now.loss", &has);
 	if (has)
 		h_fmt(h, "<td class=\"num%s\">%.1f %%</td>", jget(m, "tca.loss") !=
 		    NULL && ucl_object_todouble(jget(m, "tca.loss")) > 0 && v >

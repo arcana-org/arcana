@@ -5,6 +5,17 @@ ATF_TESTS_SH=	agent_test \
 		agent_tls_test \
 		agent_root_test
 
+# Exercise the real snapshot reader with a full history and no probe sockets.
+ATF_TESTS_C=	monitor_test
+SRCS.monitor_test=	monitor_test.c probe_view.c probe_pm.c
+.for _s in ${SRCS.monitor_test}
+CFLAGS.${_s}+=	-I${.CURDIR}/.. -I${.CURDIR}/../gula -I${.OBJDIR}/.. \
+		-I${.CURDIR}/../../../lib/libvarconf ${UCL_CFLAGS} ${STAMP_CFLAGS} \
+		-ffunction-sections -fdata-sections
+.endfor
+LDFLAGS.monitor_test+= -Wl,--gc-sections
+LDADD.monitor_test+= ${STAMP_LIBS} ${UCL_LIBS} -lpthread -lm -lcrypto
+
 # libfakejail.so: the jails agent_test.sh's agent finds by name, from a
 # file of the case's, through libjail's jail_getv(3) preloaded.
 SUBDIR+=	libfakejail

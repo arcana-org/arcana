@@ -1252,10 +1252,39 @@ form.settings dl.kv { font-size: .74rem; }
 	margin: 0 0 .5rem;
 }
 .fleet-host-facts span:first-child { color: var(--c); }
-.dashboard-widgets, .dashboard-widget { margin: 0 0 1rem; }
-.dashboard-widgets .actions { align-items: center; margin-top: .5rem; }
-.dashboard-widgets label { white-space: nowrap; }
+.dashboard-widgets { margin: 0 0 1rem; }
+.widget-sizes {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) minmax(5rem, 7rem) minmax(6rem, 9rem);
+	align-items: center;
+	gap: .45rem .75rem;
+	max-width: 38rem;
+	margin: .8rem 0;
+}
+.widget-sizes b { color: var(--dim); font-size: .8rem; }
+.widget-sizes select { width: 100%; min-width: 0; }
+.dashboard-grid {
+	display: grid;
+	grid-template-columns: repeat(6, minmax(0, 1fr));
+	align-items: start;
+	gap: .8rem;
+	container-type: inline-size;
+}
+.dashboard-grid > * { grid-column: 1 / -1; min-width: 0; }
+.dashboard-slot { overflow: auto; }
+.dashboard-slot > :last-child { margin: 0; }
+.dashboard-slot.height-short { max-height: 16rem; }
+.dashboard-slot.height-medium { max-height: 30rem; }
+@container (min-width: 44rem) {
+	.dashboard-slot.width-half, .dashboard-slot.width-third { grid-column: span 3; }
+}
+@container (min-width: 64rem) {
+	.dashboard-slot.width-third { grid-column: span 2; }
+}
+.dashboard-widget h2 { font-size: 1rem; margin: 0 0 .5rem; }
+.dashboard-widget .dim { margin: .4rem 0; }
 .dashboard-widget .table-scroll { overflow-x: auto; }
+.dashboard-widget th { position: sticky; top: 0; }
 .dashboard-widget .tiles { margin-bottom: 0; }
 .dashboard-ospf-target { margin-top: .6rem; }
 .dashboard-ospf-target form {

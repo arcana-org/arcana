@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 
 #include "app.h"
 
@@ -979,6 +980,7 @@ net_yread(const char *sid, const struct netq *q, bool user, api_cb *cb,
 struct mread {
 	api_cb		*cb;
 	void		*arg;
+	bool		 recent;
 	char		 sid[9];
 	ucl_object_t	*conf;		/* running's probes */
 };
@@ -1240,6 +1242,9 @@ mconf_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 {
 	struct mread	*m = arg;
 	struct server	*s;
+	struct tm	 tm;
+	time_t		 cutoff;
+	char		 in[96];
 
 	(void)err;
 	if ((s = server_of(m->sid)) == NULL) {
@@ -1250,7 +1255,20 @@ mconf_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 	/* None kept (404): the prober's own settings. */
 	m->conf = status == 200 && o != NULL ? ucl_object_copy(o) :
 	    ucl_object_typed_new(UCL_OBJECT);
-	host_yread(s, "arcana-probe:probes/read", "{\"monitors\":true}", NULL,
+	/* The dashboard polls every 15 s. Ask for two periods, before
+	 * encoding the reply, even when hours of history are retained. */
+	snprintf(in, sizeof(in), "{\"monitors\":true}");
+	if (m->recent) {
+		cutoff = time(NULL) - 30;
+		if (gmtime_r(&cutoff, &tm) == NULL || strftime(in, sizeof(in),
+		    "{\"monitors\":true,\"after\":\"%Y-%m-%dT%H:%M:%SZ\"}",
+		    &tm) == 0) {
+			m->cb(500, NULL, "invalid monitor cutoff", m->arg);
+			mread_free(m);
+			return;
+		}
+	}
+	host_yread(s, "arcana-probe:probes/read", in, NULL,
 	    false, probes_cb, m);
 }
 
@@ -1260,8 +1278,8 @@ mconf_cb(int status, const ucl_object_t *o, const char *err, void *arg)
  * the callback gets {"ok": true, "data": {"monitors": [...], "time",
  * "probing"}}.
  */
-void
-monitors_yread(const char *sid, api_cb *cb, void *arg)
+static void
+monitors_read(const char *sid, bool recent, api_cb *cb, void *arg)
 {
 	struct mread	*m;
 	char		 url[300];
@@ -1272,9 +1290,22 @@ monitors_yread(const char *sid, api_cb *cb, void *arg)
 	}
 	if ((m = calloc(1, sizeof(*m))) == NULL)
 		abort();
+	m->recent = recent;
 	m->cb = cb;
 	m->arg = arg;
 	snprintf(m->sid, sizeof(m->sid), "%s", sid);
 	rc_get(rc_ds(url, sizeof(url), "running", sid, "arcana-probe:probes"),
 	    NULL, mconf_cb, m);
+}
+
+void
+monitors_yread(const char *sid, api_cb *cb, void *arg)
+{
+	monitors_read(sid, false, cb, arg);
+}
+
+void
+monitors_recent(const char *sid, api_cb *cb, void *arg)
+{
+	monitors_read(sid, true, cb, arg);
 }

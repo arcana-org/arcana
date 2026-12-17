@@ -2,10 +2,18 @@
 
 TESTSDIR=	${TESTSBASE}/arcana/console
 ATF_TESTS_C=	pwa_test \
+		dashboard_test \
 		console_test \
 		profile_test \
 		yaml_test \
 		altmark_test
+
+# Render the dashboard offline with a fixture for browser storage.
+SRCS.dashboard_test=	dashboard_test.c html.c json.c monitors.c
+CFLAGS.dashboard_test.c+= -ffunction-sections -fdata-sections
+CFLAGS.json.c+=		-ffunction-sections
+CFLAGS.monitors.c+=	-ffunction-sections
+LDFLAGS.dashboard_test+= -Wl,--gc-sections
 
 # The page's YANG-CBOR reader, for the pass-through's case.
 SRCS.console_test=	console_test.c harness.c ycbor.c

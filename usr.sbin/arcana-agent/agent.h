@@ -1085,6 +1085,8 @@ const char	*rc_ifname(struct work *, const char *);
 const char	*rc_get(struct work *, const char *);
 int		 rc_read(struct work *, const char *, const char **,
 		    const char **);
+int		 rc_read_service(struct work *, const char *, const char *,
+		    const char **, const char **);
 int		 rc_read_raw(struct work *, const char *, const char **,
 		    const char **);
 int		 rc_read_override(struct work *, const char *, const char **,
@@ -2016,6 +2018,7 @@ int		 ipfw_kept_undo(struct work *, const char *, const char **);
 const char	*ipfw_check(const struct arc_job_spec *);
 char		*ipfw_title(const struct arc_job_spec *);
 struct ipfw_job_change {
+	struct ipfw_add_plan	*add;
 	struct arc_variable	*modules;
 	struct rc_boot_setting	 boot_enable, boot_type;
 	const char		*rule;
@@ -2024,6 +2027,8 @@ struct ipfw_job_change {
 	bool			 was_on;
 	bool			 live;
 };
+const char	*ipfw_add_confirm(struct work *, const struct ipfw_job_change *);
+const char	*ipfw_add_undo(struct work *, const struct ipfw_job_change *, long);
 int		 do_ipfw_job(struct work *, const struct arc_job_spec *,
 		    const char *, struct ipfw_job_change *, bool *,
 		    const char **);

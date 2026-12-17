@@ -12,6 +12,27 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Console 0.495.46 and Agent 0.352.44
+
+Dashboard widget settings now include width and height. Link quality
+and Routing neighbors start at half width and stack on small screens.
+OSPF shows the ready count alone until you set a target.
+
+`arcanactl monitor` now returns a summary. Use `monitor after SECONDS`
+for samples newer than a Unix timestamp. Use `monitor after 0` for the
+previous full read, which can exceed the reply limit.
+
+Preview a rule with `arcanactl -n ipfw add NUMBER RULE ...`. For a VNET
+jail, select it with `-j NAME`. Safe additions check the ordered rule
+listing after the change, at confirmation and after rollback.
+
+For a custom boot script, `-s ipfw managed-add` appends one rule to
+an explicitly prepared include only after confirmation. See
+arcanactl(8) for the required header and boot integration. The script
+and the whole-ruleset file stay untouched. A full Apply is a separate
+operation. Inspect `-n ipfw apply` first. A custom boot policy and
+occupied staging set now require separate acknowledgments.
+
 ## Console 0.495.45
 
 The Kyua case browser now builds with Emscripten. The search uses

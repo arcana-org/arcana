@@ -121,6 +121,11 @@ if [ "\$1" = -j ]; then
 fi
 # -f: beneath the jail's root, with -j.
 [ "\$1" = -f ] && { conf=\$jr\$2; shift 2; }
+if [ "\$1 \$2" = '-s ipfw' ]; then
+	shift 2
+	override=\${conf%/*}/rc.conf.d/ipfw
+	grep -qs "^\$3=" "\$override" && conf=\$override
+fi
 if [ "\$*" = '-i -n rc_conf_files' ]; then
 	if [ -n "\$jr" ]; then
 		echo '/etc/rc.conf'
@@ -25222,6 +25227,36 @@ sslproxy_rc_cleanup()
 	:
 }
 
+atf_test_case monitor_summary cleanup
+monitor_summary_head()
+{
+	atf_set descr "Quality reads request a summary or a validated sample cutoff without submitting jobs"
+}
+monitor_summary_body()
+{
+	mkdir edge
+	printf 'edge 4 new %s/edge\n' "$(pwd)" > jails
+	# The fake helper never supplies an IP socket.
+	printf '#!/bin/sh\nexit 1\n' > fake-helper
+	chmod +x fake-helper
+	start_daemon
+	atf_check -o match:done "$JGC" -c "$SOCK" -j edge monitor set \
+	    name=test1 address=192.0.2.10 history=3600 eval=100
+	atf_check -o match:'"id":"test1"' -o match:'"samples":\[\]' \
+	    "$JGC" -c "$SOCK" monitor summary
+	atf_check -o match:'"id":"test1"' -o match:'"samples":\[\]' \
+	    "$JGC" -c "$SOCK" monitor
+	atf_check -o match:'"id":"test1"' "$JGC" -c "$SOCK" monitor after 0
+	atf_check -o match:'"samples":\[\]' "$JGC" -c "$SOCK" monitor after 253402300799
+	for bad in -1 253402300800 words; do
+		atf_check -s exit:1 -e match:'monitor: after' "$JGC" -c "$SOCK" monitor after "$bad"
+	done
+}
+monitor_summary_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case monitors cleanup
 monitors_head()
 {
@@ -29692,6 +29727,260 @@ EOS
 	chmod +x fake-sysctl
 }
 
+atf_test_case firewall_preview cleanup
+firewall_preview_head()
+{
+	atf_set descr "A scoped rule preview, a queued rollback, and a custom boot owner's apply checks"
+}
+firewall_preview_body()
+{
+	local d id
+
+	d=$(pwd)
+	mkdir -p edge/etc "edge$d/fw" shared sibling fw
+	printf 'edge 4 new %s/edge\nshared 7 inherit %s/shared\nsibling 8 new %s/sibling\n' \
+	    "$d" "$d" "$d" > jails
+	cp jails inventory
+	printf 'firewall_script="/etc/local-policy.sh"\n' > edge/etc/rc.conf
+	cp edge/etc/rc.conf rc.before
+	cat > fake-jexec <<'EOF'
+#!/bin/sh
+case "$1" in
+4) cd edge || exit 1 ;;
+8) cd sibling || exit 1 ;;
+*) exit 1 ;;
+esac
+shift
+exec "$@"
+EOF
+	cat > fake-helper <<'EOF'
+#!/bin/sh
+[ "$2 $3" = '4 sysctl-int' ] || exit 1
+echo 1
+EOF
+	cat > fake-ipfw <<'EOF'
+#!/bin/sh
+echo "$*" >> fw.log
+case "$*" in
+"-n add "*bogus*) echo "invalid action bogus" >&2; exit 65 ;;
+"-n add "*) shift 2; echo "$*" ;;
+"-n /dev/stdin") sed 's/^add //' ;;
+"-q add "*) [ ! -f no-change ] || exit 0
+	shift 2; n=$1; shift; printf '%05d set 0 %s\n' "$n" "$*" >> live
+	sort -s -n -o live live ;;
+"-S list") [ ! -f refuse-list ] && cat live ;;
+"-S list 45") grep '^00045 ' live ;;
+"-S list 46") grep '^00046 ' live ;;
+"-q /dev/stdin")
+	while read -r line; do
+		case "$line" in
+		"set 0 delete 45") sed -i '' '/^00045 set 0 /d' live ;;
+		"set 0 delete 46") sed -i '' '/^00046 set 0 /d' live ;;
+		"add 45 "*) printf '00045 set 0 %s\n' "${line#add 45 }" >> live ;;
+		*) exit 65 ;;
+		esac
+	done
+	sort -s -n -o live live ;;
+"-S set 1 list") echo '# DISABLED 00987 set 1 count ip from any to any' ;;
+"set 1 nat64lsn all list") [ ! -f refuse-nat64 ] || exit 65; echo 'set 1 nat64lsn EXAMPLE' ;;
+"set 1 "*) exit 0 ;;
+*) exit 65 ;;
+esac
+EOF
+	chmod +x fake-jexec fake-helper fake-ipfw
+	printf '00045 set 0 count ip from any to any\n' > edge/live
+	printf '65535 set 31 deny ip from any to any\n' >> edge/live
+	cp edge/live live.before
+	cp edge/live live
+	cp edge/live sibling/live
+	DAEMON_ARGS="-h $d/fake-ipfw -J $d/fw/kept.rules"
+	start_daemon
+	atf_check -o match:'-q add 45 deny ip6 from any to any out: not run' \
+	    -o match:'insert at position 2: 00045 set 0 deny ip6 from any to any out' \
+	    -o match:'firewall_script=/etc/local-policy.sh' \
+	    -o match:'within 90 s' "$JGC" -c "$SOCK" -j edge -s -W 90 -n \
+	    ipfw add 45 deny ip6 from any to any out
+	atf_check -o match:'^-n add 45 deny ip6 from any to any out$' \
+	    -o not-match:'^-q ' cat edge/fw.log
+	atf_check -o match:'would fail: .*invalid action bogus' \
+	    "$JGC" -c "$SOCK" -j edge -n ipfw add 45 bogus
+	atf_check -o match:'would fail: .*shared' \
+	    "$JGC" -c "$SOCK" -j shared -n ipfw add 45 count ip from any to any
+	atf_check cmp live.before edge/live
+	atf_check test ! -e "edge$d/fw/kept.rules"
+	atf_check -o match:'write: .*kept.rules in edge' -o not-match:'would fail' \
+	    "$JGC" -p -c "$SOCK" -j edge -n ipfw add 45 deny ip6 from any to any out
+	atf_check test ! -e "edge$d/fw/kept.rules"
+	atf_check cmp live.before edge/live
+	atf_check -o save:q.out "$JGC" -c "$SOCK" -q -s -p -j edge \
+	    ipfw add 45 deny ip6 from any to any out
+	id=$(queued_id q.out)
+	atf_check_equal "$id" "$(safe_settled)"
+	atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check -o match:'-q add 45 deny ip6' -o match:'-q /dev/stdin' cat edge/fw.log
+	atf_check -o match:'^00045 set 0 count ip from any to any$' cat edge/live
+	atf_check cmp live.before edge/live
+	atf_check test ! -e "edge$d/fw/kept.rules"
+	# An identical rule already precedes a different rule at this number.
+	# Keeping the new copy and taking it back must preserve that order.
+	printf '00045 set 0 deny ip6 from any to any out\n00045 set 0 count ip from any to any\n' > edge/live
+	cp edge/live same.before
+	# A successful exit without an insertion must never roll back the
+	# pre-existing copy.
+	touch edge/no-change
+	atf_check -s exit:1 -o match:'ordered live rules differ' \
+	    "$JGC" -c "$SOCK" -s -j edge ipfw add 45 deny ip6 from any to any out
+	atf_check cmp same.before edge/live
+	unlink edge/no-change
+	echo '00045 set 2 count ip from any to any' >> edge/live
+	atf_check -o match:'would fail: .*reorder rules across sets' \
+	    "$JGC" -c "$SOCK" -s -n -j edge ipfw add 45 count ip from any to any
+	cp same.before edge/live
+	cat same.before same.before | sed -n '1,3s/^00045 set 0 /add 00045 /p' > same.kept
+	atf_check -o save:q.out "$JGC" -c "$SOCK" -q -s -W 30 -p -j edge \
+	    ipfw add 45 deny ip6 from any to any out
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "jailed add did not reach confirmation"
+	atf_check -o file:same.kept grep '^add ' "edge$d/fw/kept.rules"
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check_equal "$id" "$(safe_settled)"
+	atf_check cmp same.before edge/live
+	atf_check test ! -e "edge$d/fw/kept.rules"
+	# A jail restarted under the same name and path has a new identity.
+	atf_check -o save:q.out "$JGC" -c "$SOCK" -q -s -W 30 -j edge \
+	    ipfw add 45 deny ip6 from any to any out
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "second jailed add did not reach confirmation"
+	cp edge/fw.log before-cancel
+	printf 'edge 9 new %s/edge\n' "$d" > jails
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	wait_match "^ *$id failed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "rollback in a replacement jail was not refused"
+	atf_check -s exit:1 -o match:'jail edge changed during the firewall change' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check cmp before-cancel edge/fw.log
+	cp inventory jails
+	cp live.before edge/live
+	# A custom script includes only an explicitly prepared fragment.
+	# It and the regular kept file stay untouched until confirmation.
+	local inc="edge$d/fw/kept.rules.managed"
+	atf_check -o match:'would fail: .*managed include' "$JGC" -n -s \
+	    -c "$SOCK" -j edge ipfw managed-add 46 count ip from any to any
+	echo '# arcana-managed-ipfw-v1' > "$inc"
+	cp "$inc" initial.include
+	atf_check -o match:'after confirmation' -o not-match:'would fail' \
+	    "$JGC" -n -s -c "$SOCK" -j edge ipfw managed-add 46 count ip from any to any
+	atf_check cmp initial.include "$inc"
+	atf_check cmp live.before edge/live
+	sed '1a\
+00046 set 0 count ip from any to any
+' live.before > added
+	for action in expire conflict confirm; do
+		local waitopt="-W 30"
+		[ "$action" != expire ] || waitopt=
+		atf_check -o save:q.out "$JGC" -q -s $waitopt -c "$SOCK" -j edge \
+		    ipfw managed-add 46 count ip from any to any
+		id=$(queued_id q.out)
+		wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+		    atf_fail "managed add did not reach confirmation"
+		atf_check cmp added edge/live
+		atf_check cmp initial.include "$inc"
+		atf_check cmp live.before live
+		atf_check cmp live.before sibling/live
+		case "$action" in
+		expire)
+			atf_check_equal "$id" "$(safe_settled)"
+			atf_check -s exit:1 -o match:'not confirmed within 2 s: undone' \
+			    "$JGC" -c "$SOCK" job "$id"
+			atf_check cmp live.before edge/live
+			atf_check cmp initial.include "$inc" ;;
+		conflict)
+			echo '# external edit' >> "$inc"
+			atf_check -s exit:1 -o match:'managed include changed.*undone' \
+			    "$JGC" -c "$SOCK" job -w "$id"
+			atf_check -o match:'external edit' cat "$inc"
+			atf_check cmp live.before edge/live
+			cp initial.include "$inc" ;;
+		confirm)
+			atf_check -o match:'done' "$JGC" -c "$SOCK" job -w "$id"
+			atf_check cmp added edge/live
+			atf_check -o inline:'# arcana-managed-ipfw-v1\nadd 00046 count ip from any to any\n' cat "$inc" ;;
+		esac
+	done
+	atf_check test ! -e "edge$d/fw/kept.rules"
+	cp "$inc" confirmed.include
+	echo 'add 00046 count ip from any to any' >> "$inc"
+	atf_check -o match:'would fail: .*managed.*drift' "$JGC" -s -n -c "$SOCK" \
+	    -j edge ipfw managed-add 47 count ip from any to any
+	cp confirmed.include "$inc"
+	sed -i '' '/^00046/a\
+00046 set 0 deny ip from any to any
+' edge/live
+	atf_check -o match:'would fail: .*managed.*drift' "$JGC" -s -n -c "$SOCK" \
+	    -j edge ipfw managed-add 47 count ip from any to any
+	cp live.before edge/live
+	atf_check -o match:'would fail: .*managed.*drift' "$JGC" -s -n -c "$SOCK" \
+	    -j edge ipfw managed-add 47 count ip from any to any
+	echo '#arcana alias uplink value vtnet0' > "edge$d/fw/kept.rules"
+	cp "edge$d/fw/kept.rules" alias.before
+	atf_check -o match:'write: .*kept.rules in edge' -o not-match:'would fail' \
+	    "$JGC" -c "$SOCK" -j edge -n ipfw keep add 48 count ip from any to any via '$uplink'
+	atf_check -o match:'^-n add 48 count ip from any to any via vtnet0$' \
+	    -o not-match:'^-q add 48' cat edge/fw.log
+	atf_check -o match:'dummynet_enable=YES: not run' -o not-match:'would fail' \
+	    "$JGC" -c "$SOCK" -j edge -n ipfw keep add 47 pipe 1 ip from any to any
+	atf_check cmp rc.before edge/etc/rc.conf
+	atf_check cmp alias.before "edge$d/fw/kept.rules"
+	unlink "edge$d/fw/kept.rules"
+	atf_check -o match:'/etc/local-policy.sh' -o match:'no kept rules' \
+	    "$JGC" -c "$SOCK" -n -j edge ipfw apply
+	mkdir -p edge/etc/rc.conf.d
+	echo 'firewall_script="/etc/service-policy.sh"' > edge/etc/rc.conf.d/ipfw
+	echo 'add 45 count tcp from any to any' > "edge$d/fw/kept.rules"
+	atf_check -s exit:1 -o match:'/etc/service-policy.sh' \
+	    -o match:'loaded now, not in the kept rules: 00045 count ip' \
+	    -o match:'ipfw-custom-boot' "$JGC" -c "$SOCK" -j edge ipfw apply
+	atf_check -o match:'nat64lsn EXAMPLE' -o match:'00987' \
+	    -o match:'ipfw-custom-boot' -o match:'ipfw-set1' \
+	    "$JGC" -c "$SOCK" -j edge -n ipfw apply
+	touch edge/refuse-list
+	atf_check -s exit:1 -o match:'cannot compare set 0' \
+	    "$JGC" -c "$SOCK" -j edge ipfw apply -a ipfw-custom-boot
+	echo 'firewall_script="/etc/rc.firewall"' > edge/etc/rc.conf.d/ipfw
+	atf_check -s exit:1 -o match:'cannot compare set 0' \
+	    "$JGC" -c "$SOCK" -j edge ipfw apply -a ipfw-set1
+	unlink edge/etc/rc.conf.d/ipfw
+	unlink edge/refuse-list
+	touch edge/refuse-nat64
+	atf_check -s exit:1 -o match:'could not inventory set 1' \
+	    "$JGC" -c "$SOCK" -j edge ipfw apply -a ipfw-custom-boot
+	atf_check -s exit:1 -o match:'could not inventory set 1' \
+	    "$JGC" -c "$SOCK" -j edge ipfw apply -a ipfw-custom-boot -a ipfw-set1
+	unlink edge/refuse-nat64
+	# The order of rules sharing a number changes which one acts first.
+	echo '00045 set 0 deny ip from any to any' >> edge/live
+	printf 'add 45 deny ip from any to any\nadd 45 count ip from any to any\n' \
+	    > "edge$d/fw/kept.rules"
+	atf_check -o match:'order.*00045' "$JGC" -c "$SOCK" -j edge -n ipfw apply
+	atf_check -o match:'stage the kept file in set 1' -o not-match:'would fail' \
+	    "$JGC" -c "$SOCK" -j edge -n ipfw apply -a ipfw-custom-boot -a ipfw-set1
+	atf_check test ! -e "edge$d/fw/kept.rules.arcana-load"
+	atf_check -o not-match:'disable|flush|swap|arcana-load' cat edge/fw.log
+	atf_check cmp live.before live
+	atf_check test ! -e fw/kept.rules
+	atf_check cmp rc.before edge/etc/rc.conf
+	atf_check test ! -e fw.log
+	atf_check test ! -e sibling/fw.log
+	atf_check cmp live.before sibling/live
+}
+firewall_preview_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case firewall_apply cleanup
 firewall_apply_head()
 {
@@ -29722,7 +30011,8 @@ case "\$*" in
 "set 1 "*" all list")
 	for n in \$(cat \$d/set1.\$3 2>/dev/null); do echo "set 1 \$3 \$n"; done ;;
 # Set 1's rules, of the admin's: set1.rules.
-"set 1 list") cat \$d/set1.rules 2>/dev/null ;;
+"-S set 1 list") cat \$d/set1.rules 2>/dev/null ;;
+"-n /dev/stdin") sed 's/^add //' ;;
 "-q -f set 1 flush")
 	if [ -f \$d/refuse-flush ]; then
 		echo 'ipfw: cannot flush set 1' >&2
@@ -30085,6 +30375,7 @@ case "\$*" in
 	for f in \$d/t/s0.*; do [ -f "\$f" ] && b=\${f##*/s0.} && mv \$f \$d/t/1.\$b; done
 	for f in \$d/t/s1.*; do [ -f "\$f" ] && b=\${f##*/s1.} && mv \$f \$d/t/0.\$b; done ;;
 "-S list"|"-S show") [ -f \$d/live.rules ] && cat \$d/live.rules ;;
+"-n /dev/stdin") sed 's/^add //' ;;
 esac
 exit 0
 EOS
@@ -30405,6 +30696,7 @@ case "\$*" in
 	printf '06101     12     1440 (3s) STATE udp 10.0.0.5 5353 <-> 10.0.0.1 53 :default\n' ;;
 "-n -q "*) grep -q bogus "\$3" && { echo "ipfw: line 2: bad command bogus" >&2; exit 1; } ;;
 "-q add "*" refuse "*) echo "ipfw: unrecognised option refuse" >&2; exit 1 ;;
+"-n add "*) shift 2; echo "\$*" ;;
 "-q add "*) n="\${*#-q add }"; printf '%05d set 0 %s\n' "\${n%% *}" "\${n#* }" >> $(pwd)/live.rules ;;
 "list 1001") printf '01001 allow tcp from any to me6 22 in\n' ;;
 # set 0's rules, as they are now: live.rules.
@@ -30612,7 +30904,7 @@ add 01001 allow tcp from any to me6 22 in
 	# swapped with set 0, and the old ones deleted.
 	: > ipfw.log
 	atf_check -o match:'done +ipfw apply' "$JGC" -c "$SOCK" ipfw apply
-	atf_check -o inline:'ipfw set 1 list
+	atf_check -o inline:'ipfw -S set 1 list
 ipfw set 1 nat64lsn all list
 ipfw set 1 nat64stl all list
 ipfw set 1 nat64clat all list
@@ -30621,7 +30913,7 @@ ipfw set 1 table all info
 ipfw -q set disable 1
 ipfw -q -f set 1 flush
 ipfw set 1 nat64lsn all list
-' sh -c 'head -9 ipfw.log'
+' sh -c 'grep -A8 "^ipfw -S set 1 list" ipfw.log'
 	atf_check -o match:'^ipfw -q .*/ipfw.rules.arcana-load$' \
 	    -o match:'^ipfw -q set swap 0 1$' \
 	    -o match:'^ipfw -q -f delete set 1$' cat ipfw.log
@@ -30947,7 +31239,7 @@ add 00700 deny ip from any to any
 	    "$JGC" -c "$SOCK" ipfw add 10 set 1 allow ip from any to any
 	atf_check -s exit:1 -e match:'not put back by itself' -o ignore \
 	    "$JGC" -s -c "$SOCK" ipfw delete 5
-	atf_check -s exit:1 -e match:'is add, delete, renumber, alias, apply' -o ignore \
+	atf_check -s exit:1 -e match:'is add, managed-add, delete, renumber, alias, apply' -o ignore \
 	    "$JGC" -c "$SOCK" ipfw flush
 	atf_check -o empty cat ipfw.log
 	atf_check -s exit:1 -o match:'unrecognised option refuse' \
@@ -36761,6 +37053,7 @@ atf_init_test_cases()
 	atf_add_test_case sslproxy_jail
 	atf_add_test_case sslproxy_rc
 	atf_add_test_case monitors
+	atf_add_test_case monitor_summary
 	atf_add_test_case sysfiles
 	atf_add_test_case sysfile_jail
 	atf_add_test_case cron_entries
@@ -36819,6 +37112,7 @@ atf_init_test_cases()
 	atf_add_test_case l2
 	atf_add_test_case fw_trace
 	atf_add_test_case firewall
+	atf_add_test_case firewall_preview
 	atf_add_test_case firewall_apply
 	atf_add_test_case firewall_feeds
 	atf_add_test_case firewall_migrate

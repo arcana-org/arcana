@@ -251,6 +251,51 @@ static unsigned int widget_selection;
 static bool widgets_loaded;
 static double dashboard_fetched;
 
+/* Fixed choices keep browser storage out of markup and CSS. */
+static const char *const widths[] = { "full", "half", "third" };
+static const char *const heights[] = { "auto", "short", "medium" };
+
+static const char *
+widget_size(size_t i, bool height, const ucl_object_t *form)
+{
+	const char *const *choices = height ? heights : widths;
+	const char *v, *picked;
+	char key[192], field[48], *saved = NULL;
+	bool compact = (widgets[i].bit & (DW_QUALITY | DW_ROUTING)) != 0;
+
+	snprintf(field, sizeof(field), "%s-%s", widgets[i].name,
+	    height ? "height" : "size");
+	snprintf(key, sizeof(key), "arc_dashboard_size:%zu:%s:%s:%s",
+	    strlen(app.user), app.user, app.tenant, field);
+	if (form == NULL)
+		v = saved = arc_store_get(key);
+	else
+		v = jstr(form, field);
+	picked = choices[compact ? 1 : 0];
+	for (size_t k = 0; v != NULL && k < nitems(widths); k++)
+		if (strcmp(v, choices[k]) == 0) {
+			picked = choices[k];
+			if (form != NULL)
+				arc_store_set(key, picked);
+			break;
+		}
+	free(saved);
+	return (picked);
+}
+
+static void
+widget_open(struct html *h, unsigned int bit)
+{
+
+	for (size_t i = 0; i < nitems(widgets); i++)
+		if (widgets[i].bit == bit) {
+			h_fmt(h, "<div class=\"dashboard-slot width-%s height-%s\" "
+			    "data-widget=\"%s\">", widget_size(i, false, NULL),
+			    widget_size(i, true, NULL), widgets[i].name);
+			break;
+		}
+}
+
 static void
 ospf_target_key(char key[160])
 {
@@ -324,6 +369,10 @@ dashboard_form(const char *form, const ucl_object_t *f)
 	}
 	widget_selection = flags;
 	widgets_loaded = true;
+	for (size_t i = 0; i < nitems(widgets); i++) {
+		(void)widget_size(i, false, f);
+		(void)widget_size(i, true, f);
+	}
 	snprintf(key, sizeof(key), "arc_dashboard_widgets:%s", app.user);
 	snprintf(value, sizeof(value), "%u", flags);
 	arc_store_set(key, value);
@@ -397,7 +446,7 @@ dashboard_tick(double now)
 			r->source = k;
 			host->loading[k] = true;
 			if (k == DASH_QUALITY)
-				monitors_yread(s->id, dashboard_read, r);
+				monitors_recent(s->id, dashboard_read, r);
 			else
 				net_yread(s->id, &bird, false, dashboard_read, r);
 		}
@@ -407,23 +456,43 @@ dashboard_tick(double now)
 static void
 widget_settings(struct html *h, unsigned int flags)
 {
+	static const char *const width_labels[] = { "Full", "Half", "Third" };
+	static const char *const height_labels[] = { "Fit content", "Short", "Medium" };
+
 	h_raw(h, "<details class=\"dashboard-widgets\"><summary>Configure widgets"
-	    "</summary><form data-form=\"dashboard-widgets\"><div class=\"actions\">");
-	for (size_t i = 0; i < nitems(widgets); i++)
+	    "</summary><form data-form=\"dashboard-widgets\"><div class=\"widget-sizes\">"
+	    "<b>Show</b><b>Width</b><b>Height</b>");
+	for (size_t i = 0; i < nitems(widgets); i++) {
 		h_fmt(h, "<label><input type=\"checkbox\" name=\"%s\"%s> %s</label>",
 		    widgets[i].name, (flags & widgets[i].bit) != 0 ? " checked" : "",
 		    widgets[i].label);
-	h_raw(h, "<button class=\"primary small\" type=\"submit\">Save widgets"
-	    "</button></div></form></details>");
+		for (int k = 0; k < 2; k++) {
+			const char *const *choices = k ? heights : widths;
+			const char *selected = widget_size(i, k != 0, NULL);
+
+			h_fmt(h, "<select name=\"%s-%s\" aria-label=\"%s %s\">",
+			    widgets[i].name, k ? "height" : "size",
+			    widgets[i].label, k ? "height" : "width");
+			for (size_t j = 0; j < nitems(widths); j++)
+				h_fmt(h, "<option value=\"%s\"%s>%s</option>",
+				    choices[j], selected == choices[j] ? " selected" :
+				    "", k ? height_labels[j] : width_labels[j]);
+			h_raw(h, "</select>");
+		}
+	}
+	h_raw(h, "</div><button class=\"primary small\" type=\"submit\">"
+	    "Save widgets</button></form></details>");
 }
 
 static void
 widget_quality(struct html *h)
 {
-	const ucl_object_t *node, *samples, *sample;
+	const ucl_object_t *node;
 	const struct dashboard_host *host;
 	struct server *s;
 	ucl_object_iter_t it;
+	double delay, jitter, loss;
+	bool has_delay, has_jitter, has_loss;
 	int rows = 0;
 
 	h_raw(h, "<section class=\"pane dashboard-widget\"><h2>Link quality</h2>"
@@ -438,21 +507,26 @@ widget_quality(struct html *h)
 		it = NULL;
 		while ((node = ucl_object_iterate(jget(host->data[DASH_QUALITY],
 		    "monitors"), &it, true)) != NULL) {
-			samples = jget(node, "samples");
-			if (ucl_array_size(samples) == 0)
-				continue;
-			sample = ucl_array_find_index(samples, ucl_array_size(samples) - 1);
-			if (ucl_array_size(sample) < 4)
+			delay = monitor_metric(node, 1, "now.delay", &has_delay);
+			jitter = monitor_metric(node, 2, "now.ipdv", &has_jitter);
+			loss = monitor_metric(node, 3, "now.loss", &has_loss);
+			if (!has_delay && !has_jitter && !has_loss)
 				continue;
 			rows++;
 			h_raw(h, "<tr><td>");
 			h_txt(h, s->name);
 			h_raw(h, "</td><td>");
 			h_txt(h, jstr(node, "id"));
-			h_fmt(h, "</td><td>%.1f ms</td><td>%.1f ms</td><td>%.1f%%</td></tr>",
-			    ucl_object_todouble(ucl_array_find_index(sample, 1)),
-			    ucl_object_todouble(ucl_array_find_index(sample, 2)),
-			    ucl_object_todouble(ucl_array_find_index(sample, 3)) * 100);
+			h_raw(h, "</td>");
+			if (has_delay && has_jitter)
+				h_fmt(h, "<td>%.1f ms</td><td>%.1f ms</td>", delay, jitter);
+			else
+				h_raw(h, "<td>—</td><td>—</td>");
+			if (has_loss)
+				h_fmt(h, "<td>%.1f%%</td>", loss * 100);
+			else
+				h_raw(h, "<td>—</td>");
+			h_raw(h, "</tr>");
 		}
 	}
 	if (rows == 0)
@@ -531,11 +605,12 @@ widget_routing(struct html *h)
 	if (checked > 0 && expected >= 0)
 		snprintf(value, sizeof(value), "%d / %d", ospf_up, expected);
 	else if (checked > 0)
-		snprintf(value, sizeof(value), "%d / —", ospf_up);
+		snprintf(value, sizeof(value), "%d", ospf_up);
 	else if (expected >= 0)
 		snprintf(value, sizeof(value), "— / %d", expected);
-	tile(h, checked > 0 || expected >= 0 ? value : "— / —",
-	    "OSPF ready / expected", checked == 0 || expected < 0 ? "" :
+	tile(h, checked > 0 || expected >= 0 ? value : "—",
+	    expected < 0 ? "OSPF ready" : "OSPF ready / expected",
+	    checked == 0 || expected < 0 ? "" :
 	    ospf_up == expected ? "ok" : "warn");
 	h_raw(h, "</div>");
 	if (checked > 0)
@@ -603,7 +678,9 @@ view_fleet(struct html *h)
 		    "</button>", behind, behind == 1 ? "" : "s");
 	h_raw(h, "</div></div></section>");
 	widget_settings(h, flags);
+	h_raw(h, "<div class=\"dashboard-grid\">");
 	if ((flags & DW_SUMMARY) != 0) {
+		widget_open(h, DW_SUMMARY);
 		h_raw(h, "<div class=\"tiles\">");
 		snprintf(buf, sizeof(buf), "%d/%d", up, hosts);
 		tile(h, buf, "hosts answering", up == hosts ? "ok" : "warn");
@@ -615,21 +692,29 @@ view_fleet(struct html *h)
 		tile(h, buf, "jails running", "ok");
 		snprintf(buf, sizeof(buf), "%d", app.nops);
 		tile(h, buf, "tasks this session", "");
-		h_raw(h, "</div>");
+		h_raw(h, "</div></div>");
 	}
 	if (hosts == 0) {
-		h_raw(h, "<p>No network hosts on the dashboard.</p>"
+		h_raw(h, "</div><p>No network hosts on the dashboard.</p>"
 		    "<button class=\"primary\" data-act=\"enrol\">Enrol a host</button> "
 		    "<button class=\"ghost\" data-act=\"select-devices\">Open Devices"
 		    "</button>");
 		return;
 	}
-	if ((flags & DW_QUALITY) != 0)
+	if ((flags & DW_QUALITY) != 0) {
+		widget_open(h, DW_QUALITY);
 		widget_quality(h);
-	if ((flags & DW_ROUTING) != 0)
+		h_raw(h, "</div>");
+	}
+	if ((flags & DW_ROUTING) != 0) {
+		widget_open(h, DW_ROUTING);
 		widget_routing(h);
-	if ((flags & (DW_HOSTS | DW_TOPOLOGY)) == 0)
+		h_raw(h, "</div>");
+	}
+	if ((flags & (DW_HOSTS | DW_TOPOLOGY)) == 0) {
+		h_raw(h, "</div>");
 		return;
+	}
 	h_raw(h, "<div class=\"fleet-filter\"><label for=\"fleet-filter\">"
 	    "Filter hosts</label><input id=\"fleet-filter\" type=\"search\" "
 	    "data-input=\"fleet-filter\" maxlength=\"127\" "
@@ -640,10 +725,11 @@ view_fleet(struct html *h)
 	h_fmt(h, "<span class=\"dim\" role=\"status\">%d of %d hosts</span></div>",
 	    matches, hosts);
 	if (matches == 0) {
-		h_raw(h, "<p>No hosts match the filter.</p>");
+		h_raw(h, "<p>No hosts match the filter.</p></div>");
 		return;
 	}
 	if ((flags & DW_HOSTS) != 0) {
+		widget_open(h, DW_HOSTS);
 		h_raw(h, "<div class=\"hosts\">");
 		for (i = 0; i < app.nservers; i++) {
 			const char *version;
@@ -731,10 +817,13 @@ view_fleet(struct html *h)
 			}
 			h_raw(h, "</article>");
 		}
-		h_raw(h, "</div>");
+		h_raw(h, "</div></div>");
 	}
-	if ((flags & DW_TOPOLOGY) == 0)
+	if ((flags & DW_TOPOLOGY) == 0) {
+		h_raw(h, "</div>");
 		return;
+	}
+	widget_open(h, DW_TOPOLOGY);
 	h_raw(h, "<h4>Topology</h4>");
 	{
 		int	w, wmax;
@@ -755,7 +844,7 @@ view_fleet(struct html *h)
 		if (shown[i])
 			row += topology(h, &app.servers[i], 1, row, T_PAD +
 			    T_NODE_H / 2, true);
-	h_raw(h, "</div></div>");
+	h_raw(h, "</div></div></div></div>");
 }
 
 /* A host's summary: usage, what it holds, and its jails as a graph. */
