@@ -36,6 +36,8 @@ struct block {
 };
 
 struct parser {
+	const struct ipsec_reservation *plan;
+	bool		 fixed_reqid;
 	struct block	 stack[5];
 	unsigned	 depth;
 	bool		 ours, version, local, remote, distinct;
@@ -70,7 +72,7 @@ open_block(struct ipsec_inventory *inv, struct parser *p, const char *key)
 		return (false);
 	enclosing = p->stack[p->depth].kind;
 	/* The old up/down commands use a single name for both namespaces. */
-	if (inv->new_parent &&
+	if ((inv->new_parent || p->plan != NULL) &&
 	    (enclosing == CONNECTIONS || enclosing == CHILDREN) &&
 	    (strcasecmp(key, inv->spec->conn) == 0 ||
 	    strcasecmp(key, inv->spec->child) == 0))
@@ -86,6 +88,8 @@ open_block(struct ipsec_inventory *inv, struct parser *p, const char *key)
 		break;
 	case CONNECTIONS:
 		kind = PARENT;
+		if (p->plan != NULL && strcmp(key, p->plan->parent) != 0)
+			return (false);
 		if (!unique(inv, kind, key))
 			return (false);
 		p->ours = strcmp(key, inv->spec->conn) == 0;
@@ -103,6 +107,8 @@ open_block(struct ipsec_inventory *inv, struct parser *p, const char *key)
 		break;
 	case CHILDREN:
 		kind = CHILD;
+		if (p->plan != NULL && strcmp(key, p->plan->child) != 0)
+			return (false);
 		if (strcmp(key, inv->spec->child) == 0 || !unique(inv, kind, key))
 			return (false);
 		p->local_ts = p->remote_ts = NULL;
@@ -259,6 +265,11 @@ setting(struct ipsec_inventory *inv, struct parser *p, const char *key,
 		    value[strspn(value, "0123456789")] != '\0')
 			return (false);
 		reqid = (uint32_t)strtonum(value, 1, UINT32_MAX, &err);
+		if (p->plan != NULL) {
+			if (reqid != p->plan->reqid)
+				return (false);
+			p->fixed_reqid = true;
+		}
 		return (err == NULL && reqid != inv->spec->reqid &&
 		    unique(inv, REQID, value));
 	}
@@ -381,9 +392,10 @@ statement(struct ipsec_inventory *inv, struct parser *p, char *line,
 }
 
 bool
-ipsec_inventory_scan(struct ipsec_inventory *inv, char *text, bool main_file)
+ipsec_inventory_scan(struct ipsec_inventory *inv, char *text, bool main_file,
+    const struct ipsec_reservation *plan)
 {
-	struct parser	 p = { 0 };
+	struct parser	 p = { .plan = plan };
 	char		*line;
 
 	if (inv == NULL || inv->failed)
@@ -410,7 +422,7 @@ ipsec_inventory_scan(struct ipsec_inventory *inv, char *text, bool main_file)
 	while ((line = strsep(&text, "\n")) != NULL)
 		if (!statement(inv, &p, line, main_file))
 			return (false);
-	if (p.depth != 0)
+	if (p.depth != 0 || (plan != NULL && !p.fixed_reqid))
 		return (false);
 	inv->failed = false;
 	return (true);

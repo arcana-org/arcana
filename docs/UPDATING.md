@@ -12,6 +12,37 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Agent 0.352.55
+
+### Keep staged transit out of the strongSwan loader
+
+New `ipsec route-transit` plans use `conf.d/arcana.route.REQID.vici`.
+The standard `include conf.d/*.conf` excludes the plan. Its body consists
+entirely of comments, so even an accidental wider include cannot load
+a staged responder. Arcana still rejects unsupported include trees.
+Only a separately confirmed `route-load` can publish the reviewed plan
+to the selected daemon. Keep all other connection loaders disabled during
+control. A separate full reload can withdraw a VICI-loaded parent.
+
+Preview the exact staging command with `-n -s`, including the intended
+`-j` and `-p` choices. Review its scope, selectors, identities, endpoint
+addresses, reqid, MTU and FIBs. Preview shows the `--ipsec-owner` argument
+for the resulting file. Verify the lowercase SHA-256 against the complete
+file after staging. The agent must already have that delegation when it
+creates a clone to qualify for guarded retirement. The digest binds
+the agent to a plan. It does not establish trust or exclude other writers.
+
+Upgrades leave existing files untouched. Older transit `.conf` files
+remain visible to the ordinary loader, even with `start_action = none`.
+Inventory them before startup or reload. Legacy boot restoration, watches
+and guarded file removal remain available. Targeted control requires a
+new private plan. Arrange verified withdrawal of the old parent and child,
+revoke its watch, then remove the old reservation and preview a fresh
+plan. Never rename a file or strip its comment markers to activate it.
+A conflicting file with the same reqid blocks publication and boot.
+An existing watch cannot follow a plan across formats. Ordinary
+`route-stage` and `route-prepare` child overlays still use `.conf`.
+
 ## Agent 0.352.54
 
 ### Retire an agent-created transit clone
@@ -60,8 +91,9 @@ the GRE identities, mutual trust and endpoint selection. Reserve the
 fixed reqid outside the daemon's dynamic allocation range. Verify the
 effective include tree, disable automatic route installation, and ensure
 the dedicated VNET has one writer for the connection. Loading makes a
-responder reachable even with `start_action = none`. The file is also
-visible to an independent strongSwan startup or configuration reload.
+responder reachable even with `start_action = none`. In 0.352.53 and 0.352.54 the
+file is also visible to an independent startup or configuration reload.
+See the 0.352.55 section for new plans and legacy withdrawal.
 
 The optional agent argument is `--ipsec-owner host:HEX`, or
 `--ipsec-owner jail/NAME:HEX` for a managed VNET. HEX is the lowercase

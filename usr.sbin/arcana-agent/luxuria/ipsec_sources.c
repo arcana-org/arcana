@@ -51,12 +51,11 @@ version(const struct stat *a, const struct stat *b)
 	    &b->st_ctim, ==) && timespeccmp(&a->st_mtim, &b->st_mtim, ==));
 }
 
-/* The wildcard includes every managed file, even one whose interface
- * is normally supplied by its operator. Its header reserves that name
- * while the interface is absent, including early in a reboot. */
+/* Reserve interfaces in loaded configuration and dormant transit plans,
+ * even before the interfaces have been restored at boot. */
 static bool
 separate_interface(const struct ipsec_inventory *inv, const char *name,
-    const char *text)
+    char *text, mode_t mode, struct ipsec_reservation *plan)
 {
 	char		 ifname[IFNAMSIZ], file[40];
 	unsigned	 id;
@@ -65,13 +64,19 @@ separate_interface(const struct ipsec_inventory *inv, const char *name,
 	if (name == NULL || strncmp(name, "arcana.route.", 13) != 0)
 		return (true);
 	end = 0;
-	if (sscanf(text, "# arcana route %*32s %*32s %15s %5u%n",
-	    ifname, &id, &end) != 2 || end == 0 || text[end] != '\n' ||
-	    id == 0 || id > 16383)
+	if (sscanf(text, "# arcana route %32s %32s %15s %5u%n",
+	    plan->parent, plan->child, ifname, &id, &end) != 4 || end == 0 ||
+	    text[end] != '\n' || id == 0 || id > 16383 ||
+	    inv->spec->interface == NULL ||
+	    strcmp(ifname, inv->spec->interface) == 0)
 		return (false);
 	snprintf(file, sizeof(file), IPSEC_OVERLAY_NAME, id);
-	return (strcmp(file, name) == 0 && inv->spec->interface != NULL &&
-	    strcmp(ifname, inv->spec->interface) != 0);
+	if (strcmp(file, name) == 0)
+		return (true);
+	snprintf(file, sizeof(file), IPSEC_TRANSIT_NAME, id);
+	plan->reqid = id;
+	return (strcmp(file, name) == 0 && (mode & 07777) == 0600 &&
+	    ipsec_overlay_decode(text));
 }
 
 /* A concurrent edit or replacement is cause to repeat the preview. */
@@ -79,6 +84,7 @@ static bool
 source(struct work *w, struct ipsec_sources *db, struct ipsec_inventory *inv,
     int dir, const char *name)
 {
+	struct ipsec_reservation plan = { 0 };
 	struct source	*item;
 	struct stat	 sb, after;
 	const char	*path;
@@ -119,8 +125,9 @@ source(struct work *w, struct ipsec_sources *db, struct ipsec_inventory *inv,
 	}
 	data[len] = '\0';
 	if (memchr(data, '\0', len) != NULL ||
-	    !separate_interface(inv, name, data) ||
-	    !ipsec_inventory_scan(inv, data, name == NULL) ||
+	    !separate_interface(inv, name, data, sb.st_mode, &plan) ||
+	    !ipsec_inventory_scan(inv, data, name == NULL,
+	    plan.reqid == 0 ? NULL : &plan) ||
 	    fstatat(dir, path, &after, AT_SYMLINK_NOFOLLOW) == -1 ||
 	    !version(&sb, &after))
 		goto out;
@@ -147,7 +154,7 @@ out:
  * may change between passes, not while a pass is in progress.
  */
 static bool
-walk(struct work *w, const struct ipsec_overlay *overlay, uint32_t reqid,
+walk(struct work *w, const struct ipsec_overlay *overlay,
     struct ipsec_sources *db, struct ipsec_inventory *inv)
 {
 	struct stat	 before, after;
@@ -172,7 +179,7 @@ walk(struct work *w, const struct ipsec_overlay *overlay, uint32_t reqid,
 	    !version(&before, &after) ||
 	    !source(w, db, inv, top, NULL))
 		goto out;
-	skip = wfmt(w, IPSEC_OVERLAY_NAME, reqid);
+	skip = ipsec_overlay_name(overlay);
 	count = 1;
 	entries = 0;
 	for (;;) {
@@ -182,8 +189,11 @@ walk(struct work *w, const struct ipsec_overlay *overlay, uint32_t reqid,
 		if (++entries > MAX_ENTRIES)
 			goto out;
 		n = strlen(de->d_name);
-		if (n < 5 || strcmp(de->d_name + n - 5, ".conf") != 0 ||
-		    strcmp(de->d_name, skip) == 0)
+		if (n < 5 || strcmp(de->d_name, skip) == 0)
+			continue;
+		if (strcmp(de->d_name + n - 5, ".conf") != 0 &&
+		    (strncmp(de->d_name, "arcana.route.", 13) != 0 ||
+		    strcmp(de->d_name + n - 5, ".vici") != 0))
 			continue;
 		if (de->d_name[0] == '.' ||
 		    !source(w, db, inv, fd, de->d_name))
@@ -211,19 +221,19 @@ ipsec_sources_read(struct work *w, const struct arc_job_spec *sp,
 	struct ipsec_sources	*db;
 
 	db = wcalloc(w, 1, sizeof(*db));
-	if (!walk(w, overlay, sp->reqid, db, &inv) ||
+	if (!walk(w, overlay, db, &inv) ||
 	    !ipsec_inventory_valid(&inv))
 		return ("cannot verify swanctl sources, parent, selectors or "
 		    "unique child and reqid");
 	*out = db;
-	return (ipsec_sources_check(w, sp->reqid, overlay, db));
+	return (ipsec_sources_check(w, overlay, db));
 }
 
 const char *
-ipsec_sources_check(struct work *w, uint32_t reqid,
+ipsec_sources_check(struct work *w,
     const struct ipsec_overlay *overlay, struct ipsec_sources *db)
 {
 
-	return (db != NULL && walk(w, overlay, reqid, db, NULL) ? NULL :
+	return (db != NULL && walk(w, overlay, db, NULL) ? NULL :
 	    "swanctl configuration changed, repeat the preview");
 }

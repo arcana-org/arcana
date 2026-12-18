@@ -10,6 +10,12 @@
 
 struct arc_job_spec;
 
+/* A private plan reserves both names without supplying a loaded parent. */
+struct ipsec_reservation {
+	char		parent[33], child[33];
+	uint32_t	reqid;
+};
+
 /* One zero-initialized inventory for the main file and its whole glob.
  * Only the caller's inputs and fingerprints of names survive a scan. */
 struct ipsec_inventory {
@@ -27,7 +33,8 @@ struct ipsec_inventory {
 
 bool	ipsec_transit_id(const char *);
 bool	ipsec_distinct_id(const char *, const char *);
-bool	ipsec_inventory_scan(struct ipsec_inventory *, char *, bool);
+bool	ipsec_inventory_scan(struct ipsec_inventory *, char *, bool,
+	    const struct ipsec_reservation *);
 bool	ipsec_inventory_valid(const struct ipsec_inventory *);
 bool	ipsec_route_disjoint(const struct arc_job_spec *, const char *,
 	    const char *);

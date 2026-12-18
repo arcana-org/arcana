@@ -3,8 +3,8 @@
  */
 
 /*
- * A subscriber-only VICI peer on the ATF case's own ./charon.sock.
- * Accept exactly one registration per event per connection. Never log
+ * A VICI peer on the ATF case's own ./charon.sock. In the default mode,
+ * accept exactly one registration per event per connection. Never log
  * arbitrary client bytes. The case triggers writes by creating files.
  */
 #include <sys/param.h>
@@ -224,6 +224,50 @@ scoped(char **argv)
 	return (sendmsg(STDOUT_FILENO, &msg, MSG_NOSIGNAL) == 1 ? 0 : 1);
 }
 
+/*
+ * Observe the native swanctl loader on the fixture socket only. Advertise
+ * an empty inventory and accept only the two synthetic parent names.
+ */
+static void
+loader(int fd)
+{
+	static const uint8_t empty[] = "\001\004\005conns\006";
+	static const uint8_t ok[] = "\001\003\007success\000\003yes";
+	static const uint8_t get[] = "\000\011get-conns";
+	static const uint8_t load[] = "\000\011load-conn\001";
+	uint8_t buf[8192], header[4];
+	const uint8_t *reply;
+	size_t len, n;
+	ssize_t got;
+
+	while ((got = recv(fd, header, 4, MSG_WAITALL)) != 0) {
+		if (got != 4 || (len = be32dec(header)) > sizeof(buf) ||
+		    recv(fd, buf, len, MSG_WAITALL) != (ssize_t)len)
+			errx(1, "invalid loader frame");
+		if (len == sizeof(get) - 1 && memcmp(buf, get, len) == 0) {
+			reply = empty;
+			n = sizeof(empty) - 1;
+		} else {
+			if (len < sizeof(load) || memcmp(buf, load,
+			    sizeof(load) - 1) != 0)
+				errx(1, "unexpected loader command");
+			if (len >= sizeof(load) + 4 &&
+			    memcmp(buf + sizeof(load) - 1, "\004edge", 5) == 0)
+				puts("edge");
+			else if (len >= sizeof(load) + 7 &&
+			    memcmp(buf + sizeof(load) - 1, "\007transit", 8) == 0)
+				puts("transit");
+			else
+				errx(1, "unexpected loader parent");
+			reply = ok;
+			n = sizeof(ok) - 1;
+		}
+		be32enc(header, n);
+		send_all(fd, header, 4);
+		send_all(fd, reply, n);
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -233,7 +277,7 @@ main(int argc, char **argv)
 
 	if (argc == 5)
 		return (scoped(argv));
-	if (argc != 1)
+	if (argc != 1 && (argc != 2 || strcmp(argv[1], "--loader") != 0))
 		return (2);
 	setlinebuf(stdout);
 	strlcpy(sun.sun_path, "charon.sock", sizeof(sun.sun_path));
@@ -246,6 +290,11 @@ main(int argc, char **argv)
 	for (session = 1; ; session++) {
 		if ((fd = accept(listener, NULL, NULL)) == -1)
 			err(1, "accept");
+		if (argc == 2) {
+			loader(fd);
+			close(fd);
+			return (0);
+		}
 		serve(fd, session);
 		close(fd);
 	}

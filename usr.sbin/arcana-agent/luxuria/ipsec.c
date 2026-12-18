@@ -978,7 +978,8 @@ reserved_routes(struct work *w, const char *name, bool overlay)
 			number += 13;
 		}
 		len = strspn(number, "0123456789");
-		if (len == 0 || strcmp(number + len, ".conf") != 0)
+		if (len == 0 || (strcmp(number + len, ".conf") != 0 &&
+		    (!overlay || strcmp(number + len, ".vici") != 0)))
 			continue;
 		if (len > 5 || (file = openat(fd, d->d_name, O_RDONLY |
 		    O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)) == -1)

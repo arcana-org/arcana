@@ -1073,8 +1073,11 @@ startup script calls this after
 .Pa netif .
 It skips shared-stack jails.
 The helper scans generated
+.Pa conf.d/arcana.route.*.vici
+plans and legacy
 .Pa conf.d/arcana.route.*.conf
 files under the selected swanctl directory.
+It refuses two files claiming the same reqid.
 It validates the include tree before restoring explicit boot requests.
 It rejects unsafe files, conflicting claims and pre-existing interfaces.
 It creates each new interface down with the recorded reqid, MTU, FIB and
@@ -1131,7 +1134,9 @@ The scope is
 for the current stack or
 .Cm jail/ Ns Ar name
 for one VNET jail.
-Supply the lowercase SHA-256 of the entire reviewed generated file.
+Supply the lowercase SHA-256 of the entire reviewed generated file,
+including all comment markers and the final newline.
+The staging preview shows the scoped value before publication.
 The default is no delegation.
 This option requires the default local VICI socket.
 Verify exclusive access to connection management, distinct identities,
@@ -1141,7 +1146,13 @@ The agent cannot enforce exclusivity against another writer.
 .Pp
 The agent pins the daemon and interface when it verifies a targeted load.
 It refuses adoption after a restart or an ambiguous load.
-Keep the dedicated file out of independent reloads during this procedure.
+Only dedicated
+.Pa .vici
+plans outside the verified
+.Li conf.d/*.conf
+include qualify for targeted control.
+Keep the include unchanged.
+A separate configuration reload can withdraw a parent loaded through VICI.
 See
 .Xr arcanactl 8
 for the confirmation and recovery rules.

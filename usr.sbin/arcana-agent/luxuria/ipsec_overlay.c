@@ -33,13 +33,71 @@ struct image {
 };
 
 struct ipsec_overlay {
-	const char		*name;
+	const char		*name, *other;
 	const char		*jail;
 	int			 jid;
 	struct directories	 dirs;
 	struct image		 before, after;
-	bool			 changed;
+	bool			 changed, vici;
 };
+
+/*
+ * A private plan must be inert even if another loader broadens the
+ * include after publication. Leave the reservation and boot markers
+ * intact. Only Arcana decodes the commented body, on a private copy.
+ */
+const char *
+ipsec_overlay_encode(struct work *w, const char *marker, const char *body)
+{
+	const char	*p;
+	char		*plan, *out;
+	size_t		 n;
+
+	n = strlen(marker);
+	plan = wmalloc(w, n + 4 * strlen(body) + 1);
+	memcpy(plan, marker, n);
+	out = plan + n;
+	for (p = body; *p != '\0'; p++) {
+		if (p == body || p[-1] == '\n') {
+			memcpy(out, "#| ", 3);
+			out += 3;
+		}
+		*out++ = *p;
+	}
+	*out = '\0';
+	return (plan);
+}
+
+bool
+ipsec_overlay_decode(char *text)
+{
+	char	*in, *out, *end;
+	size_t	 n;
+
+	if (strncmp(text, "# arcana route ", 15) != 0 ||
+	    (in = strchr(text, '\n')) == NULL)
+		return (false);
+	in++;
+	if (strncmp(in, "# arcana boot ", 14) == 0) {
+		if ((in = strchr(in, '\n')) == NULL)
+			return (false);
+		in++;
+	}
+	out = in;
+	if (strncmp(in, "#| connections {\n", 17) != 0)
+		return (false);
+	while (*in != '\0') {
+		if (strncmp(in, "#| ", 3) != 0 ||
+		    (end = strchr(in + 3, '\n')) == NULL)
+			return (false);
+		n = end + 1 - (in + 3);
+		memmove(out, in + 3, n);
+		out += n;
+		in = end + 1;
+	}
+	*out = '\0';
+	return (true);
+}
 
 static bool
 same_file(const struct stat *a, const struct stat *b)
@@ -136,6 +194,7 @@ ipsec_overlay_ids(struct work *w, uint32_t *ids, size_t *count)
 	bool			 missing;
 	int			 fd;
 	unsigned		 seen, id;
+	size_t			 i;
 
 	*count = 0;
 	if ((fd = open_dir(w, &d, &missing)) == -1)
@@ -159,12 +218,19 @@ ipsec_overlay_ids(struct work *w, uint32_t *ids, size_t *count)
 			break;
 		file = de->d_name;
 		if (strncmp(file, "arcana.route.", 13) != 0 ||
-		    strcmp(file + strlen(file) - 5, ".conf") != 0)
+		    (strcmp(file + strlen(file) - 5, ".conf") != 0 &&
+		    strcmp(file + strlen(file) - 5, ".vici") != 0))
 			continue;
 		if (*count == IPSEC_BOOT_MAX ||
-		    sscanf(file, "arcana.route.%5u.conf", &id) != 1 ||
+		    sscanf(file, "arcana.route.%5u", &id) != 1 ||
 		    id == 0 || id > 16383 ||
-		    strcmp(file, wfmt(w, IPSEC_OVERLAY_NAME, id)) != 0)
+		    (strcmp(file, wfmt(w, IPSEC_OVERLAY_NAME, id)) != 0 &&
+		    strcmp(file, wfmt(w, IPSEC_TRANSIT_NAME, id)) != 0))
+			break;
+		for (i = 0; i < *count; i++)
+			if (ids[i] == id)
+				break;
+		if (i < *count)
 			break;
 		ids[(*count)++] = id;
 	}
@@ -172,8 +238,31 @@ ipsec_overlay_ids(struct work *w, uint32_t *ids, size_t *count)
 	return (w->oom ? "IPsec boot inventory exhausted memory" : e);
 }
 
-int
-ipsec_overlay_dir(struct work *w, const struct ipsec_overlay *o)
+const char *
+ipsec_overlay_name(const struct ipsec_overlay *o)
+{
+
+	return (o->name);
+}
+
+bool
+ipsec_overlay_private(const struct ipsec_overlay *o)
+{
+
+	return (o != NULL && o->vici);
+}
+
+static bool
+missing_file(int fd, const char *name)
+{
+	struct stat	sb;
+
+	return (fstatat(fd, name, &sb, AT_SYMLINK_NOFOLLOW) == -1 &&
+	    errno == ENOENT);
+}
+
+static int
+checked_dir(struct work *w, const struct ipsec_overlay *o, bool retract)
 {
 	struct directories	 d;
 	bool			 missing;
@@ -187,11 +276,19 @@ ipsec_overlay_dir(struct work *w, const struct ipsec_overlay *o)
 		return (-1);
 	if (!same_file(&o->dirs.root, &d.root) ||
 	    !same_file(&o->dirs.swan, &d.swan) ||
-	    !same_file(&o->dirs.conf, &d.conf)) {
+	    !same_file(&o->dirs.conf, &d.conf) ||
+	    (!retract && !missing_file(fd, o->other))) {
 		close(fd);
 		return (-1);
 	}
 	return (fd);
+}
+
+int
+ipsec_overlay_dir(struct work *w, const struct ipsec_overlay *o)
+{
+
+	return (checked_dir(w, o, false));
 }
 
 static bool
@@ -261,10 +358,11 @@ fail:
 }
 
 const char *
-ipsec_overlay_read(struct work *w, uint32_t reqid, struct ipsec_overlay **op,
-    const char **text)
+ipsec_overlay_read(struct work *w, uint32_t reqid, bool transit,
+    struct ipsec_overlay **op, const char **text)
 {
 	struct ipsec_overlay	*o;
+	const char		*conf, *vici;
 	bool			 missing, ok;
 	int			 fd;
 
@@ -275,11 +373,21 @@ ipsec_overlay_read(struct work *w, uint32_t reqid, struct ipsec_overlay **op,
 	o = wcalloc(w, 1, sizeof(*o));
 	o->jid = w->jid;
 	o->jail = w->jail;
-	o->name = wfmt(w, IPSEC_OVERLAY_NAME, reqid);
+	conf = wfmt(w, IPSEC_OVERLAY_NAME, reqid);
+	vici = wfmt(w, IPSEC_TRANSIT_NAME, reqid);
 	if ((fd = open_dir(w, &o->dirs, &missing)) == -1)
 		return (missing ? NULL :
 		    "unsafe or unavailable IPsec overlay directory");
-	ok = snapshot(w, fd, o->name, &o->before, NULL);
+	/*
+	 * A new transit plan must never fall back to the loadable name,
+	 * even if a legacy file disappears during the snapshot. Preserve
+	 * existing plans in place and reserve both names through undo.
+	 */
+	o->vici = transit || !missing_file(fd, vici);
+	o->name = o->vici ? vici : conf;
+	o->other = o->vici ? conf : vici;
+	ok = !w->oom && missing_file(fd, o->other) &&
+	    snapshot(w, fd, o->name, &o->before, NULL);
 	close(fd);
 	if (!ok || w->oom)
 		return ("unsafe or unreadable IPsec overlay file");
@@ -303,12 +411,12 @@ matches(struct work *w, int dfd, const struct ipsec_overlay *o,
 }
 
 static const char *
-verify(struct work *w, const struct ipsec_overlay *o)
+verify(struct work *w, const struct ipsec_overlay *o, bool retract)
 {
 	int	fd;
 	bool	ok;
 
-	if ((fd = ipsec_overlay_dir(w, o)) == -1)
+	if ((fd = checked_dir(w, o, retract)) == -1)
 		return ("IPsec overlay directory or VNET changed");
 	ok = matches(w, fd, o, o->changed ? &o->after : &o->before, NULL);
 	close(fd);
@@ -317,11 +425,11 @@ verify(struct work *w, const struct ipsec_overlay *o)
 
 /* Re-open at the last possible point before publishing or removing a name. */
 static bool
-still_here(struct work *w, const struct ipsec_overlay *o)
+still_here(struct work *w, const struct ipsec_overlay *o, bool retract)
 {
 	int	fd;
 
-	if ((fd = ipsec_overlay_dir(w, o)) == -1)
+	if ((fd = checked_dir(w, o, retract)) == -1)
 		return (false);
 	close(fd);
 	return (true);
@@ -366,7 +474,7 @@ create_file(struct work *w, struct ipsec_overlay *o, int dfd, bool undo)
 	    to->sb.st_size != (off_t)len)
 		goto fail;
 	error = "IPsec overlay changed or could not be published";
-	if (!still_here(w, o) || (!undo && w->oom) ||
+	if (!still_here(w, o, false) || (!undo && w->oom) ||
 	    fstatat(dfd, tmp, &sb, AT_SYMLINK_NOFOLLOW) != 0 ||
 	    !same_version(&to->sb, &sb) ||
 	    renameat2(dfd, tmp, dfd, o->name, AT_RENAME_NOREPLACE) != 0)
@@ -398,9 +506,16 @@ change_file(struct work *w, struct ipsec_overlay *o, bool undo)
 	struct stat		 sb;
 	const char		*error;
 	int			 dfd, fd, step;
+	bool			 retract;
 
+	/*
+	 * A competing legacy file must not strand our just-published
+	 * inert plan. Relax only the other-name check for this inverse.
+	 * The directory, locked inode, version and bytes must still match.
+	 */
+	retract = undo && o->vici && o->before.text == NULL;
 	from = undo ? &o->after : &o->before;
-	if ((dfd = ipsec_overlay_dir(w, o)) == -1)
+	if ((dfd = checked_dir(w, o, retract)) == -1)
 		return ("IPsec overlay directory or VNET changed");
 	fd = -1;
 	error = "IPsec overlay changed, leaving it alone";
@@ -416,7 +531,7 @@ change_file(struct work *w, struct ipsec_overlay *o, bool undo)
 		error = "cannot allocate IPsec overlay change";
 	else if (from->text == NULL)
 		error = create_file(w, o, dfd, undo);
-	else if (still_here(w, o) && (undo || !w->oom) &&
+	else if (still_here(w, o, retract) && (undo || !w->oom) &&
 	    fstat(fd, &sb) == 0 && same_version(&from->sb, &sb) &&
 	    funlinkat(dfd, o->name, fd, 0) == 0) {
 		o->changed = !undo;
@@ -425,7 +540,7 @@ change_file(struct work *w, struct ipsec_overlay *o, bool undo)
 	if (error == NULL && fsync(dfd) != 0)
 		error = "cannot sync IPsec overlay directory";
 	if (error == NULL)
-		error = verify(w, o);
+		error = verify(w, o, retract);
 	step_end(w, step, error == NULL, NULL);
 out:
 	if (fd != -1)
@@ -453,6 +568,6 @@ ipsec_overlay_finish(struct work *w, struct ipsec_overlay *o, bool confirm)
 	if (o == NULL)
 		return ("missing IPsec overlay directory");
 	if (confirm)
-		return (verify(w, o));
+		return (verify(w, o, false));
 	return (o->changed ? change_file(w, o, true) : NULL);
 }

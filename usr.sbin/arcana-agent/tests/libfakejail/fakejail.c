@@ -2487,6 +2487,16 @@ fsync(int fd)
 		return (-1);
 	if (getenv("FAKE_IPSEC_OVERLAY_SYNC") != NULL &&
 	    fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) &&
+	    unlinkat(fd, "alias-during-sync", 0) == 0) {
+		marker = openat(fd, "arcana.route.77.conf",
+		    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+		if (marker == -1)
+			return (-1);
+		(void)write(marker, "# external\n", 11);
+		close(marker);
+	}
+	if (getenv("FAKE_IPSEC_OVERLAY_SYNC") != NULL &&
+	    fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) &&
 	    unlinkat(fd, "reserve-during-sync", 0) == 0) {
 		marker = open("swanctl/arcana-routes/77.conf",
 		    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);

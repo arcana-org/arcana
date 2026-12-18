@@ -10285,7 +10285,20 @@ ipsec_route_head()
 }
 ipsec_route_body()
 {
+	local id private
+
 	ipsec_route_fixture
+	private=swanctl/conf.d/arcana.route.77.vici
+	atf_check -o save:queued "$JGC" -s -q -W 30 -c "$SOCK" $set_route
+	id=$(queued_id queued)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the reserved child did not reach confirmation"
+	echo '# intervening plan' > "$private"
+	cp "$private" foreign
+	atf_check -s exit:1 -o ignore "$JGC" -c "$SOCK" job -w "$id"
+	atf_check cmp foreign "$private"
+	atf_check cmp empty "$slot"
+	mv "$private" aside
 	atf_check -o match:'policies = no' -o match:'10.0.2.0/24' \
 	    "$JGC" -n -s -c "$SOCK" $set_route
 	atf_check cmp empty "$slot"
@@ -11077,6 +11090,7 @@ ipsec_transit_fixture()
 	else
 		ipsec_stage_fixture
 	fi
+	stage=swanctl/conf.d/arcana.route.77.vici
 	cp conns gre-loaded
 	ipsec_route_sa
 	cp gre-loaded conns
@@ -11112,7 +11126,8 @@ ipsec_transit_kept()
 ipsec_transit_overlay()
 {
 	atf_check -o save:fields awk '
-		!NF || $1 ~ /^#/ { next }
+		/^# arcana / { next }
+		!sub(/^#\| /, "") { exit 1 }
 		$2 == "{" && NF == 2 {
 			name = path[depth] "/" $1
 			if (seen[name]++) exit 1
@@ -11144,7 +11159,7 @@ ipsec_transit_overlay()
 /connections/transit/version 2
 EOF
 	atf_check -o file:wanted env LC_ALL=C sort fields
-	atf_check -o inline:'arcana.route.77.conf\nedge.conf\nindependent.conf\n' \
+	atf_check -o inline:'arcana.route.77.vici\nedge.conf\nindependent.conf\n' \
 	    env LC_ALL=C ls -A swanctl/conf.d
 }
 
@@ -11559,11 +11574,34 @@ ipsec_route_transit_follow_head()
 }
 ipsec_route_transit_follow_body()
 {
-	local peer root dir
+	ipsec_transit_drift include
+}
 
+atf_test_case ipsec_route_transit_rename cleanup
+ipsec_route_transit_rename_head()
+{
+	atf_set descr "A byte-identical move into the strongSwan include cannot inherit a VNET watch"
+	atf_set timeout 120
+}
+ipsec_route_transit_rename_body()
+{
+	ipsec_transit_drift rename
+}
+ipsec_route_transit_rename_cleanup()
+{
+	ipsec_route_transit_follow_cleanup
+}
+
+ipsec_transit_drift()
+{
+	local peer root dir legacy interval
+
+	legacy=swanctl/conf.d/arcana.route.77.conf
+	interval=120
+	[ "$1" != rename ] || interval=6
 	peer="$(atf_get_srcdir)/fakevici"
 	ipsec_watch_setup
-	DAEMON_ARGS="--ipsec-watch 120 --ipsec-vici $(pwd)/charon.sock"
+	DAEMON_ARGS="--ipsec-watch $interval --ipsec-vici $(pwd)/charon.sock"
 	ipsec_transit_active
 	ipsec_route_jail_install
 	root="vpn$(pwd)"
@@ -11596,11 +11634,15 @@ EOF
 	atf_check -o inline:'vpn transit internet ipsec7 77\n' \
 	    awk 'NR == 2 { print $1, $2, $3, $4, $5 }' enrolled
 	# Allow the connection's initial reconciliation to finish before
-	# changing sources. The 120-second poll is outside the event waits.
+	# changing sources. Only the rename case needs a recovery poll.
 	sleep 2
 	atf_check -o not-match:'automatic tunnel reconciliation failed' cat daemon.out
 	: > vpn/writes
-	: > "$root/$top"
+	if [ "$1" = rename ]; then
+		mv "$root/$stage" "$root/$legacy"
+	else
+		: > "$root/$top"
+	fi
 	# The local wildcard moved. The fixed remote and the GRE SA did not.
 	printf 'wan1: flags=1<UP> metric 0 mtu 1500\n\tinet 100.64.1.62 netmask 0xffffff00\n' > vpn/extra
 	sed '/^  transit {/,/^  }/s/^    local-host = .*/    local-host = 100.64.1.62/' \
@@ -11610,18 +11652,33 @@ EOF
 	touch vpn/vici.burst
 	wait_match '^burst 1$' cat vici.log || atf_fail "missing drift event"
 	wait_match 'automatic tunnel reconciliation failed' cat daemon.out ||
-	    atf_fail "the missing VNET include did not suspend transit"
-	atf_check -o empty cat vpn/writes "$root/$top"
+	    atf_fail "VNET $1 drift did not suspend transit"
+	atf_check -o empty cat vpn/writes
 	atf_check cmp previous vpn/tunnel
 	atf_check cmp enrolled ipsec-watch.conf
-	atf_check cmp published "$root/$stage"
+	if [ "$1" = rename ]; then
+		atf_check cmp initial "$root/$top"
+		atf_check cmp published "$root/$legacy"
+		mv "$root/$legacy" "$root/$stage"
+	else
+		atf_check -o empty cat "$root/$top"
+		atf_check cmp published "$root/$stage"
+		cp initial "$root/$top"
+	fi
 
 	# The same installed SA is now eligible, without reenrollment.
-	cp initial "$root/$top"
 	: > vpn/reads
 	: > helper.log
-	touch vpn/vici.burst
-	wait_match '^2$' grep -c '^burst 1$' vici.log || atf_fail "missing recovery event"
+	if [ "$1" = rename ]; then
+		# The binding check precedes subscription. Only the periodic
+		# check can reopen the stream after the path is restored.
+		wait_match '^closed 1$' cat vici.log || atf_fail "old stream still open"
+		wait_match '^subscribed 2 5$' cat vici.log || atf_fail "no recovery poll"
+	else
+		touch vpn/vici.burst
+		wait_match '^2$' grep -c '^burst 1$' vici.log ||
+		    atf_fail "missing recovery event"
+	fi
 	wait_match 'automatic tunnel reconciliation updated endpoints' cat daemon.out ||
 	    atf_fail "restoring the VNET include did not resume transit"
 	atf_check -o inline:'ipsec7 inet tunnel 100.64.1.62 192.0.2.9\n' cat vpn/writes
@@ -11900,6 +11957,138 @@ ipsec_address_job_cleanup()
 	stop_daemon
 }
 
+atf_test_case ipsec_transit_loader cleanup
+ipsec_transit_loader_head()
+{
+	atf_set descr "Native swanctl loads only GRE while a dedicated transit plan is staged"
+	atf_set require.progs /usr/local/sbin/swanctl
+}
+ipsec_transit_loader_body()
+{
+	local pass peer uri
+
+	ipsec_transit_fixture existing
+	atf_check -o match:done "$JGC" -s -c "$SOCK" $transit_route
+	uri="unix://$(pwd)/charon.sock"
+	cat > loader.conf <<EOF
+charon {
+  plugins {
+    vici {
+      socket = $uri
+    }
+  }
+}
+EOF
+	for pass in staged broad direct legacy; do
+		case "$pass" in
+		broad) echo 'include conf.d/*' > "$top" ;;
+		direct) cp initial "$top"
+			echo 'include conf.d/arcana.route.77.vici' >> "$top" ;;
+		legacy) cp initial "$top"
+			# The former active rendering is the positive control.
+			sed 's/^#| //' "$stage" > swanctl/conf.d/arcana.route.77.conf ;;
+		esac
+		"$(atf_get_srcdir)/fakevici" --loader > "$pass.log" &
+		peer=$!
+		echo "$peer" > loader.pid
+		wait_match '^ready$' cat "$pass.log" || atf_fail "loader socket not ready"
+		atf_check -o ignore -e ignore env STRONGSWAN_CONF="$(pwd)/loader.conf" \
+		    /usr/local/sbin/swanctl --load-conns --uri "$uri" --file "$(pwd)/$top"
+		wait "$peer" || atf_fail "unexpected loader request"
+		rm loader.pid charon.sock
+	done
+	for pass in staged broad direct; do
+		atf_check -o inline:'ready\nedge\n' cat "$pass.log"
+	done
+	atf_check -o inline:'edge\nready\ntransit\n' env LC_ALL=C sort legacy.log
+	ipsec_transit_kept
+}
+ipsec_transit_loader_cleanup()
+{
+	stop_daemon
+	[ ! -f loader.pid ] || kill "$(cat loader.pid)" 2>/dev/null || true
+}
+
+atf_test_case ipsec_transit_storage cleanup
+ipsec_transit_storage_head()
+{
+	atf_set descr "Staged transit is outside the daemon include and reserves both file names"
+}
+ipsec_transit_storage_body()
+{
+	local id legacy peer edit
+
+	export FAKE_IPSEC_OVERLAY_SYNC=yes
+	DAEMON_ARGS="--ipsec-owner host:$(printf '%064d' 1)"
+	ipsec_transit_fixture existing
+	legacy=swanctl/conf.d/arcana.route.77.conf
+	peer=swanctl/conf.d/arcana.route.78.vici
+	atf_check -o save:preview "$JGC" -n -s -c "$SOCK" $transit_route
+	atf_check -o match:'targeted load required' -o not-match:'would fail' cat preview
+	ipsec_stage_pending $transit_route
+	echo '# operator file' > "$legacy"
+	cp "$legacy" foreign
+	atf_check -s exit:1 -o ignore "$JGC" -c "$SOCK" job -w "$id"
+	atf_check cmp foreign "$legacy"
+	atf_check test ! -e "$stage"
+	rm "$legacy"
+	# A legacy claim after rename must not prevent undo of our inode.
+	touch swanctl/conf.d/alias-during-sync
+	atf_check -s exit:1 -o ignore "$JGC" -s -c "$SOCK" $transit_route
+	atf_check -o inline:'# external\n' cat "$legacy"
+	atf_check test ! -e "$stage"
+	rm "$legacy"
+	ipsec_stage_pending $transit_route
+	echo 'include conf.d/*' > "$top"
+	atf_check -s exit:1 -o ignore "$JGC" -c "$SOCK" job -w "$id"
+	atf_check test ! -e "$stage"
+	cp initial "$top"
+	atf_check -o match:done "$JGC" -s -c "$SOCK" $transit_route
+	atf_check test ! -e "$legacy"
+	atf_check -o inline:'edge.conf\nindependent.conf\n' \
+	    sh -c 'cd swanctl/conf.d && printf "%s\n" *.conf'
+	atf_check -o match:"host:$(sha256 -q "$stage")" cat preview
+	cp "$stage" saved
+	cp "$stage" "$legacy"
+	atf_check -s exit:1 -o ignore "$JGC" -s -c "$SOCK" $transit_remove
+	atf_check cmp saved "$stage"
+	atf_check cmp saved "$legacy"
+	rm "$stage"
+	# Reconstruct the exact pre-upgrade rendering.
+	sed 's/^#| //' saved > old
+	cp old "$legacy"
+	atf_check -s not-exit:0 cmp -s saved old
+	atf_check -o not-match:"host:$(sha256 -q old)" cat preview
+	# Legacy plans remain visible. Never adopt or rewrite them on stage.
+	atf_check -s exit:1 -o match:'legacy transit file' \
+	    "$JGC" -s -c "$SOCK" ipsec route-load transit internet ipsec7 reqid 77
+	ipsec_transit_refused $transit_route
+	atf_check cmp old "$legacy"
+	atf_check -o match:done "$JGC" -s -c "$SOCK" $transit_remove
+	atf_check test ! -e "$legacy"
+	sed 's/77/78/g' saved > "$peer"
+	chmod 600 "$peer"
+	ipsec_transit_refused $transit_route
+	sed -i '' 's/ipsec7/ipsec8/g' "$peer"
+	ipsec_transit_refused $transit_route
+	# A dormant parent reserves the two names across both namespaces.
+	atf_check -o not-match:'would fail' -o match:'policies = no' \
+	    "$JGC" -n -s -c "$SOCK" $stage_route
+	ipsec_transit_refused ipsec route-stage edge TrAnSiT ipsec7 reqid 77 \
+	    local-ts 10.0.1.0/24 remote-ts 10.0.2.0/24
+	cp "$peer" intact
+	for edit in '1s/transit/another/' '1s/internet/mismatch/' \
+	    's/reqid = 78/reqid = 79/' '/reqid = 78/d'; do
+		sed "$edit" intact > "$peer"
+		ipsec_transit_refused $stage_route
+	done
+	ipsec_transit_kept
+}
+ipsec_transit_storage_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case ipsec_transit_gate cleanup
 ipsec_transit_gate_head()
 {
@@ -12106,6 +12295,36 @@ ipsec_route_transit_boot_cleanup()
 	stop_daemon
 }
 
+atf_test_case ipsec_route_transit_boot_legacy cleanup
+ipsec_route_transit_boot_legacy_head()
+{
+	atf_set descr "Upgrade restores a legacy boot clone without changing the file or enrolling a watch"
+}
+ipsec_route_transit_boot_legacy_body()
+{
+	local legacy create
+
+	ipsec_transit_fixture prepare
+	create="$transit_route mtu 1380 fib 0 tunnelfib 2"
+	ipsec_boot_save
+	legacy=swanctl/conf.d/arcana.route.77.conf
+	sed 's/^#| //' saved-overlay > original
+	mv "$stage" "$legacy"
+	cat original > "$legacy"
+	ipsec_boot_run exit:0
+	atf_check -o inline:'17 77 1380 0 2' cat ipsec-current
+	atf_check -o inline:'create\ndescription\n' awk '{print $2}' writes
+	atf_check cmp original "$legacy"
+	atf_check test ! -e "$stage"
+	atf_check test ! -e ipsec-watch.conf
+	ipsec_prepare_unchanged
+	ipsec_transit_kept
+}
+ipsec_route_transit_boot_legacy_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case ipsec_route_transit_boot_refuse cleanup
 ipsec_route_transit_boot_refuse_head()
 {
@@ -12118,6 +12337,14 @@ ipsec_route_transit_boot_refuse_body()
 	ipsec_transit_fixture prepare
 	create="$transit_route mtu 1380 fib 0 tunnelfib 2"
 	ipsec_boot_save
+	second=swanctl/conf.d/arcana.route.77.conf
+	cp -p "$stage" "$second"
+	ipsec_boot_run not-exit:0
+	atf_check cmp saved-overlay "$second"
+	atf_check cmp saved-overlay "$stage"
+	atf_check test ! -e ipsec-current
+	atf_check -o empty cat writes
+	rm "$second"
 	# A second otherwise independent request would claim the same
 	# ipsec7. Catch it before either request issues a create.
 	second=swanctl/conf.d/arcana.route.78.conf
@@ -12137,8 +12364,9 @@ ipsec_route_transit_boot_refuse_body()
 	atf_check test ! -e ipsec-current
 	atf_check -o empty cat writes
 	mv "$second" other-intent
-	for fault in marker policy foreign; do
+	for fault in marker policy foreign active; do
 		case "$fault" in
+		active) sed 's/^#| //' saved-overlay > "$stage" ;;
 		marker) sed '2p' saved-overlay > "$stage" ;;
 		policy) sed 's/policies = no/policies = yes/' saved-overlay > "$stage" ;;
 		foreign) sed '1s/^# arcana route/# external route/' saved-overlay > "$stage" ;;
@@ -41516,13 +41744,17 @@ atf_init_test_cases()
 	atf_add_test_case ipsec_route_transit_ids
 	atf_add_test_case ipsec_route_transit_registered
 	atf_add_test_case ipsec_address_job
+	atf_add_test_case ipsec_transit_loader
+	atf_add_test_case ipsec_transit_storage
 	atf_add_test_case ipsec_transit_gate
 	atf_add_test_case ipsec_rc
 	atf_add_test_case ipsec_route_transit_boot
+	atf_add_test_case ipsec_route_transit_boot_legacy
 	atf_add_test_case ipsec_route_transit_boot_refuse
 	atf_add_test_case ipsec_route_transit_boot_undo
 	atf_add_test_case ipsec_route_transit_boot_recover
 	atf_add_test_case ipsec_route_transit_follow
+	atf_add_test_case ipsec_route_transit_rename
 	atf_add_test_case ipsec_route_reserved_names
 	atf_add_test_case ipsec_route_stage
 	atf_add_test_case ipsec_route_prepare

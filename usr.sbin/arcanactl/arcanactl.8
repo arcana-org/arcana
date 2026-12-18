@@ -3646,7 +3646,26 @@ removes only the child file and leaves the clone in place.
 .It Cm ipsec route-transit Ar conn child interface Cm reqid Ar n Cm local Ar address Cm remote Ar address Cm local-id Ar id Cm remote-id Ar id Cm local-ts Ar list Cm remote-ts Ar list Oo Cm mtu Ar n Cm fib Ar n Cm tunnelfib Ar n Oc
 Stage a new dedicated IKEv2 connection with one ESP tunnel child in
 a separate file named for the reqid, for example
-.Pa conf.d/arcana.route.77.conf .
+.Pa conf.d/arcana.route.77.vici .
+The verified
+.Li include conf.d/*.conf
+excludes this plan from strongSwan startup and reload.
+Each line is a comment so an accidental wider include also leaves it inert.
+Preview with
+.Fl n Fl s
+to review the scope and SHA-256 for
+.Fl -ipsec-owner
+before creating the interface.
+Use only
+.Cm route-load
+to load it.
+Never broaden the include or run a separate loader while transit is active.
+It could expose a staged responder or withdraw an active parent.
+Older
+.Pa .conf
+plans remain loadable by strongSwan and cannot use targeted control.
+Arrange a verified withdrawal before restaging.
+Changing the suffix invalidates an existing watch.
 Use the existing interface as for
 .Cm route-stage ,
 or specify the MTU and both FIBs to create a down interface as for

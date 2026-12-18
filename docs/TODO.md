@@ -89,6 +89,24 @@ and its four interface policies while preserving the unrelated GRE
 state. When a test wrapper reported failure after a successful destroy,
 Arcana flagged an uncertain outcome and did not recreate either resource.
 
+#### Isolated transit staging in 0.352.55
+
+The previous staging format exposed the dedicated responder to an
+independent strongSwan connection load before Arcana confirmed activation.
+A disposable two-peer run reproduced this while the GRE child remained
+installed. New `route-transit` plans are comment-only `.vici` files.
+Preview shows the scoped digest for the reviewed plan. Legacy transit
+`.conf` files remain in place and require verified withdrawal before
+restaging. See [UPDATING](UPDATING.md).
+
+The native `swanctl` loader submitted only GRE to a private test socket
+with the standard include, a broader wildcard and an explicit include of
+the new plan. The old rendering submitted both parents. A VNET fixture
+verified that a rename suspended reconciliation and closed the event
+stream. A periodic check recovered the subscription and updated the
+endpoints after the original file returned. These tests do not establish
+exclusive access to the running daemon.
+
 #### Deployment gates
 
 - Keep activation blocked. Verify suitable dedicated public-key identities
@@ -96,11 +114,16 @@ Arcana flagged an uncertain outcome and did not recreate either resource.
   allocator, the actual include tree and disabled route installation.
   The local certificate check does not prove peer trust. Obtain approved
   endpoints, interfaces, FIBs, MTUs and all inner addresses.
-- Establish operationally exclusive VICI ownership. Prevent independent
-  reloads and startup from adopting a staged file before verification.
-  The daemon can replace a parent by name. The agent will not claim one
-  it did not load in the current process. Test recovery after ambiguous
-  replies and an agent or daemon crash at each publication boundary.
+- Establish operationally exclusive VICI ownership. Inventory legacy
+  plans before startup. A separate reload can withdraw a VICI-only
+  parent, and the daemon can replace a parent by name. The agent will
+  not claim one it did not load in the current process. Test recovery
+  after ambiguous replies and an agent or daemon crash at each publication
+  boundary.
+- Resolve a FreeBSD network epoch wait observed during disposable
+  interface destruction. Repeat two-peer startup, targeted control,
+  retirement and cleanup with the new format in an isolated kernel
+  before enabling deployment.
 - Verify a full rc boot, fresh enrollment and interrupted creation.
   Establish safe recovery when a process dies during address setup or
   retirement. Persist validated address intent only after crash recovery

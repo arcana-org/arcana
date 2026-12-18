@@ -11,6 +11,9 @@
 
 #define	IPSEC_OVERLAY_NAME	"arcana.route.%u.conf"
 
+/* Outside the only accepted strongSwan include, the .conf glob. */
+#define	IPSEC_TRANSIT_NAME	"arcana.route.%u.vici"
+
 #define	IPSEC_BOOT_MAX	128
 
 struct work;
@@ -22,9 +25,13 @@ struct ipsec_overlay;
  * Before removing a file the caller must validate its complete rendering.
  * Retain the snapshot even on an apply error for checked undo.
  */
+const char	*ipsec_overlay_encode(struct work *, const char *, const char *);
+bool		 ipsec_overlay_decode(char *);
 const char	*ipsec_overlay_ids(struct work *, uint32_t *, size_t *);
-const char	*ipsec_overlay_read(struct work *, uint32_t,
+const char	*ipsec_overlay_read(struct work *, uint32_t, bool,
 		    struct ipsec_overlay **, const char **);
+const char	*ipsec_overlay_name(const struct ipsec_overlay *);
+bool		 ipsec_overlay_private(const struct ipsec_overlay *);
 int		 ipsec_overlay_dir(struct work *, const struct ipsec_overlay *);
 const char	*ipsec_overlay_apply(struct work *, struct ipsec_overlay *,
 		    const char *);

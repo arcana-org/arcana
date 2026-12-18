@@ -421,7 +421,7 @@ static const char *
 fragment(struct work *w, const struct arc_job_spec *sp, const char *marker,
     const struct ipsec_route_change *r)
 {
-	const char	*head, *tail, *pad;
+	const char	*head, *tail, *pad, *body;
 
 	/* One private, checked publication owns both the child and its
 	 * opt-in boot parameters. No shell or rc.conf text is evaluated. */
@@ -445,10 +445,13 @@ fragment(struct work *w, const struct arc_job_spec *sp, const char *marker,
 		tail = "        }\n    }\n}\n";
 		pad = "            ";
 	}
-	return (wfmt(w, "%s%s%s%s {\n%s    mode = tunnel\n%s    policies = no\n"
+	body = wfmt(w, "%s%s%s {\n%s    mode = tunnel\n%s    policies = no\n"
 	    "%s    reqid = %u\n%s    start_action = none\n%s    local_ts = %s\n"
-	    "%s    remote_ts = %s\n%s}\n%s", marker, head, pad, sp->child, pad,
-	    pad, pad, sp->reqid, pad, pad, r->local, pad, r->remote, pad, tail));
+	    "%s    remote_ts = %s\n%s}\n%s", head, pad, sp->child, pad,
+	    pad, pad, sp->reqid, pad, pad, r->local, pad, r->remote, pad, tail);
+	if (ipsec_overlay_private(r->overlay))
+		return (ipsec_overlay_encode(w, marker, body));
+	return (wfmt(w, "%s%s", marker, body));
 }
 
 /* Re-render and compare every byte, including comments and whitespace. */
@@ -458,15 +461,23 @@ managed(struct work *w, const struct arc_job_spec *sp, const char *marker,
 {
 	char		 local[52], remote[52], lid[254], rid[254];
 	char		 a[INET6_ADDRSTRLEN], b[INET6_ADDRSTRLEN];
-	const char	*p;
+	const char	*p, *text;
+	char		*copy;
 
-	p = strstr(r->before, "    local_ts = ");
+	text = r->before;
+	if (ipsec_overlay_private(r->overlay)) {
+		copy = wstrdup(w, text);
+		if (!ipsec_overlay_decode(copy))
+			return (false);
+		text = copy;
+	}
+	p = strstr(text, "    local_ts = ");
 	if (p == NULL || sscanf(p, " local_ts = %51s remote_ts = %51s",
 	    local, remote) != 2 || !selectors(local, remote))
 		return (false);
 	r->local = wstrdup(w, local);
 	r->remote = wstrdup(w, remote);
-	if ((p = strstr(r->before, "        version = 2\n")) != NULL) {
+	if ((p = strstr(text, "        version = 2\n")) != NULL) {
 		if (r->overlay == NULL || strcmp(local, TRANSIT) != 0 ||
 		    sscanf(p, " version = 2 unique = keep local_addrs = %45s "
 		    "remote_addrs = %45s local { auth = pubkey id = %253s } "
@@ -479,7 +490,7 @@ managed(struct work *w, const struct arc_job_spec *sp, const char *marker,
 		r->local_id = wstrdup(w, lid);
 		r->remote_id = wstrdup(w, rid);
 	}
-	if ((p = strstr(r->before, "# arcana boot")) != NULL) {
+	if ((p = strstr(text, "# arcana boot")) != NULL) {
 		if (!r->new_parent || sscanf(p, "# arcana boot mtu %4u "
 		    "fib %5u tunnelfib %5u", &r->boot_mtu, &r->boot_fib,
 		    &r->boot_tunnelfib) != 3 || r->boot_mtu < IPSEC_MTU_MIN ||
@@ -1106,7 +1117,8 @@ unchanged(const struct link_state *a, const struct link_state *b)
 	    a->tunnelfib == b->tunnelfib && same(&a->ends, &b->ends));
 }
 
-static const char *binding(struct work *, const char *);
+static const char *binding(struct work *, const struct ipsec_route_change *,
+    const char *);
 static const char *sync_owner(struct work *, const struct arc_job_spec *,
     const struct ipsec_route_change *);
 static const char *slot_read(struct work *, const char *, struct stat *);
@@ -1146,7 +1158,7 @@ set_ends(struct work *w, const struct arc_job_spec *sp,
 		struct stat sb;
 
 		text = slot_read(w, r->path, &sb);
-		if (text == NULL || (pin = binding(w, text)) == NULL ||
+		if (text == NULL || (pin = binding(w, r, text)) == NULL ||
 		    strcmp(pin, r->binding) != 0)
 			return ("IPsec watch root or child include changed");
 	}
@@ -1230,7 +1242,7 @@ fingerprint(struct work *w, const char *a, const char *b)
 }
 
 static const char *
-binding(struct work *w, const char *slot)
+binding(struct work *w, const struct ipsec_route_change *r, const char *slot)
 {
 	struct stat	 sb;
 	const char	*root;
@@ -1244,6 +1256,10 @@ binding(struct work *w, const char *slot)
 		    (intmax_t)sb.st_birthtim.tv_sec, sb.st_birthtim.tv_nsec,
 		    w->jroot);
 	}
+	/* Keep legacy registrations valid in place. A rename into or out
+	 * of the strongSwan include requires new enrollment. */
+	if (ipsec_overlay_private(r->overlay))
+		root = wfmt(w, "%s:%s", root, ipsec_overlay_name(r->overlay));
 	return (fingerprint(w, root, slot));
 }
 
@@ -1438,13 +1454,15 @@ sync_owner(struct work *w, const struct arc_job_spec *sp,
 		return (e);
 	if (r->overlay == NULL) {
 		if (!absent(w, wfmt(w, "%s/conf.d/" IPSEC_OVERLAY_NAME,
+		    opts.swanctl_dir, sp->reqid)) ||
+		    !absent(w, wfmt(w, "%s/conf.d/" IPSEC_TRANSIT_NAME,
 		    opts.swanctl_dir, sp->reqid)))
 			return ("a conflicting IPsec overlay appeared");
 		return (NULL);
 	}
 	if (!absent(w, include_path(w, sp)))
 		return ("a reserved child include appeared during sync");
-	return (ipsec_sources_check(w, sp->reqid, r->overlay, r->sources));
+	return (ipsec_sources_check(w, r->overlay, r->sources));
 }
 
 /* route-add never migrates an operator's reserved include. All other
@@ -1463,7 +1481,9 @@ load_child(struct work *w, const struct arc_job_spec *sp,
 	overlay = wfmt(w, "%s/conf.d/" IPSEC_OVERLAY_NAME, opts.swanctl_dir,
 	    sp->reqid);
 	if (!absent(w, path)) {
-		if (stage || !absent(w, overlay))
+		if (stage || !absent(w, overlay) ||
+		    !absent(w, wfmt(w, "%s/conf.d/" IPSEC_TRANSIT_NAME,
+		    opts.swanctl_dir, sp->reqid)))
 			return ("conflicting reserved child include or overlay");
 		r->path = path;
 		r->before = slot_read(w, path, sb);
@@ -1473,13 +1493,17 @@ load_child(struct work *w, const struct arc_job_spec *sp,
 	} else {
 		if (strcmp(sp->verb, "route-add") == 0)
 			return ("missing, unsafe or changed reserved child include");
-		r->path = overlay;
-		if ((e = ipsec_overlay_read(w, sp->reqid, &r->overlay,
-		    &r->before)) != NULL)
+		if ((e = ipsec_overlay_read(w, sp->reqid, transit(sp),
+		    &r->overlay, &r->before)) != NULL)
 			return (e);
 		if (r->overlay == NULL || (stage ? r->before != NULL :
 		    r->before == NULL || !managed(w, sp, marker, r)))
 			return ("missing, occupied or changed IPsec overlay");
+		r->path = wfmt(w, "%s/conf.d/%s", opts.swanctl_dir,
+		    ipsec_overlay_name(r->overlay));
+		if (ipsec_overlay_private(r->overlay) &&
+		    !(stage ? transit(sp) : r->new_parent))
+			return ("dedicated transit plan required");
 	}
 	if (adding(sp)) {
 		r->local = sp->local_ts;
@@ -1678,7 +1702,7 @@ undo_clone(struct work *w, const struct arc_job_spec *sp,
 
 	current = *r;
 	if ((e = ipsec_overlay_finish(w, r->overlay, true)) != NULL ||
-	    (e = ipsec_sources_check(w, sp->reqid, r->overlay,
+	    (e = ipsec_sources_check(w, r->overlay,
 	    r->sources)) != NULL || (e = external(w, sp)) != NULL ||
 	    (e = registration(w, sp, &current, NULL)) != NULL ||
 	    (e = connections(w, sp, &current, true)) != NULL ||
@@ -1723,7 +1747,8 @@ boot_plan(struct work *w, uint32_t id, struct boot_item *item)
 
 	sp = &item->spec;
 	r = &item->route;
-	if ((e = ipsec_overlay_read(w, id, &r->overlay, &r->before)) != NULL)
+	if ((e = ipsec_overlay_read(w, id, false, &r->overlay,
+	    &r->before)) != NULL)
 		return (e);
 	if (r->before == NULL)
 		return ("IPsec boot file disappeared");
@@ -1870,10 +1895,10 @@ publish_child(struct work *w, const struct arc_job_spec *sp,
 		return (e);
 	if (!unchanged(&got, &r->old) || !absent(w, include_path(w, sp)))
 		return ("interface or reserved include changed before confirmation");
-	if ((e = ipsec_sources_check(w, sp->reqid, r->overlay,
+	if ((e = ipsec_sources_check(w, r->overlay,
 	    r->sources)) != NULL ||
 	    (e = ipsec_overlay_apply(w, r->overlay, r->after)) != NULL ||
-	    (e = ipsec_sources_check(w, sp->reqid, r->overlay,
+	    (e = ipsec_sources_check(w, r->overlay,
 	    r->sources)) != NULL || (e = external(w, sp)) != NULL)
 		return (e);
 	if (!absent(w, include_path(w, sp)))
@@ -1907,7 +1932,7 @@ address_owner(struct work *w, const struct arc_job_spec *sp,
 	    (e = connections(w, sp, &current, false)) != NULL ||
 	    (e = still_installed(w, sp, r)) != NULL)
 		return (e);
-	root = binding(w, r->before);
+	root = binding(w, r, r->before);
 	pin = watch_pair(w, r, &r->old.ends);
 	if (root == NULL || pin == NULL || current.entry == NULL ||
 	    r->entry == NULL || strcmp(current.entry->digest,
@@ -1934,8 +1959,8 @@ static struct {
 	int			jid;
 } receipt;
 
-static bool
-delegated(struct work *w, const struct ipsec_route_change *r)
+static const char *
+owner_token(struct work *w, const char *plan)
 {
 	unsigned char	 md[EVP_MAX_MD_SIZE];
 	unsigned int	 len;
@@ -1943,18 +1968,27 @@ delegated(struct work *w, const struct ipsec_route_change *r)
 	const char	*scope;
 	size_t		 i;
 
-	/* Watches and boot configuration use the system swanctl endpoint. */
-	if (opts.ipsec_owner == NULL || opts.ipsec_vici == NULL ||
-	    strcmp(opts.ipsec_vici, "/var/run/charon.vici") != 0 ||
-	    !same_vnet(w) || (w->jail == NULL && !own_stack()) ||
-	    EVP_Digest(r->before, strlen(r->before), md, &len, EVP_sha256(),
-	    NULL) != 1 || len != 32)
-		return (false);
+	if (plan == NULL || EVP_Digest(plan, strlen(plan), md, &len,
+	    EVP_sha256(), NULL) != 1 || len != 32)
+		return (NULL);
 	for (i = 0; i < len; i++)
 		snprintf(hex + 2 * i, 3, "%02x", md[i]);
 	scope = w->jail == NULL ? "host" : wfmt(w, "jail/%s", w->jail);
-	return (!w->oom &&
-	    strcmp(opts.ipsec_owner, wfmt(w, "%s:%s", scope, hex)) == 0);
+	return (wfmt(w, "%s:%s", scope, hex));
+}
+
+static bool
+delegated(struct work *w, const struct ipsec_route_change *r)
+{
+	const char	*token;
+
+	/* Watches and boot configuration use the system swanctl endpoint. */
+	return (ipsec_overlay_private(r->overlay) && opts.ipsec_owner != NULL &&
+	    opts.ipsec_vici != NULL &&
+	    strcmp(opts.ipsec_vici, "/var/run/charon.vici") == 0 &&
+	    same_vnet(w) && (w->jail != NULL || own_stack()) &&
+	    (token = owner_token(w, r->before)) != NULL && !w->oom &&
+	    strcmp(opts.ipsec_owner, token) == 0);
 }
 
 /*
@@ -1984,7 +2018,7 @@ remember_clone(struct work *w, const struct ipsec_route_change *r)
 	current.before = r->after;
 	if (w->dry || !r->new_parent || !r->configured || r->tag == NULL ||
 	    r->after == NULL || !delegated(w, &current) ||
-	    (scope = binding(w, r->after)) == NULL)
+	    (scope = binding(w, r, r->after)) == NULL)
 		return;
 	pthread_mutex_lock(&receipt_lock);
 	memset(&created, 0, sizeof(created));
@@ -2212,7 +2246,7 @@ control_check(struct work *w, const struct arc_job_spec *sp,
 	const char		*e, *scope;
 
 	current.sync = loaded;
-	scope = binding(w, r->before);
+	scope = binding(w, r, r->before);
 	if (!delegated(w, r) || scope == NULL || strcmp(scope, dc->scope) != 0 ||
 	    !same_daemon(w, dc))
 		return ("exclusive IPsec control scope or daemon changed");
@@ -2390,11 +2424,14 @@ control_plan(struct work *w, const struct arc_job_spec *sp,
 	const char		*e;
 	int			 step;
 
+	if (!ipsec_overlay_private(r->overlay))
+		return ("legacy transit file is in the strongSwan include, "
+		    "withdraw and restage before targeted control");
 	if (!delegated(w, r))
 		return ("exclusive IPsec control requires the default socket, "
 		    "approved scope and overlay");
 	r->control = dc = wcalloc(w, 1, sizeof(*dc));
-	dc->scope = binding(w, r->before);
+	dc->scope = binding(w, r, r->before);
 	if (dc->scope == NULL || !ipsec_daemon_read(w, &dc->daemon))
 		return ("cannot pin the local strongSwan daemon");
 	if ((e = link_read(w, sp, &r->old, NULL)) != NULL)
@@ -2559,7 +2596,7 @@ route_run(struct work *w, const struct arc_job_spec *sp,
 	    (e = registration(w, sp, r, follow)) != NULL)
 		return (e);
 	if (r->watch || follow != NULL) {
-		r->binding = binding(w, r->before);
+		r->binding = binding(w, r, r->before);
 		if (r->binding == NULL || (follow != NULL &&
 		    strncmp(r->binding, follow->digest, 32) != 0))
 			return ("IPsec watch root or child include changed");
@@ -2591,9 +2628,20 @@ route_run(struct work *w, const struct arc_job_spec *sp,
 			return (e);
 		r->after = add ? fragment(w, sp, marker, r) :
 		    r->overlay != NULL ? NULL : marker;
+		if (w->dry && add && ipsec_overlay_private(r->overlay)) {
+			const char *token = owner_token(w, r->after);
+
+			if (token == NULL || w->oom)
+				return ("cannot fingerprint the transit plan");
+			step = step_begin(w, STEP_FILE, "transit plan",
+			    "review before delegation, --ipsec-owner %s", token);
+			step_end(w, step, true, NULL);
+		}
 		step = step_begin(w, STEP_FILE, "stage child",
-		    "%s %s (owner reload required): %s", add ? "add" :
-		    "remove", sp->child, add ? r->after : r->before);
+		    "%s %s (%s): %s", add ? "add" : "remove", sp->child,
+		    ipsec_overlay_private(r->overlay) ?
+		    (add ? "targeted load required" : "staged plan only") :
+		    "owner reload required", add ? r->after : r->before);
 		step_end(w, step, true, NULL);
 		*change = r;
 		if (preparing(sp) && (e = prepare_clone(w, sp, r)) != NULL)
@@ -2713,7 +2761,8 @@ ipsec_route_finish(struct work *w, const struct arc_job_spec *sp,
 		if (!unchanged(&got, &r->old))
 			return ("interface changed before confirmation");
 		if (strcmp(sp->verb, "route-add") == 0 &&
-		    (e = connections(w, sp, &current, true)) != NULL)
+		    ((e = sync_owner(w, sp, r)) != NULL ||
+		    (e = connections(w, sp, &current, true)) != NULL))
 			return (e);
 		return (installed(w, sp, r, NULL));
 	}
@@ -2734,7 +2783,7 @@ ipsec_route_finish(struct work *w, const struct arc_job_spec *sp,
 	if ((e = sync_owner(w, sp, r)) != NULL)
 		return (e);
 	if (r->binding != NULL) {
-		text = binding(w, r->before);
+		text = binding(w, r, r->before);
 		if (text == NULL || strcmp(text, r->binding) != 0 ||
 		    !same_vnet(w))
 			return ("IPsec watch root changed");
