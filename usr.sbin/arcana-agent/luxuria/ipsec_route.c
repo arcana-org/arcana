@@ -1323,6 +1323,21 @@ registration(struct work *w, const struct arc_job_spec *sp,
 		    strcmp(sp->child, a->child) != 0 ||
 		    strcmp(sp->conn, a->conn) != 0)
 			return ("another IPsec watch uses this binding");
+		/*
+		 * Only the job that suspended this binding can finish it.
+		 * An interrupted job leaves the row for explicit revocation.
+		 */
+		if (r->numbering && r->entry != NULL &&
+		    r->entry->pending != NULL) {
+			if (a->pending == NULL ||
+			    strcmp(a->pending, r->entry->pending) != 0 ||
+			    strcmp(a->digest, r->entry->digest) != 0 ||
+			    db->device != r->registry->device ||
+			    db->directory != r->registry->directory)
+				return ("pending IPsec address change was replaced");
+		} else if (a->pending != NULL && !r->unwatch)
+			return ("IPsec address change needs inspection before "
+			    "revoking and renewing the watch");
 		if (follow != NULL) {
 			if (strcmp(a->digest, follow->digest) != 0)
 				return ("IPsec watch changed");
@@ -1331,6 +1346,7 @@ registration(struct work *w, const struct arc_job_spec *sp,
 			return (NULL);
 		}
 		if (r->numbering) {
+			r->registry = db;
 			r->entry = a;
 			return (NULL);
 		}
@@ -1404,7 +1420,8 @@ save_watch(struct work *w, const struct ipsec_route_change *r)
 
 	if (w->oom || work_oom_seen())
 		return ("could not prepare IPsec watch");
-	e = ipsec_watch_save(w, opts.ipsec_watch_file, r->registry);
+	e = ipsec_watch_save(w, opts.ipsec_watch_file, r->registry,
+	    r->numbering && r->entry->pending != NULL);
 	if (e == NULL && !w->dry && (r->watch || r->unwatch))
 		ipsec_watch_wake();
 	return (e);
@@ -1926,7 +1943,6 @@ address_owner(struct work *w, const struct arc_job_spec *sp,
 	const char *e, *root, *pin;
 
 	current = *r;
-	current.entry = NULL;
 	if (!r->old.running || !same(&r->old.ends, &r->want.ends))
 		return ("watch has not reconciled the installed endpoints");
 	if ((e = registration(w, sp, &current, NULL)) != NULL ||
@@ -1944,6 +1960,39 @@ address_owner(struct work *w, const struct arc_job_spec *sp,
 	    !same_vnet(w))
 		return ("watched interface, endpoints or overlay changed");
 	return (NULL);
+}
+
+/*
+ * The watch outlives a worker crash, but the inverse does not. Suspend
+ * this row before the first ioctl, including the ones that set IFF_UP.
+ * A new job must never finish a previous job's incomplete transaction.
+ */
+static const char *
+address_suspend(struct work *w, struct ipsec_route_change *r)
+{
+
+	r->entry->pending = wfmt(w, "%08x%08x%08x%08x", arc4random(),
+	    arc4random(), arc4random(), arc4random());
+	if (r->entry->pending == NULL || w->oom)
+		return ("cannot suspend IPsec watch for address change");
+	return (save_watch(w, r));
+}
+
+/* Re-read under the change lock to retain any unrelated registrations. */
+static const char *
+address_resume(struct work *w, const struct arc_job_spec *sp,
+    const struct ipsec_route_change *r)
+{
+	struct ipsec_route_change current = *r;
+	const char *e;
+
+	if ((e = registration(w, sp, &current, NULL)) != NULL)
+		return (e);
+	current.entry->pending = NULL;
+	e = save_watch(w, &current);
+	if (e == NULL && !w->dry)
+		ipsec_watch_wake();
+	return (e);
 }
 
 /*
@@ -2684,13 +2733,18 @@ route_run(struct work *w, const struct arc_job_spec *sp,
 			.fib = r->old.fib, .tunnelfib = r->old.tunnelfib,
 		};
 
-		if ((e = address_owner(w, sp, r)) != NULL)
+		if ((e = address_owner(w, sp, r)) != NULL ||
+		    (e = ipsec_address_prepare(w, &link, sp->names.v[0],
+		    sp->names.v[1], sp->names.v[2],
+		    strcmp(sp->verb, "route-unaddress") == 0,
+		    &r->addresses)) != NULL ||
+		    (e = address_suspend(w, r)) != NULL)
 			return (e);
 		*change = r;
-		e = ipsec_address_run(w, &link, sp->names.v[0], sp->names.v[1],
-		    sp->names.v[2], strcmp(sp->verb, "route-unaddress") == 0,
-		    &r->addresses);
-		r->attempted = r->addresses != NULL;
+		r->attempted = true;
+		if (!w->dry && (e = address_owner(w, sp, r)) != NULL)
+			return (e);
+		e = ipsec_address_apply(w, r->addresses);
 		return (e != NULL || w->dry ? e : address_owner(w, sp, r));
 	}
 	if (follow != NULL && (e = registration(w, sp, r, follow)) != NULL)
@@ -2737,10 +2791,24 @@ ipsec_route_finish(struct work *w, const struct arc_job_spec *sp,
 	if (!confirm && !r->attempted)
 		return (NULL);
 	if (r->numbering) {
-		if ((confirm || strcmp(sp->verb, "route-unaddress") == 0) &&
-		    (e = address_owner(w, sp, r)) != NULL)
+		if (w->dry)
+			return (NULL);
+		if (!confirm && !ipsec_address_attempted(r->addresses))
+			return (address_resume(w, sp, r));
+		/*
+		 * Stripping our aliases can be safe after a lost SA, but
+		 * never after the transaction itself has been replaced.
+		 * Bringing the link up requires the installed child too.
+		 */
+		if (!confirm && strcmp(sp->verb, "route-address") == 0) {
+			current = *r;
+			e = registration(w, sp, &current, NULL);
+		} else
+			e = address_owner(w, sp, r);
+		if (e != NULL || (e = ipsec_address_finish(w, r->addresses,
+		    confirm)) != NULL)
 			return (e);
-		return (ipsec_address_finish(w, r->addresses, confirm));
+		return (address_resume(w, sp, r));
 	}
 	if (r->unwatch)
 		return (save_watch(w, r));

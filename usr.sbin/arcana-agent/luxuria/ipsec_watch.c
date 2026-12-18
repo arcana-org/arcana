@@ -41,6 +41,8 @@ report(const struct ipsec_watch_item *item, size_t i, bool failed, bool changed)
 		    "IPsec %s%s%s: automatic tunnel reconciliation %s",
 		    item->jail != NULL ? item->jail : "",
 		    item->jail != NULL ? "/" : "", item->interface,
+		    failed && item->pending != NULL ?
+		    "failed, interrupted address change needs inspection" :
 		    failed ? "failed, check binding and installed SAs" :
 		    changed ? "updated endpoints" : "recovered");
 	last[i].failed = failed;

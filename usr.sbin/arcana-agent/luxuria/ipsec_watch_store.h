@@ -21,6 +21,7 @@ struct ipsec_watch_item {
 	const char	*child;
 	const char	*interface;
 	const char	*digest;
+	const char	*pending;	/* address transaction, if any */
 	uint32_t	 reqid;
 };
 
@@ -39,7 +40,7 @@ struct ipsec_watch_db {
 const char	*ipsec_watch_read(struct work *, const char *,
 		    struct ipsec_watch_db *);
 const char	*ipsec_watch_save(struct work *, const char *,
-		    const struct ipsec_watch_db *);
+		    const struct ipsec_watch_db *, bool);
 
 const char	*ipsec_route_follow(struct work *, const struct ipsec_watch_item *,
 		    bool *);

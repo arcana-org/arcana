@@ -11752,16 +11752,8 @@ ipsec_boot_save()
 	: > writes
 }
 
-atf_test_case ipsec_address_job cleanup
-ipsec_address_job_head()
+ipsec_address_fixture()
 {
-	atf_set descr "Guard transit aliases against drift and verify safe inverse effects"
-}
-
-ipsec_address_job_body()
-{
-	local id cfg address unaddress attempt
-
 	ipsec_transit_active
 	cfg="transit internet ipsec7 reqid 77"
 	address="ipsec route-address $cfg inet 10.77.0.0/31 inet6 2001:db8:77::/127 linklocal fe80::1/64"
@@ -11810,14 +11802,24 @@ SCRIPT
 #!/bin/sh
 if [ "$*" = -a ]; then
 	echo 'wan0: flags=1<UP> metric 0 mtu 1500'
-	echo '	inet 100.64.1.2 netmask 0xffffff00'
+	if [ -f moved-wan ]; then
+		echo '	inet 100.64.1.62 netmask 0xffffff00'
+	else
+		echo '	inet 100.64.1.2 netmask 0xffffff00'
+	fi
 	[ ! -f conflicting-address ] ||
 	    echo '	inet 10.77.0.1 netmask 0xffffffff'
+	flags=0x8010
+	status=POINTOPOINT,MULTICAST
 	if [ -f up ]; then
-		echo 'ipsec7: flags=1008051<UP,POINTOPOINT,RUNNING,MULTICAST> metric 0 mtu 1380'
-	else
-		echo 'ipsec7: flags=8050<POINTOPOINT,RUNNING,MULTICAST> metric 0 mtu 1380'
+		flags=$((flags + 0x1000001))
+		status="UP,$status"
 	fi
+	if [ ! -f tunnel-offline ]; then
+		flags=$((flags + 0x40))
+		status="$status,RUNNING"
+	fi
+	printf 'ipsec7: flags=%x<%s> metric 0 mtu 1380\n' "$flags" "$status"
 	cat tunnel
 	echo '	reqid: 77'
 	echo '	tunnelfib: 2'
@@ -11831,13 +11833,22 @@ if [ "$*" = -a ]; then
 	[ ! -f addr6 ] || cat addr6
 	exit 0
 fi
+if [ -f pause-address ] && [ ! -f address-start-watch ]; then
+	cp ipsec-watch.conf address-start-watch || exit 1
+fi
 echo "$*" >> writes
 case "$*" in
 'ipsec7 inet6 -auto_linklocal') rm -f autoll ;;
 'ipsec7 inet6 -ifdisabled') rm -f ifdisabled ;;
 'ipsec7 inet6 -auto_linklocal -ifdisabled') rm -f autoll ifdisabled ;;
 'ipsec7 inet 10.77.0.0 10.77.0.1 netmask 255.255.255.254 alias')
-	touch up addr4 ;;
+	touch up addr4
+	if [ -f pause-address ]; then
+		echo ready > address-paused
+		while [ -f pause-address ]; do
+			sleep 0.1
+		done
+	fi ;;
 'ipsec7 inet6 fe80::1%ipsec7/64 alias') touch addrll ;;
 'ipsec7 inet6 2001:db8:77::/127 alias')
 	printf '	inet6 2001:db8:77:: prefixlen 127\n' > addr6
@@ -11850,14 +11861,40 @@ case "$*" in
 'ipsec7 inet6 auto_linklocal') touch autoll ;;
 'ipsec7 inet6 ifdisabled') touch ifdisabled ;;
 'ipsec7 inet6 ifdisabled auto_linklocal') touch ifdisabled autoll ;;
+'ipsec7 inet tunnel 100.64.1.62 192.0.2.9')
+	printf '\ttunnel inet %s --> %s\n' "$4" "$5" > tunnel
+	rm -f tunnel-offline ;;
 *) exit 1 ;;
 esac
 SCRIPT
 	chmod +x fake-helper address-routes fake-ifconfig
 	touch autoll ifdisabled
 	: > writes
+}
+
+ipsec_address_pending()
+{
+	local tab
+
+	tab=$(printf '\t')
+	atf_check -o match:"${tab}addressing-[0-9a-f]{32}$" cat "$1"
+	atf_check -o file:enrolled sed -E "s/${tab}addressing-[0-9a-f]{32}\$//" "$1"
+}
+
+atf_test_case ipsec_address_job cleanup
+ipsec_address_job_head()
+{
+	atf_set descr "Guard transit aliases against drift and verify safe inverse effects"
+}
+
+ipsec_address_job_body()
+{
+	local id cfg address unaddress attempt
+
+	ipsec_address_fixture
 	atf_check -o match:'10\.77\.0\.1' "$JGC" -n -c "$SOCK" $address
 	atf_check -o empty cat writes
+	atf_check cmp enrolled ipsec-watch.conf
 	cp ipsec-current watched-index
 	printf '18 77 1380 0 2' > ipsec-current
 	atf_check -s exit:1 -o match:'watched interface' \
@@ -11874,6 +11911,7 @@ SCRIPT
 	touch conflict-route
 	atf_check -s exit:1 -o ignore "$JGC" -s -c "$SOCK" $address
 	atf_check -o empty cat writes
+	atf_check cmp enrolled ipsec-watch.conf
 	rm conflict-route
 
 	for attempt in fail-write expiry; do
@@ -11892,6 +11930,7 @@ SCRIPT
 		atf_check test ! -f up
 		atf_check test -f ifdisabled
 		atf_check test -f autoll
+		atf_check cmp enrolled ipsec-watch.conf
 	done
 
 	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $address
@@ -11901,11 +11940,13 @@ SCRIPT
 	atf_check test -f up
 	atf_check test ! -f ifdisabled
 	atf_check test ! -f autoll
+	atf_check cmp enrolled ipsec-watch.conf
 
 	atf_check -o save:queued "$JGC" -s -q -W 30 -c "$SOCK" $unaddress
 	id=$(queued_id queued)
 	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
 	    atf_fail "unaddress did not reach confirmation"
+	ipsec_address_pending ipsec-watch.conf
 	atf_check test ! -f addr4
 	atf_check test ! -f addrll
 	atf_check test ! -f addr6
@@ -11914,6 +11955,7 @@ SCRIPT
 	atf_check test -f addr4
 	atf_check test -f addrll
 	atf_check test -f addr6
+	atf_check cmp enrolled ipsec-watch.conf
 
 	# The removal's inverse can bring the link up only with an
 	# installed child that still owns the watched tunnel.
@@ -11932,7 +11974,18 @@ SCRIPT
 	atf_check test ! -f addrll
 	atf_check test ! -f addr6
 	atf_check test ! -f up
+	ipsec_address_pending ipsec-watch.conf
+	cp ipsec-watch.conf pending-watch
 	mv installed sas
+	for attempt in "$address" "$unaddress"; do
+		atf_check -s exit:1 -o match:'IPsec address change needs inspection' \
+		    "$JGC" -s -c "$SOCK" $attempt
+	done
+	atf_check -o empty cat writes
+	atf_check cmp pending-watch ipsec-watch.conf
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" ipsec route-unwatch $cfg
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" ipsec route-watch $cfg
+	atf_check cmp enrolled ipsec-watch.conf
 	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $address
 
 	cp addr6 wanted-addr6
@@ -11992,6 +12045,120 @@ SCRIPT
 
 ipsec_address_job_cleanup()
 {
+	stop_daemon
+}
+
+atf_test_case ipsec_address_replaced cleanup
+ipsec_address_replaced_head()
+{
+	atf_set descr "A replaced IPsec address transaction cannot authorize rollback"
+}
+ipsec_address_replaced_body()
+{
+	local id cfg address unaddress
+
+	ipsec_address_fixture
+	atf_check -o save:queued "$JGC" -s -q -W 30 -c "$SOCK" $address
+	id=$(queued_id queued)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "address did not reach confirmation"
+	ipsec_address_pending ipsec-watch.conf
+	# Preserve the digest and binding but replace the transaction.
+	sed 's/addressing-[0-9a-f]*$/addressing-00000000000000000000000000000000/' \
+	    ipsec-watch.conf > replacement
+	chmod 600 replacement
+	atf_check -s not-exit:0 cmp -s replacement ipsec-watch.conf
+	cp replacement saved
+	mv replacement ipsec-watch.conf
+	: > writes
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'pending IPsec address change was replaced' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check -o empty cat writes
+	atf_check test -f up
+	atf_check test -f addr4
+	atf_check test -f addrll
+	atf_check test -f addr6
+	atf_check cmp saved ipsec-watch.conf
+}
+ipsec_address_replaced_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_address_interrupted cleanup
+ipsec_address_interrupted_head()
+{
+	atf_set descr "An interrupted transit alias write blocks endpoint reconciliation until inspection"
+}
+ipsec_address_interrupted_body()
+{
+	local id cfg address unaddress pid status
+
+	DAEMON_ARGS="--ipsec-watch 1 --ipsec-vici off"
+	ipsec_address_fixture
+	printf -- '-\tother\tchild\tipsec8\t78\t%064d\n' 0 > other-watch
+	cat other-watch >> ipsec-watch.conf
+	cp ipsec-watch.conf enrolled
+	touch pause-address
+	atf_check -o save:queued "$JGC" -s -q -W 30 -c "$SOCK" $address
+	id=$(queued_id queued)
+	wait_match '^ready$' cat address-paused ||
+	    atf_fail "the fixture did not reach the IPv4 alias write"
+	atf_check -o match:"^ *$id running" "$JGC" -c "$SOCK" jobs
+
+	# Stop only this fixture's foreground agent while its alias helper waits.
+	pid=$(cat daemon.pid)
+	kill -KILL "$pid" || atf_fail "could not interrupt the fixture agent"
+	status=0
+	wait "$pid" 2>/dev/null || status=$?
+	[ "$status" = 137 ] || atf_fail "unexpected fixture agent status $status"
+	rm -f daemon.pid s.sock pause-address
+	ipsec_address_pending address-start-watch
+	atf_check cmp address-start-watch ipsec-watch.conf
+	atf_check test -f addr4
+	atf_check test -f up
+	atf_check test ! -f addrll
+	atf_check test ! -f addr6
+	./address-routes 0 > partial-routes
+	cp ipsec-watch.conf pending-watch
+
+	# Move the wildcard local endpoint without changing the GRE child.
+	touch moved-wan tunnel-offline
+	sed '/^  transit {/,/^  }/s/^    local-host = .*/    local-host = 100.64.1.62/' \
+	    active > sas
+	: > writes
+	start_daemon
+	wait_match 'IPsec ipsec7: automatic tunnel reconciliation failed' cat daemon.out ||
+	    atf_fail "the restarted watch did not refuse to reconcile"
+	atf_check -o empty cat writes
+	atf_check cmp bound tunnel
+	atf_check cmp pending-watch ipsec-watch.conf
+	atf_check test -f addr4
+	atf_check test -f up
+	atf_check test ! -f addrll
+	atf_check test ! -f addr6
+	atf_check -o file:partial-routes ./address-routes 0
+
+	# Revoking the other registration must leave the interrupted one pending.
+	sed '$d' pending-watch > pending-alone
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" \
+	    ipsec route-unwatch other child ipsec8 reqid 78
+	atf_check cmp pending-alone ipsec-watch.conf
+	atf_check -o empty cat writes
+
+	# Simulate inspection and cleanup of the partial aliases, then re-enroll.
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" ipsec route-unwatch $cfg
+	rm -f addr4 up
+	touch ifdisabled autoll
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" ipsec route-watch $cfg
+	atf_check -o inline:'ipsec7 inet tunnel 100.64.1.62 192.0.2.9\n' cat writes
+	atf_check -o inline:'\ttunnel inet 100.64.1.62 --> 192.0.2.9\n' cat tunnel
+	atf_check -o not-match:'addressing-' cat ipsec-watch.conf
+}
+ipsec_address_interrupted_cleanup()
+{
+	rm -f pause-address
 	stop_daemon
 }
 
@@ -13640,7 +13807,7 @@ ipsec_watch_store_head()
 }
 ipsec_watch_store_body()
 {
-	local watch stop file
+	local watch stop file marker
 
 	ipsec_route_fixture
 	file=ipsec-watch.conf
@@ -13684,6 +13851,18 @@ ipsec_watch_store_body()
 	atf_check -o inline:'600\n' stat -f '%Lp' "$file"
 	atf_check -o not-match:'peer.invalid|local.invalid|100.64.1.2|192.0.2.9' cat "$file"
 	cp "$file" before
+	# Never accept a truncated, malformed or extended pending marker.
+	for marker in addressing- addressing-1234 \
+	    addressing-0123456789abcdef0123456789abcdeZ \
+	    addressing-0123456789abcdef0123456789abcdef-extra; do
+		awk -v suffix="$marker" 'NR == 2 { $0 = $0 "\t" suffix } 1' \
+		    before > "$file"
+		cp "$file" invalid
+		atf_check -s exit:1 -o match:'invalid IPsec watch file' \
+		    "$JGC" -s -c "$SOCK" $stop
+		atf_check cmp invalid "$file"
+	done
+	cp before "$file"
 	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" \
 	    ipsec route-unwatch edge different ipsec7 reqid 77
 	atf_check cmp before "$file"
@@ -41831,6 +42010,8 @@ atf_init_test_cases()
 	atf_add_test_case ipsec_route_transit_ids
 	atf_add_test_case ipsec_route_transit_registered
 	atf_add_test_case ipsec_address_job
+	atf_add_test_case ipsec_address_replaced
+	atf_add_test_case ipsec_address_interrupted
 	atf_add_test_case ipsec_transit_loader
 	atf_add_test_case ipsec_transit_storage
 	atf_add_test_case ipsec_transit_gate

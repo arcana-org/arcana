@@ -1185,6 +1185,11 @@ Use an absolute path in an existing agent-controlled directory without
 symbolic links.
 An existing registry must be a regular file owned by the agent with
 one link and mode 0600.
+During a transit address change, the agent adds a temporary transaction
+identifier to the affected row before the first live write.
+If the process stops before confirmation or verified rollback, the
+registration stays suspended across restarts.
+Other registrations remain eligible for reconciliation.
 A directory sync warning means the change is active, but may be lost
 after a crash.
 Default

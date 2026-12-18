@@ -3826,9 +3826,18 @@ Undoing
 .Cm route-unaddress
 also requires the watch and installed child to verify before restoring
 the addresses.
-After a refused inverse or an agent interruption, inspect the live
-interface, watch, installed child and FIBs before retrying or repairing
-the configuration.
+The agent suspends the endpoint watch before changing the live interface.
+A verified confirmation or rollback releases the suspension.
+After an interruption or a refused inverse, the interface may still be up
+with only some addresses installed.
+The suspended watch blocks automatic endpoint updates and new address
+jobs for this binding, including after restart.
+Inspect the interface, aliases, routes, IPv6 flags, installed child
+and FIBs, and resolve any partial changes before revoking the watch with
+.Cm route-unwatch .
+Confirm a fresh
+.Cm route-watch
+and verify its endpoints before retrying.
 .It Cm ipsec route-remove Ar conn child interface Cm reqid Ar n
 For a child added by
 .Cm route-stage

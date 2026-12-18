@@ -12,6 +12,38 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Agent 0.352.57
+
+### Inspect interrupted IPsec address changes before resuming the watch
+
+Before changing any live transit address or interface flag, the agent
+suspends the matching endpoint watch in its private registry. A verified
+confirmation or complete rollback clears the suspension. Preview leaves
+the file unchanged. The suspension covers both `route-address` and
+`route-unaddress`, including the period awaiting confirmation.
+
+If the agent exits during the change or cannot verify its inverse, the
+interface may still be up and partially numbered. A later endpoint move
+must not reconnect this partial configuration. The agent refuses further
+address changes and automatic endpoint updates on this binding. Other
+registrations remain usable.
+
+1. Identify the original host or VNET and wait for any outstanding
+   helper to exit. Check the interface index, reqid, MTU, both FIBs,
+   installed child, tunnel endpoints, aliases, IPv6 flags and routes.
+   Do not assume the last command completed.
+2. Reconcile any partial configuration under exclusive control. Keep
+   transit out of service until its state is verified. The agent does
+   not infer ownership of individual aliases after a restart.
+3. Once safe, use `ipsec route-unwatch` on the exact binding and confirm
+   a fresh `ipsec route-watch` against the verified installed child.
+   Recheck the endpoints and preview the next address change.
+
+Ordinary watch rows keep their previous format. A suspended row adds
+a final `addressing-` field with a random transaction identifier. Older
+agents reject a registry containing this field. Finish or recover any
+pending changes before downgrading. Never delete the marker by hand.
+
 ## Agent 0.352.56
 
 ### Endpoint monitoring is required for transit address changes

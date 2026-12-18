@@ -8,7 +8,8 @@
  * root, include, IKE identities and verified tunnel endpoints are recorded.
  * A row is jail (- for host), connection, child, interface, decimal
  * reqid and two 128-bit SHA-256 prefixes, separated by one tab and
- * terminated by a newline.
+ * terminated by a newline. During a live address change only, an
+ * additional field identifies the job that suspended this watch.
  */
 #include <sys/param.h>
 #include <sys/socket.h>
@@ -28,7 +29,8 @@
 #include "ipsec_watch_store.h"
 
 #define	WATCH_HEADER	"arcana-ipsec-watch 1\n"
-#define	WATCH_SIZE	(sizeof(WATCH_HEADER) + IPSEC_WATCH_MAX * 416)
+#define	WATCH_PENDING	"addressing-"
+#define	WATCH_SIZE	(sizeof(WATCH_HEADER) + IPSEC_WATCH_MAX * 464)
 #define	NAME_CHARS	"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ" \
 			"abcdefghijklmnopqrstuvwxyz_-"
 
@@ -62,6 +64,9 @@ valid(const struct ipsec_watch_db *db)
 		    strlen(s) >= IFNAMSIZ || a->reqid < 1 || a->reqid > 16383 ||
 		    a->digest == NULL || strlen(a->digest) != 64 ||
 		    strspn(a->digest, "0123456789abcdef") != 64)
+			return (false);
+		if (a->pending != NULL && (strlen(a->pending) != 32 ||
+		    strspn(a->pending, "0123456789abcdef") != 32))
 			return (false);
 		for (j = 0; j < i; j++) {
 			b = &db->items[j];
@@ -97,7 +102,13 @@ parse(struct ipsec_watch_db *db, char *text)
 		a->child = strsep(&row, "\t");
 		a->interface = strsep(&row, "\t");
 		id = strsep(&row, "\t");
-		a->digest = row;
+		a->digest = strsep(&row, "\t");
+		if (row != NULL) {
+			if (strncmp(row, WATCH_PENDING,
+			    sizeof(WATCH_PENDING) - 1) != 0)
+				return (false);
+			a->pending = row + sizeof(WATCH_PENDING) - 1;
+		}
 		if (id == NULL || *id == '0' || *id == '\0' ||
 		    id[strspn(id, "0123456789")] != '\0')
 			return (false);
@@ -227,7 +238,7 @@ out:
  */
 static const char *
 publish(struct work *w, int dfd, const char *base, const struct ipsec_watch_db *db,
-    const char *text, size_t len)
+    const char *text, size_t len, bool barrier)
 {
 	struct stat	 sb;
 	char		 tmp[64];
@@ -272,6 +283,13 @@ publish(struct work *w, int dfd, const char *base, const struct ipsec_watch_db *
 	if (fsync(dfd) != 0) {
 		int step;
 
+		/* No address ioctl may start on an unsynced suspension.
+		 * Leave the visible marker for explicit inspection. */
+		if (barrier) {
+			error = "IPsec watch suspended but directory sync "
+			    "failed, inspect before changing addresses";
+			goto published;
+		}
 		logmsg(LOG_WARNING, "IPsec watches published but directory "
 		    "sync failed: %s", strerror(errno));
 		step = step_begin(w, STEP_FILE, "IPsec watches", NULL);
@@ -279,16 +297,18 @@ publish(struct work *w, int dfd, const char *base, const struct ipsec_watch_db *
 		    "verify the registration after a restart");
 	}
 out:
-	if (old != -1)
-		close(old);
 	if (error != NULL)
 		(void)funlinkat(dfd, tmp, fd, 0);
+published:
+	if (old != -1)
+		close(old);
 	close(fd);
 	return (error);
 }
 
 const char *
-ipsec_watch_save(struct work *w, const char *path, const struct ipsec_watch_db *db)
+ipsec_watch_save(struct work *w, const char *path,
+    const struct ipsec_watch_db *db, bool barrier)
 {
 	const struct ipsec_watch_item	*a;
 	struct stat			 sb;
@@ -304,9 +324,12 @@ ipsec_watch_save(struct work *w, const char *path, const struct ipsec_watch_db *
 	len = strlcpy(text, WATCH_HEADER, WATCH_SIZE);
 	for (i = 0; i < db->n; i++) {
 		a = &db->items[i];
-		n = snprintf(text + len, WATCH_SIZE - len, "%s\t%s\t%s\t%s\t%u\t%s\n",
+		n = snprintf(text + len, WATCH_SIZE - len,
+		    "%s\t%s\t%s\t%s\t%u\t%s%s%s\n",
 		    a->jail == NULL ? "-" : a->jail, a->conn, a->child,
-		    a->interface, a->reqid, a->digest);
+		    a->interface, a->reqid, a->digest,
+		    a->pending == NULL ? "" : "\t" WATCH_PENDING,
+		    a->pending == NULL ? "" : a->pending);
 		if (n < 0 || (size_t)n >= WATCH_SIZE - len)
 			return ("IPsec watch file too large");
 		len += (size_t)n;
@@ -317,11 +340,15 @@ ipsec_watch_save(struct work *w, const char *path, const struct ipsec_watch_db *
 	    db->directory != sb.st_ino)
 		error = "IPsec watch directory changed or unavailable";
 	else if (w->dry) {
-		(void)work_dry(w, step_begin(w, STEP_FILE, "write",
-		    "host IPsec watches, %zu registrations", db->n));
+		if (barrier)
+			(void)work_dry(w, step_begin(w, STEP_FILE, "suspend",
+			    "endpoint watch until confirmation or verified rollback"));
+		else
+			(void)work_dry(w, step_begin(w, STEP_FILE, "write",
+			    "host IPsec watches, %zu registrations", db->n));
 		error = NULL;
 	} else
-		error = publish(w, dfd, base, db, text, len);
+		error = publish(w, dfd, base, db, text, len, barrier);
 	close(dfd);
 	return (error);
 }

@@ -869,7 +869,7 @@ settle(struct work *w, const struct ipsec_address_change *r,
 }
 
 const char *
-ipsec_address_run(struct work *w, const struct ipsec_address_link *link,
+ipsec_address_prepare(struct work *w, const struct ipsec_address_link *link,
     const char *v4, const char *v6, const char *ll, bool remove,
     struct ipsec_address_change **change)
 {
@@ -916,7 +916,15 @@ ipsec_address_run(struct work *w, const struct ipsec_address_link *link,
 		return (e);
 	r->current = r->before;
 	*change = r;
-	if ((e = apply(w, r, remove, false)) != NULL || w->dry)
+	return (NULL);
+}
+
+const char *
+ipsec_address_apply(struct work *w, struct ipsec_address_change *r)
+{
+	const char *e;
+
+	if ((e = apply(w, r, r->remove, false)) != NULL || w->dry)
 		return (e);
 	if ((e = settle(w, r, &r->current, false)) != NULL ||
 	    (e = read_routes(w, r, r->current.addresses, true, NULL,
@@ -925,6 +933,13 @@ ipsec_address_run(struct work *w, const struct ipsec_address_link *link,
 		return (e);
 	r->verified = true;
 	return (NULL);
+}
+
+bool
+ipsec_address_attempted(const struct ipsec_address_change *r)
+{
+
+	return (r != NULL && r->attempted);
 }
 
 const char *
