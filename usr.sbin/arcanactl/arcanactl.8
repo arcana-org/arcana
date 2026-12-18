@@ -153,6 +153,8 @@ Only
 .Cm ipsec route-add , ipsec route-stage , ipsec route-prepare ,
 .Cm ipsec route-transit , ipsec route-remove , ipsec route-sync ,
 .Cm ipsec route-watch , ipsec route-unwatch ,
+.Cm ipsec route-load , ipsec route-initiate , ipsec route-stop ,
+.Cm ipsec route-unload , ipsec route-address , ipsec route-unaddress ,
 .Cm zfs snapshot , zfs destroy , zpool scrub , zpool scrub-stop
 and
 .Cm job-cancel
@@ -3689,6 +3691,120 @@ Confirmation publishes the file without loading it.
 prevents automatic initiation but does not prevent responding after a load.
 Do not activate until both peers have verified IKE selection, the
 absence of global policies and routes, and continued GRE operation.
+.It Cm ipsec route-load Ar conn child interface Cm reqid Ar n
+Load exactly the dedicated
+.Cm route-transit
+parent and child on confirmation.
+The interface must be down, idle and unbound.
+The agent requires an explicit
+.Fl -ipsec-owner
+delegation, a verified unique local identity and a free connection name.
+Verify both peers' credentials, trust, reserved reqids, route installation
+settings and exclusive access to VICI before delegating.
+Loading permits the responder to accept authenticated requests.
+.It Cm ipsec route-initiate Ar conn child interface Cm reqid Ar n
+Initiate the one child under the named IKE with a concrete remote address.
+Use
+.Fl n Fl s
+to preview.
+With
+.Fl q Fl s Fl W Ar seconds ,
+the agent starts the child before confirmation.
+If cancelled or expired, it requests termination by numeric IKE ID only
+when the original initiator, installed child and kernel SPIs still match.
+Enroll both endpoint watches before assigning addresses.
+.It Cm ipsec route-stop Ar conn child interface Cm reqid Ar n
+Terminate the dedicated IKE by its verified numeric ID on confirmation.
+First withdraw the addresses and revoke the watches on both peers.
+The interface must be down and free of dependent routes.
+A rekey between previewing the pending job and confirmation can prevent
+termination.
+.It Cm ipsec route-unload Ar conn child interface Cm reqid Ar n
+Unload the single parent on confirmation after all matching SAs are gone.
+Stop and unload never restart a child as an inverse.
+All four control operations require safe mode for a live change.
+The agent must have loaded the parent in this process before it can
+initiate, stop or unload it.
+An uncertain response or a restart requires inspection of both peers.
+The agent never uses a global reload or takes over an existing parent.
+.It Xo
+.Cm ipsec route-address | route-unaddress
+.Ar conn child interface
+.Cm reqid Ar n
+.Cm inet Ar local Ns /31
+.Cm inet6 Ar local Ns /127
+.Cm linklocal Ar address Ns /64
+.Xc
+Configure or remove the three live addresses of a dedicated
+.Cm route-transit
+interface.
+Use
+.Fl s
+for a live change and
+.Fl j
+to select a VNET jail.
+Both commands require a confirmed endpoint watch for the exact binding,
+a verified transit overlay, and a matching installed ESP tunnel child.
+The current tunnel endpoints must agree with the watch and the SA.
+.Pp
+Specify all three literal addresses.
+The IPv4 address is unicast, outside
+.Li 0.0.0.0/8 ,
+.Li 127.0.0.0/8 ,
+.Li 169.254.0.0/16
+and
+.Li 224.0.0.0/3 .
+The other address in the
+.Li /31
+is the IPv4 point-to-point destination.
+Use an IPv6
+.Li /127
+in
+.Li 2000::/3
+or
+.Li fc00::/7 .
+Specify the link-local address in
+.Li fe80::/64
+with a nonzero host part.
+The agent supplies the interface zone.
+.Pp
+.Cm route-address
+requires an administratively down, RUNNING point-to-point interface
+with no IP addresses, IPv6 disabled and automatic link-local enabled.
+It enables IPv6, disables automatic link-local assignment, adds the
+specified addresses and verifies that the interface is up.
+It waits for IPv6 duplicate address detection to finish.
+.Cm route-unaddress
+requires the exact active set and corresponding interface settings.
+It removes that set, brings the interface down, disables IPv6 and
+enables automatic link-local assignment.
+Run it while the watch and installed child still verify.
+.Pp
+The agent checks the interface index, reqid, MTU, both FIBs, endpoints,
+and address ownership in the same network stack.
+In both families it checks all FIBs for overlapping non-default prefixes
+and unexpected routes through the interface.
+It verifies the connected routes created or removed by the kernel.
+An incomplete read blocks the change.
+These jobs are live only.
+.Pp
+Preview with
+.Fl n Fl s .
+With
+.Fl q Fl s Fl W Ar seconds ,
+inspect the live result and
+.Cm job Ar id
+before confirming with
+.Cm job Fl w Ar id .
+On failure, cancellation or expiry, the agent attempts a guarded inverse.
+It reverses only effects it can still verify on the pinned interface.
+Undoing
+.Cm route-unaddress
+also requires the watch and installed child to verify before restoring
+the addresses.
+After a refused inverse or an agent interruption, inspect the live
+interface, watch, installed child and FIBs before retrying or repairing
+the configuration.
 .It Cm ipsec route-remove Ar conn child interface Cm reqid Ar n
 For a child added by
 .Cm route-stage
@@ -3709,7 +3825,8 @@ restore the marker alone in the unchanged child include.
 First stop the dedicated child through its owner.
 An active SA prevents removal.
 Neither staging nor rollback reloads strongSwan.
-The connection owner must coordinate loading and activation separately.
+For external parents, the connection owner coordinates loading
+and activation separately.
 Do not run
 .Cm swanctl Fl -load-conns Fl -file
 on just the generated file.

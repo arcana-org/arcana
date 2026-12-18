@@ -187,6 +187,9 @@ ipsec_check(const struct arc_job_spec *sp)
 	if (sp->verb == NULL)
 		return ("ipsec: say init, start, conn, unconn, child, unchild, "
 		    "up or down");
+	if (sp->names.n != 0 && strcmp(sp->verb, "route-address") != 0 &&
+	    strcmp(sp->verb, "route-unaddress") != 0)
+		return ("ipsec: unexpected interface addresses");
 	if (strcmp(sp->verb, "init") == 0 || strcmp(sp->verb, "start") == 0)
 		return (NULL);
 	if (ipsec_route(sp)) {

@@ -49,26 +49,57 @@ Arcana staged the file and clone and followed the installed endpoints.
   MTU and FIBs, interface indices and sibling isolation. It needs
   `test_suites.FreeBSD.ipsec_vnet_lab=yes` in a disposable lab.
 
+#### Dedicated transit control and addressing in 0.352.53
+
+The agent now supports opt-in, single-parent VICI control. See
+[UPDATING](UPDATING.md) for the approval scope and recovery procedure.
+A load, stop or unload runs only after confirmation. Initiation has
+a timed inverse guarded by the daemon, IKE and child IDs and installed
+ESP SPIs. A changed or ambiguous result blocks automatic replay.
+A separate confirmed watch is required for live dual-stack addressing
+and removal. Neither operation writes address settings to boot files.
+
+The disposable two-peer FreeBSD lab exercised an existing GRE child
+and two distinct transit identities. Arcana staged, loaded, initiated,
+watched, numbered, unnumbered, stopped, unloaded and withdrew the file
+without reloading the daemon. IPv4 and IPv6 traffic crossed the link.
+Cancelling a load or stop sent no mutation. Cancelling or timing out
+initiation removed only the new IKE. Cancelling addressing restored
+the empty down interface. The harness verified stable GRE identifiers
+and global selectors, and four interface policies on each numbered
+transit clone. Both payload families also passed in FIB 1 with the
+outer tunnel in FIB 0 before and after a transit child rekey. A stop
+queued before another rekey refused the replacement child. A restarted
+agent refused to unload a parent without its original load receipt.
+
 #### Deployment gates
 
-- Keep activation blocked. The availability of dedicated identities on
-  both peers is unknown. Staging checks identity strings only. Verify
-  usable public-key identities separate from GRE, mutual trust, effective
-  include paths and reserved reqids without taking ownership of credentials.
-  A name or reqid alone cannot distinguish overlapping selectors during
-  negotiation.
-- Coordinate exclusive targeted IKE loading, activation and teardown.
-  The [VICI loader](https://github.com/strongswan/strongswan/blob/master/src/libcharon/plugins/vici/vici_config.c)
-  can replace an existing parent. The [swanctl connection loader](https://github.com/strongswan/strongswan/blob/master/src/swanctl/commands/load_conns.c)
-  can unload unrelated connections. Do not reload only the new file.
-  Verify SAD, SPD, both route families in all FIBs and GRE before and
-  after each transition, including ambiguous acknowledgments and crashes.
-- Orchestrate interface addressing and bring-up with verified rollback.
-  Test a full rc boot, interrupted creation, post-confirmation clone
-  removal, replacement detection and fresh watch enrollment after reboot.
-- Exercise actual CGNAT, lost subscriptions, multi-FIB payload routing,
-  and peer restarts.
-  Keep rollout on hold until the full path is proven with Arcana alone.
+- Keep activation blocked. Verify suitable dedicated public-key identities
+  and mutual trust on both peers, reserved reqids, a disjoint dynamic
+  allocator, the actual include tree and disabled route installation.
+  The local certificate check does not prove peer trust. Obtain approved
+  endpoints, interfaces, FIBs, MTUs and all inner addresses.
+- Establish operationally exclusive VICI ownership. Prevent independent
+  reloads and startup from adopting a staged file before verification.
+  The daemon can replace a parent by name. The agent will not claim one
+  it did not load in the current process. Test recovery after ambiguous
+  replies and an agent or daemon crash at each publication boundary.
+- Verify a full rc boot and fresh enrollment, interrupted creation and
+  safe post-confirmation clone retirement with replacement detection.
+  File removal deliberately leaves the clone down or as found. Persist
+  validated address intent only after crash recovery is proven.
+- Exercise actual CGNAT, lost subscriptions, peer restarts and routed
+  transit beyond the point-to-point peers. Verify OSPFv3 and BFD across the complete
+  Arcana procedure. Keep rollout on hold until the path is proven.
+
+#### FreeBSD L3 Geneve fallback
+
+Retain an independent fallback task behind IPsec. Add a nonmutating
+L3 creation preview including its inverse. Stage the outer tunnel FIB
+(for example `tunnelfib 1`), fixed MTU and inner `/31` and `/127` together
+before bringing the interface up. Verify timed rollback, confirmed
+persistence and boot readback. Provide guarded removal after confirmation
+that checks the same clone and refuses a replacement or a link in use.
 
 ### Other work
 

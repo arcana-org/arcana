@@ -1974,7 +1974,7 @@ routes_text(const char *fibs)
 
 /* A preparatory clone may not have addresses or be in use by any FIB. */
 static bool
-ipsec_unused(const char *ifname, const char *arg)
+ipsec_unused(const char *ifname, const char *arg, bool bound)
 {
 	struct ifaddrs	*head, *a;
 	const char	*err;
@@ -1990,7 +1990,8 @@ ipsec_unused(const char *ifname, const char *arg)
 		if (strcmp(a->ifa_name, ifname) != 0)
 			continue;
 		if (a->ifa_addr == NULL || a->ifa_addr->sa_family != AF_LINK ||
-		    (a->ifa_flags & (IFF_UP | IFF_DRV_RUNNING)) != 0 ||
+		    (a->ifa_flags & IFF_UP) != 0 ||
+		    (!bound && (a->ifa_flags & IFF_DRV_RUNNING) != 0) ||
 		    ((struct sockaddr_dl *)(void *)a->ifa_addr)->sdl_index != idx) {
 			found = false;
 			break;
@@ -2039,8 +2040,9 @@ ifq_text(const char *what, const char *ifname, const char *arg)
 		;
 	} else if (strcmp(what, "exists") == 0) {
 		out = strdup(if_nametoindex(ifname) != 0 ? "1" : "0");
-	} else if (strcmp(what, "ipsec-unused") == 0 && arg != NULL) {
-		if (ipsec_unused(ifname, arg))
+	} else if ((strcmp(what, "ipsec-unused") == 0 ||
+	    strcmp(what, "ipsec-idle") == 0) && arg != NULL) {
+		if (ipsec_unused(ifname, arg, strcmp(what, "ipsec-idle") == 0))
 			out = strdup("unused");
 	} else if (strcmp(what, "ipsec-current") == 0) {
 		unsigned int	 idx;

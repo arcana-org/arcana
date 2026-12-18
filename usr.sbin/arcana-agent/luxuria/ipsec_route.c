@@ -21,6 +21,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -30,6 +31,9 @@
 
 #include "agent.h"
 #include "ipsec_route.h"
+#include "ipsec_address.h"
+#include "ipsec_control.h"
+#include "ipsec_guard.h"
 #include "ipsec_notify.h"
 #include "ipsec_inventory.h"
 #include "ipsec_overlay.h"
@@ -55,7 +59,32 @@ struct link_state {
 	unsigned	 tunnelfib;
 };
 
+enum operation {
+	OP_NONE,
+	OP_LOAD,
+	OP_INITIATE,
+	OP_STOP,
+	OP_UNLOAD
+};
+
+struct daemon_change {
+	struct ipsec_daemon	 daemon;
+	struct ipsec_guard	*guard;
+	const char		*peers;
+	const char		*scope;
+	const char		*loaded;
+	const char		*traps;
+	uint32_t		 ike;
+	uint32_t		 child;
+	bool			 sent;
+	bool			 uncertain;
+};
+
 struct ipsec_route_change {
+	struct daemon_change		*control;
+	struct ipsec_address_change	*addresses;
+	enum operation			 op;
+	bool				 numbering;
 	struct ipsec_overlay	*overlay;
 	struct ipsec_sources	*sources;
 	struct ipsec_watch_db	*registry;
@@ -85,6 +114,7 @@ ipsec_route_pending(const struct ipsec_route_change *r)
 {
 
 	return (r != NULL && ((r->overlay != NULL && !r->sync) ||
+	    r->op == OP_STOP || r->op == OP_UNLOAD ||
 	    r->watch || r->unwatch));
 }
 
@@ -111,11 +141,35 @@ adding(const struct arc_job_spec *sp)
 	    strcmp(sp->verb, "route-stage") == 0 || preparing(sp) || transit(sp));
 }
 
+static enum operation
+operation(const struct arc_job_spec *sp)
+{
+
+	if (strcmp(sp->verb, "route-load") == 0)
+		return (OP_LOAD);
+	if (strcmp(sp->verb, "route-initiate") == 0)
+		return (OP_INITIATE);
+	if (strcmp(sp->verb, "route-stop") == 0)
+		return (OP_STOP);
+	if (strcmp(sp->verb, "route-unload") == 0)
+		return (OP_UNLOAD);
+	return (OP_NONE);
+}
+
+static bool
+numbering(const struct arc_job_spec *sp)
+{
+
+	return (strcmp(sp->verb, "route-address") == 0 ||
+	    strcmp(sp->verb, "route-unaddress") == 0);
+}
+
 bool
 ipsec_route(const struct arc_job_spec *sp)
 {
 
-	return (sp->verb != NULL && (adding(sp) ||
+	return (sp->verb != NULL && (adding(sp) || numbering(sp) ||
+	    operation(sp) != OP_NONE ||
 	    strcmp(sp->verb, "route-remove") == 0 ||
 	    strcmp(sp->verb, "route-watch") == 0 ||
 	    strcmp(sp->verb, "route-unwatch") == 0 ||
@@ -351,6 +405,12 @@ ipsec_route_check(const struct arc_job_spec *sp)
 			    "selectors, endpoints and distinct DNS-style IKE IDs");
 	} else if (sp->local_ts != NULL || sp->remote_ts != NULL)
 		return ("ipsec: selectors belong to a new child");
+	if (numbering(sp)) {
+		if (sp->names.n != 3 || sp->names.v == NULL)
+			return ("ipsec: specify all three interface addresses");
+		return (ipsec_address_check(sp->names.v[0], sp->names.v[1],
+		    sp->names.v[2]));
+	}
 	return (NULL);
 }
 
@@ -517,13 +577,16 @@ same_vnet(struct work *w)
 }
 
 static ucl_object_t *
-listing(struct work *w, const char *what, const char *event, const char *kids)
+listing(struct work *w, const struct ipsec_route_change *r,
+    const char *what, const char *event, const char *kids)
 {
 	struct execres	 res;
 	ucl_object_t	*list;
 	char		*argv[] = { (char *)(uintptr_t)opts.swanctl_bin,
 	    (char *)(uintptr_t)what, (char *)(uintptr_t)"--pretty", NULL };
 
+	if (r->control != NULL)
+		return (ipsec_control_list(w, &r->control->daemon, what));
 	if (!same_vnet(w))
 		return (NULL);
 	exec_set_limit(JAIL_READ_SEC);
@@ -649,6 +712,36 @@ reserved_name(const struct arc_job_spec *sp, const ucl_object_t *obj)
 	    strcasecmp(name, sp->child) == 0);
 }
 
+static const char *fingerprint(struct work *, const char *, const char *);
+
+/* Pin unrelated loaded configuration and traps, even for inactive IKEs. */
+static bool
+preserved(struct work *w, const ucl_object_t *list, const char *skip,
+    const char **pin)
+{
+	const ucl_object_t	*c;
+	ucl_object_iter_t	 it;
+	const char		*hash;
+	char			*json;
+
+	it = NULL;
+	hash = "";
+	while ((c = ucl_object_iterate(list, &it, true)) != NULL) {
+		if (skip != NULL && is(c, "name", skip))
+			continue;
+		json = (char *)ucl_object_emit(c, UCL_EMIT_JSON_COMPACT);
+		if (json == NULL)
+			return (false);
+		hash = fingerprint(w, hash, json);
+		free(json);
+		if (hash == NULL)
+			return (false);
+	}
+	if (*pin == NULL)
+		*pin = hash;
+	return (strcmp(hash, *pin) == 0);
+}
+
 /* A reused name or reqid, even under another IKE, is ambiguous. */
 static const char *
 connections(struct work *w, const struct arc_job_spec *sp,
@@ -660,7 +753,7 @@ connections(struct work *w, const struct arc_job_spec *sp,
 	unsigned		 parents, matches;
 	bool			 ours, conflict;
 
-	list = listing(w, "--list-conns", "list-conn event", "children");
+	list = listing(w, r, "--list-conns", "list-conn event", "children");
 	if (list == NULL)
 		return ("cannot verify loaded strongSwan connections");
 	if (!r->new_parent && (r->binding != NULL || r->overlay != NULL ||
@@ -670,7 +763,8 @@ connections(struct work *w, const struct arc_job_spec *sp,
 		return ("expected distinct, explicit IKE identities");
 	}
 	parents = matches = 0;
-	conflict = false;
+	conflict = r->control != NULL &&
+	    !preserved(w, list, sp->conn, &r->control->loaded);
 	it = NULL;
 	while ((c = ucl_object_iterate(list, &it, true)) != NULL) {
 		ours = is(c, "name", sp->conn);
@@ -723,9 +817,11 @@ connections(struct work *w, const struct arc_job_spec *sp,
 		    "cannot verify a distinct transit IKE, child and reqid" :
 		    "expected one external IKEv2 connection and an "
 		    "unambiguous child name and reqid");
-	list = listing(w, "--list-pols", "list-policy event", "children");
+	list = listing(w, r, "--list-pols", "list-policy event", "children");
 	if (list == NULL)
 		return ("cannot verify strongSwan trap policies");
+	if (r->control != NULL && !preserved(w, list, NULL, &r->control->traps))
+		conflict = true;
 	it = NULL;
 	while ((c = ucl_object_iterate(list, &it, true)) != NULL)
 		if (is(c, "child", sp->child) || (r->new_parent &&
@@ -752,7 +848,7 @@ installed(struct work *w, const struct arc_job_spec *sp,
 	bool			 match, used;
 	const char		*error;
 
-	list = listing(w, "--list-sas", "list-sa event", "child-sas");
+	list = listing(w, r, "--list-sas", "list-sa event", "child-sas");
 	if (list == NULL)
 		return ("cannot verify installed strongSwan SAs");
 	error = NULL;
@@ -861,7 +957,9 @@ link_verify(struct work *w, const struct arc_job_spec *sp, struct link_state *ls
 	return (!w->oom && strcmp(res.out, expected) == 0);
 }
 
-enum link_query { LINK_BOUND, LINK_MISSING, LINK_CLONE, LINK_OPTIONAL };
+enum link_query {
+	LINK_BOUND, LINK_MISSING, LINK_CLONE, LINK_OPTIONAL, LINK_CONTROL
+};
 
 /*
  * Use the same VNET for addresses, reqid ownership and readback.  A
@@ -939,8 +1037,12 @@ link_scan(struct work *w, const struct arc_job_spec *sp, struct link_state *ls,
 		    address(target->af, src, addr)) {
 			if (!current && strcmp(addr, target->local) == 0 &&
 			    strstr(line, "tentative") == NULL &&
-			    strstr(line, "duplicated") == NULL)
+			    strstr(line, "duplicated") == NULL &&
+			    strstr(line, "detached") == NULL) {
+				if (query == LINK_CONTROL && local)
+					return ("ambiguous local tunnel address");
 				local = true;
+			}
 			if (strcmp(addr, target->remote) == 0)
 				remote = true;
 		}
@@ -975,7 +1077,9 @@ link_scan(struct work *w, const struct arc_job_spec *sp, struct link_state *ls,
 		return (NULL);
 	if (!found || !bound)
 		return ("expected an existing ipsec interface with this reqid");
-	if (target != NULL && target->af != AF_UNSPEC && (!local || remote))
+	if (target != NULL && target->af != AF_UNSPEC &&
+	    (remote || (!local && (query != LINK_CONTROL ||
+	    target->local[0] != '\0'))))
 		return ("tunnel endpoints do not match local address ownership");
 	if (!link_verify(w, sp, ls))
 		return ("cannot verify IPsec interface index, reqid, MTU or FIBs");
@@ -1165,7 +1269,7 @@ registration(struct work *w, const struct arc_job_spec *sp,
 	r->watch = strcmp(sp->verb, "route-watch") == 0;
 	if (r->watch && opts.ipsec_watch_s == 0)
 		return ("IPsec watches are disabled");
-	if (!r->watch && !r->unwatch && follow == NULL &&
+	if (!r->watch && !r->unwatch && !r->numbering && follow == NULL &&
 	    lstat(opts.ipsec_watch_file, &sb) != 0 && errno == ENOENT)
 		return (NULL);
 	db = wcalloc(w, 1, sizeof(*db));
@@ -1204,6 +1308,10 @@ registration(struct work *w, const struct arc_job_spec *sp,
 			r->entry = a;
 			return (NULL);
 		}
+		if (r->numbering) {
+			r->entry = a;
+			return (NULL);
+		}
 		if (!r->unwatch)
 			return ("IPsec watch active, revoke with route-unwatch first");
 		db->n--;
@@ -1211,7 +1319,7 @@ registration(struct work *w, const struct arc_job_spec *sp,
 		r->registry = db;
 		return (NULL);
 	}
-	if (follow != NULL || r->unwatch)
+	if (follow != NULL || r->unwatch || r->numbering)
 		return ("no matching IPsec watch");
 	if (r->watch) {
 		if (db->n == IPSEC_WATCH_MAX)
@@ -1394,12 +1502,14 @@ load_child(struct work *w, const struct arc_job_spec *sp,
  * index again after the dump. A dump cannot exclude a concurrent edit.
  */
 static bool
-unused(struct work *w, const struct arc_job_spec *sp, unsigned index)
+idle_link(struct work *w, const struct arc_job_spec *sp, unsigned index,
+    bool bound)
 {
 	struct execres	 res;
 	char		*argv[] = { (char *)(uintptr_t)opts.helper_bin,
 	    (char *)(uintptr_t)"--scope-helper", wfmt(w, "%d", w->jid),
-	    (char *)(uintptr_t)"ipsec-unused", (char *)(uintptr_t)sp->interface,
+	    (char *)(uintptr_t)(bound ? "ipsec-idle" : "ipsec-unused"),
+	    (char *)(uintptr_t)sp->interface,
 	    wfmt(w, "%u", index), NULL };
 
 	if (!same_vnet(w))
@@ -1425,7 +1535,7 @@ owned_clone(struct work *w, const struct arc_job_spec *sp,
 	struct link_state	 got;
 	const char		*e;
 
-	if (r->initial.index == 0 || !unused(w, sp, r->initial.index))
+	if (r->initial.index == 0 || !idle_link(w, sp, r->initial.index, false))
 		return ("cannot verify that the new IPsec interface is unused");
 	if ((e = link_scan(w, sp, &got, NULL, LINK_CLONE)) != NULL)
 		return (e);
@@ -1498,7 +1608,7 @@ prepare_clone(struct work *w, const struct arc_job_spec *sp,
 		if (e != NULL || !unbound(&r->initial) ||
 		    (r->initial.reqid != 0 && r->initial.reqid <= 16383) ||
 		    r->initial.description != NULL ||
-		    !unused(w, sp, r->initial.index) ||
+		    !idle_link(w, sp, r->initial.index, false) ||
 		    link_scan(w, sp, &now, NULL, LINK_CLONE) != NULL ||
 		    !unchanged(&now, &r->initial) || !unbound(&now) ||
 		    now.description != NULL)
@@ -1771,6 +1881,466 @@ publish_child(struct work *w, const struct arc_job_spec *sp,
 	return (ipsec_overlay_finish(w, r->overlay, true));
 }
 
+/* Number only a watched, installed pair. A stale watch is not authority
+ * to bring an interface back up during undo. */
+static const char *
+address_owner(struct work *w, const struct arc_job_spec *sp,
+    const struct ipsec_route_change *r)
+{
+	struct ipsec_route_change current;
+	const char *e, *root, *pin;
+
+	current = *r;
+	current.entry = NULL;
+	if (!r->old.running || !same(&r->old.ends, &r->want.ends))
+		return ("watch has not reconciled the installed endpoints");
+	if ((e = registration(w, sp, &current, NULL)) != NULL ||
+	    (e = ipsec_overlay_finish(w, r->overlay, true)) != NULL ||
+	    (e = sync_owner(w, sp, r)) != NULL ||
+	    (e = connections(w, sp, &current, false)) != NULL ||
+	    (e = still_installed(w, sp, r)) != NULL)
+		return (e);
+	root = binding(w, r->before);
+	pin = watch_pair(w, r, &r->old.ends);
+	if (root == NULL || pin == NULL || current.entry == NULL ||
+	    r->entry == NULL || strcmp(current.entry->digest,
+	    r->entry->digest) != 0 || strncmp(current.entry->digest,
+	    root, 32) != 0 || strcmp(current.entry->digest + 32, pin) != 0 ||
+	    !same_vnet(w))
+		return ("watched interface, endpoints or overlay changed");
+	return (NULL);
+}
+
+/*
+ * VICI load-conn has replacement semantics and no compare-and-swap.
+ * Require an explicit exclusive writer for exactly one scoped overlay.
+ * Only that agent process may operate on the parent it actually loaded.
+ * Never infer ownership from a name, or recover it from list-conns, which
+ * omits policies and the reqid. A dry run can race with publication.
+ */
+static pthread_mutex_t receipt_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+	struct ipsec_daemon	daemon;
+	char			scope[33];
+	unsigned		index, mtu, fib, tunnelfib;
+	char			description[256];
+	int			jid;
+} receipt;
+
+static bool
+delegated(struct work *w, const struct ipsec_route_change *r)
+{
+	unsigned char	 md[EVP_MAX_MD_SIZE];
+	unsigned int	 len;
+	char		 hex[65];
+	const char	*scope;
+	size_t		 i;
+
+	/* Watches and boot configuration use the system swanctl endpoint. */
+	if (opts.ipsec_owner == NULL || opts.ipsec_vici == NULL ||
+	    strcmp(opts.ipsec_vici, "/var/run/charon.vici") != 0 ||
+	    !same_vnet(w) || (w->jail == NULL && !own_stack()) ||
+	    EVP_Digest(r->before, strlen(r->before), md, &len, EVP_sha256(),
+	    NULL) != 1 || len != 32)
+		return (false);
+	for (i = 0; i < len; i++)
+		snprintf(hex + 2 * i, 3, "%02x", md[i]);
+	scope = w->jail == NULL ? "host" : wfmt(w, "jail/%s", w->jail);
+	return (!w->oom &&
+	    strcmp(opts.ipsec_owner, wfmt(w, "%s:%s", scope, hex)) == 0);
+}
+
+/* Only public metadata is requested. Do not log the listing or accept a
+ * wildcard, a certificate shared across SANs or an ambiguous private key. */
+static bool
+local_identity(struct work *w, const char *id)
+{
+	struct execres	 res;
+	char		*argv[] = { (char *)(uintptr_t)opts.swanctl_bin,
+	    (char *)(uintptr_t)"--list-certs", (char *)(uintptr_t)"--type",
+	    (char *)(uintptr_t)"x509", (char *)(uintptr_t)"--uri",
+	    wfmt(w, "unix://%s", opts.ipsec_vici), NULL };
+	char		*text, *line;
+	unsigned	 matches;
+	bool		 san, key, before, after, cert;
+
+	if (!same_vnet(w))
+		return (false);
+	exec_set_limit(JAIL_READ_SEC);
+	if (run_read_private(w, argv, &res) != 0 || res.truncated ||
+	    res.out == NULL || strlen(res.out) != res.outlen || !same_vnet(w))
+		return (false);
+	text = wstrdup(w, res.out);
+	matches = 0;
+	cert = san = key = before = after = false;
+	while ((line = strsep(&text, "\n")) != NULL) {
+		line += strspn(line, " \t");
+		if (strncmp(line, "subject:", 8) == 0) {
+			if (cert && san && key && before && after)
+				matches++;
+			cert = true;
+			san = key = before = after = false;
+		} else if (strncmp(line, "altNames:", 9) == 0) {
+			line += 9;
+			san = strcasecmp(line + strspn(line, " \t"), id) == 0;
+		} else if (strncmp(line, "validity:", 9) == 0)
+			before = strstr(line, "not before") != NULL &&
+			    strstr(line, ", ok") != NULL;
+		else if (strncmp(line, "not after ", 10) == 0)
+			after = strstr(line, ", ok") != NULL;
+		else if (strncmp(line, "pubkey:", 7) == 0)
+			key = strstr(line, ", has private key") != NULL;
+	}
+	if (cert && san && key && before && after)
+		matches++;
+	return (matches == 1);
+}
+
+static uint32_t
+unique_id(const ucl_object_t *o)
+{
+	const ucl_object_t *v;
+	int64_t id;
+
+	v = ucl_object_lookup(o, "uniqueid");
+	if (v == NULL || ucl_object_type(v) != UCL_INT)
+		return (0);
+	id = ucl_object_toint(v);
+	return (id > 0 && id <= UINT32_MAX ? (uint32_t)id : 0);
+}
+
+static uint32_t
+spi(const ucl_object_t *o, const char *key)
+{
+	const char *s;
+
+	s = field(o, key);
+	if (s == NULL || strlen(s) != 8 ||
+	    strspn(s, "0123456789abcdefABCDEF") != 8)
+		return (0);
+	return ((uint32_t)strtoul(s, NULL, 16));
+}
+
+/* Pin every unrelated IKE and child ID across the request. For the
+ * target require one child, the same endpoints and both kernel SPIs. */
+static bool
+control_inventory(struct work *w, const struct arc_job_spec *sp,
+    const struct ipsec_route_change *r, const struct ipsec_guard *guard,
+    const struct tunnel *pair, uint32_t *ike)
+{
+	struct daemon_change	*dc = r->control;
+	ucl_object_t		*list;
+	const ucl_object_t	*c, *ch;
+	ucl_object_iter_t	 it, kt;
+	struct tunnel		 ends;
+	const char		*peers;
+	uint32_t		 id, child, tid, cid;
+	bool			 ours, valid, any;
+
+	list = listing(w, r, "--list-sas", "list-sa event", "child-sas");
+	if (list == NULL)
+		return (false);
+	valid = false;
+	peers = "";
+	tid = cid = 0;
+	it = NULL;
+	while ((c = ucl_object_iterate(list, &it, true)) != NULL) {
+		if (!is(c, "state", "ESTABLISHED") || (id = unique_id(c)) == 0 ||
+		    field(c, "name") == NULL)
+			goto out;
+		ours = is(c, "name", sp->conn);
+		if (ours) {
+			if (pair == NULL || tid != 0 ||
+			    (dc->ike != 0 && id != dc->ike) ||
+			    (r->op == OP_INITIATE && !is(c, "initiator", "yes")) ||
+			    !is(c, "local-id", r->local_id) ||
+			    !is(c, "remote-id", r->remote_id) ||
+			    !endpoints(&ends, field(c, "local-host"),
+			    field(c, "remote-host")) || !same(pair, &ends))
+				goto out;
+			tid = id;
+		} else if ((peers = fingerprint(w, peers, wfmt(w, "%u:%s",
+		    id, field(c, "name")))) == NULL)
+			goto out;
+		kt = NULL;
+		any = false;
+		while ((ch = ucl_object_iterate(ucl_object_lookup(c,
+		    "children"), &kt, true)) != NULL) {
+			if (!is(ch, "state", "INSTALLED") ||
+			    (child = unique_id(ch)) == 0 || field(ch, "name") == NULL)
+				goto out;
+			any = true;
+			if (ours) {
+				if (cid != 0 || !is(ch, "name", sp->child) ||
+				    !matches_ts(ch, r) ||
+				    !ipsec_guard_spis(guard, spi(ch, "spi-in"),
+				    spi(ch, "spi-out")) ||
+				    (dc->child != 0 && child != dc->child))
+					goto out;
+				cid = child;
+			} else if ((peers = fingerprint(w, peers, wfmt(w,
+			    "%u:%s", child, field(ch, "name")))) == NULL)
+				goto out;
+		}
+		if (!any)
+			goto out;
+	}
+	if ((pair != NULL) != (tid != 0 && cid != 0) ||
+	    (dc->peers != NULL && strcmp(dc->peers, peers) != 0))
+		goto out;
+	dc->peers = peers;
+	if (pair != NULL)
+		dc->child = cid;
+	*ike = tid;
+	valid = true;
+out:
+	ucl_object_unref(list);
+	return (valid);
+}
+
+static bool
+same_daemon(struct work *w, const struct daemon_change *dc)
+{
+	struct ipsec_daemon d;
+
+	return (ipsec_daemon_read(w, &d) && ipsec_daemon_same(&dc->daemon, &d));
+}
+
+static const char *
+control_check(struct work *w, const struct arc_job_spec *sp,
+    const struct ipsec_route_change *r, bool loaded, bool active, uint32_t *ike)
+{
+	struct ipsec_route_change current = *r;
+	struct daemon_change	*dc = r->control;
+	struct ipsec_guard	*g;
+	struct tunnel		 pair = { 0 }, expected = { 0 };
+	struct link_state	 got;
+	const char		*e, *scope;
+
+	current.sync = loaded;
+	scope = binding(w, r->before);
+	if (!delegated(w, r) || scope == NULL || strcmp(scope, dc->scope) != 0 ||
+	    !same_daemon(w, dc))
+		return ("exclusive IPsec control scope or daemon changed");
+	expected.af = strchr(r->local_addr, ':') != NULL ||
+	    strchr(r->remote_addr, ':') != NULL ? AF_INET6 : AF_INET;
+	if ((strcmp(r->local_addr, "%any") != 0 && !address(expected.af,
+	    r->local_addr, expected.local)) ||
+	    (strcmp(r->remote_addr, "%any") != 0 && !address(expected.af,
+	    r->remote_addr, expected.remote)))
+		return ("invalid transit endpoints");
+	if ((e = registration(w, sp, &current, NULL)) != NULL ||
+	    (e = ipsec_overlay_finish(w, r->overlay, true)) != NULL ||
+	    (e = sync_owner(w, sp, r)) != NULL ||
+	    (e = connections(w, sp, &current, !loaded)) != NULL ||
+	    (e = installed(w, sp, r, active ? &pair : NULL)) != NULL ||
+	    (e = link_scan(w, sp, &got, active ? &pair :
+	    (r->op == OP_INITIATE || r->op == OP_LOAD) ? &expected : NULL,
+	    LINK_CONTROL)) != NULL)
+		return (e);
+	if (active && ((expected.local[0] != '\0' &&
+	    strcmp(expected.local, pair.local) != 0) ||
+	    (expected.remote[0] != '\0' &&
+	    strcmp(expected.remote, pair.remote) != 0)))
+		return ("installed addresses differ from fixed transit endpoints");
+	if (got.up || got.addressed || !unchanged(&got, &r->old) ||
+	    got.running != r->old.running ||
+	    (got.description == NULL) != (r->old.description == NULL) ||
+	    (got.description != NULL && (strlen(got.description) >=
+	    sizeof(receipt.description) ||
+	    strcmp(got.description, r->old.description) != 0)) ||
+	    !idle_link(w, sp, got.index, true))
+		return ("transit interface changed, in use or not down");
+	if ((e = ipsec_guard_read(w, sp->reqid, active ? pair.local : NULL,
+	    active ? pair.remote : NULL, &g)) != NULL)
+		return (e);
+	if (dc->guard != NULL && !ipsec_guard_same(dc->guard, g))
+		return ("unrelated IPsec state, target SAs or routes changed");
+	if (!control_inventory(w, sp, r, g, active ? &pair : NULL, ike) ||
+	    !same_daemon(w, dc) || !same_vnet(w))
+		return ("cannot verify IKE, child, daemon or kernel SPI ownership");
+	if (dc->guard == NULL || active)
+		dc->guard = g;
+	return (NULL);
+}
+
+static enum ipsec_control_result
+control_request(struct work *w, const struct arc_job_spec *sp,
+    const struct ipsec_route_change *r, enum ipsec_control_action action)
+{
+	struct arc_job_spec spec = {
+		.has_kind = true, .kind = ARC_JOB_KIND_IPSEC, .safe = true,
+		.verb = "route-transit", .conn = sp->conn, .child = sp->child,
+		.interface = sp->interface, .jail = sp->jail,
+		.has_reqid = true, .reqid = sp->reqid,
+		.tunnel_local = r->local_addr, .tunnel_remote = r->remote_addr,
+		.local_id = r->local_id, .remote_id = r->remote_id,
+		.local_ts = r->local, .remote_ts = r->remote,
+	};
+
+	return (ipsec_control(w, &spec, action,
+	    action == IPSEC_TERMINATE ? r->control->ike : 0, &r->control->daemon));
+}
+
+static bool
+claimed(struct work *w, const struct ipsec_route_change *r)
+{
+	bool ok;
+
+	pthread_mutex_lock(&receipt_lock);
+	ok = receipt.index == r->old.index && receipt.jid == w->jid &&
+	    receipt.mtu == r->old.mtu && receipt.fib == r->old.fib &&
+	    receipt.tunnelfib == r->old.tunnelfib &&
+	    strcmp(receipt.description, r->old.description == NULL ?
+	    "" : r->old.description) == 0 &&
+	    strcmp(receipt.scope, r->control->scope) == 0 &&
+	    ipsec_daemon_same(&receipt.daemon, &r->control->daemon);
+	pthread_mutex_unlock(&receipt_lock);
+	return (ok);
+}
+
+/* An acknowledgement alone is insufficient. A lost reply never
+ * authorizes an inverse against an SA we cannot prove we initiated. */
+static const char *
+control_toggle(struct work *w, const struct arc_job_spec *sp,
+    const struct ipsec_route_change *r, bool start)
+{
+	struct daemon_change	*dc = r->control;
+	enum ipsec_control_result result;
+	uint32_t		 ike;
+	const char		*e;
+
+	if (!claimed(w, r))
+		return ("no matching IPsec load receipt");
+	if ((e = control_check(w, sp, r, true, !start, &ike)) != NULL)
+		return (e);
+	if (!start && (ike == 0 || ike != dc->ike))
+		return ("refusing to terminate a replacement IKE");
+	result = control_request(w, sp, r, start ? IPSEC_INITIATE :
+	    IPSEC_TERMINATE);
+	if (result == IPSEC_CONTROL_UNSENT)
+		return ("IPsec request not sent");
+	dc->sent = dc->uncertain = true;
+	e = control_check(w, sp, r, true, start, &ike);
+	if (result != IPSEC_CONTROL_OK)
+		return ("unverified IKE response, inspect daemon and kernel state");
+	if (e != NULL)
+		return (e);
+	dc->ike = ike;
+	dc->uncertain = false;
+	return (NULL);
+}
+
+static const char *
+control_plan(struct work *w, const struct arc_job_spec *sp,
+    struct ipsec_route_change *r, struct ipsec_route_change **change)
+{
+	struct daemon_change	*dc;
+	const char		*e;
+	int			 step;
+
+	if (!delegated(w, r))
+		return ("exclusive IPsec control requires the default socket, "
+		    "approved scope and overlay");
+	r->control = dc = wcalloc(w, 1, sizeof(*dc));
+	dc->scope = binding(w, r->before);
+	if (dc->scope == NULL || !ipsec_daemon_read(w, &dc->daemon))
+		return ("cannot pin the local strongSwan daemon");
+	if ((e = link_read(w, sp, &r->old, NULL)) != NULL)
+		return (e);
+	if (r->boot_mtu != 0 && (r->boot_mtu != r->old.mtu ||
+	    r->boot_fib != r->old.fib || r->boot_tunnelfib != r->old.tunnelfib))
+		return ("transit MTU or FIB differs from boot configuration");
+	if (r->op == OP_LOAD) {
+		if (!unbound(&r->old))
+			return ("load requires a down, unbound interface");
+	} else if (!claimed(w, r))
+		return ("no matching IPsec load receipt, refusing adoption");
+	if (r->op == OP_INITIATE && strcmp(r->remote_addr, "%any") == 0)
+		return ("a dynamic responder cannot initiate");
+	if ((r->op == OP_LOAD || r->op == OP_INITIATE) &&
+	    !local_identity(w, r->local_id))
+		return ("cannot verify one current dedicated local identity");
+	if ((e = control_check(w, sp, r, r->op != OP_LOAD,
+	    r->op == OP_STOP, &dc->ike)) != NULL)
+		return (e);
+	step = step_begin(w, STEP_DAEMON, sp->verb, "%s/%s on %s, reqid %u, %s",
+	    sp->conn, sp->child, sp->interface, sp->reqid,
+	    r->op == OP_INITIATE ? "undo by verified IKE ID" :
+	    "only on confirmation");
+	*change = r;
+	e = !w->dry && r->op == OP_INITIATE ? control_toggle(w, sp, r, true) :
+	    NULL;
+	step_end(w, step, e == NULL, "%s", e == NULL ? "verified" : e);
+	return (e);
+}
+
+static const char *
+control_finish(struct work *w, const struct arc_job_spec *sp,
+    const struct ipsec_route_change *r, bool confirm)
+{
+	struct daemon_change	*dc = r->control;
+	enum ipsec_control_result result;
+	const char		*e;
+	uint32_t		 ike;
+	bool			 load;
+	int			 step;
+
+	if (w->dry) {
+		step = step_begin(w, STEP_DAEMON, "undo", "%s",
+		    r->op == OP_INITIATE ? "terminate verified new IKE by ID" :
+		    "discard pending request");
+		step_end(w, step, true, NULL);
+		return (NULL);
+	}
+	if (dc->uncertain)
+		return ("IPsec outcome uncertain, inspect before recovery");
+	if (!confirm) {
+		if (!dc->sent)
+			return (NULL);
+		if (r->op == OP_INITIATE)
+			return (control_toggle(w, sp, r, false));
+		return ("cannot reverse a published IPsec request");
+	}
+	if (r->op == OP_INITIATE)
+		return (control_check(w, sp, r, true, true, &ike));
+	if (r->op == OP_STOP)
+		return (control_toggle(w, sp, r, false));
+	load = r->op == OP_LOAD;
+	if (load ? !local_identity(w, r->local_id) : !claimed(w, r))
+		return ("IPsec identity or load receipt changed");
+	if ((e = control_check(w, sp, r, !load, false, &ike)) != NULL)
+		return (e);
+	result = control_request(w, sp, r, load ? IPSEC_LOAD : IPSEC_UNLOAD);
+	if (result == IPSEC_CONTROL_UNSENT)
+		return ("IPsec request not sent");
+	dc->sent = dc->uncertain = true;
+	pthread_mutex_lock(&receipt_lock);
+	memset(&receipt, 0, sizeof(receipt));
+	pthread_mutex_unlock(&receipt_lock);
+	e = control_check(w, sp, r, load, false, &ike);
+	if (result != IPSEC_CONTROL_OK)
+		return ("unverified connection response, inspect daemon and kernel state");
+	if (e != NULL)
+		return (e);
+	if (load) {
+		pthread_mutex_lock(&receipt_lock);
+		receipt.daemon = dc->daemon;
+		receipt.mtu = r->old.mtu;
+		receipt.fib = r->old.fib;
+		receipt.tunnelfib = r->old.tunnelfib;
+		if (r->old.description != NULL)
+			strlcpy(receipt.description, r->old.description,
+			    sizeof(receipt.description));
+		receipt.index = r->old.index;
+		receipt.jid = w->jid;
+		strlcpy(receipt.scope, dc->scope, sizeof(receipt.scope));
+		pthread_mutex_unlock(&receipt_lock);
+	}
+	dc->uncertain = false;
+	return (NULL);
+}
+
 static const char *
 route_run(struct work *w, const struct arc_job_spec *sp,
     struct ipsec_route_change **change, const struct ipsec_watch_item *follow)
@@ -1786,6 +2356,10 @@ route_run(struct work *w, const struct arc_job_spec *sp,
 	if (!w->dry && !sp->safe)
 		return ("ipsec: route changes require safe mode (-s)");
 	r = wcalloc(w, 1, sizeof(*r));
+	r->op = operation(sp);
+	r->numbering = numbering(sp);
+	if (r->op != OP_NONE && opts.ipsec_owner == NULL)
+		return ("exclusive IPsec control is disabled");
 	if ((e = registration(w, sp, r, follow)) != NULL)
 		return (e);
 	if (r->unwatch) {
@@ -1793,11 +2367,15 @@ route_run(struct work *w, const struct arc_job_spec *sp,
 		return (w->dry ? save_watch(w, r) : NULL);
 	}
 	add = adding(sp);
-	r->sync = r->watch || strcmp(sp->verb, "route-sync") == 0;
+	r->sync = r->watch || r->numbering ||
+	    (r->op != OP_NONE && r->op != OP_LOAD) ||
+	    strcmp(sp->verb, "route-sync") == 0;
 	marker = wfmt(w, "# arcana route %s %s %s %u\n", sp->conn, sp->child,
 	    sp->interface, sp->reqid);
 	if ((e = load_child(w, sp, r, marker, &sb)) != NULL)
 		return (e);
+	if ((r->op != OP_NONE || r->numbering) && !r->new_parent)
+		return ("dedicated transit overlay required");
 	/* Only the verified file identifies a previously staged parent. */
 	if (r->new_parent && !transit(sp) &&
 	    (e = registration(w, sp, r, follow)) != NULL)
@@ -1813,7 +2391,7 @@ route_run(struct work *w, const struct arc_job_spec *sp,
 			return ("IPsec watch VNET changed");
 		ipsec_notify_listen(w->jid);
 	}
-	if ((e = connections(w, sp, r, add)) != NULL)
+	if (r->op == OP_NONE && (e = connections(w, sp, r, add)) != NULL)
 		return (e);
 	if (r->overlay != NULL) {
 		spec = *sp;
@@ -1824,6 +2402,8 @@ route_run(struct work *w, const struct arc_job_spec *sp,
 		    &r->sources)) != NULL)
 			return (e);
 	}
+	if (r->op != OP_NONE)
+		return (control_plan(w, sp, r, change));
 	if (!r->sync) {
 		/* A failed boot may leave only the checked reservation.
 		 * Require the same absence at publication, including the reqid. */
@@ -1867,6 +2447,23 @@ route_run(struct work *w, const struct arc_job_spec *sp,
 		return (e);
 	if (!unchanged(&check, &r->old))
 		return ("interface changed before sync");
+	if (r->numbering) {
+		struct ipsec_address_link link = {
+			.interface = sp->interface, .index = r->old.index,
+			.local = r->old.ends.local, .remote = r->old.ends.remote,
+			.mtu = r->old.mtu, .reqid = sp->reqid,
+			.fib = r->old.fib, .tunnelfib = r->old.tunnelfib,
+		};
+
+		if ((e = address_owner(w, sp, r)) != NULL)
+			return (e);
+		*change = r;
+		e = ipsec_address_run(w, &link, sp->names.v[0], sp->names.v[1],
+		    sp->names.v[2], strcmp(sp->verb, "route-unaddress") == 0,
+		    &r->addresses);
+		r->attempted = r->addresses != NULL;
+		return (e != NULL || w->dry ? e : address_owner(w, sp, r));
+	}
 	if (follow != NULL && (e = registration(w, sp, r, follow)) != NULL)
 		return (e);
 	if (r->binding != NULL &&
@@ -1904,8 +2501,18 @@ ipsec_route_finish(struct work *w, const struct arc_job_spec *sp,
 	struct stat		 sb;
 	const char		*text, *e;
 
-	if (r == NULL || (!confirm && !r->attempted))
+	if (r == NULL)
 		return (NULL);
+	if (r->op != OP_NONE)
+		return (control_finish(w, sp, r, confirm));
+	if (!confirm && !r->attempted)
+		return (NULL);
+	if (r->numbering) {
+		if ((confirm || strcmp(sp->verb, "route-unaddress") == 0) &&
+		    (e = address_owner(w, sp, r)) != NULL)
+			return (e);
+		return (ipsec_address_finish(w, r->addresses, confirm));
+	}
 	if (r->unwatch)
 		return (save_watch(w, r));
 	if (r->overlay != NULL) {

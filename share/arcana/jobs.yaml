@@ -182,6 +182,11 @@ fields:
   - field: conn
     type: text
     label: Connection
+  - field: inner_addresses
+    type: list
+    attribute: names
+    label: IPsec interface addresses
+    help: Local IPv4 /31, IPv6 /127 and unscoped link-local /64, in that order.
   - field: ipsec_mode
     type: text
     label: Mode
@@ -414,9 +419,9 @@ kinds:
   - kind: ipsec
     title: IPsec, strongSwan
     needs: verb
-    uses: jail interface conn child tunnel_local tunnel_remote ipsec_mode pubkey local_cert remote_cert remote_ca local_ts remote_ts reqid start_action local_id remote_id mtu fib tunnelfib persist safe
-    values: verb=init|start|conn|unconn|child|unchild|up|down|route-add|route-remove|route-sync|route-watch|route-unwatch|route-stage|route-prepare|route-transit ipsec_mode=tunnel|transport start_action=start|trap|none
-    destroys: verb=unconn|unchild|route-remove|route-unwatch
+    uses: jail interface conn child tunnel_local tunnel_remote ipsec_mode pubkey local_cert remote_cert remote_ca local_ts remote_ts reqid start_action local_id remote_id mtu fib tunnelfib inner_addresses persist safe
+    values: verb=init|start|conn|unconn|child|unchild|up|down|route-add|route-remove|route-sync|route-watch|route-unwatch|route-stage|route-prepare|route-transit|route-address|route-unaddress|route-load|route-initiate|route-stop|route-unload ipsec_mode=tunnel|transport start_action=start|trap|none
+    destroys: verb=unconn|unchild|route-remove|route-unwatch|route-unaddress|route-stop|route-unload
   - kind: pkg-install
     title: Packages installed
     needs: packages

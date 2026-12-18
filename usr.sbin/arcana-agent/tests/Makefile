@@ -24,6 +24,26 @@ CFLAGS.unused_test.c+=	-I${.CURDIR}/.. -I${.OBJDIR}/.. \
 		-ffunction-sections -fdata-sections
 LDFLAGS.unused_test+=	-Wl,--gc-sections
 
+# Verify the named IPsec control guard against synthetic kernel snapshots.
+ATF_TESTS_C+=	ipsec_guard_test
+SRCS.ipsec_guard_test=	ipsec_guard_test.c ipsec_guard.c work.c
+.for _s in ${SRCS.ipsec_guard_test}
+CFLAGS.${_s}+=	-I${.CURDIR}/.. -I${.CURDIR}/../luxuria -I${.OBJDIR}/.. \
+		-I${.CURDIR}/../../../lib/libvarconf ${UCL_CFLAGS} \
+		-ffunction-sections -fdata-sections
+.endfor
+LDFLAGS.ipsec_guard_test+=	-Wl,--gc-sections
+LDADD.ipsec_guard_test+=	${UCL_LIBS} -lpthread
+
+# Check named VICI packets and transport with local socket pairs.
+ATF_TESTS_C+=	ipsec_control_test
+SRCS.ipsec_control_test=	ipsec_control_test.c
+CFLAGS.ipsec_control_test.c+=	-I${.CURDIR}/.. -I${.OBJDIR}/.. \
+		-I${.CURDIR}/../../../lib/libvarconf ${UCL_CFLAGS} \
+		-ffunction-sections -fdata-sections
+LDFLAGS.ipsec_control_test+=	-Wl,--gc-sections
+LDADD.ipsec_control_test+=	${UCL_LIBS}
+
 # libfakejail.so: the jails agent_test.sh's agent finds by name, from a
 # file of the case's, through libjail's jail_getv(3) preloaded.
 SUBDIR+=	libfakejail

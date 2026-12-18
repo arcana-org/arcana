@@ -75,6 +75,7 @@
 .Op Fl -ipsec-watch Ar seconds
 .Op Fl -ipsec-watch-file Ar file
 .Op Fl -ipsec-vici Ar path Ns | Ns Cm off
+.Op Fl -ipsec-owner Ar scope:sha256
 .Op Fl -bird-watch Ar seconds
 .Op Fl -routes-cache Ar seconds
 .Op Fl -smtpd-watch Ar seconds
@@ -1123,6 +1124,27 @@ Use
 .Cm ipsec route-unwatch
 before changing these settings.
 Removing the registration leaves the live tunnel in place.
+.It Fl -ipsec-owner Ar scope:sha256
+Opt into control of a single dedicated transit parent.
+The scope is
+.Cm host
+for the current stack or
+.Cm jail/ Ns Ar name
+for one VNET jail.
+Supply the lowercase SHA-256 of the entire reviewed generated file.
+The default is no delegation.
+This option requires the default local VICI socket.
+Verify exclusive access to connection management, distinct identities,
+mutual trust, a reserved reqid and disabled route installation first.
+VICI can replace a connection by name without checking its previous value.
+The agent cannot enforce exclusivity against another writer.
+.Pp
+The agent pins the daemon and interface when it verifies a targeted load.
+It refuses adoption after a restart or an ambiguous load.
+Keep the dedicated file out of independent reloads during this procedure.
+See
+.Xr arcanactl 8
+for the confirmation and recovery rules.
 .It Fl -ipsec-vici Ar path Ns | Ns Cm off
 Subscribe to strongSwan IKE and CHILD_SA events at this absolute
 local socket path in each enrolled VNET.
@@ -1133,7 +1155,8 @@ or
 when using a custom
 .Xr swanctl 8
 executable.
-This option selects only the event stream.
+A custom path selects the event stream only and disables targeted
+IKE control.
 The agent uses the same socket path inside each jail and never falls
 back to the host socket for a jail.
 Events prompt a fresh read without using their payload.

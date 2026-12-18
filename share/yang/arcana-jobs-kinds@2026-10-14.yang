@@ -1259,7 +1259,7 @@ submodule arcana-jobs-kinds {
           presence
             "This kind of job.";
           description
-            "IPsec, strongSwan (destroys: verb=unconn|unchild|route-remove|route-unwatch)";
+            "IPsec, strongSwan (destroys: verb=unconn|unchild|route-remove|route-unwatch|route-unaddress|route-stop|route-unload)";
           leaf verb {
             type enumeration {
               enum init;
@@ -1278,6 +1278,12 @@ submodule arcana-jobs-kinds {
               enum route-stage;
               enum route-prepare;
               enum route-transit;
+              enum route-address;
+              enum route-unaddress;
+              enum route-load;
+              enum route-initiate;
+              enum route-stop;
+              enum route-unload;
             }
             mandatory true;
             description
@@ -1389,6 +1395,12 @@ submodule arcana-jobs-kinds {
             type uint32;
             description
               "Routing table of the tunnel's outer packets";
+          }
+          leaf-list inner-addresses {
+            type string;
+            ordered-by user;
+            description
+              "IPsec interface addresses";
           }
           leaf persist {
             type boolean;

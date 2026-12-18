@@ -182,6 +182,8 @@ struct opts {
 	const char	*wg_bin;
 	const char	*wg_dir;	/* where wg-quick(8) reads from */
 	const char	*ipsec_watch_file;
+	const char	*ipsec_vici;
+	const char	*ipsec_owner;
 	int		 ipsec_watch_s;
 	const char	*swanctl_bin;
 	const char	*squid_bin;	/* squid(8): the proxies, a plugin */

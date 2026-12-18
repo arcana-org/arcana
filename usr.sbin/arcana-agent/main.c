@@ -166,7 +166,8 @@ enum { OPT_ROOT = 1000, OPT_BIRD_WATCH, OPT_SCTP_ALSO, OPT_TELEGRAM_API,
     OPT_TERMINAL_IDLE, OPT_REPO_REACH, OPT_RC_SUBR, OPT_DEV, OPT_DEVD_PIPE,
     OPT_ALLOC_FAULT, OPT_TERMINAL_USERS, OPT_TERMINAL_GETENT,
     OPT_TERMINAL_NOLOGIN, OPT_TEST_UNREGISTER, OPT_CRONTAB,
-    OPT_IPSEC_WATCH_FILE, OPT_IPSEC_WATCH, OPT_IPSEC_VICI, OPT_IPSEC_BOOT };
+    OPT_IPSEC_WATCH_FILE, OPT_IPSEC_WATCH, OPT_IPSEC_VICI, OPT_IPSEC_BOOT,
+    OPT_IPSEC_OWNER };
 static const struct option longopts[] = {
 	/* The system's files read and written under a directory: a test's
 	 * tree (config-export, config-apply). */
@@ -200,6 +201,7 @@ static const struct option longopts[] = {
 	/* Of hello's features, those named: an agent before the others,
 	 * as a test of what a console sends it has it. */
 	{ "features", required_argument, NULL, OPT_FEATURES },
+	{ "ipsec-owner", required_argument, NULL, OPT_IPSEC_OWNER },
 	{ "ipsec-boot", no_argument, NULL, OPT_IPSEC_BOOT },
 	{ "ipsec-watch-file", required_argument, NULL, OPT_IPSEC_WATCH_FILE },
 	{ "ipsec-watch", required_argument, NULL, OPT_IPSEC_WATCH },
@@ -309,7 +311,7 @@ usage(void)
 	    "                 [-N netstat] [-W swapinfo] "
 	    "[-Z zpool] [-P pkg]\n"
 	    "                 [--ipsec-watch-file path] [--ipsec-watch seconds]\n"
-	    "                 [--ipsec-vici path|off]\n"
+	    "                 [--ipsec-vici path|off] [--ipsec-owner scope:sha256]\n"
 	    "                 [-X traceroute] [--bird-watch seconds]\n"
 	    "                 [--routes-cache seconds]\n"
 	    "                 [--sctp-also addresses] [--telegram-api url]\n"
@@ -777,6 +779,11 @@ main(int argc, char *argv[])
 			if (errstr != NULL)
 				errx(1, "--repo-reach %s: %s", optarg, errstr);
 			break;
+		case OPT_IPSEC_OWNER:
+			if (opts.ipsec_owner != NULL || *optarg == '\0')
+				errx(1, "one --ipsec-owner required");
+			opts.ipsec_owner = optarg;
+			break;
 		case OPT_IPSEC_BOOT:
 			ipsec_boot = true;
 			break;
@@ -1183,7 +1190,8 @@ main(int argc, char *argv[])
 	if (vici == NULL)
 		vici = strcmp(opts.swanctl_bin, PATH_SWANCTL_BIN) == 0 ?
 		    "/var/run/charon.vici" : "off";
-	ipsec_notify_init(strcmp(vici, "off") == 0 ? NULL : vici);
+	opts.ipsec_vici = strcmp(vici, "off") == 0 ? NULL : vici;
+	ipsec_notify_init(opts.ipsec_vici);
 	jobs_conf_load();
 	jobs_init();
 	/* What a job of the agent before this one left running. */

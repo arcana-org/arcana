@@ -12,6 +12,116 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Agent 0.352.53
+
+### Single-parent IPsec control on FreeBSD
+
+Upgrading does not load, start or change a tunnel. The new control
+commands are disabled by default. Do not enable them on a shared
+strongSwan control plane. The examples below describe an isolated lab.
+
+Stage the dedicated parent with `route-transit` as described in 0.352.52.
+A trusted operator must verify both public-key identities, distinct from
+the GRE identities, mutual trust and endpoint selection. Reserve the
+fixed reqid outside the daemon's dynamic allocation range. Verify the
+effective include tree, disable automatic route installation, and ensure
+the dedicated VNET has one writer for the connection. Loading makes a
+responder reachable even with `start_action = none`. The file is also
+visible to an independent strongSwan startup or configuration reload.
+
+The optional agent argument is `--ipsec-owner host:HEX`, or
+`--ipsec-owner jail/NAME:HEX` for a managed VNET. HEX is the lowercase
+SHA-256 of the complete reviewed file, including the marker, boot line
+if present, whitespace and final newline. Only one delegation is accepted.
+Use the default local VICI socket and a root-owned charon. The option
+records an operator decision about exclusive access, trust and allocation.
+There is no VICI atomic create-if-absent operation. A concurrent loader
+can overwrite state between inspection and mutation.
+
+Use the same tuple on each side. Preview one step at a time with
+`arcanactl -n -s ipsec VERB transit internet ipsec7 reqid 77`.
+With `-q -s -W 90`, inspect the queued job and confirm it separately
+with `arcanactl job -w ID`. A successful preview reserves nothing.
+
+1. Use `route-load` on the responder, then the initiator. The agent
+   verifies the exact staged file, idle clone, loaded identities, kernel
+   state and a current local certificate reporting one dedicated SAN and
+   a private key. It queries public metadata only. It cannot establish
+   mutual trust from one peer. Confirmation sends a single VICI
+   `load-conn` with one child, `policies = no` and the fixed reqid.
+2. Use `route-initiate` only on the side with a fixed remote endpoint.
+   It starts the child immediately. Cancellation or expiry requests
+   termination by verified numeric IKE ID only if the original daemon,
+   IKE, child, ESP pair, unrelated state and idle interface still match.
+   An uncertain acknowledgement or replacement blocks that inverse.
+3. Confirm `route-watch` on both peers. Check the installed endpoints
+   before bringing either interface up. The watch follows endpoint
+   changes independently of address management.
+4. To withdraw, first remove dependent routing, then use
+   `route-unaddress` and `route-unwatch` on both peers. Confirm
+   `route-stop` on one peer and verify absence on both. Confirm
+   `route-unload` separately on each peer. Stop and unload do nothing
+   before confirmation. Neither attempts to recreate a terminated SA.
+   Use `route-remove` only to withdraw the file and boot request.
+   The down clone remains.
+
+The agent checks daemon process identity and VNET, unrelated connections,
+policies, IKE and child IDs, ESP SAD, SPD and both address families in
+each FIB across control changes. Unstable or unsupported inventories can
+block a step. Keep the operator in the recovery loop. If the agent or
+charon restarts, the receipt for that load is lost. The agent refuses to
+adopt a loaded parent or infer the omitted settings from its name.
+After a lost response, inspect the daemon, kernel, GRE service, clone,
+pending job and source file on both peers before another action.
+Never replay a load or terminate an IKE by name to resolve ambiguity.
+
+### Live dual-stack transit addresses
+
+After a dedicated `route-transit` child is installed and its endpoint
+watch is confirmed, preview live numbering in that network stack.
+
+```sh
+arcanactl -n -s ipsec route-address transit internet ipsec7 reqid 77 \
+    inet 10.77.0.0/31 inet6 2001:db8:77::/127 linklocal fe80::1/64
+```
+
+Select a VNET jail with `-j JAIL`. Supply all three literal addresses.
+The IPv4 point-to-point destination is the other address in the `/31`.
+The IPv6 `/127` must be in `2000::/3` or `fc00::/7`. Use a nonzero
+host address in `fe80::/64` and let the agent supply its interface zone.
+
+The interface must be administratively down and RUNNING with no IP
+addresses, IPv6 disabled and automatic link-local assignment enabled.
+The job sets the three live addresses and checks IPv6 duplicate address
+detection. The agent verifies the watch, installed ESP tunnel, interface
+index, reqid, MTU, both FIBs, outer endpoints and address ownership. It
+checks both address families in every FIB for overlapping non-default
+prefixes and unexpected routes through the interface, then verifies the
+connected routes created by the kernel.
+
+Use `-q -s -W 90` for separate confirmation. Inspect the live interface,
+its connected routes and `arcanactl job ID` before confirming with
+`arcanactl job -w ID`. To remove the exact configuration, use
+`route-unaddress` with the same arguments while the watch and installed
+child still verify. Withdraw dependent routes first. The job removes the
+addresses, brings the interface down, disables IPv6 and enables
+automatic link-local assignment. These jobs apply to the live interface.
+
+A failed, cancelled or expired job attempts to restore the verified
+prior address and interface state. Restoring addresses after a removal
+requires a fresh check of the watch and installed child. An unexpected
+address, route or interface change can block undo. The rollback state is
+held in memory. After a refused inverse or an agent interruption,
+inspect the interface, watch, installed child and every FIB before
+retrying or repairing the configuration. After a reboot, verify and
+enroll the restored interface before numbering it again.
+
+`agent_test:ipsec_address_job` exercises dry run, conflict in a different
+FIB, rollback after an address write reports failure, confirmed addition
+and removal, cancellation of removal, and refusal when an address
+prefix has drifted. `agent_test:ipsec_transit_gate` checks that both
+commands require a matching watch.
+
 ## Agent 0.352.52
 
 ### Opt-in boot restoration for a new transit interface

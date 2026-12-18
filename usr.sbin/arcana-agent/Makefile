@@ -16,6 +16,7 @@ SRCS+=		sa.c pfkey.c sadb.c address.c interfaces.c netgraph.c netflow.c network.
 SRCS+=		bird.c birdwatch.c ipsec.c ipsec_route.c ipsec_watch.c \
 		ipsec_watch_store.c ipsec_notify.c ipsec_vici.c \
 		ipsec_inventory.c ipsec_sources.c ipsec_overlay.c \
+		ipsec_control.c ipsec_guard.c ipsec_address.c \
 		plugins.c sdbird.c sddhcp.c sddns.c sdproxy.c sdblock.c sdconf.c sdids.c idsconf.c idsfw.c idsfiles.c surules.c smtpd.c speeder.c sslproxy.c telegram.c poudriere.c clamav.c \
 		ybird.c ybuilder.c
 # Ira: action and execution.

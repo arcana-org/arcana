@@ -11695,6 +11695,263 @@ ipsec_boot_save()
 	: > writes
 }
 
+atf_test_case ipsec_address_job cleanup
+ipsec_address_job_head()
+{
+	atf_set descr "Guard transit aliases against drift and verify safe inverse effects"
+}
+
+ipsec_address_job_body()
+{
+	local id cfg address unaddress attempt
+
+	ipsec_transit_active
+	cfg="transit internet ipsec7 reqid 77"
+	address="ipsec route-address $cfg inet 10.77.0.0/31 inet6 2001:db8:77::/127 linklocal fe80::1/64"
+	unaddress="ipsec route-unaddress $cfg inet 10.77.0.0/31 inet6 2001:db8:77::/127 linklocal fe80::1/64"
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" ipsec route-watch $cfg
+	cp ipsec-watch.conf enrolled
+	cp tunnel bound
+	printf '17 77 1380 0 2' > ipsec-current
+	mv fake-helper old-helper
+	cat > fake-helper <<'SCRIPT'
+#!/bin/sh
+if [ "$3" = routes ]; then
+	[ "$#" = 7 ] && [ "$4" = 0 ] && [ "$6 $7" = '- -' ] || exit 1
+	exec ./address-routes "$5"
+fi
+exec ./old-helper "$@"
+SCRIPT
+	cat > address-routes <<'SCRIPT'
+#!/bin/sh
+n=0
+row()
+{
+	printf '{"destination":"%s","gateway":"link#%s","flags":"%s","nhop":1,"interface-name":"%s","metric":1,"weight":1,"fib":%s,"prefixlen":%s}\n' "$1" "$2" "$3" "$4" "$fib" "$5"
+	n=$((n + 1))
+}
+fib=$1
+if [ "$fib" = 0 ]; then
+	[ ! -f addr4 ] || {
+		row 10.77.0.0 1 UHS lo0 32
+		row 10.77.0.1 17 UH ipsec7 32
+	}
+fi
+[ "$fib" != 3 ] || [ ! -f conflict-route ] ||
+    row 10.77.0.0/31 2 U em0 31
+echo '#family 6'
+if [ "$fib" = 0 ]; then
+	[ ! -f addrll ] || row 'fe80::%ipsec7/64' 17 U ipsec7 64
+	[ ! -f addr6 ] || {
+		row 2001:db8:77:: 1 UHS lo0 128
+		row 2001:db8:77::/127 17 U ipsec7 127
+	}
+fi
+echo "#total $n"
+SCRIPT
+	cat > fake-ifconfig <<'SCRIPT'
+#!/bin/sh
+if [ "$*" = -a ]; then
+	echo 'wan0: flags=1<UP> metric 0 mtu 1500'
+	echo '	inet 100.64.1.2 netmask 0xffffff00'
+	[ ! -f conflicting-address ] ||
+	    echo '	inet 10.77.0.1 netmask 0xffffffff'
+	if [ -f up ]; then
+		echo 'ipsec7: flags=1008051<UP,POINTOPOINT,RUNNING,MULTICAST> metric 0 mtu 1380'
+	else
+		echo 'ipsec7: flags=8050<POINTOPOINT,RUNNING,MULTICAST> metric 0 mtu 1380'
+	fi
+	cat tunnel
+	echo '	reqid: 77'
+	echo '	tunnelfib: 2'
+	nd6=2049
+	[ ! -f ifdisabled ] || nd6=$((nd6 + 8))
+	[ ! -f autoll ] || nd6=$((nd6 + 32))
+	[ ! -f bad-nd6 ] || nd6=$((nd6 + 2))
+	printf '	nd6 options=%x<PERFORMNUD,STABLEADDR>\n' "$nd6"
+	[ ! -f addr4 ] || echo '	inet 10.77.0.0 --> 10.77.0.1 netmask 0xfffffffe'
+	[ ! -f addrll ] || echo '	inet6 fe80::1%ipsec7 prefixlen 64 scopeid 0x11'
+	[ ! -f addr6 ] || cat addr6
+	exit 0
+fi
+echo "$*" >> writes
+case "$*" in
+'ipsec7 inet6 -auto_linklocal') rm -f autoll ;;
+'ipsec7 inet6 -ifdisabled') rm -f ifdisabled ;;
+'ipsec7 inet6 -auto_linklocal -ifdisabled') rm -f autoll ifdisabled ;;
+'ipsec7 inet 10.77.0.0 10.77.0.1 netmask 255.255.255.254 alias')
+	touch up addr4 ;;
+'ipsec7 inet6 fe80::1%ipsec7/64 alias') touch addrll ;;
+'ipsec7 inet6 2001:db8:77::/127 alias')
+	printf '	inet6 2001:db8:77:: prefixlen 127\n' > addr6
+	[ ! -f fail-write ] || { rm fail-write; exit 1; } ;;
+'ipsec7 inet6 2001:db8:77:: -alias') rm -f addr6 ;;
+'ipsec7 inet6 fe80::1%ipsec7 -alias') rm -f addrll ;;
+'ipsec7 inet 10.77.0.0 -alias') rm -f addr4 ;;
+'ipsec7 up') touch up ;;
+'ipsec7 down') rm -f up ;;
+'ipsec7 inet6 auto_linklocal') touch autoll ;;
+'ipsec7 inet6 ifdisabled') touch ifdisabled ;;
+'ipsec7 inet6 ifdisabled auto_linklocal') touch ifdisabled autoll ;;
+*) exit 1 ;;
+esac
+SCRIPT
+	chmod +x fake-helper address-routes fake-ifconfig
+	touch autoll ifdisabled
+	: > writes
+	atf_check -o match:'10\.77\.0\.1' "$JGC" -n -c "$SOCK" $address
+	atf_check -o empty cat writes
+	cp ipsec-current watched-index
+	printf '18 77 1380 0 2' > ipsec-current
+	atf_check -s exit:1 -o match:'watched interface' \
+	    "$JGC" -s -c "$SOCK" $address
+	mv watched-index ipsec-current
+	touch bad-nd6
+	atf_check -s exit:1 -o match:'unexpected IPsec IPv6 settings' \
+	    "$JGC" -s -c "$SOCK" $address
+	rm bad-nd6
+	touch conflicting-address
+	atf_check -s exit:1 -o match:'in use on another interface' \
+	    "$JGC" -s -c "$SOCK" $address
+	rm conflicting-address
+	touch conflict-route
+	atf_check -s exit:1 -o ignore "$JGC" -s -c "$SOCK" $address
+	atf_check -o empty cat writes
+	rm conflict-route
+
+	for attempt in fail-write expiry; do
+		if [ "$attempt" = fail-write ]; then
+			touch fail-write
+			atf_check -s exit:1 -o match:'undone' \
+			    "$JGC" -s -c "$SOCK" $address
+		else
+			atf_check -o ignore "$JGC" -s -q -c "$SOCK" $address
+			atf_check -s exit:1 -o match:'not confirmed.*undone' \
+			    "$JGC" -c "$SOCK" job "$(safe_settled)"
+		fi
+		atf_check test ! -f addr4
+		atf_check test ! -f addrll
+		atf_check test ! -f addr6
+		atf_check test ! -f up
+		atf_check test -f ifdisabled
+		atf_check test -f autoll
+	done
+
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $address
+	atf_check test -f addr4
+	atf_check test -f addrll
+	atf_check test -f addr6
+	atf_check test -f up
+	atf_check test ! -f ifdisabled
+	atf_check test ! -f autoll
+
+	atf_check -o save:queued "$JGC" -s -q -W 30 -c "$SOCK" $unaddress
+	id=$(queued_id queued)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "unaddress did not reach confirmation"
+	atf_check test ! -f addr4
+	atf_check test ! -f addrll
+	atf_check test ! -f addr6
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'undone' "$JGC" -c "$SOCK" job -w "$id"
+	atf_check test -f addr4
+	atf_check test -f addrll
+	atf_check test -f addr6
+
+	# The removal's inverse can bring the link up only with an
+	# installed child that still owns the watched tunnel.
+	atf_check -o save:queued "$JGC" -s -q -W 30 -c "$SOCK" $unaddress
+	id=$(queued_id queued)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "second unaddress did not reach confirmation"
+	cp sas installed
+	printf 'list-sas reply {\n}\n' > sas
+	: > writes
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'no matching installed ESP tunnel' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check -o empty cat writes
+	atf_check test ! -f addr4
+	atf_check test ! -f addrll
+	atf_check test ! -f addr6
+	atf_check test ! -f up
+	mv installed sas
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $address
+
+	cp addr6 wanted-addr6
+	sed -i '' 's/prefixlen 127/prefixlen 126/' addr6
+	: > writes
+	atf_check -s exit:1 -o ignore "$JGC" -s -c "$SOCK" $unaddress
+	atf_check -o empty cat writes
+	mv wanted-addr6 addr6
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $unaddress
+	atf_check test ! -f addr4
+	atf_check test ! -f addrll
+	atf_check test ! -f addr6
+	atf_check test ! -f up
+	atf_check test -f ifdisabled
+	atf_check test -f autoll
+	atf_check cmp enrolled ipsec-watch.conf
+	atf_check cmp bound tunnel
+}
+
+ipsec_address_job_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_transit_gate cleanup
+ipsec_transit_gate_head()
+{
+	atf_set descr "IPsec control is opt-in and numbering requires a live watch"
+}
+ipsec_transit_gate_body()
+{
+	local op spec bad
+
+	ipsec_transit_fixture prepare
+	atf_check -o match:'done' "$JGC" -s -p -c "$SOCK" $transit_route \
+	    mtu 1380 fib 0 tunnelfib 2
+	cp "$stage" saved
+	: > writes
+	spec="transit internet ipsec7 reqid 77"
+	for op in route-load route-initiate route-stop route-unload; do
+		atf_check -s exit:1 -o match:'exclusive IPsec control' \
+		    "$JGC" -s -c "$SOCK" ipsec "$op" $spec
+	done
+	for op in route-address route-unaddress; do
+		atf_check -s exit:2 -o ignore -e ignore \
+		    "$JGC" -s -c "$SOCK" ipsec "$op" $spec \
+		    inet 10.77.0.0/31 inet6 2001:db8:77::/127
+		for bad in \
+		    'IPv4|inet 2001:db8:77::/31 inet6 2001:db8:77::/127 linklocal fe80::1/64' \
+		    'IPv4|inet 10.77.0.0/30 inet6 2001:db8:77::/127 linklocal fe80::1/64' \
+		    'IPv6 unicast|inet 10.77.0.0/31 inet6 10.77.0.0/127 linklocal fe80::1/64' \
+		    'IPv6 unicast|inet 10.77.0.0/31 inet6 2001:db8:77::/126 linklocal fe80::1/64' \
+		    'unscoped IPv6|inet 10.77.0.0/31 inet6 2001:db8:77::/127 linklocal fe80::1%ipsec7/64' \
+		    'unscoped IPv6|inet 10.77.0.0/31 inet6 2001:db8:77::/127 linklocal fe80::1/127'; do
+			atf_check -s exit:1 -o ignore -e match:"expected an ${bad%%|*}" \
+			    "$JGC" -s -c "$SOCK" ipsec "$op" $spec ${bad#*|}
+		done
+		atf_check -s exit:1 -o match:'watch' "$JGC" -s -c "$SOCK" \
+		    ipsec "$op" $spec inet 10.77.0.0/31 \
+		    inet6 2001:db8:77::/127 linklocal fe80::1/64
+	done
+	printf 'shared 5 inherit %s/shared\n' "$(pwd)" > jails
+	atf_check -s exit:1 -o match:'has no network of its own' \
+	    "$JGC" -s -j shared -c "$SOCK" ipsec route-address $spec \
+	    inet 10.77.0.0/31 inet6 2001:db8:77::/127 linklocal fe80::1/64
+	atf_check cmp gre-installed sas
+	atf_check cmp gre-loaded conns
+	atf_check cmp saved "$stage"
+	atf_check -o empty cat writes
+	atf_check -o not-match:'load|terminate|initiate' cat reads
+}
+ipsec_transit_gate_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case ipsec_rc
 ipsec_rc_head()
 {
@@ -41258,6 +41515,8 @@ atf_init_test_cases()
 	atf_add_test_case ipsec_route_transit_sources
 	atf_add_test_case ipsec_route_transit_ids
 	atf_add_test_case ipsec_route_transit_registered
+	atf_add_test_case ipsec_address_job
+	atf_add_test_case ipsec_transit_gate
 	atf_add_test_case ipsec_rc
 	atf_add_test_case ipsec_route_transit_boot
 	atf_add_test_case ipsec_route_transit_boot_refuse

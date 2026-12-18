@@ -259,6 +259,10 @@ usage(void)
 	    "        [mtu bytes fib n tunnelfib n] (create down)\n"
 	    "        (new IKE only, at most one endpoint may be %%any)\n"
 	    "        (-p restores a new interface down at boot)\n"
+	    "    -s ipsec route-load | route-initiate | route-stop | route-unload\n"
+	    "        conn child ipsecN reqid n (exclusive control required)\n"
+	    "    -s ipsec route-address | route-unaddress conn child ipsecN reqid n\n"
+	    "        inet local/31 inet6 local/127 linklocal fe80::id/64\n"
 	    "    -s ipsec route-watch | route-unwatch conn child ipsecN reqid n\n"
 	    "    -s ipsec route-remove | route-sync conn child ipsecN reqid n\n"
 	    "    ipsec unconn | up | down name\n"
@@ -8377,6 +8381,12 @@ ipsec_route_verb(const char *verb)
 	    strcmp(verb, "route-stage") == 0 ||
 	    strcmp(verb, "route-prepare") == 0 ||
 	    strcmp(verb, "route-transit") == 0 ||
+	    strcmp(verb, "route-address") == 0 ||
+	    strcmp(verb, "route-unaddress") == 0 ||
+	    strcmp(verb, "route-load") == 0 ||
+	    strcmp(verb, "route-initiate") == 0 ||
+	    strcmp(verb, "route-stop") == 0 ||
+	    strcmp(verb, "route-unload") == 0 ||
 	    strcmp(verb, "route-watch") == 0 ||
 	    strcmp(verb, "route-unwatch") == 0 ||
 	    strcmp(verb, "route-remove") == 0 ||
@@ -8418,7 +8428,8 @@ cmd_ipsec(cbl_conn *conn, int argc, char **argv)
 		return (submit(conn, &sp));
 	}
 	if (ipsec_route_verb(argv[1])) {
-		bool	transit;
+		const char	*addresses[3];
+		bool		 transit;
 
 		if (argc < 7 || strcmp(argv[5], "reqid") != 0)
 			usage();
@@ -8429,6 +8440,19 @@ cmd_ipsec(cbl_conn *conn, int argc, char **argv)
 		if (errstr != NULL)
 			xo_errx(2, "reqid %s: %s", argv[6], errstr);
 		i = 7;
+		if (strcmp(sp.verb, "route-address") == 0 ||
+		    strcmp(sp.verb, "route-unaddress") == 0) {
+			if (argc != 13 || strcmp(argv[7], "inet") != 0 ||
+			    strcmp(argv[9], "inet6") != 0 ||
+			    strcmp(argv[11], "linklocal") != 0)
+				usage();
+			addresses[0] = argv[8];
+			addresses[1] = argv[10];
+			addresses[2] = argv[12];
+			sp.names.v = addresses;
+			sp.names.n = nitems(addresses);
+			return (submit(conn, &sp));
+		}
 		transit = strcmp(sp.verb, "route-transit") == 0;
 		if (transit) {
 			if (argc < 15 || strcmp(argv[7], "local") != 0 ||
