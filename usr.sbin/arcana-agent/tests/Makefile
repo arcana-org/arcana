@@ -44,6 +44,16 @@ CFLAGS.ipsec_control_test.c+=	-I${.CURDIR}/.. -I${.OBJDIR}/.. \
 LDFLAGS.ipsec_control_test+=	-Wl,--gc-sections
 LDADD.ipsec_control_test+=	${UCL_LIBS}
 
+# Check the local clone retirement proof without an interface or daemon.
+ATF_TESTS_C+=	ipsec_retire_test
+SRCS.ipsec_retire_test=	ipsec_retire_test.c ipsec_control.c
+.for _s in ${SRCS.ipsec_retire_test}
+CFLAGS.${_s}+=	-I${.CURDIR}/.. -I${.OBJDIR}/.. \
+		-I${.CURDIR}/../../../lib/libvarconf ${UCL_CFLAGS} \
+		-ffunction-sections -fdata-sections
+.endfor
+LDFLAGS.ipsec_retire_test+=	-Wl,--gc-sections
+
 # libfakejail.so: the jails agent_test.sh's agent finds by name, from a
 # file of the case's, through libjail's jail_getv(3) preloaded.
 SUBDIR+=	libfakejail

@@ -22,12 +22,13 @@
 #include "ipsec_guard.h"
 
 #define	REQID	101
+#define	IFINDEX	7
 #define	LOCAL	"192.0.2.1"
 #define	REMOTE	"192.0.2.2"
 
 static struct pfkey_sa sas[4];
 static size_t nsas;
-static struct pfkey_sp sps[2];
+static struct pfkey_sp sps[6];
 static size_t nsps;
 static bool drift, incomplete, moved, move_on_dump;
 static int fib_count = 2;
@@ -167,10 +168,17 @@ addr(const char *value)
 {
 	struct sockaddr_storage ss = { 0 };
 	struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
+	struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;
 
-	sin->sin_len = sizeof(*sin);
-	sin->sin_family = AF_INET;
-	ATF_REQUIRE_EQ(1, inet_pton(AF_INET, value, &sin->sin_addr));
+	if (strchr(value, ':') != NULL) {
+		sin6->sin6_len = sizeof(*sin6);
+		sin6->sin6_family = AF_INET6;
+		ATF_REQUIRE_EQ(1, inet_pton(AF_INET6, value, &sin6->sin6_addr));
+	} else {
+		sin->sin_len = sizeof(*sin);
+		sin->sin_family = AF_INET;
+		ATF_REQUIRE_EQ(1, inet_pton(AF_INET, value, &sin->sin_addr));
+	}
 	return (ss);
 }
 
@@ -322,6 +330,135 @@ ATF_TC_BODY(scope_and_dump, tc)
 	work_free(&w);
 }
 
+static void
+ifnet_policies(void)
+{
+	const char	*wildcard;
+	unsigned	 i;
+	bool		 inbound;
+
+	for (i = 0; i < 4; i++) {
+		wildcard = i < 2 ? "0.0.0.0" : "::";
+		inbound = (i % 2 == 0);
+		sps[i] = (struct pfkey_sp){
+		    .src = addr(wildcard), .dst = addr(wildcard),
+		    .tsrc = addr(inbound ? REMOTE : LOCAL),
+		    .tdst = addr(inbound ? LOCAL : REMOTE),
+		    .id = 10 * (i + 1), .priority = IFINDEX,
+		    .type = IPSEC_POLICY_IPSEC, .reqid = REQID,
+		    .proto = IPSEC_ULPROTO_ANY, .scope = IPSEC_POLICYSCOPE_IFNET,
+		    .dir = inbound ? IPSEC_DIR_INBOUND : IPSEC_DIR_OUTBOUND,
+		    .rproto = IPPROTO_ESP, .mode = IPSEC_MODE_TUNNEL,
+		    .level = IPSEC_LEVEL_UNIQUE, .nreq = 1,
+		};
+	}
+	nsps = 4;
+}
+
+static struct ipsec_guard *
+idle_snapshot(struct work *w)
+{
+	struct ipsec_guard	*g;
+
+	ATF_REQUIRE(ipsec_guard_read(w, REQID, NULL, NULL, &g) == NULL);
+	return (g);
+}
+
+ATF_TC_WITHOUT_HEAD(idle_ifnet_policies);
+ATF_TC_BODY(idle_ifnet_policies, tc)
+{
+	struct ipsec_guard	*g;
+	struct work		 w;
+
+	setup(&w);
+	ATF_CHECK(ipsec_guard_idle(idle_snapshot(&w), IFINDEX, false));
+	ATF_CHECK(!ipsec_guard_idle(idle_snapshot(&w), IFINDEX, true));
+
+	ifnet_policies();
+	g = idle_snapshot(&w);
+	ATF_CHECK(ipsec_guard_idle(g, IFINDEX, true));
+	ATF_CHECK(!ipsec_guard_idle(g, IFINDEX, false));
+	ATF_CHECK(!ipsec_guard_idle(g, IFINDEX + 1, true));
+	ATF_CHECK(!ipsec_guard_idle(g, 0, true));
+
+	pair();
+	ATF_REQUIRE(ipsec_guard_read(&w, REQID, LOCAL, REMOTE, &g) == NULL);
+	ATF_CHECK(!ipsec_guard_idle(g, IFINDEX, true));
+	work_free(&w);
+}
+
+ATF_TC_WITHOUT_HEAD(idle_policy_refusals);
+ATF_TC_BODY(idle_policy_refusals, tc)
+{
+	struct work	w;
+
+	setup(&w);
+	ifnet_policies();
+	nsps--;
+	ATF_CHECK(!ipsec_guard_idle(idle_snapshot(&w), IFINDEX, true));
+	ifnet_policies();
+	sps[3].dir = IPSEC_DIR_INBOUND;
+	ATF_CHECK(!ipsec_guard_idle(idle_snapshot(&w), IFINDEX, true));
+	ifnet_policies();
+	sps[3].src = addr("2001:db8::1");
+	ATF_CHECK(!ipsec_guard_idle(idle_snapshot(&w), IFINDEX, true));
+	ifnet_policies();
+	sps[3].tdst = addr("192.0.2.3");
+	ATF_CHECK(!ipsec_guard_idle(idle_snapshot(&w), IFINDEX, true));
+
+	ifnet_policies();
+	sps[4] = sps[0];
+	sps[4].id = 25;
+	sps[4].priority++;
+	nsps++;
+	ATF_CHECK(!ipsec_guard_idle(idle_snapshot(&w), IFINDEX, true));
+	sps[4].priority--;
+	sps[4].reqid++;
+	ATF_CHECK(!ipsec_guard_idle(idle_snapshot(&w), IFINDEX, true));
+	work_free(&w);
+}
+
+ATF_TC_WITHOUT_HEAD(retired_preserves_unrelated);
+ATF_TC_BODY(retired_preserves_unrelated, tc)
+{
+	struct ipsec_guard	*before, *after;
+	struct pfkey_sp		 unrelated, selected;
+	struct work		 w;
+
+	setup(&w);
+	ifnet_policies();
+	selected = sps[0];
+	unrelated = selected;
+	unrelated.id = 25;
+	unrelated.scope = IPSEC_POLICYSCOPE_GLOBAL;
+	unrelated.reqid++;
+	sps[nsps++] = unrelated;
+	pair();
+	sas[0].reqid = sas[1].reqid = REQID + 1;
+	before = idle_snapshot(&w);
+
+	nsps = 1;
+	sps[0] = unrelated;
+	after = idle_snapshot(&w);
+	ATF_CHECK(ipsec_guard_retired(before, after, IFINDEX, true));
+	ATF_CHECK(ipsec_guard_retired(after, after, IFINDEX, false));
+	ATF_CHECK(!ipsec_guard_retired(before, after, IFINDEX, false));
+	ATF_CHECK(!ipsec_guard_retired(before, before, IFINDEX, true));
+
+	sps[0].id++;
+	ATF_CHECK(!ipsec_guard_retired(before, idle_snapshot(&w), IFINDEX, true));
+	sps[0] = unrelated;
+	sps[nsps++] = selected;
+	ATF_CHECK(!ipsec_guard_retired(before, idle_snapshot(&w), IFINDEX, true));
+	nsps = 1;
+	nsas--;
+	ATF_CHECK(!ipsec_guard_retired(before, idle_snapshot(&w), IFINDEX, true));
+	nsas++;
+	drift = true;
+	ATF_CHECK(!ipsec_guard_retired(before, idle_snapshot(&w), IFINDEX, true));
+	work_free(&w);
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 
@@ -329,5 +466,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, wrong_sa);
 	ATF_TP_ADD_TC(tp, other_state);
 	ATF_TP_ADD_TC(tp, scope_and_dump);
+	ATF_TP_ADD_TC(tp, idle_ifnet_policies);
+	ATF_TP_ADD_TC(tp, idle_policy_refusals);
+	ATF_TP_ADD_TC(tp, retired_preserves_unrelated);
 	return (atf_no_error());
 }

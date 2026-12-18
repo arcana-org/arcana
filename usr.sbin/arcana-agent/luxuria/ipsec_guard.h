@@ -24,4 +24,9 @@ bool		 ipsec_guard_same(const struct ipsec_guard *,
 bool		 ipsec_guard_spis(const struct ipsec_guard *, uint32_t,
 		    uint32_t);
 
+/* Check an idle interface and verify retirement removed only its policies. */
+bool		 ipsec_guard_idle(const struct ipsec_guard *, unsigned, bool);
+bool		 ipsec_guard_retired(const struct ipsec_guard *,
+		    const struct ipsec_guard *, unsigned, bool);
+
 #endif

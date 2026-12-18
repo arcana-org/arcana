@@ -72,6 +72,23 @@ outer tunnel in FIB 0 before and after a transit child rekey. A stop
 queued before another rekey refused the replacement child. A restarted
 agent refused to unload a parent without its original load receipt.
 
+#### Guarded clone retirement in 0.352.54
+
+`route-retire` can remove the exact tagged clone and staged file after
+confirmed unaddress, unwatch, stop and unload. It requires exclusive
+delegation before staging and the same agent and daemon through the
+unload and retirement. The agent rechecks the clone, watch, competing
+configuration, SAD, SPD and all FIBs at confirmation. See
+[UPDATING](UPDATING.md) for the confirmation and recovery procedure.
+
+In disposable VNETs, preview, cancellation and expiry left the file
+and interface intact. Changed tags blocked retirement. A replacement
+with the same name blocked both retirement and a fresh load. File-only
+withdrawal preserved that replacement. Retirement removed the file, clone
+and its four interface policies while preserving the unrelated GRE
+state. When a test wrapper reported failure after a successful destroy,
+Arcana flagged an uncertain outcome and did not recreate either resource.
+
 #### Deployment gates
 
 - Keep activation blocked. Verify suitable dedicated public-key identities
@@ -84,13 +101,14 @@ agent refused to unload a parent without its original load receipt.
   The daemon can replace a parent by name. The agent will not claim one
   it did not load in the current process. Test recovery after ambiguous
   replies and an agent or daemon crash at each publication boundary.
-- Verify a full rc boot and fresh enrollment, interrupted creation and
-  safe post-confirmation clone retirement with replacement detection.
-  File removal deliberately leaves the clone down or as found. Persist
-  validated address intent only after crash recovery is proven.
+- Verify a full rc boot, fresh enrollment and interrupted creation.
+  Establish safe recovery when a process dies during address setup or
+  retirement. Persist validated address intent only after crash recovery
+  is proven.
 - Exercise actual CGNAT, lost subscriptions, peer restarts and routed
-  transit beyond the point-to-point peers. Verify OSPFv3 and BFD across the complete
-  Arcana procedure. Keep rollout on hold until the path is proven.
+  transit beyond the point-to-point peers. Verify OSPFv3 and BFD across
+  the complete Arcana procedure. Keep rollout on hold until the path
+  is proven.
 
 #### FreeBSD L3 Geneve fallback
 

@@ -1259,7 +1259,7 @@ submodule arcana-jobs-kinds {
           presence
             "This kind of job.";
           description
-            "IPsec, strongSwan (destroys: verb=unconn|unchild|route-remove|route-unwatch|route-unaddress|route-stop|route-unload)";
+            "IPsec, strongSwan (destroys: verb=unconn|unchild|route-remove|route-unwatch|route-unaddress|route-stop|route-unload|route-retire)";
           leaf verb {
             type enumeration {
               enum init;
@@ -1284,6 +1284,7 @@ submodule arcana-jobs-kinds {
               enum route-initiate;
               enum route-stop;
               enum route-unload;
+              enum route-retire;
             }
             mandatory true;
             description

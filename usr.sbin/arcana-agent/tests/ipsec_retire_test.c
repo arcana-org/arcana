@@ -1,0 +1,153 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#include <atf-c.h>
+
+#include "../luxuria/ipsec_route.c"
+
+static const struct clone_receipt retire_proof = {
+	.scope = "0123456789abcdef0123456789abcdef",
+	.tag = "arcana-9876543210abcdef9876543210abcdef",
+	.index = 19,
+	.reqid = 77,
+	.mtu = 1440,
+	.fib = 2,
+	.tunnelfib = 1,
+	.jid = 7,
+	.daemon = { .pid = 42, .start = { .tv_sec = 50, .tv_usec = 1 } },
+	.ends = {
+		.af = AF_INET,
+		.local = "192.0.2.1",
+		.remote = "192.0.2.2",
+	},
+	.unloaded = true,
+};
+
+static void
+retire_fixture(struct ipsec_route_change *route, struct daemon_change *dc)
+{
+
+	*dc = (struct daemon_change){
+		.daemon = retire_proof.daemon,
+		.scope = retire_proof.scope,
+	};
+	*route = (struct ipsec_route_change){
+		.control = dc,
+		.old = {
+			.ends = retire_proof.ends,
+			.description = retire_proof.tag,
+			.index = retire_proof.index,
+			.mtu = retire_proof.mtu,
+			.fib = retire_proof.fib,
+			.tunnelfib = retire_proof.tunnelfib,
+			.reqid = 77,
+		},
+	};
+}
+
+ATF_TC_WITHOUT_HEAD(retire_requires_unload_proof);
+ATF_TC_BODY(retire_requires_unload_proof, tc)
+{
+	struct ipsec_route_change	route;
+	struct daemon_change		dc;
+	struct clone_receipt		candidate;
+
+	retire_fixture(&route, &dc);
+	ATF_REQUIRE(retire_match(&retire_proof, &route, retire_proof.jid));
+
+	candidate = (struct clone_receipt){ 0 };
+	ATF_CHECK(!retire_match(&candidate, &route, retire_proof.jid));
+	candidate = retire_proof;
+	candidate.unloaded = false;
+	ATF_CHECK(!retire_match(&candidate, &route, retire_proof.jid));
+
+	ATF_CHECK(!retire_match(&retire_proof, &route, retire_proof.jid + 1));
+	dc.scope = "0123456789abcdef0123456789abcdee";
+	ATF_CHECK(!retire_match(&retire_proof, &route, retire_proof.jid));
+	dc.scope = retire_proof.scope;
+
+	dc.daemon.pid++;
+	ATF_CHECK(!retire_match(&retire_proof, &route, retire_proof.jid));
+	dc.daemon = retire_proof.daemon;
+	dc.daemon.start.tv_usec++;
+	ATF_CHECK(!retire_match(&retire_proof, &route, retire_proof.jid));
+}
+
+ATF_TC_WITHOUT_HEAD(retire_requires_unchanged_idle_clone);
+ATF_TC_BODY(retire_requires_unchanged_idle_clone, tc)
+{
+	struct ipsec_route_change	route;
+	struct daemon_change		dc;
+	struct link_state		original;
+
+	retire_fixture(&route, &dc);
+	ATF_REQUIRE(retire_match(&retire_proof, &route, retire_proof.jid));
+	original = route.old;
+
+	route.old.description = NULL;
+	ATF_CHECK(!retire_match(&retire_proof, &route, retire_proof.jid));
+	route.old.description = "arcana-9876543210abcdef9876543210abcdee";
+	ATF_CHECK(!retire_match(&retire_proof, &route, retire_proof.jid));
+
+	route.old = original;
+	route.old.index++;
+	ATF_CHECK(!retire_match(&retire_proof, &route, retire_proof.jid));
+	route.old = original;
+	route.old.reqid++;
+	ATF_CHECK(!retire_match(&retire_proof, &route, retire_proof.jid));
+	route.old = original;
+	route.old.mtu--;
+	ATF_CHECK(!retire_match(&retire_proof, &route, retire_proof.jid));
+	route.old = original;
+	route.old.fib++;
+	ATF_CHECK(!retire_match(&retire_proof, &route, retire_proof.jid));
+	route.old = original;
+	route.old.tunnelfib++;
+	ATF_CHECK(!retire_match(&retire_proof, &route, retire_proof.jid));
+
+	route.old = original;
+	route.old.ends.af = AF_UNSPEC;
+	ATF_CHECK(!retire_match(&retire_proof, &route, retire_proof.jid));
+	route.old = original;
+	strlcpy(route.old.ends.local, "192.0.2.3", sizeof(route.old.ends.local));
+	ATF_CHECK(!retire_match(&retire_proof, &route, retire_proof.jid));
+	route.old = original;
+	strlcpy(route.old.ends.remote, "192.0.2.3", sizeof(route.old.ends.remote));
+	ATF_CHECK(!retire_match(&retire_proof, &route, retire_proof.jid));
+
+	route.old = original;
+	route.old.up = true;
+	ATF_CHECK(!retire_match(&retire_proof, &route, retire_proof.jid));
+	route.old = original;
+	route.old.addressed = true;
+	ATF_CHECK(!retire_match(&retire_proof, &route, retire_proof.jid));
+}
+
+ATF_TC_WITHOUT_HEAD(load_refuses_known_replacement);
+ATF_TC_BODY(load_refuses_known_replacement, tc)
+{
+	struct ipsec_route_change	route;
+	struct daemon_change		dc;
+	struct clone_receipt		proof = { 0 };
+
+	retire_fixture(&route, &dc);
+	ATF_CHECK(load_match(&proof, &route, retire_proof.jid));
+	proof = retire_proof;
+	proof.unloaded = false;
+	ATF_CHECK(load_match(&proof, &route, retire_proof.jid));
+	route.old.index++;
+	ATF_CHECK(!load_match(&proof, &route, retire_proof.jid));
+	route.old.index--;
+	route.old.description = "replacement";
+	ATF_CHECK(!load_match(&proof, &route, retire_proof.jid));
+}
+
+ATF_TP_ADD_TCS(tp)
+{
+
+	ATF_TP_ADD_TC(tp, load_refuses_known_replacement);
+	ATF_TP_ADD_TC(tp, retire_requires_unload_proof);
+	ATF_TP_ADD_TC(tp, retire_requires_unchanged_idle_clone);
+	return (atf_no_error());
+}

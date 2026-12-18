@@ -155,6 +155,7 @@ Only
 .Cm ipsec route-watch , ipsec route-unwatch ,
 .Cm ipsec route-load , ipsec route-initiate , ipsec route-stop ,
 .Cm ipsec route-unload , ipsec route-address , ipsec route-unaddress ,
+.Cm ipsec route-retire ,
 .Cm zfs snapshot , zfs destroy , zpool scrub , zpool scrub-stop
 and
 .Cm job-cancel
@@ -3836,6 +3837,54 @@ Check the other SAs, global policies
 interface policies
 .Pq Cm setkey Fl DPt
 and routes in each FIB before and after activation.
+.It Cm ipsec route-retire Ar conn child interface Cm reqid Ar n
+Withdraw the staged file and destroy its dedicated
+.Cm route-transit
+clone on confirmation.
+Choose
+.Cm route-remove
+for file-only withdrawal.
+Confirm
+.Cm route-unaddress ,
+.Cm route-unwatch ,
+.Cm route-stop
+and
+.Cm route-unload
+first.
+Start the agent with
+.Fl -ipsec-owner
+before staging.
+This agent process must have created the tagged clone and verified a
+successful unload through the same VICI daemon.
+.Pp
+Use the original VNET selection.
+The interface must be down, idle and without addresses.
+Its scope, index, description, reqid, MTU, both FIBs and tunnel
+endpoints must still match.
+A renewed watch or competing configuration blocks retirement.
+The agent checks the staged file, kernel SAD and SPD, and routes in
+every FIB.
+.Pp
+Use
+.Fl s
+for a live change.
+Preview with
+.Fl n Fl s .
+With
+.Fl q Fl s Fl W Ar seconds ,
+inspect
+.Cm job Ar id
+before confirming with
+.Cm job Fl w Ar id .
+Preview and cancellation before confirmation leave the clone and file
+in place.
+Authorization is held in the running agent and tied to the VICI
+daemon process.
+Keep exclusive control of the interface name throughout the job,
+since the kernel checks and destruction are separate operations.
+An ambiguous destroy requires manual recovery.
+Inspect the interface, staged file and kernel state before repairing
+or retrying.
 .It Cm ipsec route-sync Ar conn child interface Cm reqid Ar n
 Set only the live tunnel ends from the established IKE SA with the
 matching installed ESP child.

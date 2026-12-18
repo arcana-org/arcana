@@ -604,3 +604,100 @@ ipsec_guard_spis(const struct ipsec_guard *g, uint32_t inbound,
 	return (g != NULL && inbound != 0 && outbound != 0 &&
 	    g->in.spi == inbound && g->out.spi == outbound);
 }
+
+static bool
+policy_at(const struct guard_policy *p, unsigned index)
+{
+
+	return (p->scope == IPSEC_POLICYSCOPE_IFNET && p->priority == index);
+}
+
+static bool
+zero_address(const struct guard_addr *a)
+{
+	static const unsigned char zero[sizeof(a->address)];
+
+	return (memcmp(a->address, zero, sizeof(zero)) == 0);
+}
+
+/*
+ * if_ipsec(4) installs one wildcard in/out policy per address family.
+ * All four use the same outer endpoints, reversed for the inbound pair.
+ */
+bool
+ipsec_guard_idle(const struct ipsec_guard *g, unsigned index, bool bound)
+{
+	const struct guard_addr		*local, *remote, *src, *dst;
+	const struct guard_policy	*p;
+	unsigned			 seen, slot;
+	size_t				 i;
+	bool				 inbound, owned;
+
+	if (g == NULL || index == 0 || g->in.spi != 0 || g->out.spi != 0)
+		return (false);
+	local = remote = NULL;
+	seen = 0;
+	for (i = 0; i < g->npolicies; i++) {
+		p = &g->policies[i];
+		owned = policy_at(p, index);
+		if (!owned && p->reqid != g->reqid)
+			continue;
+		if (!bound || !owned || p->reqid != g->reqid ||
+		    p->type != IPSEC_POLICY_IPSEC || p->proto != IPSEC_ULPROTO_ANY ||
+		    p->splen != 0 || p->dplen != 0 ||
+		    !zero_address(&p->src) || !zero_address(&p->dst) ||
+		    p->src.scope != 0 || p->dst.scope != 0 ||
+		    p->src.port != 0 || p->dst.port != 0 ||
+		    p->rproto != IPPROTO_ESP || p->mode != IPSEC_MODE_TUNNEL ||
+		    p->level != IPSEC_LEVEL_UNIQUE || p->tsrc.port != 0 ||
+		    p->tdst.port != 0 || zero_address(&p->tsrc) ||
+		    zero_address(&p->tdst) || guard_host(&p->tsrc, &p->tdst))
+			return (false);
+		inbound = (p->dir == IPSEC_DIR_INBOUND);
+		slot = (p->src.family == AF_INET ? 0 : 2) + (inbound ? 0 : 1);
+		if ((seen & (1u << slot)) != 0)
+			return (false);
+		seen |= 1u << slot;
+		src = inbound ? &p->tdst : &p->tsrc;
+		dst = inbound ? &p->tsrc : &p->tdst;
+		if (local == NULL) {
+			local = src;
+			remote = dst;
+		} else if (!guard_host(local, src) || !guard_host(remote, dst))
+			return (false);
+	}
+	return (seen == (bound ? 0xfu : 0));
+}
+
+bool
+ipsec_guard_retired(const struct ipsec_guard *before,
+    const struct ipsec_guard *after, unsigned index, bool bound)
+{
+	struct ipsec_guard	 a, b;
+	const struct guard_policy *p;
+	size_t			 i, j;
+
+	if (!ipsec_guard_idle(before, index, bound) ||
+	    !ipsec_guard_idle(after, index, false))
+		return (false);
+	if (!bound)
+		return (ipsec_guard_same(before, after));
+
+	/* Compare the rest of the snapshot, then skip the four sorted SPD rows. */
+	a = *before;
+	b = *after;
+	a.npolicies = b.npolicies = 0;
+	if (!ipsec_guard_same(&a, &b))
+		return (false);
+	j = 0;
+	for (i = 0; i < before->npolicies; i++) {
+		p = &before->policies[i];
+		if (policy_at(p, index))
+			continue;
+		if (j == after->npolicies ||
+		    memcmp(p, &after->policies[j], sizeof(*p)) != 0)
+			return (false);
+		j++;
+	}
+	return (j == after->npolicies);
+}

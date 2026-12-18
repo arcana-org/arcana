@@ -12,6 +12,40 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Agent 0.352.54
+
+### Retire an agent-created transit clone
+
+`ipsec route-retire` removes a dedicated transit clone and its staged
+file on confirmation. Choose `route-remove` for file-only withdrawal.
+Confirm `route-unaddress`, `route-unwatch`, `route-stop` and
+`route-unload` first, using the withdrawal sequence below. Start the
+agent with the exclusive `--ipsec-owner` delegation before staging.
+The running agent must have created the tagged clone and verified a
+successful unload through the same VICI daemon. If a clone known to
+this process is replaced, the agent refuses both retirement and a new
+load on the replacement.
+
+```sh
+arcanactl -n -s ipsec route-retire transit internet ipsec7 reqid 77
+```
+
+Use the original `-j JAIL` selection for a VNET. Queue with
+`-q -s -W 90` for separate confirmation with `arcanactl job -w ID`.
+Preview and cancellation before confirmation leave both resources in
+place. At confirmation, the clone must be down, unnumbered and idle,
+with the recorded scope, index, description, reqid, MTU, FIBs and tunnel
+endpoints. A renewed watch or competing configuration blocks retirement.
+The agent checks the staged file, kernel SAD and SPD, and routes in
+every FIB.
+
+Retirement authorization is held in the agent process and tied to the
+daemon it used for the unload. Keep exclusive control of the interface
+name through confirmation because the checks and destruction are separate
+operations. An ambiguous destroy requires manual recovery. Inspect the
+live interface, staged file and kernel state before attempting restoration
+or another change.
+
 ## Agent 0.352.53
 
 ### Single-parent IPsec control on FreeBSD

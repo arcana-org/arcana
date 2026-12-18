@@ -64,7 +64,8 @@ enum operation {
 	OP_LOAD,
 	OP_INITIATE,
 	OP_STOP,
-	OP_UNLOAD
+	OP_UNLOAD,
+	OP_RETIRE
 };
 
 struct daemon_change {
@@ -153,6 +154,8 @@ operation(const struct arc_job_spec *sp)
 		return (OP_STOP);
 	if (strcmp(sp->verb, "route-unload") == 0)
 		return (OP_UNLOAD);
+	if (strcmp(sp->verb, "route-retire") == 0)
+		return (OP_RETIRE);
 	return (OP_NONE);
 }
 
@@ -1835,6 +1838,8 @@ ipsec_route_boot(void)
 	return (error != NULL);
 }
 
+static void remember_clone(struct work *, const struct ipsec_route_change *);
+
 /* A pending job is invisible to any operator reload. Recheck each input
  * at confirmation and undo a partial publication only if still ours. */
 static const char *
@@ -1878,7 +1883,9 @@ publish_child(struct work *w, const struct arc_job_spec *sp,
 	if (r->boot_mtu != 0 && r->old.index == 0 &&
 	    (e = link_scan(w, sp, &got, NULL, LINK_MISSING)) != NULL)
 		return (e);
-	return (ipsec_overlay_finish(w, r->overlay, true));
+	if ((e = ipsec_overlay_finish(w, r->overlay, true)) == NULL)
+		remember_clone(w, r);
+	return (e);
 }
 
 /* Number only a watched, installed pair. A stale watch is not authority
@@ -1948,6 +1955,93 @@ delegated(struct work *w, const struct ipsec_route_change *r)
 	scope = w->jail == NULL ? "host" : wfmt(w, "jail/%s", w->jail);
 	return (!w->oom &&
 	    strcmp(opts.ipsec_owner, wfmt(w, "%s:%s", scope, hex)) == 0);
+}
+
+/*
+ * Keep creation evidence separate from the daemon load receipt. A tag
+ * found in ifconfig without a matching, local creation proves nothing.
+ * One exclusive delegation covers at most one clone. Forget this proof
+ * on agent restart, on reuse, and before a destructive ioctl.
+ */
+struct clone_receipt {
+	struct ipsec_daemon	daemon;
+	struct tunnel		ends;
+	char			scope[33];
+	char			tag[40];
+	unsigned		index, reqid, mtu, fib, tunnelfib;
+	int			jid;
+	bool			unloaded;
+};
+
+static struct clone_receipt created;
+
+static void
+remember_clone(struct work *w, const struct ipsec_route_change *r)
+{
+	struct ipsec_route_change current = *r;
+	const char *scope;
+
+	current.before = r->after;
+	if (w->dry || !r->new_parent || !r->configured || r->tag == NULL ||
+	    r->after == NULL || !delegated(w, &current) ||
+	    (scope = binding(w, r->after)) == NULL)
+		return;
+	pthread_mutex_lock(&receipt_lock);
+	memset(&created, 0, sizeof(created));
+	strlcpy(created.scope, scope, sizeof(created.scope));
+	strlcpy(created.tag, r->tag, sizeof(created.tag));
+	created.index = r->old.index;
+	created.reqid = r->old.reqid;
+	created.mtu = r->old.mtu;
+	created.fib = r->old.fib;
+	created.tunnelfib = r->old.tunnelfib;
+	created.jid = w->jid;
+	pthread_mutex_unlock(&receipt_lock);
+}
+
+static bool
+clone_match(const struct clone_receipt *proof,
+    const struct ipsec_route_change *r, int jid)
+{
+
+	return (proof->index != 0 && proof->jid == jid &&
+	    proof->index == r->old.index && proof->reqid == r->old.reqid &&
+	    proof->mtu == r->old.mtu && proof->fib == r->old.fib &&
+	    proof->tunnelfib == r->old.tunnelfib && !r->old.up &&
+	    !r->old.addressed && r->old.description != NULL &&
+	    strcmp(r->old.description, proof->tag) == 0 &&
+	    strcmp(proof->scope, r->control->scope) == 0);
+}
+
+/* Existing, explicitly selected interfaces have no creation receipt.
+ * Once we created a clone, do not silently load on its replacement. */
+static bool
+load_match(const struct clone_receipt *proof,
+    const struct ipsec_route_change *r, int jid)
+{
+
+	return (proof->index == 0 || clone_match(proof, r, jid));
+}
+
+static bool
+retire_match(const struct clone_receipt *proof,
+    const struct ipsec_route_change *r, int jid)
+{
+
+	return (proof->unloaded && clone_match(proof, r, jid) &&
+	    same(&proof->ends, &r->old.ends) &&
+	    ipsec_daemon_same(&proof->daemon, &r->control->daemon));
+}
+
+static bool
+retirable(struct work *w, const struct ipsec_route_change *r)
+{
+	bool ok;
+
+	pthread_mutex_lock(&receipt_lock);
+	ok = retire_match(&created, r, w->jid);
+	pthread_mutex_unlock(&receipt_lock);
+	return (ok);
 }
 
 /* Only public metadata is requested. Do not log the listing or accept a
@@ -2231,6 +2325,63 @@ control_toggle(struct work *w, const struct arc_job_spec *sp,
 	return (NULL);
 }
 
+/*
+ * Delete the checked file first so a crash cannot recreate a retired
+ * clone on boot. Until the destroy attempt, we can restore that file.
+ * After the attempt, never create another interface or republish an
+ * unchecked restore request to compensate for an uncertain result.
+ */
+static const char *
+retire_clone(struct work *w, const struct arc_job_spec *sp,
+    const struct ipsec_route_change *r)
+{
+	struct ipsec_route_change current = *r;
+	struct daemon_change	*dc = r->control;
+	struct ipsec_guard	*after;
+	struct execres		 res;
+	struct link_state	 got;
+	uint32_t		 ike;
+	const char		*e;
+	bool			 bound;
+	int			 rc;
+	char			*argv[] = { (char *)(uintptr_t)opts.ifconfig_bin,
+	    (char *)(uintptr_t)"-n", (char *)(uintptr_t)sp->interface,
+	    (char *)(uintptr_t)"destroy", NULL };
+
+	bound = r->old.ends.af != AF_UNSPEC;
+	if (!retirable(w, r) || !ipsec_guard_idle(dc->guard, r->old.index, bound))
+		return ("missing proof of an idle transit clone");
+	if ((e = control_check(w, sp, r, false, false, &ike)) != NULL ||
+	    (e = ipsec_overlay_apply(w, r->overlay, NULL)) != NULL ||
+	    (e = control_check(w, sp, r, false, false, &ike)) != NULL ||
+	    (e = link_scan(w, sp, &got, NULL, LINK_CONTROL)) != NULL)
+		return (e);
+	if (w->oom || w->cancel || !same_vnet(w) || got.up || got.addressed ||
+	    got.description == NULL || !unchanged(&got, &r->old) ||
+	    strcmp(got.description, r->old.description) != 0 ||
+	    got.running != r->old.running)
+		return ("transit clone changed before retirement");
+	pthread_mutex_lock(&receipt_lock);
+	memset(&created, 0, sizeof(created));
+	pthread_mutex_unlock(&receipt_lock);
+	dc->uncertain = true;
+	exec_set_limit(JAIL_READ_SEC);
+	rc = run_exec(w, argv, &res);
+	if ((e = link_scan(w, sp, &got, NULL, LINK_MISSING)) != NULL ||
+	    (e = ipsec_overlay_finish(w, r->overlay, true)) != NULL ||
+	    (e = sync_owner(w, sp, r)) != NULL ||
+	    (e = connections(w, sp, &current, true)) != NULL ||
+	    (e = installed(w, sp, r, NULL)) != NULL ||
+	    (e = ipsec_guard_read(w, sp->reqid, NULL, NULL, &after)) != NULL)
+		return (e);
+	if (!ipsec_guard_retired(dc->guard, after, r->old.index, bound) ||
+	    !control_inventory(w, sp, r, after, NULL, &ike) ||
+	    !same_daemon(w, dc) || !same_vnet(w) || rc != 0)
+		return ("inspect the retired clone, daemon and kernel state");
+	dc->uncertain = false;
+	return (NULL);
+}
+
 static const char *
 control_plan(struct work *w, const struct arc_job_spec *sp,
     struct ipsec_route_change *r, struct ipsec_route_change **change)
@@ -2252,8 +2403,19 @@ control_plan(struct work *w, const struct arc_job_spec *sp,
 	    r->boot_fib != r->old.fib || r->boot_tunnelfib != r->old.tunnelfib))
 		return ("transit MTU or FIB differs from boot configuration");
 	if (r->op == OP_LOAD) {
+		bool ok;
+
+		pthread_mutex_lock(&receipt_lock);
+		ok = load_match(&created, r, w->jid);
+		pthread_mutex_unlock(&receipt_lock);
+		if (!ok)
+			return ("transit clone changed or was replaced");
 		if (!unbound(&r->old))
 			return ("load requires a down, unbound interface");
+	} else if (r->op == OP_RETIRE) {
+		if (!retirable(w, r))
+			return ("retirement requires the original clone and "
+			    "a verified unload in this agent");
 	} else if (!claimed(w, r))
 		return ("no matching IPsec load receipt, refusing adoption");
 	if (r->op == OP_INITIATE && strcmp(r->remote_addr, "%any") == 0)
@@ -2261,11 +2423,15 @@ control_plan(struct work *w, const struct arc_job_spec *sp,
 	if ((r->op == OP_LOAD || r->op == OP_INITIATE) &&
 	    !local_identity(w, r->local_id))
 		return ("cannot verify one current dedicated local identity");
-	if ((e = control_check(w, sp, r, r->op != OP_LOAD,
-	    r->op == OP_STOP, &dc->ike)) != NULL)
+	if ((e = control_check(w, sp, r, r->sync, r->op == OP_STOP,
+	    &dc->ike)) != NULL)
 		return (e);
+	if (r->op == OP_RETIRE && !ipsec_guard_idle(dc->guard,
+	    r->old.index, r->old.ends.af != AF_UNSPEC))
+		return ("cannot verify the clone's interface policies");
 	step = step_begin(w, STEP_DAEMON, sp->verb, "%s/%s on %s, reqid %u, %s",
 	    sp->conn, sp->child, sp->interface, sp->reqid,
+	    r->op == OP_RETIRE ? "on confirmation remove file and idle clone" :
 	    r->op == OP_INITIATE ? "undo by verified IKE ID" :
 	    "only on confirmation");
 	*change = r;
@@ -2295,6 +2461,9 @@ control_finish(struct work *w, const struct arc_job_spec *sp,
 	}
 	if (dc->uncertain)
 		return ("IPsec outcome uncertain, inspect before recovery");
+	if (r->op == OP_RETIRE)
+		return (confirm ? retire_clone(w, sp, r) :
+		    ipsec_overlay_finish(w, r->overlay, false));
 	if (!confirm) {
 		if (!dc->sent)
 			return (NULL);
@@ -2317,6 +2486,7 @@ control_finish(struct work *w, const struct arc_job_spec *sp,
 	dc->sent = dc->uncertain = true;
 	pthread_mutex_lock(&receipt_lock);
 	memset(&receipt, 0, sizeof(receipt));
+	created.unloaded = false;
 	pthread_mutex_unlock(&receipt_lock);
 	e = control_check(w, sp, r, load, false, &ike);
 	if (result != IPSEC_CONTROL_OK)
@@ -2335,6 +2505,14 @@ control_finish(struct work *w, const struct arc_job_spec *sp,
 		receipt.index = r->old.index;
 		receipt.jid = w->jid;
 		strlcpy(receipt.scope, dc->scope, sizeof(receipt.scope));
+		pthread_mutex_unlock(&receipt_lock);
+	} else {
+		pthread_mutex_lock(&receipt_lock);
+		if (clone_match(&created, r, w->jid)) {
+			created.daemon = dc->daemon;
+			created.ends = r->old.ends;
+			created.unloaded = true;
+		}
 		pthread_mutex_unlock(&receipt_lock);
 	}
 	dc->uncertain = false;
@@ -2368,7 +2546,7 @@ route_run(struct work *w, const struct arc_job_spec *sp,
 	}
 	add = adding(sp);
 	r->sync = r->watch || r->numbering ||
-	    (r->op != OP_NONE && r->op != OP_LOAD) ||
+	    (r->op != OP_NONE && r->op != OP_LOAD && r->op != OP_RETIRE) ||
 	    strcmp(sp->verb, "route-sync") == 0;
 	marker = wfmt(w, "# arcana route %s %s %s %u\n", sp->conn, sp->child,
 	    sp->interface, sp->reqid);

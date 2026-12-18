@@ -261,6 +261,8 @@ usage(void)
 	    "        (-p restores a new interface down at boot)\n"
 	    "    -s ipsec route-load | route-initiate | route-stop | route-unload\n"
 	    "        conn child ipsecN reqid n (exclusive control required)\n"
+	    "    -s ipsec route-retire conn child ipsecN reqid n\n"
+	    "        (after unload, retire the staged file and idle clone)\n"
 	    "    -s ipsec route-address | route-unaddress conn child ipsecN reqid n\n"
 	    "        inet local/31 inet6 local/127 linklocal fe80::id/64\n"
 	    "    -s ipsec route-watch | route-unwatch conn child ipsecN reqid n\n"
@@ -8387,6 +8389,7 @@ ipsec_route_verb(const char *verb)
 	    strcmp(verb, "route-initiate") == 0 ||
 	    strcmp(verb, "route-stop") == 0 ||
 	    strcmp(verb, "route-unload") == 0 ||
+	    strcmp(verb, "route-retire") == 0 ||
 	    strcmp(verb, "route-watch") == 0 ||
 	    strcmp(verb, "route-unwatch") == 0 ||
 	    strcmp(verb, "route-remove") == 0 ||

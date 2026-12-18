@@ -11915,7 +11915,7 @@ ipsec_transit_gate_body()
 	cp "$stage" saved
 	: > writes
 	spec="transit internet ipsec7 reqid 77"
-	for op in route-load route-initiate route-stop route-unload; do
+	for op in route-load route-initiate route-stop route-unload route-retire; do
 		atf_check -s exit:1 -o match:'exclusive IPsec control' \
 		    "$JGC" -s -c "$SOCK" ipsec "$op" $spec
 	done
