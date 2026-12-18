@@ -1105,6 +1105,12 @@ Check the live endpoints of enrolled
 .Xr ipsec 4
 tunnels every 1 to 3600 seconds, by default every 30 seconds.
 Zero disables the worker and new enrollments.
+Without the worker, the agent also refuses
+.Cm ipsec route-address
+and
+.Cm ipsec route-unaddress
+even if a matching watch is on disk.
+Existing addresses and registrations remain in place.
 The worker also checks at startup, on host
 .Xr netlink 4
 address changes and on

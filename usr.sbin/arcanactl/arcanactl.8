@@ -3766,6 +3766,10 @@ to select a VNET jail.
 Both commands require a confirmed endpoint watch for the exact binding,
 a verified transit overlay, and a matching installed ESP tunnel child.
 The current tunnel endpoints must agree with the watch and the SA.
+If endpoint reconciliation is disabled, the agent refuses both commands
+even when the saved watch matches.
+Undoing a removal can bring the interface back up.
+Re-enable reconciliation and verify the binding before trying again.
 .Pp
 Specify all three literal addresses.
 The IPv4 address is unicast, outside

@@ -107,6 +107,33 @@ stream. A periodic check recovered the subscription and updated the
 endpoints after the original file returned. These tests do not establish
 exclusive access to the running daemon.
 
+#### Restart checks in 0.352.56
+
+A saved watch no longer authorizes address changes when the endpoint
+worker is disabled. The agent also refuses to begin removal in this
+state because its rollback could bring the interface back up.
+
+In one offline FreeBSD VM, two VNET peers verified that the private
+plans stayed inert through an ordinary strongSwan connection reload.
+Targeted load, initiation, enrollment, dual-stack traffic in FIB 1,
+child rekey and confirmed retirement preserved the existing GRE SAs
+and global policy selectors. Both clones and plans were removed.
+The independent clone isolation test also completed.
+
+Interrupting the agent after clone setup but before confirmation left
+the down clone in place without a published plan. A fresh agent refused
+to adopt it. With a confirmed plan and the original clone absent, the
+one-shot boot helper restored a down, unbound interface with the expected
+reqid, MTU and FIBs. A second invocation refused the existing name.
+An orphaned clone still requires inspection.
+
+On the restored interface, the load preview rejected a synthetic stale
+registration. After explicit revocation, targeted load, initiation, fresh
+enrollment and addressing restored IPv4 and IPv6 traffic with GRE intact.
+The new agent refused to retire a clone created by the boot helper.
+File-only withdrawal succeeded. The lab independently verified and removed that
+idle clone during cleanup.
+
 #### Deployment gates
 
 - Keep activation blocked. Verify suitable dedicated public-key identities
@@ -120,11 +147,12 @@ exclusive access to the running daemon.
   not claim one it did not load in the current process. Test recovery
   after ambiguous replies and an agent or daemon crash at each publication
   boundary.
-- Resolve a FreeBSD network epoch wait observed during disposable
-  interface destruction. Repeat two-peer startup, targeted control,
-  retirement and cleanup with the new format in an isolated kernel
-  before enabling deployment.
-- Verify a full rc boot, fresh enrollment and interrupted creation.
+- Resolve the FreeBSD network epoch wait previously observed during
+  interface destruction. Successful teardown in one isolated kernel
+  does not establish that the underlying issue is fixed.
+- Verify a full rc boot with a real prior enrollment. Provide a safe
+  retirement path for restored clones without trusting name or tag alone.
+  Cover interruptions during clone creation and publication itself.
   Establish safe recovery when a process dies during address setup or
   retirement. Persist validated address intent only after crash recovery
   is proven.

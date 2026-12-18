@@ -12,6 +12,31 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Agent 0.352.56
+
+### Endpoint monitoring is required for transit address changes
+
+An agent started with `--ipsec-watch 0` or unable to start its watch
+worker refuses both `ipsec route-address` and `ipsec route-unaddress`.
+A saved watch can survive a restart. On its own it cannot safely authorize
+bring-up, including restoration after a cancelled or expired removal.
+Existing addresses and registrations are left alone. Restore endpoint
+monitoring and verify the installed child and watched endpoints before
+retrying either operation.
+
+After a one-shot boot restore, check that the new interface is down,
+unbound and unnumbered with the approved reqid, MTU and both FIBs.
+A stale registration blocks `route-load`. Verify the exact old binding
+before confirming `route-unwatch`. Then follow the targeted load and
+initiation sequence below and confirm a fresh `route-watch` before
+adding addresses. If the parent is already loaded or ownership is
+uncertain, stop and reconcile it before issuing control commands.
+
+The boot helper and the running agent are separate processes.
+`route-retire` requires the creating agent's in-memory proof. After
+verified withdrawal, `route-remove` can revoke the plan and its boot
+request while leaving the restored interface in place.
+
 ## Agent 0.352.55
 
 ### Keep staged transit out of the strongSwan loader

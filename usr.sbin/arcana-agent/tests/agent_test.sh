@@ -11950,6 +11950,44 @@ SCRIPT
 	atf_check test -f autoll
 	atf_check cmp enrolled ipsec-watch.conf
 	atf_check cmp bound tunnel
+
+	# A saved watch alone cannot authorize bring-up after a restart.
+	stop_daemon
+	DAEMON_ARGS="--ipsec-watch 0" start_daemon
+	atf_check cmp enrolled ipsec-watch.conf
+	: > writes
+	atf_check -s exit:1 -o match:'IPsec endpoint reconciliation is disabled' \
+	    "$JGC" -s -c "$SOCK" $address
+	atf_check -o empty cat writes
+	atf_check test ! -f addr4
+	atf_check test ! -f addrll
+	atf_check test ! -f addr6
+	atf_check test ! -f up
+	atf_check test -f ifdisabled
+	atf_check test -f autoll
+
+	# An unconfirmed removal must be reversible. Do not start one
+	# when the inverse would bring the link up without a watcher.
+	stop_daemon
+	DAEMON_ARGS="--ipsec-watch 30" start_daemon
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $address
+	stop_daemon
+	DAEMON_ARGS="--ipsec-watch 0" start_daemon
+	: > writes
+	atf_check -s exit:1 -o match:'IPsec endpoint reconciliation is disabled' \
+	    "$JGC" -s -c "$SOCK" $unaddress
+	atf_check -o empty cat writes
+	atf_check test -f addr4
+	atf_check test -f addrll
+	atf_check test -f addr6
+	atf_check test -f up
+	atf_check test ! -f ifdisabled
+	atf_check test ! -f autoll
+	atf_check cmp enrolled ipsec-watch.conf
+	atf_check cmp bound tunnel
+	stop_daemon
+	DAEMON_ARGS="--ipsec-watch 30" start_daemon
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $unaddress
 }
 
 ipsec_address_job_cleanup()
@@ -12232,6 +12270,55 @@ EOF
 	printf '3\n--ipsec-boot\n-5\n%s\n' "$custom" > expected
 	atf_check env -i PATH=./sbin JAILED=1 VNET=yes /bin/sh ./rc-script start
 	atf_check cmp expected argv
+}
+
+atf_test_case ipsec_transit_interrupted cleanup
+ipsec_transit_interrupted_head()
+{
+	atf_set descr "A crash before publication leaves no boot request or authority over the down clone"
+}
+ipsec_transit_interrupted_body()
+{
+	local create id pid status
+
+	ipsec_transit_fixture prepare
+	create="$transit_route mtu 1380 fib 0 tunnelfib 2"
+	atf_check -o save:queued "$JGC" -p -s -q -W 30 -c "$SOCK" $create
+	id=$(queued_id queued)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the persistent transit job did not reach confirmation"
+	atf_check test ! -e "$stage"
+	atf_check -o inline:'17 77 1380 0 2' cat ipsec-current
+	atf_check -o match:'^arcana-[0-9a-f]{32}$' cat ipsec-tag
+	cp ipsec-tag original-tag
+	# Interrupt only this case's foreground agent. A normal shutdown
+	# would cancel its pending job and roll the clone back.
+	pid=$(cat daemon.pid)
+	kill -KILL "$pid" || atf_fail "could not interrupt the fixture agent"
+	status=0
+	wait "$pid" 2>/dev/null || status=$?
+	[ "$status" = 137 ] || atf_fail "unexpected fixture agent status $status"
+	rm -f daemon.pid s.sock
+	ipsec_prepare_unchanged
+	: > reads
+	ipsec_boot_run exit:0
+	atf_check -o empty cat writes
+	atf_check test ! -e "$stage"
+	start_daemon
+	atf_check -o match:'would fail: IPsec interface already exists' \
+	    "$JGC" -n -p -s -c "$SOCK" $create
+	atf_check -s exit:1 -o match:'IPsec interface already exists' \
+	    "$JGC" -p -s -c "$SOCK" $create
+	atf_check -o empty cat writes
+	atf_check -o inline:'17 77 1380 0 2' cat ipsec-current
+	atf_check cmp original-tag ipsec-tag
+	atf_check test ! -e "$stage"
+	atf_check test ! -e ipsec-watch.conf
+	ipsec_transit_kept
+}
+ipsec_transit_interrupted_cleanup()
+{
+	stop_daemon
 }
 
 atf_test_case ipsec_route_transit_boot cleanup
@@ -41748,6 +41835,7 @@ atf_init_test_cases()
 	atf_add_test_case ipsec_transit_storage
 	atf_add_test_case ipsec_transit_gate
 	atf_add_test_case ipsec_rc
+	atf_add_test_case ipsec_transit_interrupted
 	atf_add_test_case ipsec_route_transit_boot
 	atf_add_test_case ipsec_route_transit_boot_legacy
 	atf_add_test_case ipsec_route_transit_boot_refuse

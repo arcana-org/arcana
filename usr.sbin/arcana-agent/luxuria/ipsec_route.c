@@ -1288,6 +1288,9 @@ registration(struct work *w, const struct arc_job_spec *sp,
 	r->watch = strcmp(sp->verb, "route-watch") == 0;
 	if (r->watch && opts.ipsec_watch_s == 0)
 		return ("IPsec watches are disabled");
+	/* Undoing a removal can also bring the interface up. */
+	if (r->numbering && opts.ipsec_watch_s == 0)
+		return ("IPsec endpoint reconciliation is disabled");
 	if (!r->watch && !r->unwatch && !r->numbering && follow == NULL &&
 	    lstat(opts.ipsec_watch_file, &sb) != 0 && errno == ENOENT)
 		return (NULL);
