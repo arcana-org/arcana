@@ -50,8 +50,8 @@
 #include <openssl/ssl.h>
 #include <ucl.h>
 
+#include "console.h"
 #include "keymgr.h"
-#include "web.h"
 
 #ifndef ARCW_CONF
 #define	ARCW_CONF	"/usr/local/etc/arcana/web.conf"
@@ -131,6 +131,7 @@ static SSL_CTX		*ssl_ctxs[LISTEN_MAX];
 static int		 nssl_ctx;
 static bool		 client_ca;
 static volatile sig_atomic_t quit;
+static volatile sig_atomic_t stopping;
 static regex_t		*route_re;
 
 /* Requests to run again; sleeping ones wait for a wakeup. */
@@ -2236,7 +2237,16 @@ conf_read(void)
 		errx(EX_CONFIG, "%s: %s", web_conf_path, ucl_parser_get_error(p));
 	top = ucl_parser_get_object(p);
 	ucl_parser_free(p);
+	if (config_preflight(top, web_conf_path) == -1)
+		exit(EX_CONFIG);
 	s = ucl_object_lookup(top, "server");
+	srv.user = xstrdup(conf_str(s, "user", "arcana"));
+	srv.pidfile = xstrdup(conf_str(s, "pidfile",
+	    "/var/run/arcana-console.pid"));
+	if (cluster_witness()) {
+		ucl_object_unref(top);
+		return;
+	}
 	srv.nlisten = 0;
 	if ((l = ucl_object_lookup(s, "listen")) != NULL) {
 		it = NULL;
@@ -2263,9 +2273,6 @@ conf_read(void)
 			    "all TCP listeners; configure certfile and certkey",
 			    web_conf_path, srv.listen[i]);
 	srv.webroot = xstrdup(conf_str(s, "webroot", ARCW_WEBROOT));
-	srv.user = xstrdup(conf_str(s, "user", "arcana"));
-	srv.pidfile = xstrdup(conf_str(s, "pidfile",
-	    "/var/run/arcana-console.pid"));
 	srv.task_threads = 32;
 	if ((e = ucl_object_lookup(s, "task_threads")) != NULL)
 		srv.task_threads = (int)ucl_object_toint(e);
@@ -2545,15 +2552,57 @@ on_term(int sig)
 		lws_cancel_service(ctx);
 }
 
+static void
+worker_user(void)
+{
+	struct passwd	*pw;
+
+	if (geteuid() == 0 && srv.user[0] != '\0') {
+		if ((pw = getpwnam(srv.user)) == NULL)
+			fatalx("no user %s to run as", srv.user);
+		if (initgroups(pw->pw_name, pw->pw_gid) == -1 ||
+		    setgid(pw->pw_gid) == -1 || setuid(pw->pw_uid) == -1)
+			fatalx("cannot become %s: %s", srv.user, strerror(errno));
+	}
+}
+
+/* The witness has only the cluster listener and its disk writer. */
+static void __dead2
+witness_worker(void)
+{
+	sigset_t	set;
+	int		sig;
+
+	setproctitle("witness");
+	/* All cluster threads inherit the mask. Only this thread waits. */
+	sigemptyset(&set);
+	sigaddset(&set, SIGTERM);
+	sigaddset(&set, SIGINT);
+	if (pthread_sigmask(SIG_BLOCK, &set, NULL) != 0)
+		fatalx("cannot block termination signals");
+	signal(SIGTERM, SIG_DFL);
+	signal(SIGINT, SIG_DFL);
+	signal(SIGHUP, SIG_IGN);
+	signal(SIGPIPE, SIG_IGN);
+	worker_user();
+	if (config_load(web_conf_path) == -1 || cluster_init() == -1)
+		fatalx("witness: not starting, see above");
+	if (!stopping && sigwait(&set, &sig) != 0)
+		fatalx("cannot wait for a termination signal");
+	store_quiesce();
+	_exit(0);
+}
+
 static void __dead2
 worker(void)
 {
 	struct lws_context_creation_info	 info;
-	struct passwd				*pw;
 	pthread_t				 th;
 	size_t					 i;
 	int					 k;
 
+	if (cluster_witness())
+		witness_worker();
 	setproctitle("worker");
 	debug_ends = getenv("ARCANA_DEBUG") != NULL;
 	/* The key's own process, before anything else is started here. */
@@ -2584,13 +2633,7 @@ worker(void)
 		if (vhost_new(k) == NULL)
 			fatalx("cannot serve on %s", srv.listen[k]);
 	/* Listening: the console's own user from now on. */
-	if (geteuid() == 0 && srv.user[0] != '\0') {
-		if ((pw = getpwnam(srv.user)) == NULL)
-			fatalx("no user %s to run as", srv.user);
-		if (initgroups(pw->pw_name, pw->pw_gid) == -1 ||
-		    setgid(pw->pw_gid) == -1 || setuid(pw->pw_uid) == -1)
-			fatalx("cannot become %s: %s", srv.user, strerror(errno));
-	}
+	worker_user();
 	for (k = 0; k < srv.task_threads; k++)
 		if (pthread_create(&th, NULL, pool_thread, NULL) != 0)
 			fatalx("cannot start the task threads");
@@ -2622,7 +2665,6 @@ worker(void)
 }
 
 static pid_t			child;
-static volatile sig_atomic_t	stopping;
 
 static void
 on_stop(int sig)
@@ -2673,7 +2715,8 @@ main(int argc, char **argv)
 	if (optind != argc)
 		usage();
 	conf_read();
-	listen_open();
+	if (!cluster_witness())
+		listen_open();
 	pfh = NULL;
 	if (daemonise) {
 		pfh = pidfile_open(srv.pidfile, 0644, &pid);

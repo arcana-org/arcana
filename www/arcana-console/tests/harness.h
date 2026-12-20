@@ -100,6 +100,7 @@ bool		 harness_record_jail(void);
 void		 agent_jailed(const char *, const char *);
 void		 console_stop(void);
 void		 console_start(void);
+void		 console_start_on(const char *);
 void		 http_abandon(const char *);
 int		 tcp_socket(int);
 void		 http(const char *, const char *, const char *, struct resp *);

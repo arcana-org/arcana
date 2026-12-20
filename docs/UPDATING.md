@@ -12,6 +12,33 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Console 0.495.54
+
+### Headless Console witness
+
+Build all three members with `WITH_CLUSTER=yes` or the port's
+`CLUSTER` option. Maintain the same ordered member list and witness
+designation in each `web.conf`. Compare all three configurations
+before startup. The first member is a full Console
+and supplies the seed documents. The witness needs a private data
+directory, the public cluster CA, and an issued Console node
+certificate and private key. It starts the Raft transport and durable
+writer. Browser traffic, agent polling and schedulers run on the full
+Consoles.
+
+Before updating a witness cluster, back up the configuration and
+member data, and keep each member with its original membership, log,
+snapshots and certificates. Plan a coordinated upgrade over the same
+cluster protocol before restoring writes. Switching an existing voter
+list to witness mode is a separate migration. Do not delete Raft
+state or start a witness-mode directory as a standalone Console.
+
+Verify both failover directions with an acknowledged test record that
+the survivor has not received, restart the witness from its existing
+data directory, and check the minority refuses writes. See the
+[witness tutorial](https://arcana-org.github.io/arcana-docs/install/witness.html)
+and [lab measurements](notes/console-cluster.md#isolated-freebsd-checks).
+
 ## Console 0.495.53 and Agent 0.352.61
 
 **Device → System → Boot environments** lists ZFS boot environments on

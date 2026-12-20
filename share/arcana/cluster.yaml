@@ -138,12 +138,30 @@ attribute-sets:
           A receiver starts the remaining interval on its own clock.
         checks:
           max-len: 65536
+      - name: want-snapshot
+        type: flag
+        doc: The witness requests a newer materialized checkpoint.
       - name: account-state
         type: bytes
         doc: SHA-256 of the saved account document checked by the writer.
         checks:
           min-len: 32
           max-len: 32
+      - name: generation
+        type: u64
+        doc: Nonzero recovery transfer identifier scoped to the requesting member.
+      - name: page
+        type: u64
+        doc: Recovery page number starting at zero.
+      - name: base-term
+        type: u64
+        doc: Term of the materialized witness snapshot.
+      - name: base-seq
+        type: u64
+        doc: Sequence of the materialized witness snapshot and its leases.
+      - name: tail
+        type: flag
+        doc: This recovery page contains log records after the snapshot.
 
 operations:
   - name: vote
@@ -201,6 +219,7 @@ operations:
           - last-term
           - last-seq
           - sent-ms
+          - want-snapshot
 
   - name: snapshot
     attribute-set: cluster
@@ -221,6 +240,8 @@ operations:
           - last
           - doc
           - leases
+          - generation
+          - page
         required:
           - node
           - term
@@ -314,3 +335,40 @@ operations:
         attributes:
           - ok
           - error
+
+  - name: recover
+    attribute-set: cluster
+    auth: true
+    doc: |
+      A full member asks the witness for its durable snapshot and log.
+      Start with node alone. Echo generation and request exactly the next
+      page thereafter. The reply names the witness. Its term is the local
+      durable term, and last-term and last-seq identify the durable tip.
+      These values say nothing about leadership or commitment of the tail.
+      Every page repeats the same positions. Snapshot documents precede
+      the tail. The final snapshot page carries leases at base-seq, even
+      when empty. Tail pages then carry every log record from base-seq + 1
+      through last-seq in order. Last ends the whole transfer. Discard the
+      transfer on any error or mismatch and start again from page zero.
+    do:
+      request:
+        attributes:
+          - node
+          - generation
+          - page
+        required:
+          - node
+      reply:
+        attributes:
+          - node
+          - generation
+          - page
+          - term
+          - base-term
+          - base-seq
+          - last-term
+          - last-seq
+          - tail
+          - doc
+          - leases
+          - last

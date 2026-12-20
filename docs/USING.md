@@ -20,6 +20,7 @@ it, with pictures:
 | Usage over time, sampling, limits | [Utilization](https://arcana-org.github.io/arcana-docs/sections/utilization.html) |
 | Workflows, their steps, triggers and runs | [Workflows](https://arcana-org.github.io/arcana-docs/sections/workflows.html) |
 | Settings, API tokens, What's new | [Settings](https://arcana-org.github.io/arcana-docs/sections/settings.html) |
+| Two full Consoles and a headless voter | [Raft witness tutorial](https://arcana-org.github.io/arcana-docs/install/witness.html) |
 
 SD-WAN, in MEF 70.2's terms with Mplify 119 and MEF 138:
 

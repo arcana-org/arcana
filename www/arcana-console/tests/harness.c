@@ -2160,9 +2160,16 @@ console_stop(void)
 	(void)unlink("k.sock");
 }
 
-/* And started again, on ./k.sock. */
 void
 console_start(void)
+{
+
+	console_start_on("k.sock");
+}
+
+/* Start the configured Console and wait for its listener. */
+void
+console_start_on(const char *sock)
 {
 	char	*argv[7];
 	FILE	*fp;
@@ -2176,7 +2183,7 @@ console_start(void)
 	ATF_REQUIRE((fp = fopen("console.pid", "w")) != NULL);
 	fprintf(fp, "%d\n", (int)pid);
 	fclose(fp);
-	wait_for("k.sock");
+	wait_for(sock);
 }
 
 /*

@@ -24,6 +24,7 @@
  */
 
 #include <atf-c.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -285,7 +286,7 @@ start(int i)
 		if (j != i)
 			peers[np++] = nodes[j].name;
 	craft_free(&n->c);
-	craft_init(&n->c, n->name, peers, np, now, rnd() | 1);
+	craft_init(&n->c, n->name, peers, np, NULL, now, rnd() | 1);
 	craft_restore(&n->c, n->d.term, n->d.vote, n->d.base_term,
 	    n->d.base_seq);
 	for (k = 0; k < n->d.nlog; k++)
@@ -596,7 +597,7 @@ ATF_TC_BODY(one, tc)
 
 	/* Alone, it leads at its first deadline and commits at once; but
 	 * not while it holds nothing, and is not the seed. */
-	craft_init(&c, "solo", NULL, 0, 0, 7);
+	craft_init(&c, "solo", NULL, 0, NULL, 0, 7);
 	craft_tick(&c, 10000);
 	ATF_REQUIRE_EQ(CRAFT_FOLLOWER, c.role);
 	craft_restore(&c, 1, "", 1, 1);
@@ -872,7 +873,7 @@ ATF_TC_BODY(vote_refused, tc)
 	struct craft_msg	 m;
 	const char		*peers[] = { "a", "c" };
 
-	craft_init(&c, "b", peers, 2, 1000, 5);
+	craft_init(&c, "b", peers, 2, NULL, 1000, 5);
 	craft_restore(&c, 1, "", 1, 1);
 	memset(&m, 0, sizeof(m));
 	m.type = CRAFT_APPEND;
@@ -939,7 +940,7 @@ ATF_TC_BODY(snapshot_suffix, tc)
 	char			 name[8];
 	uint64_t		 seq;
 
-	craft_init(&c, "b", peers, 2, 1000, 5);
+	craft_init(&c, "b", peers, 2, NULL, 1000, 5);
 	craft_restore(&c, 2, "", 1, 1);
 	for (seq = 2; seq <= 6; seq++) {
 		snprintf(name, sizeof(name), "d%ju", (uintmax_t)seq);
@@ -1033,6 +1034,264 @@ ATF_TC_BODY(snapshots, tc)
 		run(5, s * 131u + 5, 3000, true);
 }
 
+
+ATF_TC_WITHOUT_HEAD(witness_votes);
+ATF_TC_BODY(witness_votes, tc)
+{
+	struct craft		 c;
+	struct craft_msg		 m;
+	const char		*full[] = { "a", "b" };
+	const char		*members[] = { "b", "w" };
+
+	craft_init(&c, "w", full, 2, "w", 1000, 5);
+	craft_restore(&c, 1, NULL, 1, 7);
+	craft_tick(&c, 5000);
+	ATF_REQUIRE_EQ(CRAFT_FOLLOWER, c.role);
+	ATF_REQUIRE_EQ(0, c.nout);
+
+	m = (struct craft_msg){ .type = CRAFT_VOTE, .from = "a", .to = "w",
+	    .pre = true, .term = 2, .last_term = 1, .last_seq = 6 };
+	craft_recv(&c, &m);
+	ATF_REQUIRE_EQ(1, c.nout);
+	ATF_CHECK(!c.out[0].granted);
+	craft_out_clear(&c);
+	m.last_seq = 7;
+	craft_recv(&c, &m);
+	ATF_REQUIRE_EQ(1, c.nout);
+	ATF_CHECK(c.out[0].granted);
+	ATF_CHECK_EQ(1, c.term);
+	craft_out_clear(&c);
+	m.pre = false;
+	craft_recv(&c, &m);
+	ATF_REQUIRE_EQ(1, c.nout);
+	ATF_CHECK(c.out[0].granted);
+	ATF_CHECK_STREQ("a", c.voted_for);
+	ATF_CHECK_EQ(CRAFT_FOLLOWER, c.role);
+	craft_free(&c);
+
+	craft_init(&c, "a", members, 2, "w", 1000, 5);
+	craft_restore(&c, 1, NULL, 1, 7);
+	craft_tick(&c, 2600);
+	craft_out_clear(&c);
+	m = (struct craft_msg){ .type = CRAFT_VOTE, .from = "w", .to = "a",
+	    .term = 2, .last_term = 1, .last_seq = 7 };
+	craft_recv(&c, &m);
+	ATF_CHECK_EQ(1, c.term);
+	ATF_CHECK_EQ(0, c.nout);
+	m.type = CRAFT_APPEND;
+	m.prev_seq = 7;
+	m.prev_term = 1;
+	m.commit = 7;
+	craft_recv(&c, &m);
+	ATF_CHECK_EQ(1, c.term);
+	ATF_CHECK_EQ(0, c.nout);
+	craft_install_snapshot(&c, 2, 2, 8, "w");
+	ATF_CHECK_EQ(7, c.applied);
+	ATF_CHECK_EQ(1, c.term);
+	ATF_CHECK_STREQ("", c.leader);
+	craft_free(&c);
+}
+
+
+ATF_TC_WITHOUT_HEAD(witness_write_gate);
+ATF_TC_BODY(witness_write_gate, tc)
+{
+	struct craft		 c;
+	struct craft_msg		 m;
+	const struct craft_entry	*entry;
+	const char		*members[] = { "b", "w" };
+	uint64_t		 term, seq;
+
+	craft_init(&c, "a", members, 2, "w", 1000, 5);
+	craft_restore(&c, 1, NULL, 1, 1);
+	craft_tick(&c, 5000);
+	ATF_REQUIRE_EQ(CRAFT_CANDIDATE, c.role);
+	m = (struct craft_msg){ .type = CRAFT_VOTE_REPLY, .from = "w",
+	    .to = "a", .pre = true, .term = 2, .granted = true };
+	craft_recv(&c, &m);
+	ATF_REQUIRE_EQ(CRAFT_CANDIDATE, c.role);
+	ATF_REQUIRE_EQ(2, c.term);
+	m.pre = false;
+	craft_recv(&c, &m);
+	ATF_REQUIRE_EQ(CRAFT_LEADER, c.role);
+	ATF_REQUIRE_EQ(2, craft_last_seq(&c));
+	ATF_CHECK(!craft_ready(&c));
+	ATF_CHECK_EQ(-1, craft_propose(&c, "item.json", NULL, 0, false,
+	    &term, &seq));
+
+	m.type = CRAFT_APPEND_REPLY;
+	m.ok = true;
+	m.last_seq = 2;
+	m.last_term = 2;
+	m.sent_ms = 5000;
+	craft_recv(&c, &m);
+	ATF_REQUIRE_EQ(2, c.commit);
+	ATF_CHECK(!craft_ready(&c));
+	ATF_CHECK_EQ(-1, craft_propose(&c, "item.json", NULL, 0, false,
+	    &term, &seq));
+
+	entry = craft_next_apply(&c);
+	ATF_REQUIRE(entry != NULL);
+	ATF_CHECK_STREQ("", entry->name);
+	craft_mark_applied(&c, entry);
+	ATF_CHECK(craft_ready(&c));
+	ATF_REQUIRE_EQ(0, craft_propose(&c, "item.json", NULL, 0, false,
+	    &term, &seq));
+	ATF_CHECK_EQ(3, seq);
+	craft_free(&c);
+}
+
+ATF_TC_WITHOUT_HEAD(witness_recovery);
+ATF_TC_BODY(witness_recovery, tc)
+{
+	struct craft		 local, donor, next;
+	struct craft_msg		 m;
+	const struct craft_entry	*e;
+	const char		*peers[] = { "a", "w" };
+	const char		*full[] = { "a", "b" };
+
+	craft_init(&local, "b", peers, 2, "w", 1000, 5);
+	craft_restore(&local, 4, "b", 1, 2);
+	ATF_REQUIRE_EQ(0, craft_restore_entry(&local, 2, 3, "local.json",
+	    NULL, 0, true));
+	craft_tick(&local, 5000);
+
+	craft_init(&donor, "w", full, 2, "w", 1000, 5);
+	craft_restore(&donor, 3, "a", 1, 1);
+	ATF_REQUIRE_EQ(0, craft_restore_entry(&donor, 1, 2, "known.json",
+	    NULL, 0, false));
+	ATF_REQUIRE_EQ(0, craft_restore_entry(&donor, 3, 3, "kept.json",
+	    NULL, 0, false));
+	ATF_REQUIRE_EQ(0, craft_restore_entry(&donor, 3, 4, "tail.json",
+	    NULL, 0, true));
+	ATF_REQUIRE_EQ(0, craft_recovery_prepare(&next, &local, &donor));
+	ATF_CHECK_EQ(CRAFT_FOLLOWER, next.role);
+	ATF_CHECK_EQ(4, next.term);
+	ATF_CHECK_STREQ("b", next.voted_for);
+	ATF_CHECK_EQ(2, next.base_seq);
+	ATF_CHECK_EQ(2, next.commit);
+	ATF_CHECK_EQ(2, next.applied);
+	ATF_CHECK(!craft_ready(&next));
+	e = craft_entry_at(&next, 3);
+	ATF_REQUIRE(e != NULL);
+	ATF_CHECK_STREQ("kept.json", e->name);
+	ATF_CHECK_EQ(4, craft_last_seq(&next));
+	ATF_CHECK_EQ(3, craft_last_seq(&local));
+	craft_free(&next);
+
+	donor.log[0].term = 2;
+	ATF_CHECK_EQ(EINVAL, craft_recovery_prepare(&next, &local, &donor));
+	donor.log[0].term = 1;
+	m = (struct craft_msg){ .type = CRAFT_APPEND, .from = "a", .to = "b",
+	    .term = 5, .prev_seq = 2, .prev_term = 1, .commit = 2 };
+	craft_recv(&local, &m);
+	ATF_CHECK_EQ(EBUSY, craft_recovery_prepare(&next, &local, &donor));
+	craft_tick(&local, 7100);
+
+	craft_apply_snapshot(&donor, 3, 5);
+	ATF_REQUIRE_EQ(0, craft_restore_entry(&donor, 3, 6, "tail.json",
+	    NULL, 0, false));
+	ATF_REQUIRE_EQ(0, craft_recovery_prepare(&next, &local, &donor));
+	ATF_CHECK_EQ(5, next.base_seq);
+	ATF_CHECK_EQ(5, next.commit);
+	ATF_CHECK_EQ(5, next.applied);
+	ATF_CHECK_EQ(6, craft_last_seq(&next));
+	ATF_CHECK_EQ(5, next.term);
+	craft_free(&next);
+	craft_free(&donor);
+	craft_free(&local);
+}
+
+ATF_TC_WITHOUT_HEAD(witness_tail_limit);
+ATF_TC_BODY(witness_tail_limit, tc)
+{
+	struct craft		 c;
+	struct craft_msg		 m;
+	struct craft_entry	 entry;
+	const char		*members[] = { "a", "b" };
+	uint64_t		 i;
+	char			 path[] = "other.json", noop[] = "";
+
+	craft_init(&c, "w", members, 2, "w", 1000, 5);
+	m = (struct craft_msg){ .type = CRAFT_APPEND, .from = "a",
+	    .to = "w", .term = 1 };
+	craft_recv(&c, &m);
+	ATF_REQUIRE_EQ(1, c.nout);
+	ATF_CHECK(!c.out[0].ok);
+	ATF_CHECK_EQ(0, craft_last_seq(&c));
+	craft_out_clear(&c);
+
+	craft_install_snapshot(&c, 1, 1, 1, "a");
+	for (i = 0; i < CRAFT_WITNESS_TAIL_COUNT; i++)
+		ATF_REQUIRE_EQ(0, craft_restore_entry(&c, 1, i + 2,
+		    "item.json", NULL, 0, true));
+	m.prev_seq = craft_last_seq(&c);
+	m.prev_term = 1;
+	m.term = 2;
+	entry = (struct craft_entry){ .term = 2, .seq = m.prev_seq + 1,
+	    .name = path };
+	m.nentries = 1;
+	m.entries = &entry;
+	craft_recv(&c, &m);
+	ATF_REQUIRE_EQ(1, c.nout);
+	ATF_CHECK(!c.out[0].ok);
+	ATF_CHECK(c.out[0].want_snapshot);
+	ATF_CHECK_EQ(m.prev_seq, craft_last_seq(&c));
+
+	craft_out_clear(&c);
+	entry.name = noop;
+	craft_recv(&c, &m);
+	ATF_REQUIRE_EQ(1, c.nout);
+	ATF_CHECK(c.out[0].ok);
+	ATF_CHECK_EQ(entry.seq, craft_last_seq(&c));
+	craft_free(&c);
+}
+
+ATF_TC_WITHOUT_HEAD(witness_repairs_election_noops);
+ATF_TC_BODY(witness_repairs_election_noops, tc)
+{
+	struct craft		 c;
+	struct craft_msg	 m;
+	struct craft_entry	 noops[2];
+	const char		*members[] = { "a", "b" };
+	uint64_t		 last, seq;
+	char			 noop[] = "";
+
+	craft_init(&c, "w", members, 2, "w", 1000, 5);
+	craft_install_snapshot(&c, 1, 1, 1, "a");
+	last = CRAFT_WITNESS_TAIL_COUNT + 1;
+	for (seq = 2; seq <= last; seq++)
+		ATF_REQUIRE_EQ(0, craft_restore_entry(&c, 1, seq,
+		    "item.json", NULL, 0, true));
+	noops[0] = (struct craft_entry){ .term = 2, .seq = last + 1,
+	    .name = noop };
+	noops[1] = (struct craft_entry){ .term = 3, .seq = last + 2,
+	    .name = noop };
+
+	/* The new leader's first probe assumes a no-op that never arrived. */
+	m = (struct craft_msg){ .type = CRAFT_APPEND, .from = "b",
+	    .to = "w", .term = 3, .prev_seq = last + 1, .prev_term = 2,
+	    .nentries = 1, .entries = &noops[1] };
+	craft_recv(&c, &m);
+	ATF_REQUIRE_EQ(1, c.nout);
+	ATF_CHECK(!c.out[0].ok);
+	ATF_CHECK(!c.out[0].want_snapshot);
+	ATF_CHECK_EQ(last, c.out[0].last_seq);
+	craft_out_clear(&c);
+
+	/* Once the leader backs up, the two no-ops fit in reserved space. */
+	m.prev_seq = last;
+	m.prev_term = 1;
+	m.nentries = 2;
+	m.entries = noops;
+	craft_recv(&c, &m);
+	ATF_REQUIRE_EQ(1, c.nout);
+	ATF_CHECK(c.out[0].ok);
+	ATF_CHECK(c.out[0].want_snapshot);
+	ATF_CHECK_EQ(noops[1].seq, craft_last_seq(&c));
+	craft_free(&c);
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 
@@ -1048,5 +1307,10 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, snapshot_suffix);
 	ATF_TP_ADD_TC(tp, lock_overwritten);
 	ATF_TP_ADD_TC(tp, crash_before_keep);
+	ATF_TP_ADD_TC(tp, witness_votes);
+	ATF_TP_ADD_TC(tp, witness_write_gate);
+	ATF_TP_ADD_TC(tp, witness_recovery);
+	ATF_TP_ADD_TC(tp, witness_tail_limit);
+	ATF_TP_ADD_TC(tp, witness_repairs_election_noops);
 	return (atf_no_error());
 }

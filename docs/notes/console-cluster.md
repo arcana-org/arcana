@@ -10,6 +10,79 @@ Every store is a whole JSON document (`store_save()` writes the file
 whole), so the stores replicate as documents, without a log of
 operations.
 
+## A headless third voter
+
+A cluster can use two full Consoles and one witness. Put the same
+`witness = "w";` setting and the same three names in each member's
+`cluster` block. Name the same full Console first as the seed. Before
+startup, compare the ordered member names, roles and advertised URIs
+across all three configurations. Different seeds can start with
+different documents at the same initial Raft position. Give each
+member a distinct cluster listener. Supply web origins for the full
+Consoles only.
+
+Provision the witness's private data directory and a node certificate
+and key at `cluster/node.pem` and `cluster/node.key` under it. Set
+`tls.ca` to the cluster's public CA certificate. Use the witness
+listener's name on its certificate and the Console role SAN. Keep the
+CA signing key on the full Consoles. The witness runs only the
+cluster listener and durable writer.
+
+The witness retains the committed snapshot and every acknowledged log
+entry after that snapshot. It votes, and its vote uses the same Raft
+freshness rules as a full member. When a full Console starts behind
+the witness, it can recover the witness's snapshot and suffix before
+a fresh election. The winning Console applies a current-term entry and
+refreshes its caches before accepting writes or running schedulers.
+Both full Consoles can also elect and write while the witness is down.
+
+The witness uses the same protected storage requirements as a full
+Console's replicated documents. Keep its data directory across
+restarts. The witness limits the snapshot to 60,000 documents and
+512 MiB and requests replacement snapshots as the log grows.
+It declines entries beyond its recovery budget. This mode uses fixed
+membership and starts from fresh Raft state. Changing an existing
+cluster's voting membership or reusing a populated witness directory
+requires a separate migration plan.
+
+Use the same witness-capable release on all three members. Back up
+each member with its service stopped or with an atomic filesystem
+snapshot. Keep each member's whole data directory together. A
+missing Raft state file with retained log or installation data blocks
+startup. Measure recovery at the largest document size and expected
+link rate before rollout. If a full witness exhausts the reserved
+space for election no-ops after repeated interrupted elections, keep
+the durable log and restore the other full member to regain quorum.
+
+### Isolated FreeBSD checks
+
+The Console integration fixtures cover failover in both directions from
+a restarted witness, restart during installation of a recovered
+snapshot, refusal of a partial restore with a missing Raft state file,
+and a partition in which only the majority can write. Raft unit tests
+also cover a missed leadership no-op when the witness log is at its
+limit.
+
+The resource run copied 32 synthetic documents totaling 8,388,576
+bytes. Catch-up includes the first Raft election. Idle measurements
+cover 30 seconds after the witness has joined the quorum. RSS is the
+maximum sampled process resident size.
+
+| Transport | Catch-up wall time | Catch-up CPU time | Catch-up peak RSS | Idle CPU time | Idle peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Unix socket | 2.62 s | 0.0330 s | 31.8 MiB | 0.0353 s | 31.8 MiB |
+| TCP with mutual TLS | 2.11 s | 0.0448 s | 32.6 MiB | 0.0314 s | 32.6 MiB |
+
+A separate limited-bandwidth run withheld 144 MiB from the survivor.
+After restarting the witness from its own data directory and with the
+original Console down, recovery over mutual TLS at 1 MiB/s took
+150.18 s. The witness used 0.7603 s of CPU and reached 47.1 MiB RSS
+during recovery. The survivor took leadership and the test compared
+all 144 recovered documents byte for byte.
+A single 16 MiB document also recovered over the same link in 21.86 s.
+The witness used 0.2080 s of CPU and reached 101.3 MiB RSS during
+that transfer.
+
 ## What active/active needs
 
 1. Every store readable and writable from every node, with a change
@@ -132,6 +205,5 @@ operations.
   chain and the notices (per node, above: one trail wants appends
   through the log, an entry kind idempotent by a record id),
   `arcana-source.json`, the CA's next state.
-- Membership changes: the nodes are web.conf's; adding one is a restart
-  of each with the new block.
-- A cluster of two nodes and a witness.
+- Online membership changes and conversion from an existing cluster to
+  fixed witness membership need a separate migration procedure.

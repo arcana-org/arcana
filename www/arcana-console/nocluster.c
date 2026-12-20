@@ -31,10 +31,24 @@ cluster_config(const ucl_object_t *top, const char *path)
 }
 
 int
+cluster_prepare(void)
+{
+
+	return (0);
+}
+
+int
 cluster_init(void)
 {
 
 	return (0);
+}
+
+bool
+cluster_witness(void)
+{
+
+	return (false);
 }
 
 void

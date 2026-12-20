@@ -25305,7 +25305,8 @@ ATF_TC_BODY(sdwan_apply_rollback, tc)
 	ucl_object_unref(after);
 }
 
-static const char *const cl_nodes[] = { "na", "nb", "nc" };
+#define	CL_WITNESS	3
+static const char *const cl_nodes[] = { "na", "nb", "nc", "nw" };
 
 /* A case of the cluster's: its consoles stopped, each in its directory. */
 #define	CLUSTER_TC(name, descr)	CLUSTER_TC_T(name, descr, "120")
@@ -25324,7 +25325,7 @@ ATF_TC_CLEANUP(name, tc)						\
 									\
 	if (getcwd(cwd, sizeof(cwd)) == NULL)				\
 		return;							\
-	for (i = 0; i < 3; i++)						\
+	for (i = 0; i < (int)nitems(cl_nodes); i++)			\
 		if (chdir(cl_nodes[i]) == 0) {				\
 			stop();						\
 			(void)chdir(cwd);				\
@@ -25355,30 +25356,54 @@ cl_until(const char *cwd, int i, const char *path, const char *want)
 
 /* What a case adds to each node's web.conf ("enrol_ttl = 5;"). */
 static const char	*cl_conf = "";
+static bool		 cl_with_witness;
+static bool		 cl_partition_seed;
+
+static void
+cl_config(char *buf, size_t len, const char *cwd, int i)
+{
+	const char	*name, *origin;
+	char		 nodes[1024], sock[64];
+	int		 k, n, wrote;
+
+	n = snprintf(nodes, sizeof(nodes), "nodes {");
+	for (k = 0; k < 3; k++) {
+		name = cl_nodes[cl_with_witness && k == 2 ? CL_WITNESS : k];
+		origin = cl_with_witness && k < 2 ? " origin = \"" ORIGIN
+		    "\";" : "";
+		if (cl_partition_seed && i == 0 && k != 0)
+			snprintf(sock, sizeof(sock), "%s-%s.sock", cl_nodes[i],
+			    name);
+		else
+			snprintf(sock, sizeof(sock), "%s/cl.sock", name);
+		wrote = snprintf(nodes + n, sizeof(nodes) - (size_t)n,
+		    " %s { uri = \"unix:%s/%s\";%s }", name, cwd, sock,
+		    origin);
+		ATF_REQUIRE(wrote >= 0 && (size_t)wrote < sizeof(nodes) -
+		    (size_t)n);
+		n += wrote;
+	}
+	ATF_REQUIRE(strlcat(nodes, " }", sizeof(nodes)) < sizeof(nodes));
+	wrote = snprintf(buf, len, "cluster { self = \"%s\"; listen = "
+	    "\"unix:%s/%s/cl.sock\"; %s%s }\n%s\n", cl_nodes[i], cwd,
+	    cl_nodes[i], cl_with_witness ? "witness = \"nw\"; " : "", nodes,
+	    cl_conf);
+	ATF_REQUIRE(wrote >= 0 && (size_t)wrote < len);
+}
 
 /* Node i started in its directory under cwd, with optional saved data. */
 static void
 cl_node_prepared(const atf_tc_t *tc, const char *cwd, int i,
     void (*prepare)(void))
 {
-	char	nodes[1024];
-	int	k, n;
 
 #ifndef ARCANA_CLUSTER
 	atf_tc_skip("arcana-console built without the cluster (the "
 	    "tree's configuration has no WITH_CLUSTER=yes)");
 #endif
-	n = snprintf(nodes, sizeof(nodes), "nodes {");
-	for (k = 0; k < 3; k++)
-		n += snprintf(nodes + n, sizeof(nodes) - (size_t)n, " %s { uri "
-		    "= \"unix:%s/%s/cl.sock\"; }", cl_nodes[k], cwd,
-		    cl_nodes[k]);
-	snprintf(nodes + n, sizeof(nodes) - (size_t)n, " }");
 	ATF_REQUIRE(mkdir(cl_nodes[i], 0755) == 0);
 	ATF_REQUIRE(chdir(cl_nodes[i]) == 0);
-	snprintf(harness_webconf, sizeof(harness_webconf), "cluster { self = "
-	    "\"%s\"; listen = \"unix:%s/%s/cl.sock\"; %s }\n%s\n", cl_nodes[i],
-	    cwd, cl_nodes[i], nodes, cl_conf);
+	cl_config(harness_webconf, sizeof(harness_webconf), cwd, i);
 	if (getenv("FAKE_CLUSTER_SETUP_SAVE") != NULL)
 		put("setup-save.hold", "");
 	if (prepare != NULL)
@@ -25925,6 +25950,302 @@ cl_pid(const char *cwd, int i, const char *file)
 	ATF_REQUIRE(fscanf(fp, "%d", &pid) == 1);
 	fclose(fp);
 	return ((pid_t)pid);
+}
+
+static void
+cl_witness_start(const atf_tc_t *tc, const char *cwd, bool start_other,
+    void (*prepare)(void))
+{
+	static const char *const absent[] = { "k.sock", "jgd.sock",
+	    "data/setup-token", "data/users.json", "data/credentials.json" };
+	struct authn	a;
+	struct stat	sb;
+	char		conf[1024], webconf[2048];
+	size_t		i;
+
+	cl_with_witness = true;
+	cl_node_prepared(tc, cwd, 0, prepare);
+	if (start_other)
+		cl_node(tc, cwd, 1);
+	ATF_REQUIRE(mkdir(cl_nodes[CL_WITNESS], 0700) == 0);
+	ATF_REQUIRE(chdir(cl_nodes[CL_WITNESS]) == 0);
+	ATF_REQUIRE(mkdir("data", 0700) == 0);
+	cl_config(conf, sizeof(conf), cwd, CL_WITNESS);
+	ATF_REQUIRE(snprintf(webconf, sizeof(webconf),
+	    "datadir = \"%s/%s/data\";\n%s", cwd, cl_nodes[CL_WITNESS], conf) <
+	    (int)sizeof(webconf));
+	put("web.conf", webconf);
+	console_start_on("cl.sock");
+	ATF_REQUIRE(lstat("cl.sock", &sb) == 0);
+	ATF_CHECK(S_ISSOCK(sb.st_mode));
+	ATF_CHECK_EQ(0600, sb.st_mode & ALLPERMS);
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_REQUIRE(chdir(cl_nodes[0]) == 0);
+	wait_for("data/setup-token");
+	enrol(&a);
+	EVP_PKEY_free(a.key);
+	ATF_REQUIRE(chdir(cwd) == 0);
+	ATF_REQUIRE(cl_until(cwd, 0, CC "cluster", "\"lease\":true"));
+	if (start_other) {
+		ATF_REQUIRE(cl_until(cwd, 1, CC "cluster", "\"leader\":\"na\""));
+		ATF_REQUIRE(cl_until(cwd, 1, CC "users", "\"arcana-console:users\""));
+	}
+	ATF_REQUIRE(chdir(cl_nodes[CL_WITNESS]) == 0);
+	for (i = 0; i < nitems(absent); i++)
+		ATF_CHECK_MSG(lstat(absent[i], &sb) == -1 && errno == ENOENT,
+		    "the witness created %s", absent[i]);
+	ATF_REQUIRE(chdir(cwd) == 0);
+}
+
+static void
+cl_member_stop(const char *cwd, int i, bool crash)
+{
+
+	if (crash)
+		ATF_REQUIRE(killpg(cl_pid(cwd, i, "console.pid"), SIGKILL) == 0);
+	ATF_REQUIRE(chdir(cl_nodes[i]) == 0);
+	console_stop();
+	ATF_REQUIRE(access("console.pid", F_OK) == -1 && errno == ENOENT);
+	ATF_REQUIRE(unlink("cl.sock") == 0 || errno == ENOENT);
+	ATF_REQUIRE(chdir(cwd) == 0);
+}
+
+static void
+cl_member_restart(const char *cwd, int i)
+{
+
+	ATF_REQUIRE(chdir(cl_nodes[i]) == 0);
+	if (i == CL_WITNESS)
+		console_start_on("cl.sock");
+	else
+		console_start();
+	ATF_REQUIRE(chdir(cwd) == 0);
+}
+
+static void
+cl_user_write(const char *cwd, int i, const char *name, int status)
+{
+	struct resp	r;
+	char		body[160], path[128];
+
+	ATF_REQUIRE(chdir(cl_nodes[i]) == 0);
+	snprintf(path, sizeof(path), CC "users/user=%s", name);
+	snprintf(body, sizeof(body), "{\"arcana-console:user\":[{"
+	    "\"name\":\"%s\",\"role\":[\"viewer\"]}]}", name);
+	http("PUT", path, body, &r);
+	EXPECT(&r, status);
+	resp_free(&r);
+	ATF_REQUIRE(chdir(cwd) == 0);
+}
+
+static void
+cl_user_absent(const char *cwd, int i, const char *name)
+{
+	struct resp	r;
+
+	ATF_REQUIRE(chdir(cl_nodes[i]) == 0);
+	http("GET", CC "users", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE_MSG(strstr(r.body, name) == NULL, "%s contains %s",
+	    cl_nodes[i], name);
+	resp_free(&r);
+	ATF_REQUIRE(chdir(cwd) == 0);
+}
+
+static void
+cl_witness_recover(const char *cwd, int writer, int survivor, const char *name,
+    const char *next)
+{
+
+	/* The witness acknowledged the write but had no orderly shutdown.
+	 * The full node with the new write stays down through this recovery. */
+	cl_member_stop(cwd, CL_WITNESS, true);
+	cl_member_stop(cwd, writer, false);
+	cl_member_restart(cwd, survivor);
+	cl_user_absent(cwd, survivor, name);
+	cl_user_write(cwd, survivor, "no-quorum", 503);
+	cl_member_restart(cwd, CL_WITNESS);
+	ATF_REQUIRE_MSG(cl_until(cwd, survivor, CC "users", name),
+	    "%s did not recover %s", cl_nodes[survivor], name);
+	ATF_REQUIRE(cl_until(cwd, survivor, CC "cluster", "\"lease\":true"));
+	cl_user_write(cwd, survivor, next, 201);
+	cl_user_absent(cwd, survivor, "no-quorum");
+}
+
+CLUSTER_TC(cluster_witness_recovery, "Both full Consoles recover an "
+    "acknowledged write through a restarted witness and take over")
+ATF_TC_BODY(cluster_witness_recovery, tc)
+{
+	char	cwd[MAXPATHLEN];
+
+	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
+	cl_witness_start(tc, cwd, true, NULL);
+	cl_member_stop(cwd, 1, false);
+	cl_user_write(cwd, 0, "witness-first", 201);
+	cl_witness_recover(cwd, 0, 1, "witness-first", "witness-second");
+	cl_witness_recover(cwd, 1, 0, "witness-second", "witness-third");
+	ATF_REQUIRE(cl_until(cwd, 0, CC "users", "witness-first"));
+	ATF_REQUIRE(cl_until(cwd, 0, CC "users", "witness-third"));
+}
+
+static void
+witness_snapshot_seed(void)
+{
+	static const char prefix[] = "{\"fixture\":\"";
+	static const char suffix[] = "\"}\n";
+	static const size_t document_size = 16 * 1024 * 1024;
+	char data[64 * 1024];
+	FILE *fp;
+	size_t left, len;
+
+	ATF_REQUIRE(mkdir("data", 0700) == 0);
+	put("data/servers.json", "{\"servers\":[]}");
+	ATF_REQUIRE(mkdir("data/plugin-store", 0700) == 0);
+	/* A supported snapshot document exceeds cblink's default send queue. */
+	fp = fopen("data/plugin-store/large.json", "w");
+	ATF_REQUIRE(fp != NULL && fputs(prefix, fp) >= 0);
+	memset(data, 'x', sizeof(data));
+	for (left = document_size - strlen(prefix) - strlen(suffix); left > 0;
+	    left -= len) {
+		len = MIN(left, sizeof(data));
+		ATF_REQUIRE_EQ(len, fwrite(data, 1, len, fp));
+	}
+	ATF_REQUIRE(fputs(suffix, fp) >= 0 && fclose(fp) == 0);
+}
+
+static void
+witness_snapshot_pause(void)
+{
+
+	put("snapshot-stage.hold", "");
+}
+
+CLUSTER_TC(cluster_witness_snapshot, "A full Console restarts during "
+    "installation and resumes the witness snapshot and log")
+ATF_TC_BODY(cluster_witness_snapshot, tc)
+{
+	char cwd[MAXPATHLEN], session[sizeof(cookie)];
+
+	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
+	cl_witness_start(tc, cwd, false, witness_snapshot_seed);
+	cl_user_write(cwd, 0, "snapshot-recovery", 201);
+	strlcpy(session, cookie, sizeof(session));
+	cl_member_stop(cwd, 0, false);
+
+	ATF_REQUIRE(setenv("FAKE_CLUSTER_SNAPSHOT_RELOAD", "servers.json.", 1) == 0);
+	cl_node_prepared(tc, cwd, 1, witness_snapshot_pause);
+	strlcpy(cookie, session, sizeof(cookie));
+	ATF_REQUIRE(unsetenv("FAKE_CLUSTER_SNAPSHOT_RELOAD") == 0);
+	ATF_REQUIRE(chdir(cl_nodes[1]) == 0);
+	wait_for("snapshot-stage.started");
+	ATF_REQUIRE(access("data/cluster/installing", F_OK) == 0);
+	ATF_REQUIRE(chdir(cwd) == 0);
+	cl_member_stop(cwd, 1, true);
+	cl_member_stop(cwd, CL_WITNESS, true);
+
+	/* Only this Console is running when the durable stage is replayed. */
+	ATF_REQUIRE(access("nb/snapshot-stage.hold", F_OK) == -1 &&
+	    errno == ENOENT);
+	cl_member_restart(cwd, 1);
+	for (unsigned int i = 0; i < 100 &&
+	    access("nb/data/cluster/installing", F_OK) == 0; i++)
+		usleep(100000);
+	ATF_REQUIRE(access("nb/data/cluster/installing", F_OK) == -1 &&
+	    errno == ENOENT);
+	cl_member_restart(cwd, CL_WITNESS);
+	ATF_REQUIRE(cl_until(cwd, 1, CC "users", "snapshot-recovery"));
+	ATF_REQUIRE(cl_until(cwd, 1, CC "cluster", "\"lease\":true"));
+	cl_user_write(cwd, 1, "snapshot-after-restart", 201);
+	ATF_CHECK_EQ(0, system("cmp -s na/data/plugin-store/large.json "
+	    "nb/data/plugin-store/large.json"));
+}
+
+CLUSTER_TC(cluster_witness_incomplete_restore, "A witness with a persisted "
+    "log and missing state refuses to start")
+ATF_TC_BODY(cluster_witness_incomplete_restore, tc)
+{
+	char	 cwd[MAXPATHLEN];
+	char	*argv[5];
+	pid_t	 pid, waited;
+	int	 i, status;
+
+	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
+	cl_witness_start(tc, cwd, false, NULL);
+	cl_user_write(cwd, 0, "witness-incomplete-restore", 201);
+	cl_member_stop(cwd, CL_WITNESS, false);
+	ATF_REQUIRE(chdir(cl_nodes[CL_WITNESS]) == 0);
+	ATF_REQUIRE(access("data/cluster/log.0", F_OK) == 0 ||
+	    access("data/cluster/log.1", F_OK) == 0);
+	ATF_REQUIRE(rename("data/cluster/state", "state.saved") == 0);
+	argv[0] = __DECONST(char *, locate(tc, "../arcana-console",
+	    "arcana-console", "/usr/local/sbin/arcana-console"));
+	argv[1] = __DECONST(char *, "-n");
+	argv[2] = __DECONST(char *, "-c");
+	argv[3] = __DECONST(char *, "web.conf");
+	argv[4] = NULL;
+	/* Neither the log alone nor the presence of an installation
+	 * marker permits falling back to a fresh Raft state. */
+	for (int marker = 0; marker < 2; marker++) {
+		if (marker != 0)
+			put("data/cluster/installing", "snapshot in progress\n");
+		pid = spawn_server(argv, "incomplete.out");
+		waited = 0;
+		for (i = 0; i < 200 && waited == 0; i++) {
+			waited = waitpid(pid, &status, WNOHANG);
+			if (waited == 0)
+				usleep(10000);
+		}
+		if (waited == 0) {
+			ATF_REQUIRE(kill(pid, SIGTERM) == 0);
+			ATF_REQUIRE(waitpid(pid, &status, 0) == pid);
+		}
+		ATF_CHECK_MSG(waited == pid && WIFEXITED(status) &&
+		    WEXITSTATUS(status) != 0, "incompletely restored witness started");
+		ATF_CHECK_EQ(0, system("grep -q 'incomplete witness-mode Raft state' "
+		    "incomplete.out"));
+		ATF_CHECK(access("cl.sock", F_OK) == -1 && errno == ENOENT);
+	}
+	ATF_REQUIRE(unlink("data/cluster/installing") == 0);
+	ATF_REQUIRE(rename("state.saved", "data/cluster/state") == 0);
+	ATF_REQUIRE(chdir(cwd) == 0);
+}
+
+CLUSTER_TC(cluster_witness_partition, "Two full Consoles write without "
+    "their witness and an isolated old leader cannot write")
+ATF_TC_BODY(cluster_witness_partition, tc)
+{
+	char	cwd[MAXPATHLEN];
+
+	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
+	cl_partition_seed = true;
+	ATF_REQUIRE(symlink("nb/cl.sock", "na-nb.sock") == 0);
+	ATF_REQUIRE(symlink("nw/cl.sock", "na-nw.sock") == 0);
+	cl_witness_start(tc, cwd, true, NULL);
+	cl_member_stop(cwd, CL_WITNESS, false);
+	cl_user_write(cwd, 0, "both-full", 201);
+	ATF_REQUIRE(cl_until(cwd, 1, CC "users", "both-full"));
+	cl_member_restart(cwd, CL_WITNESS);
+
+	/* Hide the old leader's socket and its dial paths. Restart the
+	 * majority's processes to close the existing Raft connections. */
+	ATF_REQUIRE(rename("na/cl.sock", "na/cl.away") == 0);
+	ATF_REQUIRE(unlink("na-nb.sock") == 0);
+	ATF_REQUIRE(unlink("na-nw.sock") == 0);
+	cl_member_stop(cwd, 1, false);
+	cl_member_stop(cwd, CL_WITNESS, false);
+	cl_member_restart(cwd, 1);
+	cl_member_restart(cwd, CL_WITNESS);
+	ATF_REQUIRE(cl_until(cwd, 1, CC "cluster", "\"lease\":true"));
+	cl_user_write(cwd, 0, "minority-edit", 503);
+	cl_user_write(cwd, 1, "majority-edit", 201);
+	cl_user_absent(cwd, 0, "majority-edit");
+
+	ATF_REQUIRE(rename("na/cl.away", "na/cl.sock") == 0);
+	ATF_REQUIRE(symlink("nb/cl.sock", "na-nb.sock") == 0);
+	ATF_REQUIRE(symlink("nw/cl.sock", "na-nw.sock") == 0);
+	ATF_REQUIRE(cl_until(cwd, 0, CC "users", "majority-edit"));
+	cl_user_absent(cwd, 0, "minority-edit");
+	cl_user_absent(cwd, 1, "minority-edit");
 }
 
 CLUSTER_TC(cluster_apply_io, "A replica with a failed store write "
@@ -39110,6 +39431,10 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, telegram);
 	ATF_TP_ADD_TC(tp, telegram_workflow);
 	ATF_TP_ADD_TC(tp, cluster_catchup);
+	ATF_TP_ADD_TC(tp, cluster_witness_recovery);
+	ATF_TP_ADD_TC(tp, cluster_witness_partition);
+	ATF_TP_ADD_TC(tp, cluster_witness_snapshot);
+	ATF_TP_ADD_TC(tp, cluster_witness_incomplete_restore);
 	ATF_TP_ADD_TC(tp, cluster_session_activity);
 	ATF_TP_ADD_TC(tp, cluster_apply_io);
 	ATF_TP_ADD_TC(tp, cluster_snapshot_io);

@@ -37,6 +37,9 @@
  * and are good until the next call that changes it.
  */
 
+#include <sys/param.h>
+
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -199,12 +202,14 @@ peer_of(struct craft *c, const char *name)
 
 void
 craft_init(struct craft *c, const char *self, const char *const *peers,
-    int npeers, uint64_t now_ms, uint32_t seed)
+    int npeers, const char *witness, uint64_t now_ms, uint32_t seed)
 {
 	int	i;
 
 	memset(c, 0, sizeof(*c));
 	strlcpy(c->self, self, sizeof(c->self));
+	if (witness != NULL)
+		strlcpy(c->witness, witness, sizeof(c->witness));
 	for (i = 0; i < npeers && i < CRAFT_NODES_MAX - 1; i++)
 		strlcpy(c->peers[i].name, peers[i], sizeof(c->peers[i].name));
 	c->npeers = i;
@@ -335,21 +340,23 @@ become_leader(struct craft *c)
 {
 	int	i;
 
+	/* A current-term no-op establishes the committed prefix. */
+	if (log_push(c, c->term, "", NULL, 0, false) != 0) {
+		become_follower(c, c->term, NULL);
+		return;
+	}
 	c->role = CRAFT_LEADER;
 	c->pre = false;
 	c->led_at = c->now_ms;
 	strlcpy(c->leader, c->self, sizeof(c->leader));
 	for (i = 0; i < c->npeers; i++) {
-		c->peers[i].next = craft_last_seq(c) + 1;
+		c->peers[i].next = craft_last_seq(c);
 		c->peers[i].match = 0;
 		c->peers[i].inflight = false;
 		/* No lease from the votes: from the answers to what it
 		 * sends as the leader alone. */
 		c->peers[i].acked_ms = 0;
 	}
-	/* A write of its own term, with nothing in it: what came before
-	 * is committed by it (Raft's section 5.4.2). */
-	(void)log_push(c, c->term, "", NULL, 0, false);
 	c->term_seq = craft_last_seq(c);
 	if (c->npeers == 0)
 		c->commit = craft_last_seq(c);
@@ -439,6 +446,14 @@ quorum_acked(const struct craft *c)
 	return (t[craft_quorum(c) - 1]);
 }
 
+static bool
+is_witness(const struct craft *c, const char *name)
+{
+
+	return (c->witness[0] != '\0' && name != NULL &&
+	    strcmp(c->witness, name) == 0);
+}
+
 void
 craft_tick(struct craft *c, uint64_t now_ms)
 {
@@ -447,6 +462,8 @@ craft_tick(struct craft *c, uint64_t now_ms)
 	int			 i;
 
 	c->now_ms = now_ms;
+	if (is_witness(c, c->self))
+		return;
 	/* A leader no majority answers any more (cut off, or alone) is
 	 * one no longer: it steps down, lest it keep saying it leads while
 	 * the others elect another (Raft's check-quorum), by the answers
@@ -518,7 +535,8 @@ bool
 craft_ready(const struct craft *c)
 {
 
-	return (c->role == CRAFT_LEADER && c->applied >= c->term_seq);
+	return (c->role == CRAFT_LEADER && c->term_seq != 0 &&
+	    c->applied >= c->term_seq);
 }
 
 /* Keep replicating the log while the local store is being repaired. */
@@ -551,6 +569,97 @@ up_to_date(const struct craft *c, uint64_t last_term, uint64_t last_seq)
 	return (last_seq >= craft_last_seq(c));
 }
 
+static bool
+witness_record_fits(const struct craft_entry *e, size_t *used, size_t max)
+{
+	size_t overhead;
+
+	if (e->name == NULL || strlen(e->name) > 255)
+		return (false);
+	overhead = sizeof(*e) + strlen(e->name) + 1;
+	if (overhead > max - *used || e->len > max - *used - overhead)
+		return (false);
+	*used += overhead + e->len;
+	return (true);
+}
+
+/* Refuse further entries before promising a generation too big to serve.
+ * The empty current-term write has room to finish an election and refresh
+ * a full witness. Existing entries and heartbeats remain serviceable. */
+static bool
+witness_append_fits(const struct craft *c, const struct craft_msg *m)
+{
+	const struct craft_entry	*e;
+	size_t				 i, j, first, added, keep, used = 0;
+	size_t				 max = CRAFT_WITNESS_TAIL_BYTES;
+	size_t				 count = CRAFT_WITNESS_TAIL_COUNT;
+	uint64_t			 seq, term;
+
+	if (m->nentries > CRAFT_BATCH_MAX ||
+	    m->prev_seq > UINT64_MAX - m->nentries)
+		return (false);
+	first = m->nentries;
+	term = m->prev_term;
+	for (i = 0; i < m->nentries; i++) {
+		e = &m->entries[i];
+		seq = m->prev_seq + i + 1;
+		if (e->seq != seq || e->term == 0 || e->term < term ||
+		    e->term > m->term)
+			return (false);
+		term = e->term;
+		if (first == m->nentries && seq > c->base_seq &&
+		    term_at(c, seq) != e->term)
+			first = i;
+	}
+	if (first == m->nentries)
+		return (true);
+	i = first;
+	added = m->nentries - i;
+	keep = m->entries[i].seq - c->base_seq - 1;
+	if (keep > c->nlog)
+		return (false);
+	/* Retransmission after an interrupted election can include more
+	 * than one no-op. Never spend the reserve on a document. */
+	for (j = i; j < m->nentries; j++) {
+		e = &m->entries[j];
+		if (e->name == NULL || e->name[0] != '\0' || e->len != 0 ||
+		    e->gone)
+			break;
+	}
+	if (j == m->nentries) {
+		max += 64 * 1024;
+		count += 16;
+	}
+	/* Keep any full witness bounded, including during repeated votes. */
+	if (keep > count || added > count - keep)
+		return (false);
+	for (j = 0; j < keep; j++)
+		if (!witness_record_fits(&c->log[j], &used, max))
+			return (false);
+	for (; i < m->nentries; i++)
+		if (!witness_record_fits(&m->entries[i], &used, max))
+			return (false);
+	return (true);
+}
+
+bool
+craft_witness_pressure(const struct craft *c)
+{
+	static const size_t	 refresh_bytes = 16 * 1024 * 1024;
+	size_t			 bytes, i;
+
+	if (c->base_seq == 0)
+		return (false);
+	if (c->nlog >= 256)
+		return (true);
+	for (i = bytes = 0; i < c->nlog; i++) {
+		bytes += c->log[i].len;
+		if (bytes >= refresh_bytes)
+			return (true);
+	}
+	return (false);
+}
+
 static void
 on_append(struct craft *c, const struct craft_msg *m)
 {
@@ -571,6 +680,9 @@ on_append(struct craft *c, const struct craft_msg *m)
 	c->heard_ms = c->now_ms;
 	strlcpy(c->leader, m->from, sizeof(c->leader));
 	election_reset(c);
+	/* The witness first needs the materialized state of the seed. */
+	if (is_witness(c, c->self) && c->base_seq == 0)
+		return;
 	/* The write before: held here, and of the same term? */
 	if (m->prev_seq > craft_last_seq(c)) {
 		r->ok = false;
@@ -583,6 +695,11 @@ on_append(struct craft *c, const struct craft_msg *m)
 		r->last_seq = m->prev_seq > 0 ? m->prev_seq - 1 : 0;
 		if (r->last_seq < c->base_seq)
 			r->last_seq = c->base_seq;
+		return;
+	}
+	if (is_witness(c, c->self) && !witness_append_fits(c, m)) {
+		r->last_seq = craft_last_seq(c);
+		r->want_snapshot = true;
 		return;
 	}
 	for (i = 0; i < m->nentries; i++) {
@@ -610,6 +727,8 @@ on_append(struct craft *c, const struct craft_msg *m)
 		c->commit = m->commit < match ? m->commit : match;
 	r->ok = true;
 	r->last_seq = match;
+	/* A normal mismatch must backtrack even near the checkpoint limit. */
+	r->want_snapshot = is_witness(c, c->self) && craft_witness_pressure(c);
 	r->last_term = term_at(c, match);
 }
 
@@ -620,6 +739,9 @@ craft_recv(struct craft *c, const struct craft_msg *m)
 	struct craft_peer	*p;
 	int			 i, votes;
 
+	if ((m->type == CRAFT_VOTE || m->type == CRAFT_APPEND) &&
+	    is_witness(c, m->from))
+		return;
 	/*
 	 * A pre-vote, or a vote asked of a node that heard from a leader
 	 * within the least election time: answered, its term kept.  A
@@ -700,7 +822,7 @@ craft_recv(struct craft *c, const struct craft_msg *m)
 					if (&c->peers[i] != p &&
 					    !c->peers[i].inflight)
 						send_append(c, &c->peers[i]);
-		} else {
+		} else if (!m->want_snapshot) {
 			/* Back to where it may agree, and again. */
 			if (m->last_seq + 1 < p->next)
 				p->next = m->last_seq + 1;
@@ -722,7 +844,8 @@ craft_propose(struct craft *c, const char *name, const uint8_t *body,
 {
 	int	i;
 
-	if (c->role != CRAFT_LEADER || name == NULL || name[0] == '\0')
+	if (c->role != CRAFT_LEADER || name == NULL || name[0] == '\0' ||
+	    (c->witness[0] != '\0' && !craft_ready(c)))
 		return (-1);
 	if (log_push(c, c->term, name, body, len, gone) != 0)
 		return (-1);
@@ -771,7 +894,7 @@ void
 craft_snapshot_contact(struct craft *c, uint64_t term, const char *leader)
 {
 
-	if (term < c->term)
+	if (term < c->term || is_witness(c, leader))
 		return;
 	become_follower(c, term, leader);
 	c->heard_ms = c->now_ms;
@@ -810,10 +933,80 @@ craft_install_snapshot(struct craft *c, uint64_t term, uint64_t last_term,
     uint64_t last_seq, const char *leader)
 {
 
-	if (term < c->term)
+	if (term < c->term || is_witness(c, leader))
 		return;
 	craft_snapshot_contact(c, term, leader);
 	craft_apply_snapshot(c, last_term, last_seq);
+}
+
+/*
+ * Build a recovered log off to the side. The caller has obtained one
+ * durable witness generation. Its snapshot is committed, while the
+ * suffix still needs an ordinary election and current-term write.
+ */
+int
+craft_recovery_prepare(struct craft *out, const struct craft *local,
+    const struct craft *donor)
+{
+	const struct craft_entry	*e;
+	uint64_t			 base, last, seq, term;
+
+	if (local->witness[0] == '\0' || is_witness(local, local->self) ||
+	    !is_witness(local, donor->self) || local->apply_blocked ||
+	    heard_leader(local) ||
+	    (local->role != CRAFT_FOLLOWER && !local->pre))
+		return (EBUSY);
+	/* Compare freshness exactly as a voter would. */
+	last = craft_last_seq(donor);
+	term = craft_last_term(donor);
+	if (last == UINT64_MAX || donor->base_seq == 0 || donor->base_term == 0 ||
+	    donor->base_term > donor->term || term > donor->term)
+		return (EINVAL);
+	if (up_to_date(donor, craft_last_term(local), craft_last_seq(local)))
+		return (ESTALE);
+	if (donor->base_seq <= local->commit &&
+	    (last < local->commit ||
+	    term_at(local, MAX(local->base_seq, donor->base_seq)) !=
+	    term_at(donor, MAX(local->base_seq, donor->base_seq)) ||
+	    term_at(local, local->commit) != term_at(donor, local->commit)))
+		return (EINVAL);
+	term = donor->base_term;
+	for (seq = donor->base_seq + 1; seq <= last; seq++) {
+		e = craft_entry_at(donor, seq);
+		if (e == NULL || e->seq != seq || e->term < term ||
+		    e->term > donor->term)
+			return (EINVAL);
+		term = e->term;
+	}
+
+	/* Keep the existing application prefix when it already includes the
+	 * donor's base. Otherwise the caller must install the donor's snapshot. */
+	base = donor->base_seq > local->applied ? donor->base_seq :
+	    local->base_seq;
+	*out = *local;
+	out->log = NULL;
+	out->nlog = out->cap = 0;
+	out->out = NULL;
+	out->nout = out->outcap = 0;
+	out->base_seq = base;
+	out->base_term = base == local->base_seq ? local->base_term :
+	    donor->base_term;
+	out->applied = MAX(base, local->applied);
+	out->commit = MAX(base, local->commit);
+	out->log_dirty_from = 0;
+	out->log_truncated = true;
+	out->state_dirty = true;
+	become_follower(out, MAX(local->term, donor->term), NULL);
+	out->heard_ms = 0;
+	for (seq = base + 1; seq <= last; seq++) {
+		e = craft_entry_at(seq <= donor->base_seq ? local : donor, seq);
+		if (e == NULL || log_push(out, e->term, e->name, e->body,
+		    e->len, e->gone) != 0) {
+			craft_free(out);
+			return (e == NULL ? EINVAL : ENOMEM);
+		}
+	}
+	return (0);
 }
 
 /* The next committed write to apply, or NULL. */

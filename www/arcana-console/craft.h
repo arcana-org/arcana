@@ -22,6 +22,8 @@
 
 #define	CRAFT_NODES_MAX		9
 #define	CRAFT_NAME_MAX		64
+#define	CRAFT_WITNESS_TAIL_BYTES	(64U * 1024 * 1024)
+#define	CRAFT_WITNESS_TAIL_COUNT	4096
 #define	CRAFT_BATCH_MAX		64	/* writes in one append */
 #define	CRAFT_ELECTION_MIN_MS	1500	/* a follower's patience, at least */
 #define	CRAFT_ELECTION_SPAN_MS	1500	/* and a random part above it */
@@ -64,6 +66,7 @@ struct craft_msg {
 	uint64_t		 last_seq;
 	bool			 granted;	/* vote reply */
 	bool			 ok;		/* append reply */
+	bool			 want_snapshot;	/* witness append reply */
 	/* vote and its reply: a pre-vote (Raft's thesis, section 9.6),
 	 * asked for term without the asker's own term raised. */
 	bool			 pre;
@@ -91,6 +94,7 @@ struct craft_peer {
 
 struct craft {
 	char			 self[CRAFT_NAME_MAX];
+	char			 witness[CRAFT_NAME_MAX];
 	struct craft_peer	 peers[CRAFT_NODES_MAX - 1];
 	int			 npeers;
 	enum craft_role		 role;
@@ -129,7 +133,7 @@ struct craft {
 };
 
 void	 craft_init(struct craft *, const char *, const char *const *, int,
-	    uint64_t, uint32_t);
+	    const char *, uint64_t, uint32_t);
 void	 craft_restore(struct craft *, uint64_t, const char *, uint64_t,
 	    uint64_t);
 int	 craft_restore_entry(struct craft *, uint64_t, uint64_t, const char *,
@@ -139,6 +143,7 @@ void	 craft_tick(struct craft *, uint64_t);
 bool	 craft_quorum_heard(const struct craft *, uint64_t);
 bool	 craft_lease(const struct craft *);
 bool	 craft_ready(const struct craft *);
+bool	 craft_witness_pressure(const struct craft *);
 void	 craft_recv(struct craft *, const struct craft_msg *);
 int	 craft_propose(struct craft *, const char *, const uint8_t *, size_t,
 	    bool, uint64_t *, uint64_t *);
@@ -156,6 +161,9 @@ void	 craft_compact(struct craft *, size_t);
 const struct craft_entry *craft_entry_at(const struct craft *, uint64_t);
 uint64_t craft_last_seq(const struct craft *);
 uint64_t craft_last_term(const struct craft *);
+/* Build a replacement without changing the local election or store. */
+int	 craft_recovery_prepare(struct craft *, const struct craft *,
+	    const struct craft *);
 void	 craft_out_clear(struct craft *);
 int	 craft_quorum(const struct craft *);
 

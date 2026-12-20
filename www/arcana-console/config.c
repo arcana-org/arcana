@@ -20,6 +20,8 @@
 
 struct config cfg;
 
+static ucl_object_t	*startup_cluster;
+
 static char	*get(const ucl_object_t *, const char *, const char *);
 static int	 android_load(const ucl_object_t *, const char *);
 static int	 hexval(int);
@@ -34,6 +36,31 @@ get(const ucl_object_t *top, const char *path, const char *def)
 	o = ucl_object_lookup_path(top, path);
 	s = o != NULL ? ucl_object_tostring_forced(o) : def;
 	return (s != NULL ? xstrdup(s) : NULL);
+}
+
+/*
+ * The supervisor needs the role before it opens the web sockets. Keep
+ * the membership it checked across fork, including worker restarts.
+ */
+int
+config_preflight(const ucl_object_t *top, const char *path)
+{
+	const ucl_object_t	*c;
+
+	c = ucl_object_lookup(top, "cluster");
+	if (c != NULL && ucl_object_type(c) != UCL_OBJECT) {
+		log_msg(LOG_ERR, "%s: cluster must be one object", path);
+		return (-1);
+	}
+	if (c == NULL || ucl_object_lookup(c, "witness") == NULL)
+		return (0);
+	if (cluster_config(top, path) == -1)
+		return (-1);
+	if ((startup_cluster = ucl_object_copy(c)) == NULL) {
+		log_msg(LOG_ERR, "%s: cannot keep cluster configuration", path);
+		return (-1);
+	}
+	return (0);
 }
 
 /*
@@ -74,10 +101,11 @@ get(const ucl_object_t *top, const char *path, const char *def)
 int
 config_load(const char *path)
 {
+	struct stat		 st;
 	struct ucl_parser	*p;
 	ucl_object_t		*top;
 	const ucl_object_t	*o;
-	char			*url;
+	char			*url, file[MAXPATHLEN];
 	bool			 check;
 
 	p = ucl_parser_new(UCL_PARSER_NO_IMPLICIT_ARRAYS |
@@ -90,17 +118,57 @@ config_load(const char *path)
 	top = ucl_parser_get_object(p);
 	ucl_parser_free(p);
 
+	cfg.datadir = get(top, "datadir", "/var/db/arcana");
+	o = ucl_object_lookup(top, "cluster");
+	if (startup_cluster != NULL || (o != NULL &&
+	    ucl_object_lookup(o, "witness") != NULL)) {
+		if (startup_cluster == NULL || o == NULL ||
+		    ucl_object_compare(startup_cluster, o) != 0) {
+			log_msg(LOG_ERR, "%s: cluster changed, restart the "
+			    "supervisor", path);
+			ucl_object_unref(top);
+			return (-1);
+		}
+		ucl_object_unref(startup_cluster);
+		startup_cluster = NULL;
+	} else {
+		/* A lost cluster block must not turn a voter into a
+		 * standalone Console, even in a build without clustering. */
+		if (snprintf(file, sizeof(file), "%s/" CLUSTER_MEMBERS,
+		    cfg.datadir) >= (int)sizeof(file) ||
+		    lstat(file, &st) == 0 || errno != ENOENT) {
+			log_msg(LOG_ERR, "%s: expected a data directory "
+			    "without a witness membership file", path);
+			ucl_object_unref(top);
+			return (-1);
+		}
+		if (cluster_config(top, path) == -1) {
+			ucl_object_unref(top);
+			return (-1);
+		}
+	}
+	cfg.tls_ca = get(top, "tls.ca", NULL);
+	if (cluster_witness()) {
+		if (ucl_object_lookup_path(top, "tls.ca_key") != NULL ||
+		    snprintf(file, sizeof(file), "%s/ca.key", cfg.datadir) >=
+		    (int)sizeof(file) || lstat(file, &st) == 0 || errno != ENOENT) {
+			log_msg(LOG_ERR, "%s: a witness requires tls.ca_key "
+			    "and the local CA signing key to be absent", path);
+			ucl_object_unref(top);
+			return (-1);
+		}
+		ucl_object_unref(top);
+		return (cluster_prepare());
+	}
 	cfg.rp_id = get(top, "rp_id", NULL);
 	cfg.session_idle = SESSION_IDLE;
 	cfg.session_max = SESSION_MAX;
 	cfg.rp_name = get(top, "rp_name", "Arcana");
 	cfg.origin = get(top, "origin", NULL);
-	cfg.datadir = get(top, "datadir", "/var/db/arcana");
 	o = ucl_object_lookup(top, "cookie_secure");
 	cfg.cookie_secure = o == NULL || ucl_object_toboolean(o);
 	o = ucl_object_lookup(top, "password_full");
 	cfg.password_full = o == NULL || ucl_object_toboolean(o);
-	cfg.tls_ca = get(top, "tls.ca", NULL);
 	cfg.tls_ca_key = get(top, "tls.ca_key", NULL);
 	cfg.tls_cert = get(top, "tls.cert", NULL);
 	cfg.tls_key = get(top, "tls.key", NULL);
@@ -144,7 +212,7 @@ config_load(const char *path)
 		ucl_object_unref(top);
 		return (-1);
 	}
-	if (cluster_config(top, path) == -1 || android_load(top, path) == -1) {
+	if (android_load(top, path) == -1) {
 		ucl_object_unref(top);
 		return (-1);
 	}
@@ -154,6 +222,8 @@ config_load(const char *path)
 		log_msg(LOG_ERR, "%s: rp_id and origin are required", path);
 		return (-1);
 	}
+	if (cluster_prepare() == -1)
+		return (-1);
 	/* What the console itself changed overrides some of that. */
 	settings_init(check ? "true" : "false", url);
 	return (0);

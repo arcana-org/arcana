@@ -113,6 +113,7 @@ struct config {
 
 extern struct config cfg;
 
+int		 config_preflight(const ucl_object_t *, const char *);
 int		 config_load(const char *);
 int		 config_check_certs(void);
 
@@ -214,7 +215,11 @@ void		 store_quiesce(void);
 #else
 #define	CLUSTER_BUILT	false
 #endif
+#define	CLUSTER_MEMBERS	"cluster/witness"
+
 int		 cluster_config(const ucl_object_t *, const char *);
+bool		 cluster_witness(void);
+int		 cluster_prepare(void);
 int		 cluster_init(void);
 void		 cluster_started(void);
 bool		 cluster_on(void);

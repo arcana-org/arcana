@@ -284,7 +284,7 @@ Without the block,
 is not found and only
 .Va origin
 is taken.
-.It Ic cluster Brq Va self Va listen Va nodes
+.It Ic cluster Brq Va self Va listen Va nodes Op Va witness
 Consoles that are one, active on every node: each serves its browsers
 and reads its own copy of the data directory's documents, and every
 change is the cluster's.
@@ -323,7 +323,7 @@ An enrolment token made on one node enrols a host on any, once, and
 runs out by the leader's clock.
 A node with no leader before the console is set up says so, and makes
 no token of its own.
-Each node needs the CA of the first:
+Each full Console needs the seed's
 .Pa ca.pem
 and
 .Pa ca.key
@@ -334,6 +334,22 @@ before it starts; it makes its own certificate of that CA,
 which says
 .Li urn:arcana:role:console
 and its host's name, and the nodes take each other by it.
+With two full Consoles, name their third voter with
+.Va witness
+in each member's cluster configuration.
+The witness runs the cluster listener and keeps a durable snapshot and
+Raft log.
+It can vote and replicate, and never stands for election.
+It has no web listener, Agent polling or schedulers.
+Its private data directory must exist before startup.
+For TCP, set
+.Va tls.ca
+to the public cluster CA and provision the witness's
+.Pa cluster/node.pem
+and
+.Pa cluster/node.key .
+Keep the CA signing key on the full Consoles.
+The fixed witness membership requires fresh Raft state.
 .Va rp_id
 is a name every node's origin is under
 .Pq Li console.example No for Li https://a.console.example ,

@@ -201,12 +201,42 @@ module arcana-cluster {
          locks, each with slot, name, holder, token and remaining milliseconds.
          A receiver starts the remaining interval on its own clock.";
     }
+    leaf want-snapshot {
+      type empty;
+      description
+        "The witness requests a newer materialized checkpoint.";
+    }
     leaf account-state {
       type binary {
         length "0..32";
       }
       description
         "SHA-256 of the saved account document checked by the writer.";
+    }
+    leaf generation {
+      type uint64;
+      description
+        "Nonzero recovery transfer identifier scoped to the requesting member.";
+    }
+    leaf page {
+      type uint64;
+      description
+        "Recovery page number starting at zero.";
+    }
+    leaf base-term {
+      type uint64;
+      description
+        "Term of the materialized witness snapshot.";
+    }
+    leaf base-seq {
+      type uint64;
+      description
+        "Sequence of the materialized witness snapshot and its leases.";
+    }
+    leaf tail {
+      type empty;
+      description
+        "This recovery page contains log records after the snapshot.";
     }
   }
 
@@ -405,6 +435,14 @@ module arcana-cluster {
     }
   }
 
+  grouping attr-want-snapshot {
+    leaf want-snapshot {
+      type empty;
+      description
+        "The witness requests a newer materialized checkpoint.";
+    }
+  }
+
   grouping attr-account-state {
     leaf account-state {
       type binary {
@@ -412,6 +450,46 @@ module arcana-cluster {
       }
       description
         "SHA-256 of the saved account document checked by the writer.";
+    }
+  }
+
+  grouping attr-generation {
+    leaf generation {
+      type uint64;
+      description
+        "Nonzero recovery transfer identifier scoped to the requesting member.";
+    }
+  }
+
+  grouping attr-page {
+    leaf page {
+      type uint64;
+      description
+        "Recovery page number starting at zero.";
+    }
+  }
+
+  grouping attr-base-term {
+    leaf base-term {
+      type uint64;
+      description
+        "Term of the materialized witness snapshot.";
+    }
+  }
+
+  grouping attr-base-seq {
+    leaf base-seq {
+      type uint64;
+      description
+        "Sequence of the materialized witness snapshot and its leases.";
+    }
+  }
+
+  grouping attr-tail {
+    leaf tail {
+      type empty;
+      description
+        "This recovery page contains log records after the snapshot.";
     }
   }
 
@@ -478,6 +556,7 @@ module arcana-cluster {
       uses attr-last-term;
       uses attr-last-seq;
       uses attr-sent-ms;
+      uses attr-want-snapshot;
     }
   }
 
@@ -514,6 +593,8 @@ module arcana-cluster {
       uses attr-last;
       uses attr-doc;
       uses attr-leases;
+      uses attr-generation;
+      uses attr-page;
     }
     output {
       uses attr-term;
@@ -624,6 +705,45 @@ module arcana-cluster {
     output {
       uses attr-ok;
       uses attr-error;
+    }
+  }
+
+  rpc recover {
+    fam:command 7;
+    fam:auth;
+    description
+      "A full member asks the witness for its durable snapshot and log.
+       Start with node alone. Echo generation and request exactly the next
+       page thereafter. The reply names the witness. Its term is the local
+       durable term, and last-term and last-seq identify the durable tip.
+       These values say nothing about leadership or commitment of the tail.
+       Every page repeats the same positions. Snapshot documents precede
+       the tail. The final snapshot page carries leases at base-seq, even
+       when empty. Tail pages then carry every log record from base-seq + 1
+       through last-seq in order. Last ends the whole transfer. Discard the
+       transfer on any error or mismatch and start again from page zero.";
+    input {
+      uses attr-node {
+        refine node {
+          mandatory true;
+        }
+      }
+      uses attr-generation;
+      uses attr-page;
+    }
+    output {
+      uses attr-node;
+      uses attr-generation;
+      uses attr-page;
+      uses attr-term;
+      uses attr-base-term;
+      uses attr-base-seq;
+      uses attr-last-term;
+      uses attr-last-seq;
+      uses attr-tail;
+      uses attr-doc;
+      uses attr-leases;
+      uses attr-last;
     }
   }
 

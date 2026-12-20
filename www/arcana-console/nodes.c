@@ -60,6 +60,7 @@
 #define	SNAP_DIR	CL_DIR "/snap"
 #define	SNAP_MARK	"installing"
 #define	SNAP_LEASES	SNAP_DIR "/leases"
+#define	SNAP_TAIL	"raft-tail"
 #define	CL_TICK_MS	50
 #define	CL_WAIT_MS	5000	/* a write waits for its commit at most */
 #define	CL_DEFER_MS	10000	/* a follower's write, at the leader */
@@ -67,6 +68,11 @@
 #define	CL_FRAME	(32 * 1024 * 1024)
 #define	CL_BATCH_BYTES	(8 * 1024 * 1024)
 #define	CL_SNAP_PART	(4 * 1024 * 1024)
+#define	CL_SNAPSHOT_IDLE_MS 10000
+#define	CL_RECOVER_PAGE_MS 60000
+#define	CL_RECOVER_IDLE_MS 120000	/* abandon an idle recovery cursor */
+#define	CL_WITNESS_SNAP_BYTES	(512U * 1024 * 1024)
+#define	CL_WITNESS_SNAP_DOCS	60000
 #define	CL_LOG_MAX	1024	/* writes kept before the log is cut */
 #define	CL_LOG_KEEP	256	/* and those kept after */
 #define	CL_QUEUE	16
@@ -97,6 +103,7 @@ struct batch {
 	bool			 whole;
 	bool			 state;
 	bool			 snapshot;
+	bool			 want_snapshot;
 	char			 line[256];
 	struct batch_msg	*out;
 	size_t			 nout;
@@ -117,6 +124,7 @@ struct peer {
 	int			 idx;
 	pthread_t		 thread;
 	pthread_cond_t		 cv;
+	pthread_mutex_t		 snapshot_lock;
 	struct craft_msg	 q[CL_QUEUE];
 	int			 nq;
 	cbl_conn		*conn;
@@ -141,16 +149,35 @@ struct lease {
 	uint64_t token;
 };
 
+struct recovery_record {
+	uint64_t	 term, base_term, base_seq, last_term, last_seq;
+	char		 vote[CRAFT_NAME_MAX];
+};
+
+/* Owned by the fetching worker until handed to the installer. */
+struct recovered {
+	char		 stage[MAXPATHLEN];
+	struct craft	 donor;
+	struct lease	 locks[CL_LOCKS];
+	unsigned char	*leases;
+	size_t		 leases_len;
+};
+
+static int	 recover_fetch(struct recovered *);
+static void	 recover_discard(struct recovered *);
+
 static struct {
 	bool			 on;
-	bool			 started;	/* the worker's start is over */
+	_Atomic bool		 started;	/* the worker's start is over */
 	pthread_mutex_t		 mu;
 	pthread_cond_t		 cv;	/* applied, or the leader known */
 	struct craft		 c;
+	int			 writer_fd;	/* exclusive witness-mode store */
 	int			 disk_slot;	/* writer's durable log and leases */
 	struct node		 nodes[CRAFT_NODES_MAX];
 	int			 nn;
 	int			 self;
+	int			 witness;	/* node index, or -1 */
 	char			 listen[256];
 	struct peer		 peers[CRAFT_NODES_MAX];
 	cbl_ctx			*ctx;
@@ -171,12 +198,18 @@ static struct {
 	uint64_t		 stage_term;
 	uint64_t		 stage_last_term;
 	uint64_t		 stage_seq;
+	uint64_t		 stage_activity;
+	uint64_t		 stage_generation, stage_page;
+	size_t			 stage_bytes, stage_docs;
 	/* Complete staged snapshot kept until installation is durable. */
 	_Atomic uint64_t	 install_seq;
 	_Atomic uint64_t	 snapshot_refresh;
 	uint64_t		 install_term;
 	uint64_t		 install_retry_at;
 	int			 install_phase;
+	struct recovery_record	 install_recovery;
+	bool			 recovery_pending;
+	bool			 witness_refresh;
 	/* A follower's own writes, to the leader. */
 	pthread_mutex_t		 wmu;
 	cbl_conn		*wconn;
@@ -212,9 +245,11 @@ static struct {
 	.wmu = PTHREAD_MUTEX_INITIALIZER,
 	.wcv = PTHREAD_COND_INITIALIZER,
 	.wqtail = &cl.wq,
+	.witness = -1,
 	.wnode = -1,
 	.staging = -1,
 	.disk_slot = -1,
+	.writer_fd = -1,
 };
 
 static uint64_t
@@ -245,6 +280,24 @@ cluster_on(void)
 {
 
 	return (cl.on);
+}
+
+bool
+cluster_witness(void)
+{
+
+	return (cl.on && cl.self == cl.witness);
+}
+
+/* With cl.mu held. A recovered snapshot must also reach the caches. */
+static int
+propose_write(const char *name, const uint8_t *body, size_t len, bool gone,
+    uint64_t *term, uint64_t *seq)
+{
+
+	if (cl.witness >= 0 && (!cl.started || cluster_installing()))
+		return (-1);
+	return (craft_propose(&cl.c, name, body, len, gone, term, seq));
 }
 
 /* Does this node run what runs once in the cluster (the schedulers)? */
@@ -331,26 +384,82 @@ uri_host(const char *uri, char *host, size_t len)
 	return (true);
 }
 
+/* peer_ok() identifies a TLS peer by host, independent of its port. */
+static bool
+same_host(const char *a, const char *b)
+{
+	struct in6_addr	 ip1, ip2;
+	size_t		 n, m;
+
+	if (inet_pton(AF_INET6, a, &ip1) == 1 &&
+	    inet_pton(AF_INET6, b, &ip2) == 1)
+		return (IN6_ARE_ADDR_EQUAL(&ip1, &ip2));
+	n = strlen(a);
+	m = strlen(b);
+	if (n > 0 && a[n - 1] == '.')
+		n--;
+	if (m > 0 && b[m - 1] == '.')
+		m--;
+	return (n == m && strncasecmp(a, b, n) == 0);
+}
+
+static bool
+witness_endpoints(void)
+{
+	const struct node	*node;
+	int			 i, j;
+	bool			 local;
+
+	local = strncmp(cl.listen, "unix:", 5) == 0;
+	if (local ? cl.listen[5] == '\0' :
+	    strncmp(cl.listen, "tcp://", 6) != 0)
+		return (false);
+	for (i = 0; i < cl.nn; i++) {
+		node = &cl.nodes[i];
+		if (local) {
+			if (strncmp(node->uri, "unix:", 5) != 0 ||
+			    node->uri[5] == '\0')
+				return (false);
+		} else if (strncmp(node->uri, "tcp://", 6) != 0)
+			return (false);
+		for (j = 0; j < i; j++)
+			if (local ? strcmp(cl.nodes[j].uri, node->uri) == 0 :
+			    same_host(cl.nodes[j].host, node->host))
+				return (false);
+	}
+	return (true);
+}
+
 int
 cluster_config(const ucl_object_t *top, const char *path)
 {
 	const ucl_object_t	*c, *ns, *n, *o;
 	ucl_object_iter_t	 it;
 	struct node		*nd;
-	const char		*self;
+	const char		*self, *witness, *name, *uri;
+	size_t			 namelen;
 
 	if ((c = ucl_object_lookup(top, "cluster")) == NULL)
 		return (0);
-	if ((o = ucl_object_lookup(c, "self")) == NULL ||
+	if (ucl_object_type(c) != UCL_OBJECT ||
+	    (o = ucl_object_lookup(c, "self")) == NULL ||
 	    (self = ucl_object_tostring(o)) == NULL ||
 	    (o = ucl_object_lookup(c, "listen")) == NULL ||
 	    ucl_object_tostring(o) == NULL ||
-	    (ns = ucl_object_lookup(c, "nodes")) == NULL) {
+	    strlcpy(cl.listen, ucl_object_tostring(o), sizeof(cl.listen)) >=
+	    sizeof(cl.listen) || cl.listen[0] == '\0' ||
+	    (ns = ucl_object_lookup(c, "nodes")) == NULL ||
+	    ucl_object_type(ns) != UCL_OBJECT) {
 		log_msg(LOG_ERR, "%s: cluster needs self, listen and nodes",
 		    path);
 		return (-1);
 	}
-	strlcpy(cl.listen, ucl_object_tostring(o), sizeof(cl.listen));
+	witness = NULL;
+	if ((o = ucl_object_lookup(c, "witness")) != NULL &&
+	    ((witness = ucl_object_tostring(o)) == NULL || *witness == '\0')) {
+		log_msg(LOG_ERR, "%s: cluster witness must name a node", path);
+		return (-1);
+	}
 	it = NULL;
 	while ((n = ucl_object_iterate(ns, &it, true)) != NULL) {
 		if (cl.nn == CRAFT_NODES_MAX) {
@@ -359,24 +468,51 @@ cluster_config(const ucl_object_t *top, const char *path)
 			return (-1);
 		}
 		nd = &cl.nodes[cl.nn];
-		if (strlcpy(nd->name, ucl_object_key(n), sizeof(nd->name)) >=
-		    sizeof(nd->name) || (o = ucl_object_lookup(n, "uri")) ==
-		    NULL || strlcpy(nd->uri, ucl_object_tostring(o),
-		    sizeof(nd->uri)) >= sizeof(nd->uri) || (strncmp(nd->uri,
-		    "unix:", 5) != 0 && !uri_host(nd->uri, nd->host,
-		    sizeof(nd->host)))) {
+		name = ucl_object_key(n);
+		if (ucl_object_type(n) != UCL_OBJECT || name == NULL ||
+		    ucl_object_keyl(n, &namelen) == NULL ||
+		    namelen != strlen(name) || *name == '\0' ||
+		    strcmp(name, "-") == 0 ||
+		    strpbrk(name, " \t\r\n\v\f") != NULL || node_of(name) >= 0 ||
+		    namelen >= sizeof(nd->name)) {
+			log_msg(LOG_ERR, "%s: invalid or duplicate cluster node",
+			    path);
+			return (-1);
+		}
+		strlcpy(nd->name, name, sizeof(nd->name));
+		if ((o = ucl_object_lookup(n, "uri")) == NULL ||
+		    (uri = ucl_object_tostring(o)) == NULL ||
+		    strlcpy(nd->uri, uri, sizeof(nd->uri)) >= sizeof(nd->uri) ||
+		    (strncmp(uri, "unix:", 5) != 0 &&
+		    !uri_host(uri, nd->host, sizeof(nd->host)))) {
 			log_msg(LOG_ERR, "%s: cluster node %s: a uri, "
 			    "tcp://host:port", path, ucl_object_key(n));
 			return (-1);
 		}
-		if ((o = ucl_object_lookup(n, "origin")) != NULL)
-			strlcpy(nd->origin, ucl_object_tostring(o),
-			    sizeof(nd->origin));
+		if ((o = ucl_object_lookup(n, "origin")) != NULL &&
+		    ((witness != NULL && strcmp(name, witness) == 0) ||
+		    ucl_object_tostring(o) == NULL ||
+		    strlcpy(nd->origin, ucl_object_tostring(o),
+		    sizeof(nd->origin)) >= sizeof(nd->origin))) {
+			log_msg(LOG_ERR, "%s: invalid cluster node origin", path);
+			return (-1);
+		}
 		cl.nn++;
 	}
 	if ((cl.self = node_of(self)) == -1) {
 		log_msg(LOG_ERR, "%s: cluster self %s is not one of its nodes",
 		    path, self);
+		return (-1);
+	}
+	if (witness != NULL && (cl.nn != 3 ||
+	    (cl.witness = node_of(witness)) <= 0)) {
+		log_msg(LOG_ERR, "%s: a witness cluster needs two full "
+		    "Consoles and a witness other than the seed", path);
+		return (-1);
+	}
+	if (witness != NULL && !witness_endpoints()) {
+		log_msg(LOG_ERR, "%s: a witness cluster needs distinct TLS "
+		    "hosts or distinct Unix sockets", path);
 		return (-1);
 	}
 	cl.on = true;
@@ -543,6 +679,20 @@ rec_put(struct buf *b, const struct craft_entry *e)
 
 static unsigned char *leases_encode(const struct lease *, uint64_t);
 
+/* With cl.mu. An append or snapshot can establish a leader even when
+ * it does not change a single durable record. */
+static uint64_t recovery_revision, recovery_contact;
+
+static void
+recover_heard(uint64_t term)
+{
+
+	if (cluster_witness() && term >= cl.c.term) {
+		recovery_contact = now_ms();
+		recovery_revision++;
+	}
+}
+
 /* What craft says to keep, into the batch that says what came of it: the
  * log whole when it was cut, else what was added to it; with the lock. */
 static void
@@ -550,6 +700,8 @@ persist(struct batch *b)
 {
 	size_t	i;
 
+	if (cl.c.state_dirty || cl.c.log_truncated || cl.c.log_dirty_from != 0)
+		recovery_revision++;
 	if (cl.c.log_truncated) {
 		if (b->log != NULL)
 			buf_reset(b->log);
@@ -674,17 +826,58 @@ batch_free(struct batch *b)
 	free(b);
 }
 
+/* Read whole records and report where the last complete one ends. */
+static bool
+read_log(FILE *fp, struct craft *raft, off_t *end, bool strict)
+{
+	struct rec	 r;
+	char		*name;
+	uint8_t		*body;
+	size_t		 len;
+	bool		 good;
+
+	*end = 0;
+	for (;;) {
+		len = fread(&r, 1, sizeof(r), fp);
+		if (len != sizeof(r))
+			break;
+		if (r.nlen > MAXPATHLEN || r.blen > CL_FRAME || r.seq == 0 ||
+		    r.term == 0 || r.gone > 1 || (strict &&
+		    (r.seq <= raft->base_seq || r.term < craft_last_term(raft) ||
+		    r.term > raft->term)))
+			return (false);
+		name = calloc(1, (size_t)r.nlen + 1);
+		body = r.blen > 0 ? malloc(r.blen) : NULL;
+		if (name == NULL || (r.blen > 0 && body == NULL)) {
+			free(name);
+			free(body);
+			return (false);
+		}
+		if (fread(name, 1, r.nlen, fp) != r.nlen || (r.blen > 0 &&
+		    fread(body, 1, r.blen, fp) != r.blen)) {
+			free(name);
+			free(body);
+			break;
+		}
+		good = (r.nlen == 0 || memchr(name, '\0', r.nlen) == NULL) &&
+		    (r.seq <= raft->base_seq || craft_restore_entry(raft,
+		    r.term, r.seq, name, body, r.blen, r.gone != 0) == 0);
+		free(name);
+		free(body);
+		if (!good || (*end = ftello(fp)) == -1)
+			return (false);
+	}
+	return (!ferror(fp) && feof(fp));
+}
+
 /* Discard an incomplete append before the writer adds more records. */
 static void
 restore_log(void)
 {
-	char		 path[MAXPATHLEN], file[64], *name;
-	struct rec	 r;
+	char		 path[MAXPATHLEN], file[64];
 	struct stat	 st;
-	uint8_t		*body;
 	FILE		*fp;
 	off_t		 end;
-	size_t		 len;
 	int		 fd;
 
 	raft_name(file, sizeof(file), CL_LOG, cl.disk_slot);
@@ -695,34 +888,7 @@ restore_log(void)
 	if (fd == -1 || fstat(fd, &st) == -1 || !S_ISREG(st.st_mode) ||
 	    (fp = fdopen(fd, "r+")) == NULL)
 		fatalx("cluster: cannot open its log");
-	end = 0;
-	for (;;) {
-		len = fread(&r, 1, sizeof(r), fp);
-		if (len != sizeof(r))
-			break;
-		if (r.nlen > MAXPATHLEN || r.blen > CL_FRAME || r.seq == 0 ||
-		    r.term == 0 || r.gone > 1)
-			fatalx("cluster: invalid log record");
-		name = calloc(1, (size_t)r.nlen + 1);
-		body = r.blen > 0 ? malloc(r.blen) : NULL;
-		if (name == NULL || (r.blen > 0 && body == NULL))
-			fatalx("cluster: cannot allocate its log record");
-		if (fread(name, 1, r.nlen, fp) != r.nlen || (r.blen > 0 &&
-		    fread(body, 1, r.blen, fp) != r.blen)) {
-			free(name);
-			free(body);
-			break;
-		}
-		if ((r.nlen != 0 && memchr(name, '\0', r.nlen) != NULL) ||
-		    (r.seq > cl.c.base_seq && craft_restore_entry(&cl.c, r.term,
-		    r.seq, name, body, r.blen, r.gone != 0) != 0))
-			fatalx("cluster: invalid log sequence");
-		free(name);
-		free(body);
-		if ((end = ftello(fp)) == -1)
-			fatalx("cluster: cannot read its log position");
-	}
-	if (ferror(fp) || !feof(fp))
+	if (!read_log(fp, &cl.c, &end, false))
 		fatalx("cluster: cannot read its log");
 	if (end < st.st_size) {
 		if (ftruncate(fd, end) == -1 || fsync(fd) == -1)
@@ -744,9 +910,10 @@ restore(void)
 	if ((fp = fopen(path, "r")) == NULL) {
 		if (errno != ENOENT)
 			fatalx("cluster: cannot read its state");
-		/* The seed starts from its present documents. */
-		if (cl.self == 0) {
+		/* Record even a new follower before it can stage a snapshot. */
+		if (cl.self == 0)
 			craft_restore(&cl.c, 1, "", 1, 1);
+		if (cl.self == 0 || cl.witness != -1) {
 			if (state_line(line, sizeof(line)) == 0)
 				fatalx("cluster: its state does not fit");
 			state_write(line, cl.disk_slot);
@@ -814,6 +981,16 @@ replicated(const char *n)
 	    sizeof(SESSIONS_DIR)) == 0 && strchr(n + sizeof(SESSIONS_DIR),
 	    '/') == NULL) || (strncmp(n, "plugin-store/", 13) == 0 &&
 	    strchr(n + 13, '/') == NULL)));
+}
+
+static void
+refresh_all(uint64_t seq)
+{
+
+	pthread_mutex_lock(&cl.changes_mu);
+	atomic_store(&cl.snapshot_refresh, seq);
+	cl.changed_all = true;
+	pthread_mutex_unlock(&cl.changes_mu);
 }
 
 /* A saved document, or all documents after a snapshot installation. */
@@ -1705,7 +1882,10 @@ apply_committed(void)
 {
 	const struct craft_entry *e;
 
-	if (snapshot_pending() || cl.apply_retry_at > now_ms())
+	/* A witness keeps the installed image unchanged at base_seq.
+	 * Its entire suffix survives until the next leader snapshot. */
+	if (cluster_witness() || snapshot_pending() ||
+	    cl.apply_retry_at > now_ms())
 		return;
 	while ((e = craft_next_apply(&cl.c)) != NULL) {
 		if (!apply_one(e)) {
@@ -1720,6 +1900,9 @@ apply_committed(void)
 			break;
 		}
 		craft_mark_applied(&cl.c, e);
+		if (cl.witness >= 0 && cl.c.role == CRAFT_LEADER &&
+		    e->seq == cl.c.term_seq)
+			refresh_all(e->seq);
 	}
 	if (cl.c.apply_blocked && cl.c.applied == cl.c.commit) {
 		log_msg(LOG_NOTICE, "cluster: committed writes caught up");
@@ -1856,6 +2039,7 @@ pump(cbl_req *req, int rkind, const char *from)
 			b->r = cl.c.out[i];
 			b->r.entries = NULL;
 			b->r.nentries = 0;
+			b->want_snapshot = rkind == R_APPEND && b->r.want_snapshot;
 			got = true;
 			continue;
 		}
@@ -1885,10 +2069,12 @@ pump(cbl_req *req, int rkind, const char *from)
 			pending_end(&cl.pend[k], false, "a new leader took "
 			    "its place before it was written: write it again");
 	}
-	if (!snapshot_pending() && cl.c.nlog > CL_LOG_MAX &&
-	    cl.c.applied >= cl.locks_seq &&
-	    cl.c.applied - cl.c.base_seq > CL_LOG_KEEP) {
-		craft_compact(&cl.c, CL_LOG_KEEP);
+	if (!snapshot_pending() && cl.c.applied >= cl.locks_seq &&
+	    ((cl.c.nlog > CL_LOG_MAX &&
+	    cl.c.applied - cl.c.base_seq > CL_LOG_KEEP) ||
+	    (cl.witness >= 0 && !cluster_witness() &&
+	    cl.c.applied > cl.c.base_seq && craft_witness_pressure(&cl.c)))) {
+		craft_compact(&cl.c, cl.witness < 0 ? CL_LOG_KEEP : 0);
 		persist(b);
 	}
 	if (cl.c.npeers == 0)
@@ -2008,6 +2194,7 @@ batch_reply(struct batch *b)
 		ar.last_term = b->r.last_term;
 		ar.last_seq = b->r.last_seq;
 		ar.sent_ms = b->r.sent_ms;
+		ar.want_snapshot = b->want_snapshot;
 		(void)acl_append_reply(b->req, &ar);
 		break;
 	case R_SNAP:
@@ -2233,7 +2420,7 @@ snapshot_term(uint64_t seq)
 
 /* Every document to node p, as they are applied now, in parts. */
 static int
-send_snapshot(struct peer *p, uint64_t term, uint64_t *seqp)
+send_snapshot_run(struct peer *p, uint64_t term, uint64_t *seqp)
 {
 	struct acl_snapshot_req	 rq;
 	struct acl_snapshot_rsp	*rsp;
@@ -2242,7 +2429,7 @@ send_snapshot(struct peer *p, uint64_t term, uint64_t *seqp)
 	struct acl_doc		*d = NULL;
 	unsigned char		*leases = NULL;
 	size_t			 i, j, bytes;
-	uint64_t		 last_term, last_seq;
+	uint64_t		 last_term, last_seq, generation = 0, page = 0;
 	int			 rc = 0, err;
 
 	pthread_mutex_lock(&cl.mu);
@@ -2269,6 +2456,10 @@ send_snapshot(struct peer *p, uint64_t term, uint64_t *seqp)
 		rc = -1;
 		goto out;
 	}
+	if (cl.witness >= 0)
+		do {
+			arc4random_buf(&generation, sizeof(generation));
+		} while (generation == 0);
 	i = 0;
 	do {
 		memset(&rq, 0, sizeof(rq));
@@ -2278,6 +2469,11 @@ send_snapshot(struct peer *p, uint64_t term, uint64_t *seqp)
 		rq.last_term = last_term;
 		rq.last_seq = last_seq;
 		rq.first = i == 0;
+		if (generation != 0) {
+			rq.has_generation = rq.has_page = true;
+			rq.generation = generation;
+			rq.page = page++;
+		}
 		for (j = 0, bytes = 0; i + j < docs.n && j < ACL_MAX_DOCS &&
 		    (j == 0 || bytes + docs.v[i + j].len <= CL_SNAP_PART); j++) {
 			memset(&d[j], 0, sizeof(d[j]));
@@ -2322,6 +2518,18 @@ out:
 	return (rc);
 }
 
+static int
+send_snapshot(struct peer *p, uint64_t term, uint64_t *seqp)
+{
+	pthread_mutex_t	*lock = &cl.peers[p->idx].snapshot_lock;
+	int		 error;
+
+	pthread_mutex_lock(lock);
+	error = send_snapshot_run(p, term, seqp);
+	pthread_mutex_unlock(lock);
+	return (error);
+}
+
 static void *
 peer_run(void *arg)
 {
@@ -2330,6 +2538,7 @@ peer_run(void *arg)
 	struct acl_doc		*d;
 	uint64_t		 seq;
 	int			 rc, err;
+	bool			 refresh;
 
 	for (;;) {
 		pthread_mutex_lock(&cl.mu);
@@ -2356,6 +2565,7 @@ peer_run(void *arg)
 		memset(&r, 0, sizeof(r));
 		strlcpy(r.from, cl.nodes[p->idx].name, sizeof(r.from));
 		strlcpy(r.to, cl.nodes[cl.self].name, sizeof(r.to));
+		refresh = false;
 		rc = -1;
 		if (m.type == CRAFT_VOTE) {
 			struct acl_vote_req	 rq;
@@ -2404,6 +2614,9 @@ peer_run(void *arg)
 					r.type = CRAFT_APPEND_REPLY;
 					r.term = rsp->term;
 					r.ok = rsp->ok;
+					refresh = rsp->want_snapshot &&
+					    p->idx == cl.witness;
+					r.want_snapshot = refresh;
 					r.last_term = rsp->last_term;
 					r.last_seq = rsp->last_seq;
 					r.sent_ms = rsp->has_sent_ms ?
@@ -2431,7 +2644,13 @@ peer_run(void *arg)
 			continue;
 		}
 		pthread_mutex_lock(&cl.mu);
+		if (cl.install_recovery.base_seq != 0) {
+			pthread_mutex_unlock(&cl.mu);
+			continue;
+		}
 		craft_recv(&cl.c, &r);
+		if (refresh && cl.c.role == CRAFT_LEADER && r.term == cl.c.term)
+			cl.witness_refresh = true;
 		pump(NULL, R_NONE, NULL);
 		pthread_mutex_unlock(&cl.mu);
 	}
@@ -2471,6 +2690,314 @@ peer_ok(cbl_req *req, const char *node, int *ip)
 	return (role && host);
 }
 
+/*
+ * The cluster loop owns one cursor per member. No snapshot bodies or log
+ * pointers survive a reply. Directory streams are stable across pages
+ * because only Raft snapshot installation writes a witness's documents.
+ */
+struct recovery {
+	uint64_t	 generation;
+	uint64_t	 revision;
+	uint64_t	 page;
+	uint64_t	 expires;
+	size_t		 sub;
+	DIR		*dir;
+	char		 pending[256];
+	size_t		 offset;
+};
+
+static struct recovery transfers[CRAFT_NODES_MAX];
+
+static void
+recover_close(struct recovery *r)
+{
+
+	if (r->dir != NULL)
+		(void)closedir(r->dir);
+	memset(r, 0, sizeof(*r));
+}
+
+static bool
+recover_peer(cbl_req *req, const char *name, int *member)
+{
+	const cbl_peer	*p;
+	int		 i;
+
+	p = cbl_req_peer(req);
+	if (!cluster_witness() || !peer_ok(req, name, member) ||
+	    (cbl_peer_flags(p) & CBL_PEER_AUTHENTICATED) == 0)
+		return (false);
+	if (cbl_peer_transport(p) != CBL_TR_UNIX)
+		return (cl.nodes[*member].host[0] != '\0');
+	/* Only a wholly local cluster uses the private 0600 listener. */
+	if (strncmp(cl.listen, "unix:", 5) != 0)
+		return (false);
+	for (i = 0; i < cl.nn; i++)
+		if (strncmp(cl.nodes[i].uri, "unix:", 5) != 0)
+			return (false);
+	return (true);
+}
+
+/* With cl.mu. The writer leaves its batch at the queue head through
+ * fsync. A drained witness holds exactly the installed base and all
+ * subsequent durable entries, including any whose commit is unknown. */
+static int
+recover_ready(void)
+{
+	uint64_t now, heard;
+
+	now = now_ms();
+	heard = MAX(cl.c.heard_ms, recovery_contact);
+	if (cl.c.role != CRAFT_FOLLOWER || now < heard ||
+	    now - heard < CRAFT_ELECTION_MIN_MS)
+		return (EBUSY);
+	if (cl.wq != NULL || cl.c.state_dirty || cl.c.log_truncated ||
+	    cl.c.log_dirty_from != 0 || cl.c.apply_blocked ||
+	    cluster_installing())
+		return (EAGAIN);
+	if (cl.disk_slot < 0 || cl.c.base_seq == 0 || cl.c.base_term == 0 ||
+	    cl.c.applied != cl.c.base_seq || cl.locks_seq != cl.c.base_seq ||
+	    cl.c.nlog > UINT64_MAX - cl.c.base_seq ||
+	    craft_last_term(&cl.c) > cl.c.term)
+		return (ENOENT);
+	return (0);
+}
+
+/* Advance to the next replicated name. Leave the directory open until
+ * the file is consumed, even when it belongs on the following page. */
+static int
+recover_next(struct recovery *r)
+{
+	struct dirent	*e;
+	const char	*sub;
+	int		 fd, root, error;
+
+	while (r->sub < nitems(snap_subs) && r->pending[0] == '\0') {
+		sub = snap_subs[r->sub];
+		if (r->dir == NULL) {
+			root = open(cfg.datadir, O_RDONLY | O_DIRECTORY |
+			    O_NOFOLLOW | O_CLOEXEC);
+			if (root == -1)
+				return (errno);
+			fd = root;
+			if (sub[0] != '\0') {
+				fd = openat(root, sub, O_RDONLY | O_DIRECTORY |
+				    O_NOFOLLOW | O_CLOEXEC);
+				error = errno;
+				(void)close(root);
+				if (fd == -1 && error == ENOENT) {
+					r->sub++;
+					continue;
+				}
+				if (fd == -1)
+					return (error);
+			}
+			if ((r->dir = fdopendir(fd)) == NULL) {
+				error = errno;
+				(void)close(fd);
+				return (error);
+			}
+		}
+		errno = 0;
+		e = readdir(r->dir);
+		if (e == NULL) {
+			if (errno != 0)
+				return (errno);
+			(void)closedir(r->dir);
+			r->dir = NULL;
+			r->sub++;
+			continue;
+		}
+		if (snprintf(r->pending, sizeof(r->pending), "%s%s%s", sub,
+		    sub[0] == '\0' ? "" : "/", e->d_name) >=
+		    (int)sizeof(r->pending) || !replicated(r->pending) ||
+		    snapshot_local_name(r->pending))
+			r->pending[0] = '\0';
+	}
+	return (0);
+}
+
+/* A large document travels alone. Use the same file and size checks as
+ * an ordinary snapshot. Neither a link nor a failed read is an omission. */
+static int
+recover_documents(struct recovery *r, struct acl_doc *docs, size_t *count)
+{
+	struct stat	 st;
+	const char	*file;
+	char		*body, *name;
+	size_t		 bytes, len;
+	int		 dir, error;
+
+	bytes = 0;
+	while (*count < CRAFT_BATCH_MAX && bytes < CL_SNAP_PART) {
+		if ((error = recover_next(r)) != 0)
+			return (error);
+		if (r->sub == nitems(snap_subs))
+			break;
+		dir = dirfd(r->dir);
+		file = strrchr(r->pending, '/');
+		file = file == NULL ? r->pending : file + 1;
+		if (fstatat(dir, file, &st, AT_SYMLINK_NOFOLLOW) == -1)
+			return (errno);
+		if (!S_ISREG(st.st_mode) || st.st_size < 0 ||
+		    st.st_size > ACL_MAX_DOC)
+			return (EINVAL);
+		if (*count != 0 && (size_t)st.st_size > CL_SNAP_PART - bytes)
+			break;
+		if (!snap_read(dir, file, &body, &len))
+			return (errno != 0 ? errno : EIO);
+		if (len != (size_t)st.st_size) {
+			free(body);
+			return (ESTALE);
+		}
+		if ((name = strdup(r->pending)) == NULL) {
+			free(body);
+			return (ENOMEM);
+		}
+		docs[*count].name = name;
+		docs[*count].body.p = body;
+		docs[*count].body.len = len;
+		(*count)++;
+		bytes += len;
+		r->pending[0] = '\0';
+	}
+	return (0);
+}
+
+/* With cl.mu through the reply encoder. Log records are borrowed, never
+ * applied here. A deletion can itself carry data, e.g. a lease release. */
+static int
+recover_tail(struct recovery *r, struct acl_doc *docs, size_t *count)
+{
+	struct craft_msg		 m = { 0 };
+	const struct craft_entry	*e;
+	uint64_t			 term;
+	size_t				 bytes, i;
+
+	if (r->offset >= cl.c.nlog)
+		return (ESTALE);
+	term = r->offset == 0 ? cl.c.base_term : cl.c.log[r->offset - 1].term;
+	bytes = 0;
+	for (i = r->offset; i < cl.c.nlog && m.nentries < CRAFT_BATCH_MAX; i++) {
+		e = &cl.c.log[i];
+		if (e->seq != cl.c.base_seq + i + 1 || e->term < term ||
+		    e->term > cl.c.term || e->name == NULL ||
+		    strlen(e->name) > 255 || e->len > ACL_MAX_DOC ||
+		    (e->len != 0 && e->body == NULL) || snapshot_local_name(e->name))
+			return (EINVAL);
+		if (m.nentries != 0 && bytes + e->len > CL_SNAP_PART)
+			break;
+		term = e->term;
+		bytes += e->len;
+		m.nentries++;
+	}
+	m.entries = &cl.c.log[r->offset];
+	docs_of(&m, docs);
+	r->offset += m.nentries;
+	*count = m.nentries;
+	return (0);
+}
+
+/*
+ * A new request replaces only that member's cursor. A continuation must
+ * follow the preceding reply, even across the snapshot / log boundary.
+ * The revision also changes on a rewrite that leaves both endpoints of
+ * the log unchanged. No cursor can be resumed after a process restart.
+ */
+int
+acl_recover_doit(cbl_req *req, const struct acl_recover_req *rq,
+    void *arg __unused)
+{
+	struct acl_recover_rsp	 rsp = { 0 };
+	struct acl_doc		 docs[CRAFT_BATCH_MAX] = { 0 };
+	struct recovery		*r;
+	unsigned char		*leases = NULL;
+	size_t			 n = 0, i;
+	int			 member, error;
+
+	if (!recover_peer(req, rq->node, &member))
+		return (EACCES);
+	if (rq->has_generation != rq->has_page ||
+	    (rq->has_generation && (rq->generation == 0 || rq->page == 0)))
+		return (EINVAL);
+	r = &transfers[member];
+	if (rq->has_generation) {
+		if (rq->generation != r->generation || rq->page != r->page ||
+		    now_ms() >= r->expires)
+			return (ESTALE);
+	} else {
+		recover_close(r);
+		do {
+			arc4random_buf(&r->generation, sizeof(r->generation));
+		} while (r->generation == 0);
+	}
+	pthread_mutex_lock(&cl.mu);
+	if ((error = recover_ready()) != 0)
+		goto out;
+	if (!rq->has_generation)
+		r->revision = recovery_revision;
+	if (r->revision != recovery_revision) {
+		error = ESTALE;
+		goto out;
+	}
+	rsp.tail = r->sub == nitems(snap_subs);
+	if (rsp.tail) {
+		if ((error = recover_tail(r, docs, &n)) != 0)
+			goto out;
+	} else {
+		/* No filesystem reads under the Raft lock. Revalidate the
+		 * whole generation before returning any of the bytes. */
+		pthread_mutex_unlock(&cl.mu);
+		error = recover_documents(r, docs, &n);
+		pthread_mutex_lock(&cl.mu);
+		if (error != 0 || (error = recover_ready()) != 0)
+			goto out;
+		if (r->revision != recovery_revision) {
+			error = ESTALE;
+			goto out;
+		}
+		if (r->sub == nitems(snap_subs)) {
+			leases = leases_encode(cl.locks, cl.c.base_seq);
+			if (leases == NULL) {
+				error = ENOMEM;
+				goto out;
+			}
+			rsp.leases.p = leases;
+			rsp.leases.len = strlen((char *)leases);
+		}
+	}
+	rsp.node = cl.nodes[cl.self].name;
+	rsp.has_generation = rsp.has_page = rsp.has_term = true;
+	rsp.has_base_term = rsp.has_base_seq = true;
+	rsp.has_last_term = rsp.has_last_seq = true;
+	rsp.generation = r->generation;
+	rsp.page = r->page;
+	rsp.term = cl.c.term;
+	rsp.base_term = cl.c.base_term;
+	rsp.base_seq = cl.c.base_seq;
+	rsp.last_term = craft_last_term(&cl.c);
+	rsp.last_seq = craft_last_seq(&cl.c);
+	rsp.doc.v = docs;
+	rsp.doc.n = n;
+	rsp.last = r->sub == nitems(snap_subs) && r->offset == cl.c.nlog;
+	error = acl_recover_reply(req, &rsp);
+out:
+	pthread_mutex_unlock(&cl.mu);
+	if (!rsp.tail)
+		for (i = 0; i < n; i++) {
+			free((void *)(uintptr_t)docs[i].name);
+			free((void *)(uintptr_t)docs[i].body.p);
+		}
+	free(leases);
+	if (error != 0 || rsp.last)
+		recover_close(r);
+	else {
+		r->page++;
+		r->expires = now_ms() + CL_RECOVER_IDLE_MS;
+	}
+	return (error);
+}
+
 /* A vote asked: answered once what it changed (the term, the vote) is
  * kept. */
 int
@@ -2479,8 +3006,10 @@ acl_vote_doit(cbl_req *req, const struct acl_vote_req *rq, void *arg __unused)
 	struct craft_msg	 m;
 	int			 n;
 
-	if (!peer_ok(req, rq->node, &n))
+	if (!peer_ok(req, rq->node, &n) || n == cl.witness)
 		return (EACCES);
+	if (cl.witness >= 0 && snapshot_pending())
+		return (EBUSY);
 	if (cbl_req_defer(req) != 0)
 		return (EIO);
 	memset(&m, 0, sizeof(m));
@@ -2508,8 +3037,10 @@ acl_append_doit(cbl_req *req, const struct acl_append_req *rq,
 	size_t			 i;
 	int			 n;
 
-	if (!peer_ok(req, rq->node, &n))
+	if (!peer_ok(req, rq->node, &n) || n == cl.witness)
 		return (EACCES);
+	if (cl.witness >= 0 && snapshot_pending())
+		return (EBUSY);
 	for (i = 0; i < rq->doc.n; i++)
 		if (!rq->doc.v[i].has_term || !rq->doc.v[i].has_seq)
 			return (EINVAL);
@@ -2539,6 +3070,7 @@ acl_append_doit(cbl_req *req, const struct acl_append_req *rq,
 	m.entries = e;
 	m.nentries = rq->doc.n;
 	pthread_mutex_lock(&cl.mu);
+	recover_heard(rq->term);
 	craft_recv(&cl.c, &m);
 	pump(req, R_APPEND, rq->node);
 	pthread_mutex_unlock(&cl.mu);
@@ -2637,6 +3169,364 @@ snapshot_clear(const char *stage)
 	return (true);
 }
 
+/*
+ * A witness sends its materialized base, then the log it actually kept.
+ * Limit disk and heap separately. No part of a fetch changes live Raft
+ * state, installs a document or authorizes a vote.
+ */
+#define	RECOVER_PAGES		4096
+#define	RECOVER_DOCS		65536
+#define	RECOVER_RECORDS		65536
+#define	RECOVER_BYTES		(1024 * 1024 * 1024)
+#define	RECOVER_LOG_BYTES	(128 * 1024 * 1024)
+
+struct fetch_state {
+	uint64_t	 generation;
+	uint64_t	 last_term;
+	uint64_t	 last_seq;
+	size_t		 bytes;
+	size_t		 log_bytes;
+	size_t		 docs;
+};
+
+static void
+recover_discard(struct recovered *out)
+{
+
+	if (out->stage[0] != '\0' && !snapshot_clear(out->stage))
+		log_msg(LOG_WARNING, "cluster: could not clear a recovery stage");
+	craft_free(&out->donor);
+	free(out->leases);
+	memset(out, 0, sizeof(*out));
+}
+
+/* dial() checks the CA and the configured host. Also require the
+ * Console role. The private local transport has no TLS certificate. */
+static bool
+recover_sender(cbl_conn *conn)
+{
+	const cbl_peer	*p;
+	const char	*san;
+	struct stat	 st;
+	uid_t		 uid;
+	gid_t		 gid;
+	size_t		 i;
+	int		 k;
+
+	p = cbl_conn_peer(conn);
+	if (cbl_peer_transport(p) == CBL_TR_UNIX) {
+		if (strncmp(cl.listen, "unix:", 5) != 0)
+			return (false);
+		for (k = 0; k < cl.nn; k++)
+			if (strncmp(cl.nodes[k].uri, "unix:", 5) != 0)
+				return (false);
+		return (lstat(cl.nodes[cl.witness].uri + 5, &st) == 0 &&
+		    S_ISSOCK(st.st_mode) && (st.st_mode & 0777) == 0600 &&
+		    st.st_uid == geteuid() &&
+		    getpeereid(cbl_conn_fd(conn), &uid, &gid) == 0 &&
+		    uid == st.st_uid);
+	}
+	if (cl.nodes[cl.witness].host[0] == '\0' ||
+	    (cbl_peer_flags(p) & CBL_PEER_AUTHENTICATED) == 0)
+		return (false);
+	for (i = 0; i < cbl_peer_san_count(p); i++)
+		if ((san = cbl_peer_san(p, i)) != NULL &&
+		    strcmp(san, ROLE_CONSOLE) == 0)
+			return (true);
+	return (false);
+}
+
+/* Only the freshly created directory may be cleared on an error. Leave
+ * room for the longest document name in the installer's path buffer. */
+static int
+recover_stage(struct recovered *out)
+{
+	char path[MAXPATHLEN];
+	int n;
+
+	n = snprintf(path, sizeof(path), "%s/recover", cl.dir);
+	if (n < 0 || (size_t)n + 1 + 255 >= sizeof(path))
+		return (ENAMETOOLONG);
+	if (!snapshot_clear(path) || mkdir(path, 0700) == -1)
+		return (errno != 0 ? errno : EIO);
+	strlcpy(out->stage, path, sizeof(out->stage));
+	return (0);
+}
+
+/* The name is either a checked replicated path or the literal "leases".
+ * O_EXCL also refuses a repeated name on another page. */
+static int
+recover_put(const char *stage, const char *name, const void *bytes, size_t len)
+{
+	char		 sub[256];
+	const char	*file;
+	int		 root, dir, fd, error;
+
+	if ((root = open(stage, O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+	    O_CLOEXEC)) == -1)
+		return (errno);
+	dir = root;
+	error = 0;
+	if ((file = strchr(name, '/')) != NULL) {
+		memcpy(sub, name, file - name);
+		sub[file - name] = '\0';
+		file++;
+		if (mkdirat(root, sub, 0700) == -1 && errno != EEXIST) {
+			error = errno;
+			goto done;
+		}
+		dir = openat(root, sub, O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+		    O_CLOEXEC);
+		if (dir == -1) {
+			error = errno;
+			goto done;
+		}
+	} else
+		file = name;
+	fd = openat(dir, file, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW |
+	    O_CLOEXEC, 0600);
+	if (fd == -1) {
+		error = errno;
+		goto done;
+	}
+	if ((len != 0 && write_all(fd, bytes, len) == -1) || fsync(fd) == -1)
+		error = errno;
+	if (close(fd) == -1 && error == 0)
+		error = errno;
+	if (error == 0 && fsync(dir) == -1)
+		error = errno;
+done:
+	if (dir != -1 && dir != root)
+		(void)close(dir);
+	(void)close(root);
+	return (error);
+}
+
+static int
+recover_header(struct recovered *out, struct fetch_state *s,
+    const struct acl_recover_rsp *rsp, uint64_t page)
+{
+	struct craft	*donor = &out->donor;
+	uint64_t	 term, seq;
+
+	if (rsp->node == NULL ||
+	    strcmp(rsp->node, cl.nodes[cl.witness].name) != 0 ||
+	    !rsp->has_page || rsp->page != page || !rsp->has_generation ||
+	    rsp->generation == 0 || !rsp->has_term || !rsp->has_base_term ||
+	    !rsp->has_base_seq || !rsp->has_last_term || !rsp->has_last_seq)
+		return (EPROTO);
+	if (page != 0)
+		return (rsp->generation == s->generation &&
+		    rsp->term == donor->term &&
+		    rsp->base_term == donor->base_term &&
+		    rsp->base_seq == donor->base_seq &&
+		    rsp->last_term == s->last_term &&
+		    rsp->last_seq == s->last_seq ? 0 : ESTALE);
+	if (rsp->tail || rsp->term == UINT64_MAX || rsp->base_term == 0 ||
+	    rsp->base_seq == 0 || rsp->base_seq > INT64_MAX ||
+	    rsp->last_seq < rsp->base_seq || rsp->last_seq == UINT64_MAX ||
+	    rsp->last_term < rsp->base_term || rsp->last_term > rsp->term ||
+	    (rsp->last_seq == rsp->base_seq && rsp->last_term != rsp->base_term))
+		return (EPROTO);
+	pthread_mutex_lock(&cl.mu);
+	term = craft_last_term(&cl.c);
+	seq = craft_last_seq(&cl.c);
+	pthread_mutex_unlock(&cl.mu);
+	if (rsp->last_term < term || (rsp->last_term == term &&
+	    rsp->last_seq <= seq))
+		return (EALREADY);
+	if (rsp->last_seq - rsp->base_seq > RECOVER_RECORDS)
+		return (EFBIG);
+	s->generation = rsp->generation;
+	s->last_term = rsp->last_term;
+	s->last_seq = rsp->last_seq;
+	strlcpy(donor->self, rsp->node, sizeof(donor->self));
+	craft_restore(donor, rsp->term, "", rsp->base_term, rsp->base_seq);
+	return (recover_stage(out));
+}
+
+/* Start the remaining intervals once on this machine. The installer
+ * must use this local checkpoint, never the sender's monotonic clock. */
+static int
+recover_checkpoint(struct recovered *out, const struct cbl_bytes *leases)
+{
+	struct acl_snapshot_req rq = { 0 };
+	size_t i, j;
+
+	rq.last_seq = out->donor.base_seq;
+	rq.leases = *leases;
+	if (!snapshot_leases(&rq, out->locks))
+		return (EPROTO);
+	for (i = 0; i < CL_LOCKS; i++)
+		for (j = 0; j < i; j++)
+			if (out->locks[i].name[0] != '\0' &&
+			    strcmp(out->locks[i].name, out->locks[j].name) == 0)
+				return (EPROTO);
+	out->leases = leases_encode(out->locks, out->donor.base_seq);
+	if (out->leases == NULL)
+		return (ENOMEM);
+	out->leases_len = strlen((char *)out->leases);
+	return (recover_put(out->stage, "leases", out->leases, out->leases_len));
+}
+
+/* Internal operations are log records too. Keep the bytes of a release
+ * even when gone is set. An empty name denotes the leader's no-op. */
+static bool
+recover_record_name(const struct acl_doc *d)
+{
+	const char *name = d->name;
+
+	if (name[0] == '\0')
+		return (!d->gone && d->body.len == 0);
+	if (strncmp(name, LOCK_PREFIX, sizeof(LOCK_PREFIX) - 1) == 0)
+		return (name[sizeof(LOCK_PREFIX) - 1] != '\0' &&
+		    d->body.len != 0 && d->body.len < 192);
+	if (strncmp(name, TOKEN_PREFIX, sizeof(TOKEN_PREFIX) - 1) == 0)
+		return (name[sizeof(TOKEN_PREFIX) - 1] != '\0' &&
+		    !d->gone && d->body.len != 0);
+	return (replicated(name) && strcmp(name, TOKENS_DOC) != 0 &&
+	    !snapshot_local_name(name));
+}
+
+static int
+recover_page(struct recovered *out, struct fetch_state *s,
+    const struct acl_recover_rsp *rsp)
+{
+	const struct acl_doc	*d;
+	struct craft		*donor = &out->donor;
+	size_t			 i, bytes, len;
+	int			 error;
+	bool			 checkpoint, complete;
+
+	checkpoint = rsp->leases.p != NULL;
+	if (rsp->tail != (out->leases != NULL) || (rsp->tail && checkpoint) ||
+	    checkpoint != (rsp->leases.len != 0) || rsp->leases.len > 65536 ||
+	    (rsp->doc.n == 0 && !checkpoint) || rsp->doc.n > CRAFT_BATCH_MAX ||
+	    (rsp->doc.n != 0 && rsp->doc.v == NULL))
+		return (EPROTO);
+	bytes = 0;
+	for (i = 0; i < rsp->doc.n; i++) {
+		d = &rsp->doc.v[i];
+		if (d->name == NULL || strlen(d->name) > 255 ||
+		    d->body.len > ACL_MAX_DOC ||
+		    (d->body.len != 0 && d->body.p == NULL))
+			return (EPROTO);
+		bytes += d->body.len;
+		if (rsp->doc.n > 1 && bytes > CL_SNAP_PART)
+			return (EPROTO);
+		len = strlen(d->name) + 1 + d->body.len;
+		if (len > RECOVER_BYTES - s->bytes)
+			return (EFBIG);
+		s->bytes += len;
+		if (!rsp->tail) {
+			if (d->has_term || d->has_seq || d->gone ||
+			    d->body.p == NULL ||
+			    !replicated(d->name) || snapshot_local_name(d->name))
+				return (EPROTO);
+			if (++s->docs > RECOVER_DOCS)
+				return (EFBIG);
+			error = recover_put(out->stage, d->name, d->body.p,
+			    d->body.len);
+			if (error != 0)
+				return (error);
+			continue;
+		}
+		if (!d->has_seq || !d->has_term ||
+		    d->seq != craft_last_seq(donor) + 1 || d->seq > s->last_seq ||
+		    d->term < craft_last_term(donor) || d->term > s->last_term ||
+		    !recover_record_name(d))
+			return (EPROTO);
+		len += sizeof(struct craft_entry);
+		if (len > RECOVER_LOG_BYTES - s->log_bytes)
+			return (EFBIG);
+		s->log_bytes += len;
+		if (craft_restore_entry(donor, d->term, d->seq, d->name,
+		    d->body.p, d->body.len, d->gone) != 0)
+			return (ENOMEM);
+	}
+	if (checkpoint) {
+		if (rsp->leases.len > RECOVER_BYTES - s->bytes)
+			return (EFBIG);
+		s->bytes += rsp->leases.len;
+		if ((error = recover_checkpoint(out, &rsp->leases)) != 0)
+			return (error);
+	}
+	complete = out->leases != NULL && craft_last_seq(donor) == s->last_seq;
+	if (rsp->last != complete ||
+	    (complete && craft_last_term(donor) != s->last_term))
+		return (EPROTO);
+	return (0);
+}
+
+/*
+ * No caller lock. A successful result belongs to the caller, which must
+ * recheck its local position before installation. Clear stage[0] after
+ * moving the directory and detach any adopted storage before discarding.
+ */
+static int
+recover_fetch(struct recovered *out)
+{
+	struct acl_recover_req	 rq = { 0 };
+	struct acl_recover_rsp	*rsp = NULL;
+	struct acl_client	 client;
+	struct fetch_state	 s = { 0 };
+	cbl_conn		*conn;
+	cbl_tls			*tls;
+	uint64_t		 page;
+	int			 error;
+
+	memset(out, 0, sizeof(*out));
+	if (!cl.on || cl.witness < 0 || cl.witness >= cl.nn ||
+	    cl.witness == cl.self)
+		return (EOPNOTSUPP);
+	if (dial(cl.witness, &conn, &tls, &client) != 0)
+		return (ECONNREFUSED);
+	if (!recover_sender(conn)) {
+		error = EACCES;
+		goto done;
+	}
+	if (client.version != ACL_FAMILY_VERSION) {
+		error = EPROTONOSUPPORT;
+		goto done;
+	}
+	rq.node = cl.nodes[cl.self].name;
+	/* Bound each call and the total data, while allowing a healthy
+	 * many-page recovery to take longer than a single idle timeout. */
+	client.timeout_ms = CL_RECOVER_PAGE_MS;
+	for (page = 0; ; page++) {
+		if (page >= RECOVER_PAGES) {
+			error = EFBIG;
+			break;
+		}
+		if ((error = acl_recover(&client, &rq, &rsp)) != 0)
+			break;
+		if (rsp == NULL) {
+			error = EPROTO;
+			break;
+		}
+		error = recover_header(out, &s, rsp, page);
+		if (error == 0)
+			error = recover_page(out, &s, rsp);
+		if (error != 0 || rsp->last)
+			break;
+		acl_recover_rsp_free(rsp);
+		rsp = NULL;
+		rq.has_generation = rq.has_page = true;
+		rq.generation = s.generation;
+		rq.page = page + 1;
+	}
+	if (error == 0 && dir_sync(out->stage) == -1)
+		error = errno;
+done:
+	acl_recover_rsp_free(rsp);
+	acl_client_fini(&client);
+	cbl_conn_free(conn);
+	cbl_tls_free(tls);
+	if (error != 0)
+		recover_discard(out);
+	return (error);
+}
+
 static bool
 snapshot_copy(int dir, const char *file, const char *name, void *arg __unused)
 {
@@ -2700,10 +3590,89 @@ snapshot_record(const struct acl_snapshot_req *rq)
 	return (true);
 }
 
+/* Recovery brings no leader contact or voting authority. */
+static void
+snapshot_recovery_block(const struct recovery_record *record)
+{
+
+	cl.install_recovery = *record;
+	cl.install_term = record->base_term;
+	cl.install_phase = SNAP_STAGED;
+	cl.install_retry_at = 0;
+	atomic_store(&cl.install_seq, record->base_seq);
+	craft_apply_blocked(&cl.c, true);
+}
+
+static bool
+snapshot_recovery_restore(const char *line)
+{
+	struct recovery_record	 record;
+	uintmax_t		 term, bt, bs, lt, ls;
+	char			 extra;
+
+	if (cl.witness < 0 || cluster_witness() ||
+	    sscanf(line, "recover-1 %ju %63s %ju %ju %ju %ju %c", &term,
+	    record.vote, &bt, &bs, &lt, &ls, &extra) != 6 ||
+	    term < cl.c.term || bs == 0 || bs < cl.c.base_seq || bs > ls ||
+	    bt == 0 || bt > lt || lt > term || ls == UINT64_MAX ||
+	    (strcmp(record.vote, "-") != 0 && (node_of(record.vote) < 0 ||
+	    node_of(record.vote) == cl.witness)))
+		return (false);
+	record.term = term;
+	record.base_term = bt;
+	record.base_seq = bs;
+	record.last_term = lt;
+	record.last_seq = ls;
+	snapshot_recovery_block(&record);
+	return (true);
+}
+
+/* Restore exactly the staged log; any incomplete record blocks replay. */
+static bool
+snapshot_recovery_log(const char *stage, struct craft *raft)
+{
+	const struct recovery_record	*r = &cl.install_recovery;
+	char				 path[MAXPATHLEN];
+	struct stat			 st;
+	FILE				*fp;
+	off_t				 end;
+	bool				 ok;
+	int				 fd;
+
+	if (snprintf(path, sizeof(path), "%s/" SNAP_TAIL, stage) >=
+	    (int)sizeof(path))
+		return (false);
+	if ((fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK |
+	    O_CLOEXEC)) == -1)
+		return (false);
+	if (fstat(fd, &st) == -1 || !S_ISREG(st.st_mode) ||
+	    (fp = fdopen(fd, "r")) == NULL) {
+		(void)close(fd);
+		return (false);
+	}
+	*raft = cl.c;
+	raft->log = NULL;
+	raft->nlog = raft->cap = 0;
+	raft->out = NULL;
+	raft->nout = raft->outcap = 0;
+	raft->role = CRAFT_FOLLOWER;
+	raft->leader[0] = '\0';
+	raft->pre = false;
+	craft_restore(raft, r->term, strcmp(r->vote, "-") == 0 ? NULL : r->vote,
+	    r->base_term, r->base_seq);
+	ok = read_log(fp, raft, &end, true) && end == st.st_size &&
+	    craft_last_seq(raft) == r->last_seq &&
+	    craft_last_term(raft) == r->last_term;
+	(void)fclose(fp);
+	if (!ok)
+		craft_free(raft);
+	return (ok);
+}
+
 static bool
 snapshot_restore(void)
 {
-	char		 path[MAXPATHLEN], leader[CRAFT_NAME_MAX];
+	char		 path[MAXPATHLEN], line[320], leader[CRAFT_NAME_MAX];
 	uintmax_t	 term, last_term, seq;
 	FILE		*fp;
 	bool		 ok;
@@ -2711,10 +3680,16 @@ snapshot_restore(void)
 	snprintf(path, sizeof(path), "%s/%s", cl.dir, SNAP_MARK);
 	if ((fp = fopen(path, "r")) == NULL)
 		return (errno == ENOENT);
-	ok = fscanf(fp, "%ju %ju %ju %63s", &term, &last_term, &seq,
+	ok = fgets(line, sizeof(line), fp) != NULL && strchr(line, '\n') !=
+	    NULL && fgetc(fp) == EOF && !ferror(fp);
+	(void)fclose(fp);
+	if (!ok)
+		return (false);
+	if (strncmp(line, "recover-1 ", sizeof("recover-1 ") - 1) == 0)
+		return (snapshot_recovery_restore(line));
+	ok = sscanf(line, "%ju %ju %ju %63s", &term, &last_term, &seq,
 	    leader) == 4 && last_term > 0 && last_term <= term && seq > 0 &&
 	    seq >= cl.c.base_seq;
-	(void)fclose(fp);
 	if (ok)
 		snapshot_block(term, last_term, seq, leader);
 	return (ok);
@@ -2725,6 +3700,8 @@ static bool
 snapshot_try(void)
 {
 	struct lease	 table[CL_LOCKS];
+	struct craft	 recovered;
+	bool		 loaded = false;
 	char		 path[MAXPATHLEN], stage[MAXPATHLEN];
 	uint64_t	 seq, kept;
 	size_t		 i;
@@ -2735,6 +3712,11 @@ snapshot_try(void)
 	    kept != seq)
 		goto retry;
 	snprintf(stage, sizeof(stage), "%s/%s", cfg.datadir, SNAP_DIR);
+	if (cl.install_recovery.base_seq != 0) {
+		if (!snapshot_recovery_log(stage, &recovered))
+			goto retry;
+		loaded = true;
+	}
 	for (i = 0; i < nitems(snap_subs); i++)
 		if (!snap_walk(stage, snap_subs[i], snapshot_copy, NULL))
 			goto retry;
@@ -2744,13 +3726,20 @@ snapshot_try(void)
 	memcpy(cl.locks, table, sizeof(table));
 	cl.locks_seq = seq;
 	cl.proposed_term = 0;
-	craft_apply_snapshot(&cl.c, cl.install_term, seq);
+	if (loaded) {
+		craft_free(&cl.c);
+		cl.c = recovered;
+	} else
+		craft_apply_snapshot(&cl.c, cl.install_term, seq);
 	/* Even redoing an installed snapshot republishes its checkpoint. */
 	cl.c.log_truncated = true;
-	tok_load();
+	if (!cluster_witness())
+		tok_load();
 	cl.install_phase = SNAP_APPLIED;
 	return (true);
 retry:
+	if (loaded)
+		craft_free(&recovered);
 	log_msg(LOG_ERR, "cluster: cannot install snapshot %ju; retrying",
 	    (uintmax_t)seq);
 	cl.install_retry_at = now_ms() + CL_APPLY_RETRY_MS;
@@ -2775,14 +3764,188 @@ snapshot_finish(void)
 		atomic_store(&cl.behind, cl.c.commit);
 	cl.apply_retry_at = 0;
 	cl.gen++;
-	log_msg(LOG_NOTICE, "cluster: the documents of %s as of %ju taken",
-	    cl.c.leader, (uintmax_t)atomic_load(&cl.install_seq));
+	if (cl.install_recovery.base_seq != 0)
+		log_msg(LOG_NOTICE, "cluster: recovered through sequence %ju",
+		    (uintmax_t)cl.install_recovery.last_seq);
+	else
+		log_msg(LOG_NOTICE, "cluster: the documents of %s as of %ju taken",
+		    cl.c.leader, (uintmax_t)atomic_load(&cl.install_seq));
+	memset(&cl.install_recovery, 0, sizeof(cl.install_recovery));
 	snprintf(stage, sizeof(stage), "%s/%s", cfg.datadir, SNAP_DIR);
 	if (!snapshot_clear(stage))
 		log_msg(LOG_WARNING, "cluster: cannot clean the snapshot stage");
-	changed(NULL);
+	if (cluster_witness())
+		craft_apply_blocked(&cl.c, false);
+	else
+		changed(NULL);
 	atomic_store(&cl.install_seq, 0);
 	return (true);
+}
+
+/* Store the suffix next to a private, unreferenced staged snapshot. */
+static bool
+recovery_stage_tail(const struct recovered *image)
+{
+	const struct craft_entry	*e;
+	struct rec			 rec;
+	char				 path[MAXPATHLEN];
+	size_t				 i;
+	int				 fd;
+	bool				 ok;
+
+	if (snprintf(path, sizeof(path), "%s/" SNAP_TAIL, image->stage) >=
+	    (int)sizeof(path) || (fd = open(path, O_WRONLY | O_CREAT |
+	    O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600)) == -1)
+		return (false);
+	ok = true;
+	for (i = 0; i < image->donor.nlog; i++) {
+		e = &image->donor.log[i];
+		memset(&rec, 0, sizeof(rec));
+		rec.term = e->term;
+		rec.seq = e->seq;
+		rec.nlen = strlen(e->name);
+		rec.blen = e->len;
+		rec.gone = e->gone;
+		if (write_all(fd, &rec, sizeof(rec)) == -1 ||
+		    write_all(fd, e->name, rec.nlen) == -1 ||
+		    write_all(fd, e->body, rec.blen) == -1) {
+			ok = false;
+			break;
+		}
+	}
+	ok = ok && fsync(fd) == 0;
+	if (close(fd) == -1)
+		ok = false;
+	return (ok && dir_sync(path) == 0);
+}
+
+/* Called on the cluster loop with cl.mu after checking the live log. */
+static bool
+recovery_record(struct recovered *image, const struct craft *next)
+{
+	struct recovery_record	 rec;
+	char			 path[MAXPATHLEN], stage[MAXPATHLEN], line[320];
+	int			 len;
+
+	rec = (struct recovery_record){ .term = next->term,
+	    .base_term = next->base_term, .base_seq = next->base_seq,
+	    .last_term = craft_last_term(next), .last_seq = craft_last_seq(next) };
+	strlcpy(rec.vote, next->voted_for[0] == '\0' ? "-" : next->voted_for,
+	    sizeof(rec.vote));
+	len = snprintf(line, sizeof(line), "recover-1 %ju %s %ju %ju %ju %ju\n",
+	    (uintmax_t)rec.term, rec.vote, (uintmax_t)rec.base_term,
+	    (uintmax_t)rec.base_seq, (uintmax_t)rec.last_term,
+	    (uintmax_t)rec.last_seq);
+	if (len <= 0 || len >= (int)sizeof(line) ||
+	    snprintf(path, sizeof(path), "%s/%s", cl.dir, SNAP_MARK) >=
+	    (int)sizeof(path) || snprintf(stage, sizeof(stage), "%s/%s",
+	    cfg.datadir, SNAP_DIR) >= (int)sizeof(stage) ||
+	    !snapshot_clear(stage) || rename(image->stage, stage) == -1)
+		return (false);
+	image->stage[0] = '\0';
+	if (dir_sync(stage) == -1 || (write_file(path, line, (size_t)len,
+	    0600) == -1 && access(path, F_OK) == -1))
+		return (false);
+	snapshot_recovery_block(&rec);
+	return (true);
+}
+
+static void
+recovery_install(void *arg)
+{
+	struct recovered	*image = arg;
+	struct craft		 next, local;
+	int			 error;
+
+	pthread_mutex_lock(&cl.mu);
+	if (cluster_installing() || cl.staging != -1 || cl.wq != NULL)
+		goto out;
+	cl.c.now_ms = now_ms();
+	/* The durable lease checkpoint can be ahead of the compacted base
+	 * after a restart. It was captured after applying that prefix. */
+	local = cl.c;
+	if (cl.locks_seq > local.applied) {
+		if (cl.locks_seq > craft_last_seq(&local))
+			goto out;
+		local.applied = cl.locks_seq;
+		local.commit = MAX(local.commit, cl.locks_seq);
+	}
+	error = craft_recovery_prepare(&next, &local, &image->donor);
+	if (error != 0)
+		goto out;
+	if (next.base_seq == cl.c.base_seq) {
+		/* The local materialized prefix is already sufficient. The
+		 * writer keeps the replacement log before emitting any vote. */
+		craft_free(&cl.c);
+		cl.c = next;
+		pump(NULL, R_NONE, NULL);
+		log_msg(LOG_NOTICE, "cluster: recovered the log through %ju",
+		    (uintmax_t)craft_last_seq(&cl.c));
+	} else {
+		if (next.base_seq >= cl.locks_seq && recovery_record(image, &next) &&
+		    snapshot_try())
+			pump(NULL, R_NONE, NULL);
+		craft_free(&next);
+	}
+out:
+	pthread_mutex_unlock(&cl.mu);
+	recover_discard(image);
+	free(image);
+	pthread_mutex_lock(&cl.mu);
+	cl.recovery_pending = false;
+	pthread_mutex_unlock(&cl.mu);
+}
+
+static void *
+recovery_run(void *arg __unused)
+{
+	struct recovered	*image;
+	bool			 try, refresh;
+	uint64_t		 seq, term;
+	int			 error;
+
+	for (;;) {
+		sleep(1);
+		pthread_mutex_lock(&cl.mu);
+		/* The committed application prefix can refresh the witness
+		 * while its log ceiling is holding back the first no-op. */
+		refresh = cl.witness_refresh && craft_lease(&cl.c) &&
+		    !cluster_installing();
+		term = cl.c.term;
+		if (refresh)
+			cl.witness_refresh = false;
+		try = !cl.recovery_pending && !cluster_installing() &&
+		    !cl.c.apply_blocked && (cl.c.role == CRAFT_FOLLOWER ||
+		    cl.c.pre) && now_ms() - cl.c.heard_ms >=
+		    CRAFT_ELECTION_MIN_MS;
+		if (try)
+			cl.recovery_pending = true;
+		pthread_mutex_unlock(&cl.mu);
+		if (refresh) {
+			struct peer peer = { .idx = cl.witness };
+
+			if (dial(peer.idx, &peer.conn, &peer.tls, &peer.cl) == 0) {
+				/* The ordinary peer connection keeps its heartbeats. */
+				(void)send_snapshot(&peer, term, &seq);
+				peer_close(&peer);
+			}
+		}
+		if (!try)
+			continue;
+		image = calloc(1, sizeof(*image));
+		if (image != NULL) {
+			error = recover_fetch(image);
+			if (error == 0 && recovery_stage_tail(image) &&
+			    cbl_loop_post(cl.loop, recovery_install, image) == 0)
+				continue;
+			recover_discard(image);
+			free(image);
+		}
+		pthread_mutex_lock(&cl.mu);
+		cl.recovery_pending = false;
+		pthread_mutex_unlock(&cl.mu);
+	}
+	return (NULL);
 }
 
 /* A complete transfer is staged durably before it can change the store. */
@@ -2796,17 +3959,21 @@ acl_snapshot_doit(cbl_req *req, const struct acl_snapshot_req *rq,
 	size_t		 i;
 	int		 n;
 
-	if (!peer_ok(req, rq->node, &n))
+	if (!peer_ok(req, rq->node, &n) || n == cl.witness)
 		return (EACCES);
 	if (rq->last_term == 0 || rq->last_term > rq->term || rq->last_seq == 0)
 		return (snap_reply(req, false, "invalid snapshot position"));
 	if (snapshot_pending())
 		return (snap_reply(req, false, "a snapshot is being installed"));
+	if (cl.witness >= 0 && (!rq->has_generation || rq->generation == 0 ||
+	    !rq->has_page || (rq->page == 0) != rq->first))
+		return (snap_reply(req, false, "missing snapshot part identity"));
 	pthread_mutex_lock(&cl.mu);
 	if (rq->term < cl.c.term) {
 		pthread_mutex_unlock(&cl.mu);
 		return (snap_reply(req, false, "an old leader's"));
 	}
+	recover_heard(rq->term);
 	pthread_mutex_unlock(&cl.mu);
 	snprintf(stage, sizeof(stage), "%s/%s", cfg.datadir, SNAP_DIR);
 	if (rq->first) {
@@ -2819,10 +3986,16 @@ acl_snapshot_doit(cbl_req *req, const struct acl_snapshot_req *rq,
 		cl.stage_term = rq->term;
 		cl.stage_last_term = rq->last_term;
 		cl.stage_seq = rq->last_seq;
+		cl.stage_generation = rq->generation;
+		cl.stage_page = 0;
+		cl.stage_bytes = cl.stage_docs = 0;
 	}
 	if (cl.staging != n || cl.stage_term != rq->term ||
 	    cl.stage_last_term != rq->last_term || cl.stage_seq != rq->last_seq)
 		return (snap_reply(req, false, "no first part"));
+	if (cl.witness >= 0 && (rq->generation != cl.stage_generation ||
+	    rq->page != cl.stage_page))
+		return (snap_reply(req, false, "unexpected snapshot part"));
 	for (i = 0; i < rq->doc.n; i++) {
 		if (!replicated(rq->doc.v[i].name)) {
 			cl.staging = -1;
@@ -2831,6 +4004,13 @@ acl_snapshot_doit(cbl_req *req, const struct acl_snapshot_req *rq,
 		/* Older leaders can still include these local documents. */
 		if (snapshot_local_name(rq->doc.v[i].name))
 			continue;
+		if (cluster_witness() && (cl.stage_docs >= CL_WITNESS_SNAP_DOCS ||
+		    rq->doc.v[i].body.len > CL_WITNESS_SNAP_BYTES - cl.stage_bytes)) {
+			cl.staging = -1;
+			return (snap_reply(req, false, "witness snapshot limit"));
+		}
+		cl.stage_docs++;
+		cl.stage_bytes += rq->doc.v[i].body.len;
 		snprintf(path, sizeof(path), "%s/%s", stage, rq->doc.v[i].name);
 		if (mkdirs_for(path) == -1 || write_file(path,
 		    rq->doc.v[i].body.p, rq->doc.v[i].body.len, 0600) == -1) {
@@ -2838,6 +4018,8 @@ acl_snapshot_doit(cbl_req *req, const struct acl_snapshot_req *rq,
 			return (snap_reply(req, false, "cannot stage a document"));
 		}
 	}
+	cl.stage_activity = now_ms();
+	cl.stage_page++;
 	if (!rq->last)
 		return (snap_reply(req, true, NULL));
 	cl.staging = -1;
@@ -3046,7 +4228,7 @@ forward_write(cbl_req *req, const struct acl_doc *d,
 		why = host_replace_refusal(change);
 	for (k = 0; k < CL_PENDING && cl.pend[k].req != NULL; k++)
 		;
-	if (why != NULL || k == CL_PENDING || craft_propose(&cl.c, d->name,
+	if (why != NULL || k == CL_PENDING || propose_write(d->name,
 	    d->body.p, d->body.len, d->gone, &term, &seq) != 0) {
 		pthread_mutex_unlock(&cl.mu);
 		rsp.error = why != NULL ? why : k == CL_PENDING ?
@@ -3110,7 +4292,7 @@ acl_write_doit(cbl_req *req, const struct acl_write_req *rq,
 	int			 n;
 	bool			 fenced, guarded;
 
-	if (!peer_ok(req, rq->node, &n))
+	if (cluster_witness() || !peer_ok(req, rq->node, &n) || n == cl.witness)
 		return (EACCES);
 	fenced = rq->lock != NULL || rq->holder != NULL || rq->has_token;
 	guarded = rq->lock != NULL && strncmp(rq->lock, ACCOUNT_LOCK,
@@ -3165,7 +4347,7 @@ lock_write(const char *name, const char *holder, uint64_t ttl, uint64_t token,
 	snprintf(lname, sizeof(lname), "%s%s", LOCK_PREFIX, name);
 	snprintf(body, sizeof(body), "%s\n%ju\n%ju\n%d", holder,
 	    (uintmax_t)ttl, (uintmax_t)token, slot);
-	if (craft_propose(&cl.c, lname, (const uint8_t *)body, strlen(body),
+	if (propose_write(lname, (const uint8_t *)body, strlen(body),
 	    gone, &term, &seq) != 0)
 		return (-1);
 	if (termp != NULL)
@@ -3258,7 +4440,7 @@ acl_lock_doit(cbl_req *req, const struct acl_lock_req *rq, void *arg __unused)
 	int			 n;
 	bool			 ok;
 
-	if (!peer_ok(req, rq->node, &n))
+	if (cluster_witness() || !peer_ok(req, rq->node, &n) || n == cl.witness)
 		return (EACCES);
 	ttl = rq->has_ttl_ms && rq->ttl_ms > 0 && rq->ttl_ms <=
 	    CL_LOCK_TTL_MAX ? rq->ttl_ms : 10000;
@@ -3284,7 +4466,7 @@ acl_unlock_doit(cbl_req *req, const struct acl_unlock_req *rq,
 	struct acl_unlock_rsp	rsp;
 	int			n;
 
-	if (!peer_ok(req, rq->node, &n))
+	if (cluster_witness() || !peer_ok(req, rq->node, &n) || n == cl.witness)
 		return (EACCES);
 	pthread_mutex_lock(&cl.mu);
 	lock_drop(rq->lock, rq->holder);
@@ -3304,7 +4486,14 @@ tick(cbl_timer *t __unused, void *arg __unused)
 	int		k;
 
 	now = now_ms();
+	for (k = 0; k < cl.nn; k++)
+		if (transfers[k].generation != 0 && now >= transfers[k].expires)
+			recover_close(&transfers[k]);
 	pthread_mutex_lock(&cl.mu);
+	/* Expire an unmarked transfer whose sender stopped partway through. */
+	if (cl.witness >= 0 && cl.staging != -1 && !snapshot_pending() &&
+	    now - cl.stage_activity >= CL_SNAPSHOT_IDLE_MS)
+		cl.staging = -1;
 	if (snapshot_pending() && now >= cl.install_retry_at) {
 		if (cl.install_phase == SNAP_STAGED)
 			(void)snapshot_try();
@@ -3327,6 +4516,8 @@ loop_run(void *arg __unused)
 {
 
 	(void)cbl_loop_run(cl.loop);
+	if (cluster_witness())
+		_exit(1);	/* Let the supervisor restart its only listener. */
 	return (NULL);
 }
 
@@ -3493,7 +4684,7 @@ cluster_save(const char *name, const void *body, size_t len, bool gone,
 				snprintf(err, sizeof(err), "%s", why);
 				break;
 			}
-			if (craft_propose(&cl.c, name, body, len, gone, &term,
+			if (propose_write(name, body, len, gone, &term,
 			    &seq) != 0) {
 				snprintf(err, sizeof(err), "cannot propose it");
 				break;
@@ -3588,7 +4779,7 @@ cluster_hosts_save(const ucl_object_t *change, char *why, size_t len)
 			if (body == NULL)
 				break;
 			if (strlen((char *)body) <= ACL_MAX_DOC &&
-			    craft_propose(&cl.c, HOST_DOC, body,
+			    propose_write(HOST_DOC, body,
 			    strlen((char *)body), false, &term, &seq) == 0) {
 				pump(NULL, R_NONE, NULL);
 				if (wait_applied(seq, deadline) &&
@@ -3647,7 +4838,7 @@ tok_propose(struct tok_entry *t, uint64_t *termp, uint64_t *seqp)
 	snprintf(name, sizeof(name), "%s%s", TOKEN_PREFIX, tok_kinds[t->kind]);
 	b = buf_alloc(256 + t->doc_len);
 	tok_body(t, b);
-	rc = b->offset <= ACL_MAX_DOC ? craft_propose(&cl.c, name,
+	rc = b->offset <= ACL_MAX_DOC ? propose_write(name,
 	    (const uint8_t *)b->data, b->offset, false, termp, seqp) : -1;
 	buf_free(b);
 	if (rc == 0)
@@ -4109,6 +5300,166 @@ peer_user(const cbl_peer *p, const char *said, char *name, size_t len,
 	return (0);
 }
 
+/* The first witness image must come entirely from a leader. */
+static bool
+reject_document(int dir __unused, const char *file __unused,
+    const char *name __unused, void *arg __unused)
+{
+
+	return (false);
+}
+
+/*
+ * A witness cluster has fixed voters. Record the local identity, both
+ * full Consoles (seed first) and the witness before casting a vote.
+ * Addresses may change. An old log has no proof of this membership.
+ */
+static bool
+membership_keep(void)
+{
+	struct stat	 st;
+	char		 path[MAXPATHLEN], file[MAXPATHLEN];
+	char		 want[4 * CRAFT_NAME_MAX + 16], got[sizeof(want)];
+	size_t		 i;
+	int		 fd, len;
+	bool		 ok;
+
+	if (snprintf(path, sizeof(path), "%s/" CLUSTER_MEMBERS,
+	    cfg.datadir) >= (int)sizeof(path))
+		return (false);
+	len = snprintf(want, sizeof(want), "v1 %s %s %s %s\n",
+	    cl.nodes[cl.self].name, cl.nodes[0].name,
+	    cl.nodes[cl.witness == 1 ? 2 : 1].name, cl.nodes[cl.witness].name);
+	if (len <= 0 || len >= (int)sizeof(want))
+		return (false);
+	fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	if (fd != -1) {
+		ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+		    st.st_size == len && read(fd, got, sizeof(got)) == len &&
+		    memcmp(want, got, (size_t)len) == 0;
+		(void)close(fd);
+		return (ok && dir_sync(path) == 0);
+	}
+	if (errno != ENOENT)
+		return (false);
+	snprintf(file, sizeof(file), "%s/state", cl.dir);
+	if (lstat(file, &st) == 0 || errno != ENOENT)
+		return (false);
+	snprintf(file, sizeof(file), "%s/" SNAP_MARK, cl.dir);
+	if (lstat(file, &st) == 0 || errno != ENOENT)
+		return (false);
+	if (cluster_witness())
+		for (i = 0; i < nitems(snap_subs); i++)
+			if (!snap_walk(cfg.datadir, snap_subs[i], reject_document,
+			    NULL))
+				return (false);
+	return (write_file(path, want, (size_t)len, 0600) == 0);
+}
+
+/* New witness-mode members persist state before opening a listener.
+ * Without it, any evidence of a prior installation requires inspection. */
+static bool
+witness_state_complete(void)
+{
+	static const char *const stems[] = { CL_LOG, CL_LEASES };
+	struct stat	 st;
+	char		 path[MAXPATHLEN], file[64];
+	size_t		 i;
+	int		 slot;
+
+	snprintf(path, sizeof(path), "%s/state", cl.dir);
+	if (lstat(path, &st) == 0)
+		return (S_ISREG(st.st_mode));
+	if (errno != ENOENT)
+		return (false);
+	snprintf(path, sizeof(path), "%s/" SNAP_MARK, cl.dir);
+	if (lstat(path, &st) == 0 || errno != ENOENT)
+		return (false);
+	for (i = 0; i < nitems(stems); i++)
+		for (slot = -1; slot <= 1; slot++) {
+			raft_name(file, sizeof(file), stems[i], slot);
+			snprintf(path, sizeof(path), "%s/%s", cfg.datadir, file);
+			if (lstat(path, &st) == 0 || errno != ENOENT)
+				return (false);
+		}
+	if (cluster_witness())
+		for (i = 0; i < nitems(snap_subs); i++)
+			if (!snap_walk(cfg.datadir, snap_subs[i], reject_document,
+			    NULL))
+				return (false);
+	return (true);
+}
+
+/* Hold a stable lock across recovery and all publications. */
+static bool
+witness_writer(void)
+{
+	struct stat	 held, entry;
+	int		 dir, fd;
+	bool		 ok;
+
+	if (cl.writer_fd != -1)
+		return (true);
+	if ((dir = open(cl.dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+	    O_CLOEXEC)) == -1)
+		return (false);
+	fd = openat(dir, "writer.lock", O_RDWR | O_CREAT | O_NOFOLLOW |
+	    O_CLOEXEC | O_EXLOCK | O_NONBLOCK, 0600);
+	ok = fd != -1 && fstat(fd, &held) == 0 && S_ISREG(held.st_mode) &&
+	    held.st_uid == geteuid() && (held.st_mode & 07777) == 0600 &&
+	    held.st_nlink == 1 && held.st_size == 0 &&
+	    fstatat(dir, "writer.lock", &entry, AT_SYMLINK_NOFOLLOW) == 0 &&
+	    entry.st_dev == held.st_dev && entry.st_ino == held.st_ino;
+	(void)close(dir);
+	if (ok)
+		cl.writer_fd = fd;
+	else if (fd != -1)
+		(void)close(fd);
+	return (ok);
+}
+
+/* Check the membership before the full Console can create any keys. */
+int
+cluster_prepare(void)
+{
+
+	if (!cl.on)
+		return (0);
+	if (snprintf(cl.dir, sizeof(cl.dir), "%s/%s", cfg.datadir, CL_DIR) >=
+	    (int)sizeof(cl.dir) - 32) {
+		log_msg(LOG_ERR, "cluster: data directory path too long");
+		return (-1);
+	}
+	snprintf(cl.cert, sizeof(cl.cert), "%s/node.pem", cl.dir);
+	snprintf(cl.key, sizeof(cl.key), "%s/node.key", cl.dir);
+	if (cluster_witness() && strncmp(cl.listen, "unix:", 5) != 0 &&
+	    (cfg.tls_ca == NULL || access(cfg.tls_ca, R_OK) == -1 ||
+	    access(cl.cert, R_OK) == -1 || access(cl.key, R_OK) == -1)) {
+		log_msg(LOG_ERR, "cluster: a witness needs tls.ca and "
+		    "a pre-issued cluster/node.pem and node.key");
+		return (-1);
+	}
+	if (mkdir(cl.dir, 0700) == -1 && errno != EEXIST) {
+		log_msg(LOG_ERR, "%s: %s", cl.dir, strerror(errno));
+		return (-1);
+	}
+	if (cl.witness != -1 && !witness_writer()) {
+		log_msg(LOG_ERR, "cluster: cannot lock the fixed witness data directory");
+		return (-1);
+	}
+	if (cl.witness != -1 && !witness_state_complete()) {
+		log_msg(LOG_ERR, "cluster: incomplete witness-mode Raft state");
+		return (-1);
+	}
+	if (cl.witness != -1 &&
+	    (dir_sync(cl.dir) == -1 || !membership_keep())) {
+		log_msg(LOG_ERR, "cluster: cannot verify or initialize the "
+		    "fixed witness membership in this data directory");
+		return (-1);
+	}
+	return (0);
+}
+
 int
 cluster_init(void)
 {
@@ -4122,16 +5473,10 @@ cluster_init(void)
 
 	if (!cl.on)
 		return (0);
-	snprintf(cl.dir, sizeof(cl.dir), "%s/%s", cfg.datadir, CL_DIR);
-	if (mkdir(cl.dir, 0700) == -1 && errno != EEXIST) {
-		log_msg(LOG_ERR, "%s: %s", cl.dir, strerror(errno));
-		return (-1);
-	}
 	unix_ = strncmp(cl.listen, "unix:", 5) == 0;
-	snprintf(cl.cert, sizeof(cl.cert), "%s/node.pem", cl.dir);
-	snprintf(cl.key, sizeof(cl.key), "%s/node.key", cl.dir);
-	if (!unix_ && pki_node_cert(cl.nodes[cl.self].host, cl.cert, cl.key,
-	    err, sizeof(err)) == -1) {
+	if (!unix_ && !cluster_witness() &&
+	    pki_node_cert(cl.nodes[cl.self].host, cl.cert, cl.key, err,
+	    sizeof(err)) == -1) {
 		log_msg(LOG_ERR, "cluster: %s", err);
 		return (-1);
 	}
@@ -4139,18 +5484,20 @@ cluster_init(void)
 	for (i = 0; i < cl.nn; i++)
 		if (i != cl.self)
 			peers[np++] = cl.nodes[i].name;
-	craft_init(&cl.c, cl.nodes[cl.self].name, peers, np, now_ms(),
+	craft_init(&cl.c, cl.nodes[cl.self].name, peers, np,
+	    cl.witness == -1 ? NULL : cl.nodes[cl.witness].name, now_ms(),
 	    (uint32_t)arc4random());
 	restore();
 	if (!snapshot_restore()) {
 		log_msg(LOG_ERR, "cluster: cannot read its snapshot marker");
 		return (-1);
 	}
-	if (!leases_restore() && !snapshot_pending()) {
+	if ((!leases_restore() || (cluster_witness() &&
+	    cl.locks_seq != cl.c.base_seq)) && !snapshot_pending()) {
 		log_msg(LOG_ERR, "cluster: cannot read its lease checkpoint");
 		return (-1);
 	}
-	if (!snapshot_pending())
+	if (!cluster_witness() && !snapshot_pending())
 		tok_load();
 	if ((error = cbl_ctx_new(&cl.ctx)) != 0 ||
 	    (error = cbl_loop_new(cl.ctx, &cl.loop)) != 0) {
@@ -4158,6 +5505,10 @@ cluster_init(void)
 		return (-1);
 	}
 	(void)cbl_ctx_set_limit(cl.ctx, CBL_LIM_MAX_FRAME, CL_FRAME);
+	/* A supported document must fit with its framing in either
+	 * direction, even when this transfer consists of one large page. */
+	if (cl.witness != -1)
+		(void)cbl_ctx_set_limit(cl.ctx, CBL_LIM_SENDQ_BYTES, CL_FRAME);
 	(void)cbl_ctx_set_limit(cl.ctx, CBL_LIM_MAX_ATTRS, ACL_MAX_DOCS * 8 +
 	    64);
 	(void)cbl_ctx_set_limit(cl.ctx, CBL_LIM_REQUEST_MS, 5000);
@@ -4192,11 +5543,12 @@ cluster_init(void)
 		log_msg(LOG_ERR, "cluster: its clock");
 		return (-1);
 	}
-	for (i = 0; i < cl.nn; i++) {
+	for (i = 0; !cluster_witness() && i < cl.nn; i++) {
 		if (i == cl.self)
 			continue;
 		cl.peers[i].idx = i;
 		pthread_cond_init(&cl.peers[i].cv, NULL);
+		pthread_mutex_init(&cl.peers[i].snapshot_lock, NULL);
 		if (pthread_create(&cl.peers[i].thread, NULL, peer_run,
 		    &cl.peers[i]) != 0) {
 			log_msg(LOG_ERR, "cluster: pthread_create");
@@ -4210,6 +5562,11 @@ cluster_init(void)
 	if (pthread_create(&tid, NULL, loop_run, NULL) != 0)
 		return (-1);
 	(void)pthread_detach(tid);
+	if (cl.witness >= 0 && !cluster_witness()) {
+		if (pthread_create(&tid, NULL, recovery_run, NULL) != 0)
+			return (-1);
+		(void)pthread_detach(tid);
+	}
 	log_msg(LOG_NOTICE, "cluster: node %s of %d, on %s",
 	    cl.nodes[cl.self].name, cl.nn, cl.listen);
 	return (0);
@@ -4278,6 +5635,9 @@ cluster_status(ucl_object_t *o)
 		n = ucl_object_typed_new(UCL_OBJECT);
 		ucl_object_insert_key(n, ucl_object_fromstring(
 		    cl.nodes[i].name), "name", 0, false);
+		if (i == cl.witness)
+			ucl_object_insert_key(n, ucl_object_frombool(true),
+			    "witness", 0, false);
 		ucl_object_insert_key(n, ucl_object_fromstring(
 		    cl.nodes[i].origin), "origin", 0, false);
 		if (i != cl.self && cl.c.role == CRAFT_LEADER) {

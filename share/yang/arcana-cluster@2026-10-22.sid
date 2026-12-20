@@ -2,7 +2,7 @@
   "ietf-sid-file:sid-file": {
     "module-name": "arcana-cluster",
     "module-revision": "2026-10-22",
-    "sid-file-version": 4,
+    "sid-file-version": 6,
     "description": "Arcana's SIDs for arcana-cluster (RFC 9595's experimental range; share/yang/SIDS.md).",
     "dependency-revision": [
       {
@@ -494,6 +494,136 @@
         "namespace": "data",
         "identifier": "/arcana-cluster:write/input/account-state",
         "sid": "77093"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:append/output/want-snapshot",
+        "sid": "77094"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:recover",
+        "sid": "77095"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:recover/input",
+        "sid": "77096"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:recover/input/generation",
+        "sid": "77097"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:recover/input/node",
+        "sid": "77098"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:recover/input/page",
+        "sid": "77099"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:recover/output",
+        "sid": "77100"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:recover/output/base-seq",
+        "sid": "77101"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:recover/output/base-term",
+        "sid": "77102"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:recover/output/doc",
+        "sid": "77103"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:recover/output/doc/body",
+        "sid": "77104"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:recover/output/doc/gone",
+        "sid": "77105"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:recover/output/doc/name",
+        "sid": "77106"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:recover/output/doc/seq",
+        "sid": "77107"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:recover/output/doc/term",
+        "sid": "77108"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:recover/output/generation",
+        "sid": "77109"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:recover/output/last",
+        "sid": "77110"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:recover/output/last-seq",
+        "sid": "77111"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:recover/output/last-term",
+        "sid": "77112"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:recover/output/leases",
+        "sid": "77113"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:recover/output/node",
+        "sid": "77114"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:recover/output/page",
+        "sid": "77115"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:recover/output/tail",
+        "sid": "77116"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:recover/output/term",
+        "sid": "77117"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:snapshot/input/generation",
+        "sid": "77118"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-cluster:snapshot/input/page",
+        "sid": "77119"
       }
     ]
   }
