@@ -132,3 +132,8 @@ cookie_secure = true;
 # listener, TLS ended before it, takes the records then), or by
 # whichever a request carries (either):
 #notif_auth = "certificate";
+
+# Send newly retained Arcana event summaries from these subscriptions
+# to the Console's local syslogd(8) at the local0 facility.  Off unless
+# enabled.  The summary carries the host ID, event number and kind.
+#event_syslog = true;

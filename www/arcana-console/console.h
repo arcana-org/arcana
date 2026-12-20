@@ -94,6 +94,7 @@ struct config {
 					 * receiver (notif.c), or NULL: the origin */
 	char		*notif_auth;	/* how the receiver knows a host:
 					 * certificate, token or either */
+	bool		 event_syslog;	/* newly kept Agent events to syslog */
 	char		*sendmail;	/* what mail is sent by */
 	int		 mail_tick;	/* s between reads of the events */
 	int		 cooldown_unit;	/* s a cool-down's minute lasts */

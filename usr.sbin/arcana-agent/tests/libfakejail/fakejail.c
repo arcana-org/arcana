@@ -94,6 +94,7 @@
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <sys/user.h>
 
 #include <net/if.h>
@@ -125,6 +126,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <syslog.h>
 #include <time.h>
 #include <unistd.h>
 #include <utmpx.h>
@@ -1662,6 +1664,40 @@ sendto(int fd, const void *buf, size_t len, int flags,
 	if ((realf = (sendto_fn *)real("sendto")) == NULL)
 		return (-1);
 	return (realf(fd, buf, len, flags, to, tolen));
+}
+
+/*
+ * Keep libc's syslog(3), including its formatting and reconnects, but
+ * send its datagrams to the Console fixture's socket.
+ */
+int	_connect(int, const struct sockaddr *, socklen_t);
+
+int
+_connect(int fd, const struct sockaddr *addr, socklen_t len)
+{
+	typedef int connect_fn(int, const struct sockaddr *, socklen_t);
+	struct sockaddr_un	 sun;
+	connect_fn		*realf;
+	const char		*path;
+
+	if ((realf = (connect_fn *)real("_connect")) == NULL)
+		return (-1);
+	path = getenv("FAKE_EVENT_SYSLOG");
+	if (path == NULL || addr == NULL || len != sizeof(sun) ||
+	    addr->sa_family != AF_UNIX || strncmp(
+	    ((const struct sockaddr_un *)addr)->sun_path, _PATH_LOG,
+	    sizeof(sun.sun_path)) != 0)
+		return (realf(fd, addr, len));
+
+	memset(&sun, 0, sizeof(sun));
+	sun.sun_family = AF_UNIX;
+	sun.sun_len = sizeof(sun);
+	if (strlcpy(sun.sun_path, path, sizeof(sun.sun_path)) >=
+	    sizeof(sun.sun_path)) {
+		errno = ENAMETOOLONG;
+		return (-1);
+	}
+	return (realf(fd, (const struct sockaddr *)&sun, sizeof(sun)));
 }
 
 /*

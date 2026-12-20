@@ -45,6 +45,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <syslog.h>
 #include <unistd.h>
 
 #include "console.h"
@@ -286,9 +287,10 @@ record_compact(const char *path, const struct stat *sb, const char *tail,
 /*
  * Keep the record as a line, suppressing a repeat of the last one. An
  * interrupted append may have left a record without its separator.
+ * Set kept only when a new record was written successfully.
  */
 static int
-record_keep(const char *id, const char *json, size_t len)
+record_keep(const char *id, const char *json, size_t len, bool *kept)
 {
 	struct stat	 sb, now;
 	char		 path[MAXPATHLEN], dir[MAXPATHLEN], *buf = NULL;
@@ -298,6 +300,7 @@ record_keep(const char *id, const char *json, size_t len)
 	bool		 separator = false;
 	int		 fd, error = 0;
 
+	*kept = false;
 	snprintf(dir, sizeof(dir), "%s/" NOTIF_DIR, cfg.datadir);
 	notif_path(path, sizeof(path), id);
 	(void)mkdir(dir, 0700);
@@ -344,6 +347,7 @@ record_keep(const char *id, const char *json, size_t len)
 	else
 		error = record_append(fd, json, len, separator, sb.st_size);
 out:
+	*kept = error == 0 && len != 0;
 	free(buf);
 	close(fd);
 	return (error);
@@ -405,6 +409,137 @@ records_read(const char *id, uint64_t after)
 	return (top);
 }
 
+struct event_log {
+	const char	*kind;
+	uint64_t	 number;
+	int		 priority;
+};
+
+static const char *
+event_string(const ucl_object_t *o, const char *key)
+{
+	const ucl_object_t	*v;
+	const char		*s;
+	size_t			 len;
+
+	v = ucl_object_lookup(o, key);
+	if (v == NULL || ucl_object_type(v) != UCL_STRING)
+		return (NULL);
+	s = ucl_object_tolstring(v, &len);
+	return (s != NULL && strlen(s) == len ? s : NULL);
+}
+
+static bool
+event_flag(const ucl_object_t *o, const char *key, bool value)
+{
+	const ucl_object_t	*v;
+
+	v = ucl_object_lookup(o, key);
+	return (v != NULL && ucl_object_type(v) == UCL_BOOLEAN &&
+	    ucl_object_toboolean(v) == value);
+}
+
+static int
+event_priority(const ucl_object_t *e, const char *kind, int priority)
+{
+	const ucl_object_t	*d;
+	const char		*s, *state;
+
+	if (strcmp(kind, "sdwan-fault") == 0) {
+		d = ucl_object_lookup(e, "fault");
+		s = event_string(d, "severity");
+		state = event_string(d, "state");
+		if ((state != NULL && strcmp(state, "cleared") == 0) ||
+		    (s != NULL && strcmp(s, "Cleared") == 0))
+			return (LOG_NOTICE);
+		if (s != NULL && strcmp(s, "Critical") == 0)
+			return (LOG_CRIT);
+		if (s != NULL && strcmp(s, "Major") == 0)
+			return (LOG_ERR);
+	} else if (strcmp(kind, "job") == 0) {
+		if (event_flag(ucl_object_lookup(e, "job"), "ok", false))
+			return (LOG_ERR);
+	} else if (strcmp(kind, "threshold") == 0 ||
+	    strcmp(kind, "monitor-threshold") == 0) {
+		d = ucl_object_lookup(e, strcmp(kind, "threshold") == 0 ?
+		    "threshold" : "monitor");
+		if (event_flag(d, "over", true))
+			return (LOG_WARNING);
+	} else if (strcmp(kind, "sdwan-tunnel") == 0 ||
+	    strcmp(kind, "monitor") == 0) {
+		state = event_string(ucl_object_lookup(e, "tunnel"), "state");
+		if (state != NULL && strcmp(state, "down") == 0)
+			return (LOG_WARNING);
+	}
+	return (priority);
+}
+
+/* Only fixed event kinds and a uint64 can leave the notification. */
+static void
+event_summary(const ucl_object_t *body, struct event_log *msg)
+{
+	static const struct {
+		const char	*kind;
+		int		 priority;
+	} kinds[] = {
+		{ "address-add", LOG_INFO },
+		{ "address-del", LOG_INFO },
+		{ "conf", LOG_INFO },
+		{ "crash", LOG_ERR },
+		{ "device", LOG_INFO },
+		{ "jail-state", LOG_INFO },
+		{ "job", LOG_INFO },
+		{ "kmsg", LOG_INFO },
+		{ "link", LOG_INFO },
+		{ "link-del", LOG_INFO },
+		{ "monitor", LOG_NOTICE },
+		{ "monitor-threshold", LOG_NOTICE },
+		{ "neigh", LOG_INFO },
+		{ "neigh-del", LOG_INFO },
+		{ "procs", LOG_INFO },
+		{ "route-add", LOG_INFO },
+		{ "route-del", LOG_INFO },
+		{ "routes", LOG_INFO },
+		{ "sdwan-altmark", LOG_INFO },
+		{ "sdwan-block", LOG_WARNING },
+		{ "sdwan-fault", LOG_WARNING },
+		{ "sdwan-ids", LOG_WARNING },
+		{ "sdwan-key", LOG_INFO },
+		{ "sdwan-security", LOG_WARNING },
+		{ "sdwan-tunnel", LOG_NOTICE },
+		{ "service-state", LOG_INFO },
+		{ "threshold", LOG_NOTICE },
+		{ "undo-failed", LOG_ALERT },
+		{ "zfs", LOG_INFO },
+	};
+	static const char	 prefix[] = "arcana-events:";
+	const ucl_object_t	*e;
+	const char		*kind, *number;
+	uint64_t		 n;
+
+	e = ucl_object_lookup(ucl_object_lookup(body,
+	    "ietf-restconf:notification"), "arcana-events:event");
+	kind = event_string(e, "kind");
+	number = event_string(e, "number");
+	if (kind == NULL || number == NULL || number[0] == '\0' ||
+	    number[strspn(number, "0123456789")] != '\0')
+		return;
+	errno = 0;
+	n = strtoull(number, NULL, 10);
+	if (errno == ERANGE)
+		return;
+	if (strncmp(kind, prefix, sizeof(prefix) - 1) == 0)
+		kind += sizeof(prefix) - 1;
+	for (size_t i = 0; i < nitems(kinds); i++) {
+		if (strcmp(kind, kinds[i].kind) != 0)
+			continue;
+		msg->kind = kinds[i].kind;
+		msg->number = n;
+		msg->priority = event_priority(e, msg->kind, kinds[i].priority);
+		break;
+	}
+}
+
 struct notif_work {
 	struct task		 task;
 	struct http_request	*req;
@@ -412,6 +547,7 @@ struct notif_work {
 	uint64_t		 after;
 	unsigned char		*json;
 	ucl_object_t		*view;
+	struct event_log	 event;
 	int			 error;
 	bool			 io_done, ready;
 	STAILQ_ENTRY(notif_work) link;
@@ -428,13 +564,18 @@ static int
 notif_run(struct task *task)
 {
 	struct notif_work	*w = (struct notif_work *)task;
+	bool			 kept;
 
 	if (w->json != NULL) {
 		w->error = record_keep(w->id, (const char *)w->json,
-		    strlen((const char *)w->json));
+		    strlen((const char *)w->json), &kept);
 		if (w->error != 0)
 			thread_log(LOG_ERR, "notif/%s.jsonl: %s", w->id,
 			    strerror(w->error));
+		else if (kept && w->event.kind != NULL)
+			syslog(LOG_LOCAL0 | w->event.priority,
+			    "arcana-event host=%s number=%ju kind=%s",
+			    w->id, (uintmax_t)w->event.number, w->event.kind);
 	} else
 		w->view = records_read(w->id, w->after);
 
@@ -563,13 +704,16 @@ api_notif_relay(struct http_request *req)
 	}
 	/* As the console writes it: one line, the same each time. */
 	json = ucl_object_emit(body, UCL_EMIT_JSON_COMPACT);
-	ucl_object_unref(body);
 	if (json == NULL || strlen((char *)json) > NOTIF_LINE_MAX) {
+		ucl_object_unref(body);
 		free(json);
 		return (reply_error(req, 413, "invalid", "too long a record"));
 	}
 	w = xcalloc(1, sizeof(*w));
 	w->json = json;
+	if (cfg.event_syslog)
+		event_summary(body, &w->event);
+	ucl_object_unref(body);
 	return (notif_queue_request(req, w, id));
 }
 

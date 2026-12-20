@@ -28102,6 +28102,221 @@ r4_sub_token(const char *id, struct resp *r)
 	rc_act(path, "", r);
 }
 
+/* A native syslog datagram, addressed to the test's own socket. */
+static int
+notif_syslog_socket(void)
+{
+	struct sockaddr_un	 sun;
+	int			 fd;
+
+	memset(&sun, 0, sizeof(sun));
+	sun.sun_family = AF_UNIX;
+	sun.sun_len = sizeof(sun);
+	ATF_REQUIRE(strlcpy(sun.sun_path, harness_syslog, sizeof(sun.sun_path)) <
+	    sizeof(sun.sun_path));
+	ATF_REQUIRE((fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0)) != -1);
+	ATF_REQUIRE(bind(fd, (struct sockaddr *)&sun, sizeof(sun)) == 0);
+	return (fd);
+}
+
+static bool
+notif_syslog_read(int fd, char *line, size_t len)
+{
+	ssize_t	n;
+
+	n = recv(fd, line, len - 1, MSG_DONTWAIT);
+	if (n == -1) {
+		ATF_REQUIRE_EQ(EAGAIN, errno);
+		return (false);
+	}
+	ATF_REQUIRE((size_t)n < len - 1);
+	line[n] = '\0';
+	return (true);
+}
+
+/* Post the same wire format as an Agent's HTTPS-notif subscription. */
+static void
+notif_syslog_post(const char *id, const char *token, const char *body)
+{
+	struct resp	r;
+	char		path[128];
+
+	snprintf(path, sizeof(path), "/api/notif/%s/relay-notification", id);
+	http_bearer("POST", path, token, body, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+}
+
+static void
+notif_syslog_fixture(const atf_tc_t *tc, bool enabled, char *id, size_t len,
+    char *token, size_t tokenlen)
+{
+	struct authn	 a;
+	struct resp	 r;
+	const char	*v;
+
+	harness_syslog = "event-log.sock";
+	snprintf(harness_webconf, sizeof(harness_webconf),
+	    "notif_auth = \"token\";\n"
+	    "notif_base = \"https://127.0.0.1:9\";\n%s",
+	    enabled ? "event_syslog = true;\n" : "");
+	start(tc, 0, NULL);
+	enrol(&a);
+	cc_host("private-host", "journal.sock", id, len);
+	r4_sub_token(id, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE((v = jstr(&r, NOTIF_TOKEN_PATH)) != NULL);
+	ATF_REQUIRE_EQ(64, strlcpy(token, v, tokenlen));
+	resp_free(&r);
+}
+
+#define	SYSLOG_EVENT \
+	"{\"ietf-restconf:notification\":{\"eventTime\":" \
+	"\"2026-10-28T10:00:00Z\",\"arcana-events:event\":{"
+
+CONSOLE_TC(notif_syslog_delivery, "New Arcana events send redacted syslog "
+    "datagrams at their facility and severity, with journal replay deduplication")
+ATF_TC_BODY(notif_syslog_delivery, tc)
+{
+	static const struct {
+		const char	*event;
+		const char	*pri;
+		const char	*summary;
+	} cases[] = {
+		{ SYSLOG_EVENT "\"number\":\"1\",\"kind\":\"arcana-events:job\","
+		    "\"job\":{\"ok\":false,\"title\":\"private-title\","
+		    "\"user\":\"private-user\",\"error\":\"private\\nerror\"}}}}",
+		    "<131>", "number=1 kind=job" },
+		{ SYSLOG_EVENT "\"number\":\"2\",\"kind\":\"arcana-events:kmsg\","
+		    "\"kmsg\":{\"text\":\"private-kernel\"}}}}",
+		    "<134>", "number=2 kind=kmsg" },
+		{ SYSLOG_EVENT "\"number\":\"3\","
+		    "\"kind\":\"arcana-events:sdwan-fault\","
+		    "\"fault\":{\"state\":\"set\",\"severity\":\"Critical\","
+		    "\"object\":\"private-object\"}}}}",
+		    "<130>", "number=3 kind=sdwan-fault" },
+		{ SYSLOG_EVENT "\"number\":\"4\","
+		    "\"kind\":\"arcana-events:sdwan-fault\","
+		    "\"fault\":{\"state\":\"cleared\","
+		    "\"severity\":\"Critical\"}}}}",
+		    "<133>", "number=4 kind=sdwan-fault" },
+		{ SYSLOG_EVENT "\"number\":\"5\","
+		    "\"kind\":\"arcana-events:sdwan-fault\","
+		    "\"fault\":{\"severity\":\"Warning\"}}}}",
+		    "<132>", "number=5 kind=sdwan-fault" },
+		{ SYSLOG_EVENT "\"number\":\"6\","
+		    "\"kind\":\"arcana-events:monitor-threshold\","
+		    "\"monitor\":{\"over\":true,\"id\":\"private-target\"}}}}",
+		    "<132>", "number=6 kind=monitor-threshold" },
+		{ SYSLOG_EVENT "\"number\":\"18446744073709551615\","
+		    "\"kind\":\"arcana-events:undo-failed\","
+		    "\"undo\":{\"report\":\"private-report\"}}}}",
+		    "<129>", "number=18446744073709551615 kind=undo-failed" },
+	};
+	struct resp	 r;
+	char		 id[16], token[65], line[1024], want[128], relay[128];
+	const char	*p;
+	int		 fd;
+
+	ATF_REQUIRE(setenv("FAKE_HOST_NOTIF_READ", "1", 1) == 0);
+	notif_syslog_fixture(tc, true, id, sizeof(id), token, sizeof(token));
+	fd = notif_syslog_socket();
+
+	/* A short journal write must leave the retry as the first delivery. */
+	snprintf(relay, sizeof(relay), "/api/notif/%s/relay-notification", id);
+	put("notif-append.short", "");
+	http_bearer("POST", relay, token, cases[0].event, &r);
+	EXPECT(&r, 500);
+	resp_free(&r);
+	ATF_REQUIRE(access("notif-append.short", F_OK) == -1);
+	ATF_CHECK_MSG(!notif_syslog_read(fd, line, sizeof(line)),
+	    "syslog sent an event whose journal append failed");
+
+	for (size_t i = 0; i < nitems(cases); i++) {
+		notif_syslog_post(id, token, cases[i].event);
+		ATF_REQUIRE_MSG(notif_syslog_read(fd, line, sizeof(line)),
+		    "syslog omitted %s", cases[i].summary);
+		ATF_CHECK_MSG(strncmp(line, cases[i].pri,
+		    strlen(cases[i].pri)) == 0, "%s", line);
+		ATF_REQUIRE((p = strstr(line, "arcana-event ")) != NULL);
+		snprintf(want, sizeof(want), "arcana-event host=%s %s", id,
+		    cases[i].summary);
+		ATF_CHECK_STREQ(want, p);
+		notif_syslog_post(id, token, cases[i].event);
+		ATF_CHECK(!notif_syslog_read(fd, line, sizeof(line)));
+	}
+	restart_console();
+	notif_syslog_post(id, token, cases[nitems(cases) - 1].event);
+	ATF_CHECK(!notif_syslog_read(fd, line, sizeof(line)));
+
+	/* Control notifications and unrecognized kinds are retained only. */
+	notif_syslog_post(id, token, "{\"ietf-restconf:notification\":"
+	    "{\"ietf-subscribed-notifications:replay-completed\":{\"id\":1}}}");
+	notif_syslog_post(id, token, SYSLOG_EVENT "\"number\":\"6\","
+	    "\"kind\":\"private-kind\"}}}");
+	notif_syslog_post(id, token, SYSLOG_EVENT
+	    "\"number\":\"18446744073709551616\","
+	    "\"kind\":\"arcana-events:kmsg\"}}}");
+	ATF_CHECK(!notif_syslog_read(fd, line, sizeof(line)));
+	r4_host_read(id, "notifications", &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("10", jstr(&r, "last"));
+	resp_free(&r);
+	close(fd);
+}
+
+CONSOLE_TC(notif_syslog_unavailable, "Without a syslog receiver, Console "
+    "retains the event and accepts the next one")
+ATF_TC_BODY(notif_syslog_unavailable, tc)
+{
+	static const char first[] = SYSLOG_EVENT "\"number\":\"1\","
+	    "\"kind\":\"arcana-events:kmsg\",\"kmsg\":{\"text\":\"first\"}}}}";
+	static const char next[] = SYSLOG_EVENT "\"number\":\"2\","
+	    "\"kind\":\"arcana-events:kmsg\",\"kmsg\":{\"text\":\"next\"}}}}";
+	struct resp	r;
+	char		id[16], token[65], line[1024], want[128];
+	const char	*p;
+	int		fd;
+
+	notif_syslog_fixture(tc, true, id, sizeof(id), token, sizeof(token));
+	notif_syslog_post(id, token, first);
+	fd = notif_syslog_socket();
+	notif_syslog_post(id, token, first);
+	ATF_CHECK(!notif_syslog_read(fd, line, sizeof(line)));
+	notif_syslog_post(id, token, next);
+	ATF_REQUIRE(notif_syslog_read(fd, line, sizeof(line)));
+	ATF_REQUIRE((p = strstr(line, "arcana-event ")) != NULL);
+	snprintf(want, sizeof(want), "arcana-event host=%s number=2 kind=kmsg",
+	    id);
+	ATF_CHECK_STREQ(want, p);
+	r4_host_read(id, "notifications", &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("2", jstr(&r, "last"));
+	ATF_CHECK_MSG(strstr(r.body, "\"first\"") != NULL, "%s", r.body);
+	resp_free(&r);
+	close(fd);
+}
+
+CONSOLE_TC(notif_syslog_default_off, "Events go to their journal by default")
+ATF_TC_BODY(notif_syslog_default_off, tc)
+{
+	struct resp	r;
+	char		id[16], token[65], line[1024];
+	int		fd;
+
+	notif_syslog_fixture(tc, false, id, sizeof(id), token, sizeof(token));
+	fd = notif_syslog_socket();
+	notif_syslog_post(id, token, SYSLOG_EVENT "\"number\":\"1\","
+	    "\"kind\":\"arcana-events:kmsg\",\"kmsg\":{\"text\":\"off\"}}}}");
+	ATF_CHECK(!notif_syslog_read(fd, line, sizeof(line)));
+	r4_host_read(id, "notifications", &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("1", jstr(&r, "last"));
+	ATF_CHECK_MSG(strstr(r.body, "\"off\"") != NULL, "%s", r.body);
+	resp_free(&r);
+	close(fd);
+}
+
 /*
  * The console as a host's receiver (RFC 8639 section 2.5 over
  * HTTPS-notif): the host's candidate given what /subscription says and
@@ -28119,10 +28334,15 @@ ATF_TC_BODY(notif_receiver, tc)
 	ucl_object_t	*cand;
 	unsigned char	*json;
 	char		 cwd[MAXPATHLEN], body[MAXPATHLEN + 64], id[16];
-	char		 path[256], path2[256], token[80];
-	int		 n, after;
+	char		 path[256], path2[256], token[80], line[1024], want[64];
+	int		 n, after, fd;
+	bool		 logged;
 
 	harness_tls_port = free_port();
+	harness_syslog = "event-log.sock";
+	fd = notif_syslog_socket();
+	strlcpy(harness_webconf, "event_syslog = true;\n",
+	    sizeof(harness_webconf));
 	start(tc, 0, NULL);
 	enrol(&a);
 	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
@@ -28187,7 +28407,13 @@ ATF_TC_BODY(notif_receiver, tc)
 	    &r);
 	EXPECT(&r, 200);
 	resp_free(&r);
-	ATF_REQUIRE(notif_count(id, "\"arcana-events:event\"", 1, 15) >= 1);
+	ATF_REQUIRE(notif_count(id, "\"arcana-events:job\"", 1, 15) >= 1);
+	snprintf(want, sizeof(want), "arcana-event host=%s number=", id);
+	logged = false;
+	while (!logged && notif_syslog_read(fd, line, sizeof(line)))
+		logged = strstr(line, want) != NULL &&
+		    strstr(line, " kind=job") != NULL;
+	ATF_CHECK_MSG(logged, "no syslog datagram for the Agent's job");
 	r4_host_read(id, "notifications", &r);
 	EXPECT(&r, 200);
 	after = atoi(jstr(&r, "last"));
@@ -28231,6 +28457,7 @@ ATF_TC_BODY(notif_receiver, tc)
 	ATF_CHECK(strstr(r.body, "\"kern.hostname=lab\"") != NULL ||
 	    strstr(r.body, "lab") != NULL);
 	resp_free(&r);
+	close(fd);
 }
 
 /*
@@ -39458,6 +39685,9 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, notif_receiver);
 	ATF_TP_ADD_TC(tp, notif_token);
 	ATF_TP_ADD_TC(tp, notif_retention);
+	ATF_TP_ADD_TC(tp, notif_syslog_delivery);
+	ATF_TP_ADD_TC(tp, notif_syslog_unavailable);
+	ATF_TP_ADD_TC(tp, notif_syslog_default_off);
 	ATF_TP_ADD_TC(tp, watch_reconnect);
 	ATF_TP_ADD_TC(tp, watch_held);
 	ATF_TP_ADD_TC(tp, watch_events);

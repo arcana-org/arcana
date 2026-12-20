@@ -684,10 +684,6 @@ fixtures.
   change nobody confirmed.  Safe mode takes an unconfirmed change back
   elsewhere: put the file back here too?
 
-- Add optional syslog delivery for Arcana events. Cover severity and
-  facility mapping, redaction, unavailable receivers and duplicate
-  suppression with a local fixture.
-
 ## Verified in a disposable FreeBSD VM
 
 - Native NAT64LSN creation and single IPv6 rule changes passed preview,

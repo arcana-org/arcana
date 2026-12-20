@@ -59,6 +59,7 @@ extern int		 harness_port;
 extern bool		 harness_https;
 extern int		 harness_task_threads;
 extern char		 harness_webconf[1024];
+extern const char	*harness_syslog;
 /* Appended inside web.conf's server { }. */
 extern char		 harness_server[1024];
 extern bool		 harness_other_agent;

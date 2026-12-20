@@ -91,8 +91,9 @@ config_preflight(const ucl_object_t *top, const char *path)
  * without it.  notif_auth is how the receiver knows a host:
  * "certificate" (the host's, from the console's PKI; the default),
  * "token" (the one the console handed it in its subscription), or
- * "either" (whichever a request carries).  plugins_dir holds the
- * console plugins (cplug.c), "" for none.
+ * "either" (whichever a request carries).  event_syslog sends newly
+ * kept Arcana events to the local syslogd(8), false by default.
+ * plugins_dir holds the console plugins (cplug.c), "" for none.
  *
  *	android { package = "..."; fingerprints = [ "AB:CD:..." ]; }
  *
@@ -202,6 +203,9 @@ config_load(const char *path)
 	cfg.local_agent = get(top, "local_agent", ARCW_LOCAL_AGENT);
 	cfg.notif_base = get(top, "notif_base", NULL);
 	cfg.notif_auth = get(top, "notif_auth", "certificate");
+	o = ucl_object_lookup(top, "event_syslog");
+	cfg.event_syslog = o != NULL && ucl_object_type(o) == UCL_BOOLEAN &&
+	    ucl_object_toboolean(o);
 	cfg.plugins_dir = get(top, "plugins_dir", ARCW_PLUGINS);
 	if (cfg.local_agent != NULL && cfg.local_agent[0] == '\0')
 		cfg.local_agent = NULL;

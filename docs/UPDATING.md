@@ -12,6 +12,14 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Console 0.495.55
+
+Set `event_syslog = true;` in the Console's `web.conf` to send a local
+`local0` summary for recognized Arcana events newly retained from HTTPS
+subscriptions. Each summary includes the validated host ID, event
+number and kind. Delivery is best effort. An identical consecutive
+event in the same Console's per-host journal produces no new summary.
+
 ## Console 0.495.54
 
 ### Headless Console witness

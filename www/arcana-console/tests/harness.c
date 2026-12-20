@@ -50,6 +50,7 @@ int		 harness_task_threads = 4;
 char		 harness_webconf[1024];	/* appended to web.conf */
 char		 harness_server[1024];	/* and inside its server { } */
 static char	 console_path[MAXPATHLEN];
+const char	*harness_syslog;
 /* The agent's command line and stand-ins, for agent_restart(). */
 static char	*agent_argv[160];
 static char	 agent_pw[MAXPATHLEN], agent_utx[MAXPATHLEN];
@@ -200,6 +201,24 @@ spawn_server(char *const argv[], const char *out)
 
 	pid = spawn_in(argv, out, true);
 	harness_record(pid);
+	return (pid);
+}
+
+/* Redirect only the Console's syslog socket when a case asks for it. */
+static pid_t
+spawn_console(char *const argv[])
+{
+	pid_t	pid;
+
+	if (harness_syslog != NULL) {
+		ATF_REQUIRE(setenv("FAKE_EVENT_SYSLOG", harness_syslog, 1) == 0);
+		ATF_REQUIRE(setenv("LD_PRELOAD", agent_fjl, 1) == 0);
+	}
+	pid = spawn_server(argv, "console.out");
+	if (harness_syslog != NULL) {
+		ATF_REQUIRE(unsetenv("FAKE_EVENT_SYSLOG") == 0);
+		ATF_REQUIRE(unsetenv("LD_PRELOAD") == 0);
+	}
 	return (pid);
 }
 
@@ -2072,7 +2091,7 @@ start(const atf_tc_t *tc, int port, const char *webroot)
 	    getenv("FAKE_HOST_NOTIF_READ") != NULL ||
 	    getenv("FAKETIME_FIXED") != NULL)
 		ATF_REQUIRE(setenv("LD_PRELOAD", fjl, 1) == 0);
-	pid = spawn_server(argv, "console.out");
+	pid = spawn_console(argv);
 	ATF_REQUIRE(unsetenv("LD_PRELOAD") == 0);
 	ATF_REQUIRE((fp = fopen("console.pid", "w")) != NULL);
 	fprintf(fp, "%d\n", (int)pid);
@@ -2179,7 +2198,7 @@ console_start_on(const char *sock)
 	argv[1] = (char *)(uintptr_t)"-c";
 	argv[2] = (char *)(uintptr_t)"web.conf";
 	argv[3] = NULL;
-	pid = spawn_server(argv, "console.out");
+	pid = spawn_console(argv);
 	ATF_REQUIRE((fp = fopen("console.pid", "w")) != NULL);
 	fprintf(fp, "%d\n", (int)pid);
 	fclose(fp);

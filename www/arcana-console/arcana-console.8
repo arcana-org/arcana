@@ -284,6 +284,15 @@ Without the block,
 is not found and only
 .Va origin
 is taken.
+.It Va event_syslog
+Send summaries of recognized Arcana events newly retained from HTTPS
+subscriptions to the local
+.Xr syslogd 8
+using facility
+.Dv local0 .
+Default: false.
+The summary contains only the validated host ID, event number and kind.
+An identical immediate repeat in that host's journal produces no summary.
 .It Ic cluster Brq Va self Va listen Va nodes Op Va witness
 Consoles that are one, active on every node: each serves its browsers
 and reads its own copy of the data directory's documents, and every
