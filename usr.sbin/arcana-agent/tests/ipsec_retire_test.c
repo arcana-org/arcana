@@ -160,11 +160,46 @@ ATF_TC_BODY(clone_requires_complete_receipt, tc)
 	ATF_CHECK(!clone_link_matches(&proof, &observed));
 }
 
+ATF_TC_WITHOUT_HEAD(replay_requires_current_load_receipt);
+ATF_TC_BODY(replay_requires_current_load_receipt, tc)
+{
+	struct ipsec_route_change	route;
+	struct daemon_change		dc;
+	struct work			w = { .jid = retire_proof.jid };
+
+	retire_fixture(&route, &dc);
+	ATF_CHECK(!claimed(&w, &route));
+	receipt.daemon = retire_proof.daemon;
+	receipt.index = retire_proof.index;
+	receipt.mtu = retire_proof.mtu;
+	receipt.fib = retire_proof.fib;
+	receipt.tunnelfib = retire_proof.tunnelfib;
+	receipt.jid = retire_proof.jid;
+	strlcpy(receipt.scope, retire_proof.scope, sizeof(receipt.scope));
+	strlcpy(receipt.description, retire_proof.tag, sizeof(receipt.description));
+	ATF_REQUIRE(claimed(&w, &route));
+	dc.daemon.start.tv_usec++;
+	ATF_CHECK(!claimed(&w, &route));
+	dc.daemon = retire_proof.daemon;
+	w.jid++;
+	ATF_CHECK(!claimed(&w, &route));
+	w.jid = retire_proof.jid;
+	route.old.description = "replacement";
+	ATF_CHECK(!claimed(&w, &route));
+	route.old.description = retire_proof.tag;
+	route.old.tunnelfib++;
+	ATF_CHECK(!claimed(&w, &route));
+	route.old.tunnelfib = retire_proof.tunnelfib;
+	dc.scope = "0123456789abcdef0123456789abcdee";
+	ATF_CHECK(!claimed(&w, &route));
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 
 	ATF_TP_ADD_TC(tp, clone_requires_complete_receipt);
 	ATF_TP_ADD_TC(tp, retire_requires_unload_proof);
 	ATF_TP_ADD_TC(tp, retire_requires_unchanged_idle_clone);
+	ATF_TP_ADD_TC(tp, replay_requires_current_load_receipt);
 	return (atf_no_error());
 }

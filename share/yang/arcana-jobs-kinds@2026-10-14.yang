@@ -1298,6 +1298,7 @@ submodule arcana-jobs-kinds {
               enum route-stop;
               enum route-unload;
               enum route-retire;
+              enum route-replay;
             }
             mandatory true;
             description

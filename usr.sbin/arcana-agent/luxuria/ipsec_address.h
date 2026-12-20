@@ -23,9 +23,11 @@ struct ipsec_address_link {
 	unsigned	 fib;
 	unsigned	 tunnelfib;
 	int		 plan_lock;
+	bool		 hide_addresses;
 };
 
 const char	*ipsec_address_check(const char *, const char *, const char *);
+const char	*ipsec_address_tuple(struct work *, const char *const [], const char **);
 const char	*ipsec_address_prepare(struct work *,
 		    const struct ipsec_address_link *,
 		    const char *, const char *, const char *, bool, unsigned,

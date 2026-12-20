@@ -2639,6 +2639,17 @@ fsync(int fd)
 			return (-1);
 		}
 	}
+	if (getenv("FAKE_IPSEC_INTENT_SYNC") != NULL &&
+	    fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
+		bool saved;
+
+		saved = faccessat(fd, ".arcana.intent.77", F_OK, 0) == 0;
+		if (unlinkat(fd, saved ? "fail-address-intent-sync" :
+		    "fail-address-intent-revoke-sync", 0) == 0) {
+			errno = EIO;
+			return (-1);
+		}
+	}
 	if (getenv("FAKE_IPSEC_CHECKPOINT_SYNC") != NULL &&
 	    fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) &&
 	    faccessat(fd, "fail-address-checkpoint-sync", F_OK, 0) == 0) {

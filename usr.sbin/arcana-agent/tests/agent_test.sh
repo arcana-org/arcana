@@ -11517,7 +11517,11 @@ ipsec_transit_active()
 		transit_route="$transit_route mtu 1380 fib 0 tunnelfib 2"
 	fi
 	sync="ipsec route-sync transit internet ipsec7 reqid 77"
-	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $transit_route
+	if [ "${2:-}" = boot ]; then
+		atf_check -o match:'done' "$JGC" -p -s -c "$SOCK" $transit_route
+	else
+		atf_check -o match:'done' "$JGC" -s -c "$SOCK" $transit_route
+	fi
 	ipsec_transit_loaded
 	cp conns loaded
 	sed -e '/list-sas reply/,$d' -e 's/edge {/transit {/' \
@@ -11874,7 +11878,10 @@ ipsec_boot_save()
 
 ipsec_address_fixture()
 {
-	ipsec_transit_active "${1:-existing}"
+	ipsec_transit_active "${1:-existing}" "${2:-}"
+	if [ "${2:-}" = boot ]; then
+		cp -p fake-ifconfig prepare-ifconfig
+	fi
 	cfg="transit internet ipsec7 reqid 77"
 	address="ipsec route-address $cfg inet 10.77.0.0/31 inet6 2001:db8:77::/127 linklocal fe80::1/64"
 	unaddress="ipsec route-unaddress $cfg inet 10.77.0.0/31 inet6 2001:db8:77::/127 linklocal fe80::1/64"
@@ -12224,6 +12231,233 @@ ipsec_address_checkpoint_pause()
 	rm pause-checkpoint
 }
 
+atf_test_case ipsec_address_intent cleanup
+ipsec_address_intent_head()
+{
+	atf_set descr "Persist verified transit addresses only at safe confirmation"
+}
+ipsec_address_intent_body()
+{
+	local cfg address unaddress intent id
+
+	DAEMON_ARGS="--ipsec-watch 30 --ipsec-vici off"
+	ipsec_address_fixture prepare
+	intent=swanctl/conf.d/.arcana.intent.77
+	cp "$stage" original-plan
+	atf_check -o match:'save IPsec address intent on confirmation' \
+	    -o not-match:'would fail' "$JGC" -n -p -s -c "$SOCK" $address
+	atf_check test ! -e "$intent"
+	atf_check -o empty cat writes
+
+	atf_check -o save:queued "$JGC" -p -q -s -W 30 -c "$SOCK" $address
+	id=$(queued_id queued)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "address save did not reach confirmation"
+	atf_check test ! -e "$intent"
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'undone' "$JGC" -c "$SOCK" job -w "$id"
+	atf_check test ! -e "$intent"
+	atf_check test ! -e addr4
+	atf_check test ! -e addr6
+	atf_check cmp enrolled ipsec-watch.conf
+
+	atf_check -o match:'done' "$JGC" -p -s -c "$SOCK" \
+	    $(echo "$address" | sed 's/fe80::1/fe80:0::1/')
+	atf_check -o inline:'600\n' stat -f %Lp "$intent"
+	atf_check -o match:' 10.77.0.0/31 2001:db8:77::/127 fe80::1/64$' cat "$intent"
+	atf_check cmp original-plan "$stage"
+	cp -p "$intent" saved-intent
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $unaddress
+	atf_check cmp saved-intent "$intent"
+	: > writes
+	atf_check -o match:'would fail:.*load' -o not-match:'10.77.0.0|2001:db8:77' \
+	    "$JGC" -n -s -c "$SOCK" ipsec route-replay $cfg
+	atf_check -o empty cat writes
+	chmod 644 "$intent"
+	atf_check -o match:'would fail:.*private record' \
+	    "$JGC" -n -s -c "$SOCK" ipsec route-replay $cfg
+	chmod 600 "$intent"
+	sed -E 's/^# arcana intent 1 [0-9a-f]{32}/# arcana intent 1 00000000000000000000000000000000/' \
+	    saved-intent > "$intent"
+	atf_check -o match:'would fail:.*another plan or scope' \
+	    "$JGC" -n -s -c "$SOCK" ipsec route-replay $cfg
+	sed 's/fe80::1\/64/fe80::2\/64/' saved-intent > "$intent"
+	atf_check -o match:'would fail:.*saved addresses changed' \
+	    "$JGC" -n -s -c "$SOCK" ipsec route-replay $cfg
+	cp -p saved-intent "$intent"
+	atf_check -o empty cat writes
+	atf_check -s exit:1 -o match:'saved IPsec address intent differs' \
+	    "$JGC" -s -c "$SOCK" $(echo "$address" | sed 's/fe80::1/fe80::2/')
+	atf_check -o empty cat writes
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $address
+
+	atf_check -o save:queued "$JGC" -p -q -s -W 30 -c "$SOCK" $unaddress
+	id=$(queued_id queued)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "address withdrawal did not reach confirmation"
+	atf_check cmp saved-intent "$intent"
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'undone' "$JGC" -c "$SOCK" job -w "$id"
+	atf_check cmp saved-intent "$intent"
+	atf_check test -f addr4
+	atf_check test -f addr6
+	atf_check -o match:'done' "$JGC" -p -s -c "$SOCK" $unaddress
+	atf_check test ! -e "$intent"
+	atf_check test ! -e addr4
+	atf_check test ! -e addr6
+	atf_check cmp original-plan "$stage"
+	atf_check cmp enrolled ipsec-watch.conf
+}
+ipsec_address_intent_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_address_intent_boot cleanup
+ipsec_address_intent_boot_head()
+{
+	atf_set descr "Saved address intent survives down-only boot and leaves with a confirmed plan withdrawal"
+}
+ipsec_address_intent_boot_body()
+{
+	local cfg address unaddress intent id
+
+	DAEMON_ARGS="--ipsec-watch 30 --ipsec-vici off"
+	ipsec_address_fixture prepare boot
+	intent=swanctl/conf.d/.arcana.intent.77
+	atf_check -o match:'done' "$JGC" -p -s -c "$SOCK" $address
+	cp -p "$intent" saved-intent
+	cp -p "$stage" saved-plan
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $unaddress
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" ipsec route-unwatch $cfg
+
+	cp gre-loaded conns
+	cp gre-installed sas
+	stop_daemon
+	rm -f daemon.pid ipsec-current ipsec-tag
+	: > tunnel
+	cp -p prepare-ifconfig fake-ifconfig
+	: > reads
+	ipsec_boot_run exit:0
+	atf_check -o inline:'create\ndescription\n' awk '{print $2}' writes
+	atf_check cmp saved-plan "$stage"
+	atf_check cmp saved-intent "$intent"
+	start_daemon
+
+	atf_check -o save:queued "$JGC" -q -s -W 30 -c "$SOCK" ipsec route-remove $cfg
+	id=$(queued_id queued)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "plan withdrawal did not reach confirmation"
+	atf_check cmp saved-intent "$intent"
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'undone' "$JGC" -c "$SOCK" job -w "$id"
+	atf_check cmp saved-intent "$intent"
+	atf_check cmp saved-plan "$stage"
+
+	atf_check -o save:queued "$JGC" -q -s -W 30 -c "$SOCK" ipsec route-remove $cfg
+	id=$(queued_id queued)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "plan withdrawal did not reach confirmation"
+	(umask 077; printf '# arcana address 1 %032d\n' 0 > swanctl/conf.d/.arcana.address.77)
+	atf_check -s exit:1 -o match:'overlay changed' "$JGC" -c "$SOCK" job -w "$id"
+	atf_check cmp saved-intent "$intent"
+	atf_check cmp saved-plan "$stage"
+	atf_check test -f "$receipt"
+	rm swanctl/conf.d/.arcana.address.77
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" ipsec route-remove $cfg
+	atf_check test ! -e "$stage"
+	atf_check test ! -e "$intent"
+	atf_check test -f ipsec-current
+	atf_check cmp gre-loaded conns
+	atf_check cmp gre-installed sas
+
+	cp -p saved-intent "$intent"
+	atf_check -o match:'would fail:.*orphaned IPsec address intent' \
+	    "$JGC" -n -p -s -c "$SOCK" $transit_route
+	atf_check cmp saved-intent "$intent"
+	atf_check test ! -e "$stage"
+}
+ipsec_address_intent_boot_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_address_intent_sync cleanup
+ipsec_address_intent_sync_head()
+{
+	atf_set descr "Failed directory sync reverses saved intent while the original watch remains suspended"
+}
+ipsec_address_intent_sync_body()
+{
+	local cfg address unaddress intent
+
+	export FAKE_IPSEC_INTENT_SYNC=yes
+	DAEMON_ARGS="--ipsec-watch 30 --ipsec-vici off"
+	ipsec_address_fixture prepare
+	intent=swanctl/conf.d/.arcana.intent.77
+	touch swanctl/conf.d/fail-address-intent-sync
+	atf_check -s exit:1 -o match:'cannot sync IPsec overlay directory.*undone' \
+	    "$JGC" -s -p -c "$SOCK" $address
+	atf_check test ! -e swanctl/conf.d/fail-address-intent-sync
+	atf_check test ! -e "$intent"
+	atf_check test ! -e addr4
+	atf_check test ! -e addr6
+	atf_check test ! -e up
+	atf_check test ! -e swanctl/conf.d/.arcana.address.77
+	atf_check cmp enrolled ipsec-watch.conf
+
+	atf_check -o match:'done' "$JGC" -s -p -c "$SOCK" $address
+	cp -p "$intent" saved-intent
+	touch swanctl/conf.d/fail-address-intent-revoke-sync
+	atf_check -s exit:1 -o match:'cannot sync IPsec overlay directory.*undone' \
+	    "$JGC" -s -p -c "$SOCK" $unaddress
+	atf_check test ! -e swanctl/conf.d/fail-address-intent-revoke-sync
+	atf_check cmp saved-intent "$intent"
+	atf_check test -f addr4
+	atf_check test -f addr6
+	atf_check test -f up
+	atf_check test ! -e swanctl/conf.d/.arcana.address.77
+	atf_check cmp enrolled ipsec-watch.conf
+}
+ipsec_address_intent_sync_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_address_intent_watch_sync cleanup
+ipsec_address_intent_watch_sync_head()
+{
+	atf_set descr "Do not reverse saved addresses after an uncertain watch release"
+}
+ipsec_address_intent_watch_sync_body()
+{
+	local cfg address unaddress id
+
+	export FAKE_IPSEC_WATCH_SYNC=yes
+	DAEMON_ARGS="--ipsec-watch 30 --ipsec-vici off"
+	ipsec_address_fixture prepare
+	atf_check -o save:queued "$JGC" -p -s -q -W 30 -c "$SOCK" $address
+	id=$(queued_id queued)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "addressing did not wait for confirmation"
+	: > writes
+	touch fail-watch-directory-sync
+	atf_check -s exit:1 -o match:'pending IPsec address change was replaced' \
+	    "$JGC" -c "$SOCK" job -w "$id"
+	atf_check test ! -e fail-watch-directory-sync
+	atf_check test -f swanctl/conf.d/.arcana.intent.77
+	atf_check test -f swanctl/conf.d/.arcana.address.77
+	atf_check cmp enrolled ipsec-watch.conf
+	atf_check test -f addr4
+	atf_check test -f addr6
+	atf_check test -f up
+	atf_check -o empty cat writes
+}
+ipsec_address_intent_watch_sync_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case ipsec_address_checkpoint cleanup
 ipsec_address_checkpoint_head()
 {
@@ -12261,6 +12495,9 @@ EOF
 			rm extra-local
 			atf_check -s exit:1 -o match:'checkpoint.*changed' \
 			    "$JGC" -s -c "$SOCK" $(echo "$address" | sed 's/fe80::1/fe80::2/')
+			atf_check -s exit:1 -o match:'checkpoint.*changed' \
+			    "$JGC" -s -p -c "$SOCK" $address
+			atf_check test ! -e swanctl/conf.d/.arcana.intent.77
 			atf_check -s exit:1 -o match:'needs inspection' \
 			    "$JGC" -s -c "$SOCK" $unaddress
 			sed 's/addressing-[0-9a-f]*$/addressing-00000000000000000000000000000000/' \
@@ -13267,7 +13504,7 @@ ipsec_transit_retirement_record_head()
 }
 ipsec_transit_retirement_record_body()
 {
-	local create record args retire id
+	local create record args retire id intent key tuple
 
 	ipsec_transit_fixture prepare
 	create="$transit_route mtu 1380 fib 0 tunnelfib 2"
@@ -13307,8 +13544,29 @@ ipsec_transit_retirement_record_body()
 	# gone. Stop at the disabled daemon guard, before any daemon query.
 	atf_check -o match:'exclusive IPsec control requires the default socket' \
 	    "$JGC" -n -s -c "$SOCK" $retire
-	atf_check cmp checked-retirement "$record"
+	intent=swanctl/conf.d/.arcana.intent.77
+	key=$(awk '{ print $5 }' removed-receipt)
+	key=$(printf '%s:%s4:host' "${#key}" "$key" | sha256 -q | cut -c1-32)
+	tuple='10.77.0.0/31 2001:db8:77::/127 fe80::1/64'
+	key=$(printf '%s:%s%s:%s' "${#key}" "$key" "${#tuple}" "$tuple" |
+	    sha256 -q | cut -c1-32)
+	(umask 077; printf '# arcana intent 1 %s %s\n' "$key" "$tuple" > "$intent")
+	cp "$intent" checked-intent
+	# Withdrawal removes saved intent before the staged plan. Once the
+	# plan is absent an intent record can no longer be part of recovery.
+	atf_check -o match:'orphaned IPsec address intent' \
+	    "$JGC" -n -s -c "$SOCK" $retire
 	cp -p withdrawn "$stage"
+	cp -p removed-receipt "$receipt"
+	atf_check -o match:'exclusive IPsec control requires the default socket' \
+	    "$JGC" -n -s -c "$SOCK" $retire
+	atf_check cmp checked-retirement "$record"
+	atf_check cmp checked-intent "$intent"
+	(umask 077; printf '# arcana intent 1 %032d %s\n' 0 "$tuple" > "$intent")
+	atf_check -o match:'IPsec address intent belongs to another plan or scope' \
+	    "$JGC" -n -s -c "$SOCK" $retire
+	cp checked-intent "$intent"
+	rm "$receipt"
 	atf_check -o match:'retirement plan reappeared without its clone receipt' \
 	    "$JGC" -n -s -c "$SOCK" $retire
 	printf '# different\n' >> "$stage"
@@ -13319,6 +13577,7 @@ ipsec_transit_retirement_record_body()
 
 	# A separate boot process must honor a timed job's private plan lock.
 	mv "$record" retired-fixture
+	mv "$intent" retired-intent
 	cp -p withdrawn "$stage"
 	cp -p removed-receipt "$receipt"
 	atf_check -o save:queued "$JGC" -q -s -W 30 -c "$SOCK" $transit_remove
@@ -44543,6 +44802,10 @@ atf_init_test_cases()
 	atf_add_test_case ipsec_address_job
 	atf_add_test_case ipsec_address_prepared
 	atf_add_test_case ipsec_address_checkpoint
+	atf_add_test_case ipsec_address_intent
+	atf_add_test_case ipsec_address_intent_boot
+	atf_add_test_case ipsec_address_intent_sync
+	atf_add_test_case ipsec_address_intent_watch_sync
 	atf_add_test_case ipsec_address_checkpoint_inflight
 	atf_add_test_case ipsec_address_checkpoint_drift
 	atf_add_test_case ipsec_address_checkpoint_sync

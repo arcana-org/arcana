@@ -84,7 +84,16 @@ struct daemon_change {
 	bool			 uncertain;
 };
 
+enum intent_action {
+	IPSEC_INTENT_NONE, IPSEC_INTENT_SAVE, IPSEC_INTENT_REVOKE,
+	IPSEC_INTENT_REPLAY
+};
+
 struct ipsec_route_change {
+	struct ipsec_overlay	*intent;
+	const char		*intent_before, *intent_after;
+	const char		*intent_names[3];
+	enum intent_action	 intent_action;
 	struct daemon_change		*control;
 	struct ipsec_address_change	*addresses;
 	enum operation			 op;
@@ -173,11 +182,18 @@ operation(const struct arc_job_spec *sp)
 }
 
 static bool
+replaying(const struct arc_job_spec *sp)
+{
+
+	return (strcmp(sp->verb, "route-replay") == 0);
+}
+
+static bool
 numbering(const struct arc_job_spec *sp)
 {
 
 	return (strcmp(sp->verb, "route-address") == 0 ||
-	    strcmp(sp->verb, "route-unaddress") == 0);
+	    strcmp(sp->verb, "route-unaddress") == 0 || replaying(sp));
 }
 
 bool
@@ -398,8 +414,10 @@ ipsec_route_check(const struct arc_job_spec *sp)
 	    (ifn[5] == '0' && ifn[6] != '\0')))
 		return ("ipsec: creation requires a numbered interface, "
 		    "MTU 1280..8192 and both FIBs");
-	if (sp->persist && (!transit(sp) || !preparing(sp)))
-		return ("ipsec: boot restore requires a new transit interface");
+	if (sp->persist && !(transit(sp) && preparing(sp)) &&
+	    !(numbering(sp) && !replaying(sp)))
+		return ("ipsec: persistence requires a new transit interface "
+		    "or explicit interface addresses");
 	if (sp->pubkey != NULL || sp->local_cert != NULL ||
 	    sp->remote_cert != NULL || sp->remote_ca != NULL ||
 	    (!transit(sp) && (sp->local_id != NULL || sp->remote_id != NULL ||
@@ -421,6 +439,9 @@ ipsec_route_check(const struct arc_job_spec *sp)
 			    "selectors, endpoints and distinct DNS-style IKE IDs");
 	} else if (sp->local_ts != NULL || sp->remote_ts != NULL)
 		return ("ipsec: selectors belong to a new child");
+	if (replaying(sp))
+		return (sp->names.n == 0 ? NULL :
+		    "ipsec: route-replay uses only the saved addresses");
 	if (numbering(sp)) {
 		if (sp->names.n != 3 || sp->names.v == NULL)
 			return ("ipsec: specify all three interface addresses");
@@ -1453,8 +1474,9 @@ save_watch(struct work *w, const struct ipsec_route_change *r)
 
 	if (w->oom || work_oom_seen())
 		return ("could not prepare IPsec watch");
+	/* Both arming and releasing a numbering fence need a durable row. */
 	e = ipsec_watch_save(w, opts.ipsec_watch_file, r->registry,
-	    r->numbering && r->entry->pending != NULL);
+	    r->numbering);
 	if (e == NULL && !w->dry && (r->watch || r->unwatch))
 		ipsec_watch_wake();
 	return (e);
@@ -1515,6 +1537,8 @@ sync_owner(struct work *w, const struct arc_job_spec *sp,
 		    !absent(w, wfmt(w, "%s/conf.d/" IPSEC_ADDRESS_FENCE,
 		    opts.swanctl_dir, sp->reqid)) ||
 		    !absent(w, wfmt(w, "%s/conf.d/" IPSEC_RETIREMENT_NAME,
+		    opts.swanctl_dir, sp->reqid)) ||
+		    !absent(w, wfmt(w, "%s/conf.d/" IPSEC_ADDRESS_INTENT,
 		    opts.swanctl_dir, sp->reqid)))
 			return ("a conflicting IPsec overlay or clone receipt appeared");
 		return (NULL);
@@ -1591,6 +1615,8 @@ load_child(struct work *w, const struct arc_job_spec *sp,
 		    !absent(w, wfmt(w, "%s/conf.d/" IPSEC_ADDRESS_FENCE,
 		    opts.swanctl_dir, sp->reqid)) ||
 		    !absent(w, wfmt(w, "%s/conf.d/" IPSEC_RETIREMENT_NAME,
+		    opts.swanctl_dir, sp->reqid)) ||
+		    !absent(w, wfmt(w, "%s/conf.d/" IPSEC_ADDRESS_INTENT,
 		    opts.swanctl_dir, sp->reqid)))
 			return ("conflicting reserved child include or overlay");
 		r->path = path;
@@ -1726,6 +1752,82 @@ clone_key(struct work *w, const struct ipsec_route_change *r, const char *plan)
 	    (uintmax_t)dir.st_dev, (uintmax_t)dir.st_ino,
 	    (intmax_t)dir.st_birthtim.tv_sec, dir.st_birthtim.tv_nsec);
 	return (w->oom ? NULL : fingerprint(w, scope, plan));
+}
+
+#define	ADDRESS_INTENT	"# arcana intent 1 "
+#define	ADDRESS_INTENT_FMT	ADDRESS_INTENT "%s %s\n"
+
+/* The record follows the exact scoped plan across clone restoration.
+ * It confers no authority to load an IKE or number a clone at boot. */
+static const char *
+read_address_intent(struct work *w, const struct arc_job_spec *sp,
+    struct ipsec_route_change *r)
+{
+	const char	*e, *key, *tuple, *scope, *digest;
+	char		*text, *stored_key;
+	size_t		 i;
+	bool		 numbered;
+
+	numbered = numbering(sp);
+	if ((e = ipsec_overlay_intent_read(w, r->overlay, sp->reqid, &r->intent,
+	    &r->intent_before)) != NULL)
+		return (e);
+	/* Retirement withdraws intent before the plan. If the plan is
+	 * gone, a surviving intent cannot belong to the interrupted step. */
+	if (r->intent_before != NULL && (adding(sp) ||
+	    (r->retirement_before != NULL && !r->retirement_published)))
+		return ("orphaned IPsec address intent needs inspection");
+	if (numbered) {
+		if (replaying(sp))
+			r->intent_action = IPSEC_INTENT_REPLAY;
+		else if (sp->persist)
+			r->intent_action = strcmp(sp->verb, "route-unaddress") == 0 ?
+			    IPSEC_INTENT_REVOKE : IPSEC_INTENT_SAVE;
+	}
+	if (r->intent_before == NULL && r->intent_action == IPSEC_INTENT_NONE)
+		return (NULL);
+	if (!r->managed_clone || !ipsec_overlay_private(r->overlay))
+		return ("IPsec address intent requires a managed private transit clone");
+	scope = w->jail == NULL ? "host" : wfmt(w, "jail/%s", w->jail);
+	key = clone_key(w, r, r->before);
+	if (key == NULL || w->oom || (key = fingerprint(w, key, scope)) == NULL)
+		return ("cannot scope IPsec address intent");
+	if (r->intent_before != NULL) {
+		if (strncmp(r->intent_before, ADDRESS_INTENT,
+		    sizeof(ADDRESS_INTENT) - 1) != 0)
+			return ("invalid IPsec address intent");
+		text = wstrdup(w, r->intent_before + sizeof(ADDRESS_INTENT) - 1);
+		if (w->oom)
+			return ("cannot allocate IPsec address intent");
+		stored_key = strsep(&text, " ");
+		for (i = 0; i < nitems(r->intent_names); i++)
+			r->intent_names[i] = strsep(&text, i == 2 ? "\n" : " ");
+		if (text == NULL || *text != '\0' ||
+		    ipsec_address_tuple(w, r->intent_names, &tuple) != NULL)
+			return ("invalid IPsec address intent");
+		digest = fingerprint(w, key, tuple);
+		if (digest == NULL || strcmp(stored_key, digest) != 0)
+			return ("IPsec address intent belongs to another plan or scope, "
+			    "or the saved addresses changed");
+		scope = wfmt(w, ADDRESS_INTENT_FMT, digest, tuple);
+		if (w->oom || strcmp(scope, r->intent_before) != 0)
+			return ("IPsec address intent is not canonical");
+	} else if (r->intent_action != IPSEC_INTENT_SAVE)
+		return ("no saved IPsec address intent");
+	if (!numbered || replaying(sp))
+		return (NULL);
+	if ((e = ipsec_address_tuple(w, sp->names.v, &tuple)) != NULL)
+		return (e);
+	digest = fingerprint(w, key, tuple);
+	if (digest == NULL)
+		return ("cannot fingerprint IPsec address intent");
+	r->intent_after = wfmt(w, ADDRESS_INTENT_FMT, digest, tuple);
+	if (w->oom)
+		return ("cannot allocate IPsec address intent");
+	if (r->intent_before != NULL &&
+	    strcmp(r->intent_before, r->intent_after) != 0)
+		return ("saved IPsec address intent differs from the requested addresses");
+	return (NULL);
 }
 
 static const char *
@@ -2197,13 +2299,13 @@ publish_child(struct work *w, const struct arc_job_spec *sp,
 			if (e != NULL)
 				return (wfmt(w, "IPsec clone receipt rollback "
 				    "incomplete: %s", e));
-			return (ipsec_overlay_finish(w, r->overlay, false));
-		}
-		if ((e = ipsec_overlay_finish(w, r->overlay, false)) != NULL)
+			if ((e = ipsec_overlay_finish(w, r->overlay, false)) != NULL)
+				return (e);
+		} else if ((e = ipsec_overlay_finish(w, r->overlay, false)) != NULL ||
+		    (r->tag != NULL && (e = undo_clone(w, sp, r)) != NULL) ||
+		    (e = undo_clone_receipt(w, r)) != NULL)
 			return (e);
-		if (r->tag != NULL && (e = undo_clone(w, sp, r)) != NULL)
-			return (e);
-		return (undo_clone_receipt(w, r));
+		return (ipsec_overlay_finish(w, r->intent, false));
 	}
 	current = *r;
 	if ((e = external(w, sp)) != NULL ||
@@ -2222,7 +2324,11 @@ publish_child(struct work *w, const struct arc_job_spec *sp,
 	if (!unchanged(&got, &r->old) || !absent(w, include_path(w, sp)))
 		return ("interface or reserved include changed before confirmation");
 	if ((e = ipsec_overlay_finish(w, r->retirement, true)) != NULL ||
+	    (e = ipsec_overlay_finish(w, r->fence, true)) != NULL ||
 	    (e = ipsec_sources_check(w, r->overlay, r->sources)) != NULL ||
+	    (e = ipsec_overlay_finish(w, r->intent, true)) != NULL ||
+	    (r->after == NULL && r->intent_before != NULL &&
+	    (e = ipsec_overlay_apply(w, r->intent, NULL)) != NULL) ||
 	    (e = ipsec_overlay_apply(w, r->overlay, r->after)) != NULL ||
 	    (e = ipsec_sources_check(w, r->overlay,
 	    r->sources)) != NULL || (e = external(w, sp)) != NULL)
@@ -2235,12 +2341,17 @@ publish_child(struct work *w, const struct arc_job_spec *sp,
 	    (e = link_scan(w, sp, &got, NULL, LINK_MISSING)) != NULL)
 		return (e);
 	if ((e = ipsec_overlay_finish(w, r->overlay, true)) != NULL ||
+	    (e = ipsec_overlay_finish(w, r->fence, true)) != NULL ||
+	    (e = ipsec_overlay_finish(w, r->intent, true)) != NULL ||
 	    (r->clone != NULL &&
 	    (e = ipsec_overlay_finish(w, r->clone, true)) != NULL))
 		return (e);
 	return (r->after == NULL && r->clone_before != NULL ?
 	    ipsec_overlay_receipt_write(w, r->clone, NULL) : NULL);
 }
+
+static const char *replay_check(struct work *, const struct arc_job_spec *,
+    const struct ipsec_route_change *);
 
 /* Number only a watched, installed pair. A stale watch is not authority
  * to bring an interface back up during undo. */
@@ -2257,8 +2368,10 @@ address_owner(struct work *w, const struct arc_job_spec *sp,
 	    ((e = link_read(w, sp, &got, NULL)) != NULL ||
 	    (e = clone_observed(w, r, &got)) != NULL))
 		return (e);
-	if (r->fence != NULL &&
-	    (e = ipsec_overlay_finish(w, r->fence, true)) != NULL)
+	if ((r->fence != NULL &&
+	    (e = ipsec_overlay_finish(w, r->fence, true)) != NULL) ||
+	    (r->intent != NULL &&
+	    (e = ipsec_overlay_finish(w, r->intent, true)) != NULL))
 		return (e);
 	if (!r->old.running || !same(&r->old.ends, &r->want.ends))
 		return ("watch has not reconciled the installed endpoints");
@@ -2276,21 +2389,27 @@ address_owner(struct work *w, const struct arc_job_spec *sp,
 	    root, 32) != 0 || strcmp(current.entry->digest + 32, pin) != 0 ||
 	    !same_vnet(w))
 		return ("watched interface, endpoints or overlay changed");
-	return (NULL);
+	return (replaying(sp) ? replay_check(w, sp, r) : NULL);
 }
 
 static const char *
 address_scope(struct work *w, const struct ipsec_route_change *r)
 {
 	const struct ipsec_watch_item	*a = r->entry;
+	const char			*scope;
 
 	if (!r->managed_clone || r->clone_before == NULL || a->pending == NULL)
 		return (NULL);
-	return (wfmt(w, "%zu:%s %ju %ju %d %s %s %s %s %s\n%s",
+	scope = wfmt(w, "%zu:%s %ju %ju %d %s %s %s %s %s\n%s",
 	    strlen(r->registry->path), r->registry->path,
 	    (uintmax_t)r->registry->device, (uintmax_t)r->registry->directory,
 	    w->jid, a->jail == NULL ? "-" : a->jail, a->conn, a->child,
-	    a->digest, a->pending, r->clone_before));
+	    a->digest, a->pending, r->clone_before);
+	if (r->intent_action == IPSEC_INTENT_NONE && r->intent_before == NULL)
+		return (scope);
+	return (wfmt(w, "%s\nIPsec address intent %u\n%s", scope,
+	    (unsigned)r->intent_action,
+	    r->intent_before == NULL ? "-" : r->intent_before));
 }
 
 #define	ADDRESS_CHECKPOINT	"# arcana address 2 "
@@ -2437,11 +2556,15 @@ address_resume(struct work *w, const struct arc_job_spec *sp,
 
 	if ((r->fence != NULL &&
 	    (e = ipsec_overlay_finish(w, r->fence, true)) != NULL) ||
+	    (r->intent != NULL &&
+	    (e = ipsec_overlay_finish(w, r->intent, true)) != NULL) ||
 	    (e = registration(w, sp, &current, NULL)) != NULL)
 		return (e);
 	current.entry->pending = NULL;
 	e = save_watch(w, &current);
 	/* A job that never ran a helper cannot resolve an older interruption. */
+	if (e == NULL && !w->dry && r->intent != NULL)
+		e = ipsec_overlay_finish(w, r->intent, true);
 	if (e == NULL && !w->dry && r->fenced && (verified || r->fence_created))
 		e = ipsec_overlay_receipt_write(w, r->fence, NULL);
 	if (e == NULL && !w->dry)
@@ -2801,6 +2924,37 @@ claimed(struct work *w, const struct ipsec_route_change *r)
 	return (ok);
 }
 
+/* A saved tuple never grants daemon authority or adopts a loaded IKE. */
+static bool
+replay_claimed(struct work *w, const struct ipsec_route_change *r)
+{
+	const struct daemon_change	*dc = r->control;
+
+	return (delegated(w, r) && dc != NULL && dc->scope != NULL &&
+	    same_daemon(w, dc) && claimed(w, r));
+}
+
+static const char *
+replay_check(struct work *w, const struct arc_job_spec *sp,
+    const struct ipsec_route_change *r)
+{
+	struct ipsec_guard	*guard;
+	const struct tunnel	*pair = &r->old.ends;
+	const char		*e;
+	uint32_t		 ike;
+
+	if (!replay_claimed(w, r))
+		return ("IPsec address replay requires a fresh verified route-load");
+	if ((e = ipsec_guard_read(w, sp->reqid, pair->local, pair->remote,
+	    &guard)) != NULL)
+		return (e);
+	if (!control_inventory(w, sp, r, guard, pair, &ike) ||
+	    !replay_claimed(w, r))
+		return ("cannot verify the installed IPsec child for address replay");
+	r->control->ike = ike;
+	return (NULL);
+}
+
 /* An acknowledgement alone is insufficient. A lost reply never
  * authorizes an inverse against an SA we cannot prove we initiated. */
 static const char *
@@ -2868,6 +3022,7 @@ retirement_check(struct work *w, const struct arc_job_spec *sp,
 	if ((e = registration(w, sp, &current, NULL)) != NULL ||
 	    (e = ipsec_overlay_finish(w, r->overlay, true)) != NULL ||
 	    (e = ipsec_overlay_finish(w, r->retirement, true)) != NULL ||
+	    (e = ipsec_overlay_finish(w, r->intent, true)) != NULL ||
 	    (e = ipsec_overlay_finish(w, r->clone, true)) != NULL ||
 	    (e = ipsec_overlay_finish(w, r->fence, true)) != NULL ||
 	    (e = sync_owner(w, sp, r)) != NULL ||
@@ -2896,6 +3051,10 @@ retirement_clear(struct work *w, const struct arc_job_spec *sp,
 	if ((e = retirement_check(w, sp, r)) != NULL)
 		return (e);
 	r->control->uncertain = true;
+	if (r->retirement_before != NULL && r->intent_before != NULL &&
+	    ((e = ipsec_overlay_receipt_write(w, r->intent, NULL)) != NULL ||
+	    (e = retirement_check(w, sp, r)) != NULL))
+		return (e);
 	if (r->retirement_published &&
 	    ((e = ipsec_overlay_apply(w, r->overlay, NULL)) != NULL ||
 	    (e = retirement_check(w, sp, r)) != NULL))
@@ -2940,7 +3099,10 @@ retire_clone(struct work *w, const struct arc_job_spec *sp,
 	if (record == NULL || w->oom)
 		return ("cannot record IPsec retirement");
 	dc->uncertain = true;
-	if ((e = ipsec_overlay_receipt_write(w, r->retirement, record)) != NULL ||
+	if ((e = ipsec_overlay_finish(w, r->intent, true)) != NULL ||
+	    (e = ipsec_overlay_receipt_write(w, r->retirement, record)) != NULL ||
+	    (r->intent_before != NULL &&
+	    (e = ipsec_overlay_receipt_write(w, r->intent, NULL)) != NULL) ||
 	    (e = ipsec_overlay_apply(w, r->overlay, NULL)) != NULL ||
 	    (e = ipsec_overlay_finish(w, r->retirement, true)) != NULL ||
 	    (e = control_check(w, sp, r, false, false, &ike)) != NULL ||
@@ -3227,8 +3389,15 @@ route_execute(struct work *w, const struct arc_job_spec *sp,
 	    r->op == OP_UNLOAD || r->op == OP_RETIRE) &&
 	    (e = address_fence(w, sp, r)) != NULL)
 		return (e);
+	if (r->numbering && sp->persist && r->overlay == NULL)
+		return ("IPsec address intent requires a managed private transit clone");
+	if (r->overlay != NULL && (r->numbering || !r->sync ||
+	    r->op == OP_RETIRE) && (e = read_address_intent(w, sp, r)) != NULL)
+		return (e);
 	if (r->op != OP_NONE)
 		return (control_plan(w, sp, r, change));
+	if (replaying(sp) && (r->fenced || r->entry->pending != NULL))
+		return ("IPsec address replay needs a clean verified address state");
 	if (r->numbering && r->entry->pending != NULL &&
 	    r->entry->prepared == NULL) {
 		if (r->checkpoint_step == 0 ||
@@ -3304,13 +3473,27 @@ route_execute(struct work *w, const struct arc_job_spec *sp,
 			.mtu = r->old.mtu, .reqid = sp->reqid,
 			.fib = r->old.fib, .tunnelfib = r->old.tunnelfib,
 			.plan_lock = r->plan_lock,
+			.hide_addresses = replaying(sp),
 		};
 		struct address_run run = { .spec = sp, .route = r };
 		bool remove = strcmp(sp->verb, "route-unaddress") == 0;
+		const char *const *names = sp->names.v;
 
+		if (replaying(sp)) {
+			r->control = wcalloc(w, 1, sizeof(*r->control));
+			if (w->oom || !delegated(w, r) ||
+			    !ipsec_daemon_read(w, &r->control->daemon))
+				return ("IPsec address replay requires a fresh "
+				    "verified route-load");
+			r->control->scope = binding(w, r, r->before);
+			if (!replay_claimed(w, r))
+				return ("IPsec address replay requires a fresh "
+				    "verified route-load");
+			names = r->intent_names;
+		}
 		if ((e = address_owner(w, sp, r)) != NULL ||
-		    (e = ipsec_address_prepare(w, &link, sp->names.v[0],
-		    sp->names.v[1], sp->names.v[2], remove,
+		    (e = ipsec_address_prepare(w, &link, names[0],
+		    names[1], names[2], remove,
 		    r->address_retry ? r->checkpoint_step : 0,
 		    &r->addresses)) != NULL)
 			return (e);
@@ -3326,6 +3509,13 @@ route_execute(struct work *w, const struct arc_job_spec *sp,
 			step_end(w, step, true, NULL);
 		} else if ((e = address_suspend(w, sp, r)) != NULL)
 			return (e);
+		if (w->dry && (r->intent_action == IPSEC_INTENT_SAVE ||
+		    r->intent_action == IPSEC_INTENT_REVOKE)) {
+			step = step_begin(w, STEP_FILE, "address intent", "%s",
+			    remove ? "revoke IPsec address intent on confirmation" :
+			    "save IPsec address intent on confirmation");
+			step_end(w, step, true, NULL);
+		}
 		*change = r;
 		r->attempted = true;
 		if (!w->dry && (e = address_owner(w, sp, r)) != NULL)
@@ -3410,6 +3600,9 @@ ipsec_route_finish(struct work *w, const struct arc_job_spec *sp,
 	if (r->numbering) {
 		if (w->dry)
 			return (NULL);
+		if (r->intent != NULL &&
+		    (e = ipsec_overlay_finish(w, r->intent, true)) != NULL)
+			return (e);
 		if (ipsec_overlay_changed(r->fence))
 			return ("IPsec address checkpoint publication uncertain, "
 			    "inspect before recovery");
@@ -3428,7 +3621,7 @@ ipsec_route_finish(struct work *w, const struct arc_job_spec *sp,
 		 * never after the transaction itself has been replaced.
 		 * Bringing the link up requires the installed child too.
 		 */
-		if (!confirm && strcmp(sp->verb, "route-address") == 0) {
+		if (!confirm && strcmp(sp->verb, "route-unaddress") != 0) {
 			current = *r;
 			if (r->managed_clone &&
 			    ((e = link_read(w, sp, &got, NULL)) != NULL ||
@@ -3437,11 +3630,27 @@ ipsec_route_finish(struct work *w, const struct arc_job_spec *sp,
 			e = registration(w, sp, &current, NULL);
 		} else
 			e = address_owner(w, sp, r);
+		/* Restore the old intent only with the original pending watch
+		 * and fence still in place. If watch release was visible, the
+		 * checks above refuse to reverse a potentially committed job. */
 		if (e != NULL || (!confirm && r->checkpoint_armed &&
 		    (e = ipsec_overlay_receipt_write(w, r->fence,
 		    r->fence_check)) != NULL) ||
+		    (!confirm && ipsec_overlay_changed(r->intent) &&
+		    (e = ipsec_overlay_finish(w, r->intent, false)) != NULL) ||
 		    (e = ipsec_address_finish(w, r->addresses, confirm)) != NULL)
 			return (e);
+		if (confirm) {
+			if ((e = address_owner(w, sp, r)) != NULL)
+				return (e);
+			if (r->intent_action == IPSEC_INTENT_SAVE &&
+			    r->intent_before == NULL)
+				e = ipsec_overlay_apply(w, r->intent, r->intent_after);
+			else if (r->intent_action == IPSEC_INTENT_REVOKE)
+				e = ipsec_overlay_apply(w, r->intent, NULL);
+			if (e != NULL)
+				return (e);
+		}
 		return (address_resume(w, sp, r, true));
 	}
 	if (r->unwatch)

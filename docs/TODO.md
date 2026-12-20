@@ -165,18 +165,17 @@ idle clone during cleanup.
   clone, exact aliases and routes in every FIB. Arcana invalidates it
   before the next helper. Updates without verified readback still
   need inspection. Verify restart, cancellation and expiry against
-  native interfaces in an offline VM before allowing persistent
-  address intent. Boot restoration remains down-only.
+  native interfaces in an offline VM. Boot restoration remains down-only.
 - Arcana records retirement before withdrawing the private boot plan.
   A repeated confirmed retirement can finish file cleanup after proving
   that the original clone, its routes and matching IPsec state are absent
   in that VNET. Verify crash boundaries with native VICI and rc boot in an
   offline VM.
-- Keep opt-in verified inner address intent in a separate scoped
-  record. Replay must be explicit after verifying a fresh targeted
-  load, watch, installed child and current clone. Revoke intent
-  under the same address guard before withdrawing the plan. Test
-  uncertain publication and withdrawal before rollout.
+- Saved inner address intent and explicit replay use a private scoped
+  record. Replay requires a fresh verified load, watch and installed
+  child on the current clone. Fixtures check confirmation, withdrawal,
+  uncertain writes and down-only boot. Verify replay and rollback
+  through a native two-peer rc boot with GRE continuity before rollout.
 - Exercise actual CGNAT, lost subscriptions, peer restarts and routed
   transit beyond the point-to-point peers. Verify OSPFv3 and BFD across
   the complete Arcana procedure. Keep rollout on hold until the path

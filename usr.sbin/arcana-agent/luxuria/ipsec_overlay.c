@@ -476,6 +476,15 @@ ipsec_overlay_fence_read(struct work *w, const struct ipsec_overlay *plan,
 }
 
 const char *
+ipsec_overlay_intent_read(struct work *w, const struct ipsec_overlay *plan,
+    uint32_t reqid, struct ipsec_overlay **out, const char **text)
+{
+
+	return (receipt_read(w, plan, reqid,
+	    wfmt(w, IPSEC_ADDRESS_INTENT, reqid), OVERLAY_MAX, out, text));
+}
+
+const char *
 ipsec_overlay_retirement_read(struct work *w, const struct ipsec_overlay *plan,
     uint32_t reqid, struct ipsec_overlay **out, const char **text)
 {

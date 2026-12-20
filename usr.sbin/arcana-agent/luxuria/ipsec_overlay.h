@@ -15,6 +15,7 @@
 #define	IPSEC_TRANSIT_NAME	"arcana.route.%u.vici"
 #define	IPSEC_CLONE_NAME	".arcana.clone.%u"
 #define	IPSEC_ADDRESS_FENCE	".arcana.address.%u"
+#define	IPSEC_ADDRESS_INTENT	".arcana.intent.%u"
 #define	IPSEC_RETIREMENT_NAME	".arcana.retire.%u"
 #define	IPSEC_CLONE_MARKER	"# arcana managed clone\n"
 
@@ -38,6 +39,9 @@ const char	*ipsec_overlay_clone_read(struct work *,
 		    const struct ipsec_overlay *, uint32_t,
 		    struct ipsec_overlay **, const char **);
 const char	*ipsec_overlay_fence_read(struct work *,
+		    const struct ipsec_overlay *, uint32_t,
+		    struct ipsec_overlay **, const char **);
+const char	*ipsec_overlay_intent_read(struct work *,
 		    const struct ipsec_overlay *, uint32_t,
 		    struct ipsec_overlay **, const char **);
 const char	*ipsec_overlay_retirement_read(struct work *,

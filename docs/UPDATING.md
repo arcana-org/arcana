@@ -47,6 +47,37 @@ data directory, and check the minority refuses writes. See the
 [witness tutorial](https://arcana-org.github.io/arcana-docs/install/witness.html)
 and [lab measurements](notes/console-cluster.md#isolated-freebsd-checks).
 
+## Agent 0.352.65
+
+### Save and replay transit interface addresses
+
+Use safe `route-address -p` with the IPv4 /31, IPv6 /127 and link-local
+address. In the CLI put `-p -s` before `ipsec`. Confirmation saves the
+verified addresses in the private `conf.d/.arcana.intent.REQID` record for
+that exact transit plan. Without `-p`, address changes are live only.
+Use the matching `route-unaddress` with `-p` to remove the saved tuple
+on confirmation. A confirmed withdrawal of the transit plan also
+withdraws its saved addresses.
+
+Boot restores the interface down and unnumbered. After verifying the
+boot clone, confirm a fresh targeted load, install the child and confirm
+the current endpoint watch. For a managed VNET, supply `-j JAIL` on
+each command. Then preview and explicitly confirm replay.
+
+```sh
+arcanactl -n -s ipsec route-replay transit internet ipsec7 reqid 77
+arcanactl -q -s -W 90 ipsec route-replay transit internet ipsec7 reqid 77
+arcanactl job JOB_ID
+arcanactl action jobs/job JOB_ID confirm
+```
+
+Replay verifies the scoped plan, current clone, load receipt,
+installed child, watch and all FIBs. It applies only the saved addresses
+and stages the same inverse as a live address addition. An address fence
+or uncertain intent publication requires inspection before replay.
+Pin the reviewed `--ipsec-owner` scope and verify both peers before
+advertising transit routes.
+
 ## Agent 0.352.64
 
 ### Resume interrupted transit address setup
@@ -130,7 +161,10 @@ with `-q -s -W 90`, inspect `arcanactl job ID` and confirm it separately
 with `arcanactl action jobs/job ID confirm`. Before removing any files,
 Arcana checks that the old clone name and index are absent, no route in any
 FIB refers to that index, and the VNET, watch, daemon and kernel inventories
-still match the recovery checks. Recovery only removes verified metadata.
+still match the recovery checks. Recovery can also remove verified saved
+addresses when the original staged plan and clone receipt remain in place.
+An address record found after the staged plan was withdrawn requires
+inspection.
 A clone that still exists, an occupied index or conflicting state requires
 inspection. Keep boot intent withdrawn and retain the record during that
 inspection.

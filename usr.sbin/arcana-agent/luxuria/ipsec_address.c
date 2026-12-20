@@ -139,6 +139,19 @@ ipsec_address_check(const char *v4, const char *v6, const char *ll)
 	return (parse_addrs(v4, v6, ll, &a));
 }
 
+const char *
+ipsec_address_tuple(struct work *w, const char *const names[],
+    const char **tuple)
+{
+	struct addresses	 a;
+	const char		*e;
+
+	if ((e = parse_addrs(names[0], names[1], names[2], &a)) != NULL)
+		return (e);
+	*tuple = wfmt(w, "%s/31 %s/127 %s/64", a.v4_text, a.v6_text, a.ll_text);
+	return (w->oom ? "cannot allocate IPsec address intent" : NULL);
+}
+
 static bool
 same_vnet(struct work *w)
 {
@@ -822,7 +835,8 @@ configure(struct work *w, const struct ipsec_address_change *r,
 	exec_set_limit(JAIL_READ_SEC);
 	if (!undo)
 		exec_set_watch(JAIL_READ_SEC);
-	error = run_exec(w, argv, &res);
+	error = r->link.hide_addresses ? run_exec_redacted(w, argv, &res, 2) :
+	    run_exec(w, argv, &res);
 	if (!undo)
 		exec_set_watch(0);
 	return (error == 0);

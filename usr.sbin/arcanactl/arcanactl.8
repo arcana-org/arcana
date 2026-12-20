@@ -4030,7 +4030,13 @@ In both families it checks all FIBs for overlapping non-default prefixes
 and unexpected routes through the interface.
 It verifies the connected routes created or removed by the kernel.
 An incomplete read blocks the change.
-These jobs are live only.
+With
+.Fl p ,
+confirmation saves or withdraws the exact addresses in the private
+intent record for the managed transit plan.
+The form without
+.Fl p
+changes only the live addresses.
 .Pp
 Preview with
 .Fl n Fl s .
@@ -4070,6 +4076,16 @@ Resolve partial changes before revoking the watch with
 Confirm a fresh
 .Cm route-watch
 and verify its endpoints before retrying.
+.It Cm ipsec route-replay Ar conn child interface Cm reqid Ar n
+Apply the saved address intent to the current managed clone.
+Use
+.Fl s
+and preview with
+.Fl n Fl s .
+The agent verifies the exact plan, its own current load receipt, the
+installed ESP child, the endpoint watch and routes in all FIBs.
+The same guarded inverse applies on cancellation or expiry.
+Boot restoration leaves the clone down and unnumbered.
 .It Cm ipsec route-remove Ar conn child interface Cm reqid Ar n
 For a child added by
 .Cm route-stage

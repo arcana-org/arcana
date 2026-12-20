@@ -268,8 +268,9 @@ usage(void)
 	    "        conn child ipsecN reqid n (exclusive control required)\n"
 	    "    -s ipsec route-retire conn child ipsecN reqid n\n"
 	    "        (after unload, retire the staged file and idle clone)\n"
-	    "    -s ipsec route-address | route-unaddress conn child ipsecN reqid n\n"
+	    "    [-p] -s ipsec route-address | route-unaddress conn child ipsecN reqid n\n"
 	    "        inet local/31 inet6 local/127 linklocal fe80::id/64\n"
+	    "    -s ipsec route-replay conn child ipsecN reqid n\n"
 	    "    -s ipsec route-watch | route-unwatch conn child ipsecN reqid n\n"
 	    "    -s ipsec route-remove | route-sync conn child ipsecN reqid n\n"
 	    "    ipsec unconn | up | down name\n"
@@ -8479,6 +8480,7 @@ ipsec_route_verb(const char *verb)
 	    strcmp(verb, "route-transit") == 0 ||
 	    strcmp(verb, "route-address") == 0 ||
 	    strcmp(verb, "route-unaddress") == 0 ||
+	    strcmp(verb, "route-replay") == 0 ||
 	    strcmp(verb, "route-load") == 0 ||
 	    strcmp(verb, "route-initiate") == 0 ||
 	    strcmp(verb, "route-stop") == 0 ||

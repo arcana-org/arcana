@@ -353,11 +353,11 @@ publish(struct work *w, int dfd, const char *base, const struct ipsec_watch_db *
 	if (fsync(dfd) != 0) {
 		int step;
 
-		/* No address ioctl may start on an unsynced suspension.
-		 * Leave the visible marker for explicit inspection. */
+		/* Leave the scoped fence in place if either side of the
+		 * address transaction could not make its watch durable. */
 		if (barrier) {
-			error = "IPsec watch suspended but directory sync "
-			    "failed, inspect before changing addresses";
+			error = "IPsec watch directory sync failed, inspect "
+			    "before changing addresses";
 			goto published;
 		}
 		logmsg(LOG_WARNING, "IPsec watches published but directory "

@@ -454,6 +454,8 @@ void		 exec_set_env(struct work *, const char *, const char *);
 void		 exec_set_stdin(const char *, size_t);
 void		 exec_set_fds(int, int);
 const char	*tmp_dir(void);
+int		 run_exec_redacted(struct work *, char *const [], struct execres *,
+		    size_t);
 void		 exec_set_secret(bool);
 void		 exec_set_hide(const char *);
 void		 exec_set_watch(int);

@@ -65,7 +65,7 @@ struct window {
 };
 
 static int	run_exec_capture(struct work *, char *const [],
-		    struct execres *, size_t, bool);
+		    struct execres *, size_t, bool, size_t);
 
 static void
 window_put(struct window *win, const char *p, size_t len)
@@ -517,7 +517,7 @@ run_exec_max(struct work *w, char *const argv[], struct execres *res,
     size_t max)
 {
 
-	return (run_exec_capture(w, argv, res, max, false));
+	return (run_exec_capture(w, argv, res, max, false, SIZE_MAX));
 }
 
 /* Keep both dependency checks and the compiler's final diagnostics. */
@@ -525,12 +525,21 @@ int
 run_exec_build(struct work *w, char *const argv[], struct execres *res)
 {
 
-	return (run_exec_capture(w, argv, res, ARC_MAX_OUTPUT, true));
+	return (run_exec_capture(w, argv, res, ARC_MAX_OUTPUT, true, SIZE_MAX));
+}
+
+/* Keep the executable and the specified leading arguments in the trace. */
+int
+run_exec_redacted(struct work *w, char *const argv[], struct execres *res,
+    size_t visible)
+{
+
+	return (run_exec_capture(w, argv, res, ARC_MAX_OUTPUT, false, visible));
 }
 
 static int
 run_exec_capture(struct work *w, char *const argv[], struct execres *res,
-    size_t max, bool build)
+    size_t max, bool build, size_t visible)
 {
 	posix_spawn_file_actions_t	 fa;
 	posix_spawnattr_t		 sa;
@@ -604,7 +613,10 @@ run_exec_capture(struct work *w, char *const argv[], struct execres *res,
 
 	memset(res, 0, sizeof(*res));
 	targv = trace_argv(w, argv, &secret);
-	secret |= exec_private;
+	secret |= exec_private || visible != SIZE_MAX;
+	for (i = 1; targv[i] != NULL; i++)
+		if (i >= visible)
+			targv[i] = (char *)(uintptr_t)MASK_MARK;
 	cmdline = wvis(w, targv[0]);
 	for (i = 1; targv[i] != NULL; i++)
 		cmdline = wfmt(w, "%s %s", cmdline, wvis(w, targv[i]));
