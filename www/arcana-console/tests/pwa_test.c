@@ -17860,6 +17860,54 @@ part_forms_system(void)
 	dock_closed();
 }
 
+ATF_TC_WITH_CLEANUP(pwa_underlay_scope);
+ATF_TC_HEAD(pwa_underlay_scope, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "Overlay Quality charts require a "
+	    "known remote underlay");
+	atf_tc_set_md_var(tc, "timeout", "90");
+}
+ATF_TC_BODY(pwa_underlay_scope, tc)
+{
+
+	prologue(tc, 1);
+	put("wg.peers.wg0", "wg0\txTIBA5rboUvnH4htodjb6e697QjLERt1NAB4"
+	    "mZqp8Dg=\t(none)\t192.0.2.9:51820\t10.9.9.2/32\t0\t0\t0\t0\n");
+	run("window.scope = undefined; const fetch0 = window.fetch; "
+	    "window.fetch = (u, o) => { const path = String(u.url || u); "
+	    "if (!path.endsWith('/arcana-probe:probes/read')) "
+	    "return fetch0(u, o); const now = new Date().toISOString(); "
+	    "const target = { id: 'ul-wg0', address: '198.51.100.12', "
+	    "state: 'up', sample: [{time: now, delay: '10.0', ipdv: '1.0', "
+	    "loss: '0.0'}] }; if (scope !== undefined) "
+	    "target['local-only'] = scope; return Promise.resolve(new Response("
+	    "JSON.stringify({'arcana-probe:output': {probing: true, "
+	    "target: [target]}}), {headers: "
+	    "{'Content-Type': 'application/yang-data+json'}})); };");
+	click_when("button[data-act=select-network]", 10);
+	click_when(".netsect button.tab[data-arg=overlay]", 10);
+	click_when("button[data-act=ov-sub][data-arg=quality]", 10);
+	wait_js("document.querySelector('table.tq tbody').textContent."
+	    "includes('Probe scope unknown')", 25);
+	click_when("table.tq button[data-act=tq-pick]", 5);
+	wait_js("document.querySelectorAll('.tq-detail .tq-chart').length === 3",
+	    10);
+	ATF_CHECK(js_true("!document.querySelector('.tq-detail path.tq2')"));
+	run("window.scope = false;");
+	wait_js("document.querySelector('table.tq .tq-cell.st-up') && "
+	    "document.querySelector('.tq-detail path.tq2')", 20);
+	run("window.scope = true;");
+	wait_js("document.querySelector('table.tq tbody').textContent."
+	    "includes('Local only') && !document.querySelector("
+	    "'.tq-detail path.tq2')", 20);
+}
+ATF_TC_CLEANUP(pwa_underlay_scope, tc)
+{
+
+	browser_stop();
+}
+
 ATF_TC_WITH_CLEANUP(pwa_boot_environments);
 ATF_TC_HEAD(pwa_boot_environments, tc)
 {
@@ -20652,6 +20700,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pwa_pkg_busy_scope);
 	ATF_TP_ADD_TC(tp, pwa_pkg_vulnerable);
 	ATF_TP_ADD_TC(tp, pwa_forms_storage);
+	ATF_TP_ADD_TC(tp, pwa_underlay_scope);
 	ATF_TP_ADD_TC(tp, pwa_boot_environments);
 	ATF_TP_ADD_TC(tp, pwa_forms_system);
 	ATF_TP_ADD_TC(tp, pwa_forms_mail);

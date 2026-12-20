@@ -34,8 +34,9 @@ kept routes. A RESTCONF `arcana-jobs:submit` change has this form.
 ```
 
 Omit the gateway. Arcana preserves the route arguments and list position.
-It compares destinations numerically, so equivalent IPv6 spellings in
-the same FIB count as duplicate routes. It refuses ambiguous destinations,
+It compares destinations numerically, including separate netmasks and
+prefix lengths. Equivalent IPv6 spellings in the same FIB count as
+duplicate routes. It refuses unreadable or ambiguous destinations,
 occupied names, shadowed assignments and detected shell references. Use an explicit IPv4 or IPv6 /0 when
 both families have a named default. The boot edit has no confirmation
 timer. A failed save attempts to restore the original assignments in
@@ -54,10 +55,12 @@ The global `-F` now selects the ping routing table. An option after
 An individual live IPFW add preview under a custom boot script compares
 the ordered set 0 text without parsing the old snapshot. The candidate
 still goes through the native parser. Preview and safe add require
-the complete ordered listing through the default rule in set 31. A
-concurrent change in any set stops rollback before it can reorder
-same-number rules. Review the live listing if the job reports that it
-could not undo the change. Full apply retains its validation.
+an enabled set 0 and the complete ordered listing through the default
+rule in set 31. Safe add checks that every rule sharing the requested
+number can be replayed exactly. Choose an unused number if any peer
+fails that check. A concurrent change in any set stops rollback before
+it can reorder rules. Review the live listing if the job reports that
+it could not undo the change. Full apply retains its validation.
 
 Preview a live NAT64LSN creation with
 `arcanactl -n -s -W 300 -j edge ipfw set 1 nat64lsn demo create prefix4 192.0.2.0/28`.
@@ -95,8 +98,8 @@ same conversion when replaying listed rules.
 Underlay monitor reads report `local-only` when the target is loopback or
 the probing host or VNET owns the address. Missing means unknown.
 For a local WireGuard relay, enter the remote relay address in Overlay
-Quality. The view shows handshake age separately and omits local probes
-from remote charts. Existing monitor settings stay in place.
+Quality. The view shows handshake age separately.
+Its remote charts require a probe identified as remote. Existing monitor settings stay in place.
 
 ## Agent 0.352.59
 

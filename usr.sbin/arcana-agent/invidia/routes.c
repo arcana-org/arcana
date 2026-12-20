@@ -105,7 +105,7 @@ static bool
 kept_flag_arg(const char *f)
 {
 	static const char *const with[] = { "-fib", "-gateway", "-ifa",
-	    "-ifp", "-metric", "-weight", "-mtu", "-netmask", "-prefixlen",
+	    "-prefsrc", "-dst", "-ifp", "-metric", "-weight", "-mtu", "-netmask", "-prefixlen",
 	    "-expire", "-hopcount", "-sendpipe", "-recvpipe", "-ssthresh",
 	    "-rtt", "-rttvar", "-genmask", "-label" };
 	size_t	i;
@@ -116,20 +116,44 @@ kept_flag_arg(const char *f)
 	return (false);
 }
 
+/* Convert a contiguous numeric route(8) mask into a prefix length. */
+static int
+kept_mask_len(int af, const char *mask)
+{
+	unsigned char	 bytes[sizeof(struct in6_addr)];
+	int		 i, len, max;
+	bool		 zero;
+
+	if (inet_pton(af, mask, bytes) != 1)
+		return (-1);
+	max = af == AF_INET ? 32 : 128;
+	len = 0;
+	zero = false;
+	for (i = 0; i < max; i++) {
+		if ((bytes[i / 8] & (0x80 >> (i % 8))) == 0)
+			zero = true;
+		else if (zero)
+			return (-1);
+		else
+			len++;
+	}
+	return (len);
+}
+
 static bool
 kept_parse(struct work *w, const char *name, const char *value,
     struct kept *k)
 {
 	char		*copy, *it, *word, *arg;
-	const char	*dest, *first, *e;
+	const char	*dest, *first, *e, *mask, *prefix;
 	bool		 iface;
-	int		 af;
+	int		 af, len;
 
 	memset(k, 0, sizeof(*k));
 	k->name = name;
 	k->value = value;
 	k->kind = "gateway";
-	first = NULL;
+	first = mask = prefix = NULL;
 	iface = false;
 	copy = wstrdup(w, value);
 	for (it = copy; (word = strsep(&it, " \t")) != NULL; ) {
@@ -140,6 +164,10 @@ kept_parse(struct work *w, const char *name, const char *value,
 				first = word;
 			else if (k->gw == NULL)
 				k->gw = word;
+			else if (mask == NULL)
+				mask = word;
+			else
+				return (false);
 			continue;
 		}
 		if (strcmp(word, "-iface") == 0 || strcmp(word,
@@ -163,9 +191,35 @@ kept_parse(struct work *w, const char *name, const char *value,
 				return (false);
 		} else if (strcmp(word, "-gateway") == 0)
 			k->gw = arg;
+		else if (strcmp(word, "-dst") == 0 && first == NULL)
+			first = arg;
+		else if (strcmp(word, "-netmask") == 0 && mask == NULL)
+			mask = arg;
+		else if (strcmp(word, "-prefixlen") == 0 && prefix == NULL)
+			prefix = arg;
+		else if (strcmp(word, "-dst") == 0 ||
+		    strcmp(word, "-netmask") == 0 || strcmp(word, "-prefixlen") == 0)
+			return (false);
 	}
 	if (first == NULL || !parse_dest(w, first, &af, &dest))
 		return (false);
+	if (mask != NULL || prefix != NULL) {
+		/* Refuse statements with two independent masks. Their order
+		 * can affect route(8), and rename must identify one route. */
+		if (af == AF_UNSPEC || strchr(first, '/') != NULL ||
+		    (mask != NULL && prefix != NULL))
+			return (false);
+		if (mask != NULL)
+			len = kept_mask_len(af, mask);
+		else {
+			len = (int)strtonum(prefix, 0, af == AF_INET ? 32 : 128, &e);
+			if (e != NULL)
+				return (false);
+		}
+		if (len < 0)
+			return (false);
+		dest = len == 0 ? "default" : wfmt(w, "%s/%d", first, len);
+	}
 	k->dest = dest;
 	if (iface && k->gw != NULL)
 		k->kind = "interface";
@@ -264,8 +318,14 @@ route_rename(struct work *w, const char *dest, int af, uint32_t fib,
 			if (rc_read(w, wfmt(w, "%s%s", prefix, word), &v,
 			    errp) != 0)
 				return (-1);
-			if (v == NULL || !kept_parse(w, word, v, &k) ||
-			    k.fib != fib || !same_dest(w, k.dest, dest))
+			if (v == NULL)
+				continue;
+			if (!kept_parse(w, word, v, &k)) {
+				*errp = wfmt(w, "cannot identify the destination "
+				    "of %s%s", prefix, word);
+				return (-1);
+			}
+			if (k.fib != fib || !same_dest(w, k.dest, dest))
 				continue;
 			if (selected != NULL) {
 				*errp = wfmt(w, "multiple boot routes to %s in FIB "

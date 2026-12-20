@@ -41,7 +41,7 @@ be_list(struct work *w, const char **errp)
 	struct execres	 res;
 	ucl_object_t	*all, *o;
 	char		*text, *line, *name, *active, *mount, *used, *created;
-	size_t		 running = 0;
+	size_t		 running = 0, reboot = 0, once = 0;
 
 	if (!be_host(w)) {
 		*errp = "boot environments are available only on the FreeBSD host";
@@ -71,13 +71,27 @@ be_list(struct work *w, const char **errp)
 		created = strsep(&line, "\t");
 		if (name[0] == '\0' || active == NULL || active[0] == '\0' ||
 		    mount == NULL || mount[0] == '\0' || used == NULL ||
-		    created == NULL || line != NULL ||
-		    (strcmp(active, "-") != 0 &&
-		    active[strspn(active, "NRT")] != '\0') ||
-		    be_find(all, name) != NULL)
+		    used[0] == '\0' || created == NULL || created[0] == '\0' ||
+		    line != NULL || be_find(all, name) != NULL)
 			goto malformed;
-		if (strchr(active, 'N') != NULL)
-			running++;
+		if (strcmp(active, "-") != 0) {
+			const char *flag = active;
+
+			if (*flag == 'N') {
+				running++;
+				flag++;
+			}
+			if (*flag == 'R') {
+				reboot++;
+				flag++;
+			}
+			if (*flag == 'T') {
+				once++;
+				flag++;
+			}
+			if (*flag != '\0' || running > 1 || reboot > 1 || once > 1)
+				goto malformed;
+		}
 		o = ucl_object_typed_new(UCL_OBJECT);
 		ucl_object_insert_key(o, ucl_object_fromstring(name), "name",
 		    0, false);

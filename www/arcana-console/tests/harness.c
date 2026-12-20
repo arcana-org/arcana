@@ -1005,6 +1005,8 @@ start(const atf_tc_t *tc, int port, const char *webroot)
 	    /* Rules read back as ipfw writes them (ipfw -n), a line out
 	     * for a line in; set 0's rules listed; a script logged. */
 	    "'-n /dev/stdin') sed -e 's/^add //' -e 's/ all / ip /g' ;;\n"
+	    "'set show') printf 'enable'; printf ' %s' $(jot 31 0); "
+	    "printf '\\n' ;;\n"
 	    "'-S list') printf '00005 set 0 skipto 500 ip from any to any "
 	    "out\\n00020 set 0 call 9100 ip from any to any in\\n00200 set 0 "
 	    "check-state :default\\n01001 set 0 allow tcp from any to me6 22 "

@@ -16158,6 +16158,28 @@ route_rename_body()
 	atf_check cmp want got
 	atf_check cmp after rc.conf
 
+	# The destination includes the separate mask and prefix-length flags.
+	cat > rc.conf <<'EOF'
+static_routes="mask"
+route_mask="-net 198.51.100.0 -netmask 255.255.255.0 192.0.2.2 -fib 1"
+ipv6_static_routes="prefix"
+ipv6_route_prefix="-net 2001:db8:8:: -prefixlen 64 2001:db8::1 -fib 1"
+EOF
+	cp rc.conf masks.before
+	atf_check -s exit:1 -o match:'keeps no route' "$JGC" -c "$SOCK" \
+	    -F 1 route keep add 198.51.100.0 name wrong
+	atf_check cmp masks.before rc.conf
+	atf_check -o ignore "$JGC" -c "$SOCK" -F 1 route keep add \
+	    198.51.100.0/24 name v4
+	atf_check -o ignore "$JGC" -c "$SOCK" -F 1 route keep add \
+	    2001:db8:8::/64 name v6
+	sed -e 's/static_routes="mask"/static_routes="v4"/' \
+	    -e 's/^route_mask=/route_v4=/' \
+	    -e 's/static_routes="prefix"/static_routes="v6"/' \
+	    -e 's/^ipv6_route_prefix=/ipv6_route_v6=/' masks.before | sort > want
+	sort rc.conf > got
+	atf_check cmp want got
+
 	# Two named defaults need a family. An explicit /0 selects it.
 	cat > rc.conf <<'EOF'
 static_routes="v4"
@@ -16190,7 +16212,7 @@ route_rename_refuse_body()
 	local scenario
 
 	route_rename_setup
-	for scenario in empty unlisted listed duplicate expression reference newref; do
+	for scenario in empty unlisted listed duplicate masked expression reference newref; do
 		cp before rc.conf
 		case "$scenario" in
 		empty) echo 'route_new=""' >> rc.conf ;;
@@ -16198,6 +16220,9 @@ route_rename_refuse_body()
 		listed) sed -i '' 's/  old last/  old new last/' rc.conf ;;
 		duplicate)
 			echo 'route_alt="192.0.2.0/24 198.51.100.3 -fib 1"' >> rc.conf
+			sed -i '' 's/  old last/  old alt last/' rc.conf ;;
+		masked)
+			echo 'route_alt="-net 192.0.2.0 198.51.100.3 -netmask 255.255.255.0 -fib 1"' >> rc.conf
 			sed -i '' 's/  old last/  old alt last/' rc.conf ;;
 		expression) sed -i '' 's/-mtu 1400/-mtu $mtu/' rc.conf ;;
 		reference) echo 'another="$route_old"' >> rc.conf ;;
@@ -34485,7 +34510,7 @@ boot_environments_head()
 }
 boot_environments_body()
 {
-	local d
+	local d flags
 
 	d=$(pwd)
 	mkdir -p edge/etc
@@ -34540,6 +34565,19 @@ EOS
 	atf_check -o match:done "$JGC" -c "$SOCK" bectl destroy saved
 	atf_check -o match:'^trial[[:blank:]]RT' -o not-match:'^(idle|saved)[[:blank:]]' cat be.state
 
+	# Damaged and contradictory inventories cannot authorize a deletion.
+	cp be.state good.state
+	for flags in NN TN R T; do
+		cp good.state be.state
+		printf 'bad\t%s\t-\t1G\t2026-12-07 10:00\n' "$flags" >> be.state
+		atf_check -s exit:1 -o match:'ambiguous or incomplete' \
+		    "$JGC" -c "$SOCK" bectl destroy trial
+	done
+	cp good.state be.state
+	printf 'no-time\t-\t-\t1G\t\n' >> be.state
+	atf_check -s exit:1 -o match:'ambiguous or incomplete' \
+	    "$JGC" -c "$SOCK" bectl destroy trial
+	cp good.state be.state
 	touch broken-list
 	atf_check -s exit:1 -o match:'bectl list' "$JGC" -c "$SOCK" bectl destroy trial
 	touch unsupported
@@ -34872,7 +34910,7 @@ firewall_preview_head()
 }
 firewall_preview_body()
 {
-	local d id
+	local d id disabled
 
 	d=$(pwd)
 	mkdir -p edge/etc "edge$d/fw" shared sibling fw
@@ -34903,15 +34941,28 @@ case "$*" in
 "-n add "*bogus*) echo "invalid action bogus" >&2; exit 65 ;;
 "-n add "*) shift 2; echo "$*" ;;
 "-n /dev/stdin")
-	awk '/ extension$/ {
+	tee -a norm.input | awk '/ extension$/ {
 		print "Line " NR ": unrecognised option extension" > "/dev/stderr"
 		exit 65
 	}
-	{ sub(/^add /, ""); print }' ;;
+	{
+		sub(/^add /, "");
+		sub(/ ext6hdr frag /, " extension header: fragmentation ");
+		print
+	}' ;;
 "-q add "*) [ ! -f no-change ] || exit 0
 	shift 2; n=$1; shift; printf '%05d set 0 %s\n' "$n" "$*" >> live
 	sort -s -n -o live live ;;
 "-S list") [ ! -f refuse-list ] && cat live ;;
+"set show")
+	if [ -f disabled ]; then
+		printf 'disable 0 enable'
+		printf ' %s' $(jot 30 1)
+	else
+		printf 'enable'
+		printf ' %s' $(jot 31 0)
+	fi
+	printf '\n' ;;
 "-S list 45") grep '^00045 ' live ;;
 "-S list 46") grep '^00046 ' live ;;
 "-q /dev/stdin")
@@ -34958,6 +35009,52 @@ EOF
 	    "$JGC" -c "$SOCK" -j shared -n ipfw add 45 count ip from any to any
 	atf_check cmp live.before edge/live
 	atf_check test ! -e "edge$d/fw/kept.rules"
+	# The state of set 0 is checked even when the set has no rules yet.
+	touch edge/disabled
+	for disabled in occupied empty; do
+		if [ "$disabled" = occupied ]; then
+			sed 's/^00045/# DISABLED 00045/' live.before > edge/live
+		else
+			sed '/^00045/d' live.before > edge/live
+		fi
+		cp edge/live disabled.before
+		: > edge/fw.log
+		atf_check -o match:'would fail: .*set 0 is disabled' \
+		    -o not-match:'insert at' "$JGC" -c "$SOCK" -j edge -s -n \
+		    ipfw add 46 deny ip6 from any to any out
+		atf_check -s exit:1 -o match:'set 0 is disabled' "$JGC" -c "$SOCK" \
+		    -j edge -s ipfw add 46 deny ip6 from any to any out
+		atf_check -o not-match:'^-q ' cat edge/fw.log
+		atf_check cmp disabled.before edge/live
+	done
+	unlink edge/disabled
+	cp live.before edge/live
+	# Native argv accepts a literal # in a rule comment. A script replay
+	# would remove it, so refuse the safe add before touching its peers.
+	sed '1s/$/ \/\/ ticket #123/' live.before > edge/live
+	cp edge/live literal.before
+	: > edge/fw.log
+	atf_check -o match:'would fail: .*cannot replay same-number' \
+	    "$JGC" -c "$SOCK" -j edge -s -n ipfw add 45 deny ip6 from any to any out
+	atf_check -s exit:1 -o match:'choose an unused number' \
+	    "$JGC" -c "$SOCK" -j edge -s ipfw add 45 deny ip6 from any to any out
+	atf_check -o not-match:'^-q ' cat edge/fw.log
+	atf_check cmp literal.before edge/live
+	cp live.before edge/live
+	# Native listing labels may be longer than replay input. Bound the
+	# full rollback script, including the candidate, before the add.
+	awk 'BEGIN {
+		row = "deny ip6 from any to any extension header: fragmentation out // ";
+		for (j = 0; j < 700; j++)
+			row = row "x";
+		n = int((4194304 - 64) / (length(row) + 24)) + 1;
+		for (i = 0; i < n; i++)
+			print "00045 set 0 " row;
+	}' > edge/live
+	tail -1 live.before >> edge/live
+	atf_check -o match:'would fail: .*too many same-number' \
+	    "$JGC" -c "$SOCK" -j edge -s -n ipfw add 45 deny ip6 from any to any out
+	cp live.before edge/live
 	# A partial list cannot prove the insertion position.
 	sed '$d' live.before > edge/live
 	atf_check -o match:'would fail: .*incomplete' -o not-match:'insert at' \
@@ -34973,12 +35070,14 @@ EOF
 	    print "add 69 deny ip6 from any to any extension" }' > stale
 	cp stale "edge$d/fw/kept.rules"
 	: > edge/fw.log
+	: > edge/norm.input
 	atf_check -o match:'insert at position 2:' -o match:'drift' \
-	    -o not-match:'would fail|unrecognised option|/dev/stdin' \
+	    -o not-match:'would fail|unrecognised option' \
 	    "$JGC" -c "$SOCK" -s -n -j edge ipfw add 45 deny ip6 from any to any out
 	atf_check -o match:'would fail: .*invalid action bogus' \
 	    "$JGC" -c "$SOCK" -n -j edge ipfw add 45 bogus
-	atf_check -o match:'^-n add 45 deny ip6' -o not-match:'^-q |/dev/stdin' cat edge/fw.log
+	atf_check -o match:'^-n add 45 deny ip6' -o not-match:'^-q ' cat edge/fw.log
+	atf_check -o inline:'add 45 count ip from any to any\n' cat edge/norm.input
 	atf_check cmp live.before edge/live
 	atf_check cmp stale "edge$d/fw/kept.rules"
 	atf_check -o match:'would fail: .*Line 69: unrecognised option extension' \
@@ -35918,6 +36017,7 @@ case "\$*" in
 "-n -q "*) grep -q bogus "\$3" && { echo "ipfw: line 2: bad command bogus" >&2; exit 1; } ;;
 "-q add "*" refuse "*) echo "ipfw: unrecognised option refuse" >&2; exit 1 ;;
 "-n add "*) shift 2; echo "\$*" ;;
+"set show") printf 'enable'; printf ' %s' \$(jot 31 0); printf '\n' ;;
 "-q add "*) n="\${*#-q add }"; printf '%05d set 0 %s\n' "\${n%% *}" "\${n#* }" >> $(pwd)/live.rules ;;
 "list 1001") printf '01001 allow tcp from any to me6 22 in\n' ;;
 "set 0 nat64lsn n1 create "*) touch $(pwd)/lsn.created ;;

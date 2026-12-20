@@ -166,9 +166,12 @@ idle clone during cleanup.
 Retain an independent fallback task behind IPsec. Add a nonmutating
 L3 creation preview including its inverse. Stage the outer tunnel FIB
 (for example `tunnelfib 1`), fixed MTU and inner `/31` and `/127` together
-before bringing the interface up. Verify timed rollback, confirmed
-persistence and boot readback. Provide guarded removal after confirmation
-that checks the same clone and refuses a replacement or a link in use.
+before bringing the interface up. Stage those settings in one job so a
+pending confirmation cannot block a dependent edit. Verify timed rollback,
+confirmed persistence and boot readback. Provide guarded removal after
+confirmation that checks the same clone and refuses a replacement or a
+link in use. Exercise partial failures and host/VNET isolation first with
+fixtures.
 
 ### Other work
 
@@ -680,14 +683,6 @@ that checks the same clone and refuses a replacement or a link in use.
   ("one that died is not undone after"), so BIRD's next start reads a
   change nobody confirmed.  Safe mode takes an unconfirmed change back
   elsewhere: put the file back here too?
-- L3 Geneve fallback migration (after route-based IPsec). Support
-  nonmutating preview of creation and undo, plus safe, explicit removal
-  after a confirmed creation. Stage the complete interface in one job
-  so a pending confirmation cannot block dependent changes. Set outer
-  `tunnelfib=1`, the requested fixed MTU and inner IPv4 /31 and IPv6 /127
-  addresses before bringing the interface up. Verify each live effect,
-  timed rollback, conflict refusal and persistence across restart.
-  Exercise partial failures and host/VNET isolation with fixtures first.
 
 - Add optional syslog delivery for Arcana events. Cover severity and
   facility mapping, redaction, unavailable receivers and duplicate

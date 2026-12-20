@@ -9878,6 +9878,8 @@ tq_under_why(const struct tqend *e, const ucl_object_t *m, char *buf,
 		    e->carrier);
 		return (buf);
 	}
+	if (m != NULL && jget(m, "local-only") == NULL)
+		return ("Probe scope unknown");
 	return (NULL);
 }
 

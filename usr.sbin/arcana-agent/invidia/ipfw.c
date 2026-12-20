@@ -1934,6 +1934,8 @@ ipfw_title(const struct arc_job_spec *sp)
  * refuses a line of it after all.
  */
 #define	SCRIPT_MAX	(4 * 1024 * 1024)	/* a ruleset, for ipfw -n */
+#define	SCRIPT_OVERHEAD	64
+#define	SCRIPT_RULE_OVERHEAD 24
 
 struct liverule {
 	long		 num;
@@ -2047,7 +2049,7 @@ ipfw_norm(struct work *w, int n, const long *nums, const char *const *texts,
 			    "ipfw reads as a comment in a script", nums[i]);
 			return (-1);
 		}
-		len += strlen(texts[i]) + 24;
+		len += strlen(texts[i]) + SCRIPT_RULE_OVERHEAD;
 	}
 	if (len > SCRIPT_MAX) {
 		*errp = "too many rules to check at once";
@@ -2202,9 +2204,9 @@ live_redo(struct work *w, long num, const struct liverule *lv, int nl,
 	texts = wcalloc(w, (size_t)nl + 2, sizeof(*texts));
 	out = wcalloc(w, (size_t)nl + 2, sizeof(*out));
 	n = 0;
-	len = 64;
+	len = SCRIPT_OVERHEAD;
 	for (i = 0; i < nl; i++) {
-		len += strlen(lv[i].text) + 24;
+		len += strlen(lv[i].text) + SCRIPT_RULE_OVERHEAD;
 		if (i == drop)
 			continue;
 		nums[n] = num;
@@ -2213,7 +2215,7 @@ live_redo(struct work *w, long num, const struct liverule *lv, int nl,
 	if (words != NULL) {
 		nums[n] = to;
 		texts[n++] = words;
-		len += strlen(words) + 24;
+		len += strlen(words) + SCRIPT_RULE_OVERHEAD;
 	}
 	if (ipfw_norm(w, n, nums, texts, out, &e) != 0) {
 		*errp = wfmt(w, "ipfw does not take %s, so nothing was "
@@ -4154,6 +4156,97 @@ preview_drift(struct work *w, const char *live, char *kept)
 	return ("numbered set 0 rule text matches in order");
 }
 
+/*
+ * The ordered listing has no disabled marker for a set with no rules.
+ * Each set except the reserved one appears in ipfw set show.
+ */
+static const char *
+add_set_ready(struct work *w)
+{
+	const char	*argv[] = { opts.ipfw_bin, "set", "show", NULL };
+	struct execres	 res;
+	const char	*err;
+	char		*text, *word;
+	uint32_t	 seen = 0, enabled = 0, bit;
+	int		 state = -1;
+	long		 n;
+
+	if (run_read_max(w, __DECONST(char **, argv), &res, 512) == 0 &&
+	    !res.truncated &&
+	    res.errlen == 0 && res.outlen > 0 &&
+	    res.out[res.outlen - 1] == '\n' &&
+	    memchr(res.out, '\0', res.outlen) == NULL) {
+		text = wstrndup(w, res.out, res.outlen);
+		while ((word = strsep(&text, " \n")) != NULL) {
+			if (*word == '\0')
+				continue;
+			if (strcmp(word, "enable") == 0 ||
+			    strcmp(word, "disable") == 0) {
+				state = strcmp(word, "enable") == 0;
+				continue;
+			}
+			if (state == -1 || !isdigit((unsigned char)word[0]))
+				break;
+			n = strtonum(word, 0, 30, &err);
+			if (err != NULL)
+				break;
+			bit = UINT32_C(1) << n;
+			if ((seen & bit) != 0)
+				break;
+			seen |= bit;
+			if (state)
+				enabled |= bit;
+		}
+		if (word == NULL && seen == UINT32_C(0x7fffffff))
+			return ((enabled & 1) != 0 ? NULL :
+			    "live IPFW set 0 is disabled");
+	}
+	return ("could not verify the enabled state of live IPFW set 0");
+}
+
+/* A same-number rollback has to replay the existing peers verbatim. */
+static const char *
+preflight_add_peers(struct work *w, const struct ipfw_add_plan *p, long num)
+{
+	const char	*peer, *end, **input, **text, **out, *err;
+	long		*nums;
+	size_t		 len;
+	int		 i;
+
+	if (p->npeers == 0)
+		return (NULL);
+	input = wcalloc(w, p->npeers, sizeof(*input));
+	text = wcalloc(w, p->npeers, sizeof(*text));
+	out = wcalloc(w, p->npeers, sizeof(*out));
+	nums = wcalloc(w, p->npeers, sizeof(*nums));
+	peer = p->peers;
+	/* live_redo also keeps space for the original rules and the
+	 * new rule, in case it has to restore the whole group. */
+	len = SCRIPT_OVERHEAD + strlen(p->words) + SCRIPT_RULE_OVERHEAD;
+	for (i = 0; i < p->npeers; i++) {
+		peer = strchr(peer, ' ') + (sizeof(" set 0 ") - 1);
+		end = strchr(peer, '\n');
+		len += (size_t)(end - peer) + SCRIPT_RULE_OVERHEAD;
+		if (len > SCRIPT_MAX)
+			return ("too many same-number rules to replay; choose an "
+			    "unused number");
+		text[i] = wstrndup(w, peer, end - peer);
+		if ((input[i] = rule_input(w, text[i])) == NULL)
+			return ("cannot replay a same-number rule; choose an unused "
+			    "number");
+		nums[i] = num;
+		peer = end + 1;
+	}
+	if (ipfw_norm(w, p->npeers, nums, input, out, &err) != 0)
+		return (wfmt(w, "cannot replay same-number rules: %s; choose an "
+		    "unused number", err));
+	for (i = 0; i < p->npeers; i++)
+		if (strcmp(text[i], out[i]) != 0)
+			return ("same-number rule changes when replayed; choose an "
+			    "unused number");
+	return (NULL);
+}
+
 /* The parser's wording is what a subsequent -S list must show. */
 static const char *
 plan_add(struct work *w, struct ipfw_add_plan *p, long num,
@@ -4186,6 +4279,8 @@ plan_add(struct work *w, struct ipfw_add_plan *p, long num,
 	    " (custom policy, the kept file may not be loaded)" : "");
 	if (managed && !custom)
 		return ("managed-add requires a custom boot policy");
+	if ((e = add_set_ready(w)) != NULL)
+		return (e);
 	if ((p->before = ipfw_ordered_rules(w)) == NULL)
 		return ("incomplete or unreadable ordered live rules before the add");
 	previous = 0;
@@ -4194,8 +4289,12 @@ plan_add(struct work *w, struct ipfw_add_plan *p, long num,
 	at = p->before;
 	for (line = p->before; *line != '\0'; line = next) {
 		next = strchr(line, '\n') + 1;
-		if (strncmp(line, "# DISABLED ", 11) == 0)
+		if (strncmp(line, "# DISABLED ", 11) == 0) {
 			line += 11;
+			(void)strtol(line, &end, 10);
+			if (strncmp(end, " set 0 ", 7) == 0)
+				return ("live IPFW set 0 is disabled");
+		}
 		n = strtol(line, &end, 10);
 		if (managed) {
 			live[n] = previous == n ? NULL : rule_input(w,
@@ -4217,6 +4316,8 @@ plan_add(struct work *w, struct ipfw_add_plan *p, long num,
 			at = next;
 		}
 	}
+	if (safe && (e = preflight_add_peers(w, p, num)) != NULL)
+		return (e);
 	add = wfmt(w, "%05ld set 0 %s", num, words);
 	p->after = wfmt(w, "%.*s%s\n%s", (int)(at - p->before), p->before,
 	    add, at);
