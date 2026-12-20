@@ -465,6 +465,10 @@ module: arcana-jobs
     |  |     |  |     +---w address    string
     |  |     |  |     +---w port?      uint32
     |  |     |  |     +---w seconds?   uint32
+    |  |     |  +--:(boot-environment)
+    |  |     |  |  +---w boot-environment!
+    |  |     |  |     +---w verb    enumeration
+    |  |     |  |     +---w args*   string
     |  |     |  +--:(freebsd-build)
     |  |     |     +---w freebsd-build!
     |  |     |        +---w kernconf       string
@@ -882,6 +886,10 @@ module: arcana-jobs
        |  |  |  |     +---w address    string
        |  |  |  |     +---w port?      uint32
        |  |  |  |     +---w seconds?   uint32
+       |  |  |  +--:(boot-environment)
+       |  |  |  |  +---w boot-environment!
+       |  |  |  |     +---w verb    enumeration
+       |  |  |  |     +---w args*   string
        |  |  |  +--:(freebsd-build)
        |  |  |     +---w freebsd-build!
        |  |  |        +---w kernconf       string

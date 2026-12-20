@@ -257,11 +257,15 @@ sv_conv(const ucl_object_t *o)
 {
 	static const char *const pmap[] = { "name", "name", "default-value",
 	    "default", "value", "value", NULL };
-	const ucl_object_t	*h = jget(o, "host");
+	const ucl_object_t	*h = jget(o, "host"), *v;
 	ucl_object_t		*r, *l;
 
 	r = h != NULL ? undash(h) : ucl_object_typed_new(UCL_OBJECT);
 	put(r, "files", by_name(jget(o, "file"), NULL));
+	if ((v = jget(o, "boot-environments-available")) != NULL)
+		put(r, "boot-environments-available", ucl_object_copy(v));
+	if ((v = jget(o, "boot-environment")) != NULL)
+		put(r, "boot-environment", ucl_object_copy(v));
 	l = ucl_object_typed_new(UCL_OBJECT);
 	if (jget(h, "linux.enabled") != NULL)
 		put(l, "enabled", ucl_object_copy(jget(h, "linux.enabled")));
@@ -654,6 +658,107 @@ view_rctl(struct html *h, const ucl_object_t *o, struct server *s)
 	    "what is limited now below", 6);
 }
 
+/* The host's bectl inventory. A reserved environment can be activated
+ * but its name and data cannot be taken away here. */
+static bool
+bootenv_idle(const ucl_object_t *o)
+{
+	const char	*active = jstr(o, "active"), *mount = jstr(o, "mountpoint");
+
+	return (active != NULL && mount != NULL && strcmp(active, "-") == 0 &&
+	    strcmp(mount, "-") == 0);
+}
+
+static void
+bootenv_button(struct html *h, const char *act, const char *name,
+    const char *text)
+{
+
+	h_raw(h, "<button class=\"ghost small\"");
+	h_attr(h, "data-act", act);
+	h_attr(h, "data-arg", name);
+	h_raw(h, ">");
+	h_txt(h, text);
+	h_raw(h, "</button> ");
+}
+
+static void
+view_bootenv(struct html *h, const ucl_object_t *system)
+{
+	const ucl_object_t	*list, *o;
+	ucl_object_iter_t	 it = NULL;
+	const char		*name, *active, *mount;
+	bool			 idle, rename = false;
+
+	if (jget(system, "boot-environments-available") == NULL)
+		return;
+	h_raw(h, "<h3 class=\"secsub\">Boot environments</h3>");
+	if (!jbool(system, "boot-environments-available")) {
+		h_raw(h, "<p class=\"dim\">ZFS boot environments are unavailable "
+		    "on this device.</p>");
+		return;
+	}
+	list = jget(system, "boot-environment");
+	h_raw(h, "<table><thead><tr><th>Name</th><th>Boot status</th>"
+	    "<th>Mounted at</th><th>Used</th><th>Created</th><th>Actions</th>"
+	    "</tr></thead><tbody>");
+	while ((o = ucl_object_iterate(list, &it, true)) != NULL) {
+		name = jstr(o, "name");
+		active = jstr(o, "active");
+		mount = jstr(o, "mountpoint");
+		if (name == NULL || active == NULL || mount == NULL)
+			continue;
+		idle = bootenv_idle(o);
+		rename |= idle;
+		h_raw(h, "<tr><th scope=\"row\">");
+		h_txt(h, name);
+		h_raw(h, "</th><td>");
+		if (strchr(active, 'N') != NULL)
+			h_raw(h, "<span class=\"chip st-up\">Running</span> ");
+		if (strchr(active, 'R') != NULL)
+			h_raw(h, "<span class=\"chip\">Default</span> ");
+		if (strchr(active, 'T') != NULL)
+			h_raw(h, "<span class=\"chip\">One boot</span> ");
+		if (strcmp(active, "-") == 0)
+			h_raw(h, "Inactive");
+		h_raw(h, "</td><td>");
+		h_txt(h, mount);
+		h_raw(h, "</td><td>");
+		h_txt(h, jstr(o, "used"));
+		h_raw(h, "</td><td>");
+		h_txt(h, jstr(o, "created"));
+		h_raw(h, "</td><td>");
+		if (strchr(active, 'R') == NULL)
+			bootenv_button(h, "sv-be-default", name, "Set default");
+		if (strchr(active, 'T') == NULL)
+			bootenv_button(h, "sv-be-once", name, "Boot once");
+		if (idle)
+			bootenv_button(h, "sv-be-delete", name, "Delete");
+		h_raw(h, "</td></tr>");
+	}
+	h_raw(h, "</tbody></table><form class=\"secform\" data-form=\"sv-be-create\">"
+	    "<label>New environment name <input name=\"name\" maxlength=\"64\" "
+	    "spellcheck=\"false\" required></label>"
+	    "<button type=\"submit\">Create from running environment</button></form>");
+	if (!rename)
+		return;
+	h_raw(h, "<form class=\"secform\" data-form=\"sv-be-rename\">"
+	    "<label>Environment <select name=\"name\" required>");
+	it = NULL;
+	while ((o = ucl_object_iterate(list, &it, true)) != NULL) {
+		if (!bootenv_idle(o) || (name = jstr(o, "name")) == NULL)
+			continue;
+		h_raw(h, "<option");
+		h_attr(h, "value", name);
+		h_raw(h, ">");
+		h_txt(h, name);
+		h_raw(h, "</option>");
+	}
+	h_raw(h, "</select></label><label>New name <input name=\"new\" maxlength=\"64\" "
+	    "spellcheck=\"false\" required></label>"
+	    "<button type=\"submit\">Rename</button></form>");
+}
+
 void
 view_system(struct html *h, struct server *s)
 {
@@ -689,6 +794,7 @@ view_system(struct html *h, struct server *s)
 	if ((o = data(h, s)) == NULL)
 		return;
 	h_raw(h, "<section class=\"sysview\">");
+	view_bootenv(h, o);
 	view_ntp(h, o);
 	view_linux(h, o);
 	view_svcj(h, o);
@@ -1198,6 +1304,21 @@ sysview_form(const char *form, const ucl_object_t *f)
 		return (false);
 	if ((s = sv_server()) == NULL)
 		return (true);
+	if (strcmp(form, "sv-be-create") == 0 ||
+	    strcmp(form, "sv-be-rename") == 0) {
+		bool rename = strcmp(form, "sv-be-rename") == 0;
+
+		w[0] = jstr(f, "name");
+		w[1] = jstr(f, "new");
+		if (sv_where(s)[0] != '\0' || w[0] == NULL || w[0][0] == '\0' ||
+		    (rename && (w[1] == NULL || w[1][0] == '\0')))
+			toast(true, "Enter a boot environment name on the host");
+		else
+			send_words(s, "boot-environment", rename ? "rename" :
+			    "create", w, rename ? 2 : 1, NULL, rename ?
+			    "Rename boot environment" : "Create boot environment");
+		return (true);
+	}
 	if (strcmp(form, "sv-file") == 0) {
 		send_file(s, jstr(f, "file"), jstr(f, "text"));
 		return (true);
@@ -1419,6 +1540,31 @@ sysview_action(const char *act, const char *arg, const char *value)
 		return (true);
 	if ((s = sv_server()) == NULL)
 		return (true);
+	if (strncmp(act, "sv-be-", 6) == 0) {
+		if (sv_where(s)[0] != '\0' || arg == NULL || arg[0] == '\0')
+			return (true);
+		w[0] = arg;
+		if (strcmp(act, "sv-be-default") == 0)
+			send_words(s, "boot-environment", "activate", w, 1, NULL,
+			    "Set default boot environment");
+		else if (strcmp(act, "sv-be-once") == 0)
+			send_words(s, "boot-environment", "activate-once", w, 1,
+			    NULL, "Select boot environment for one boot");
+		else if (strcmp(act, "sv-be-delete") == 0) {
+			snprintf(a, sizeof(a), "Permanently delete %s from %s? "
+			    "FreeBSD may also remove its automatically created "
+			    "origin snapshot.", arg, s->name);
+			confirm("Delete boot environment", a, "Delete", true,
+			    arg, "sv-be-delete-yes", arg, s->id);
+		} else if (strcmp(act, "sv-be-delete-yes") == 0) {
+			if (value != NULL && strcmp(value, s->id) == 0)
+				send_words(s, "boot-environment", "destroy", w, 1,
+				    NULL, "Delete boot environment");
+			else
+				toast(true, "The selected device changed");
+		}
+		return (true);
+	}
 	if (strcmp(act, "sv-retry") == 0) {
 		refresh_system(s, true);
 		render();

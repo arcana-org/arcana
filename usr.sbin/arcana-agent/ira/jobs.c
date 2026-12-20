@@ -2570,6 +2570,9 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 		ok = do_l2_job(w, sp, sp->safe ? &j->l2_change : NULL,
 		    &error) == 0;
 		break;
+	case ARC_JOB_KIND_BOOT_ENVIRONMENT:
+		ok = do_bootenv_job(w, sp, &error) == 0;
+		break;
 	case ARC_JOB_KIND_ZFS:
 	case ARC_JOB_KIND_ZPOOL:
 	case ARC_JOB_KIND_MOUNT:
@@ -3542,6 +3545,10 @@ dry_refusal(struct work *w, const struct arc_job_spec *sp, bool undo)
 		/* A vhid set by the helper, an address by ifconfig, rc.conf
 		 * by sysrc: each said; their undo the same. */
 		return (NULL);
+	case ARC_JOB_KIND_BOOT_ENVIRONMENT:
+		if (!undo)
+			return (NULL);
+		break;
 	case ARC_JOB_KIND_ZFS:
 	case ARC_JOB_KIND_ZPOOL:
 		/* Those that only build an argv (storage_argv()), checked

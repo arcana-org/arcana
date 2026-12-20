@@ -344,6 +344,10 @@ check_spec(const struct arc_job_spec *sp, int *error)
 		if (sp->parent != NULL && !valid_ifname(sp->parent))
 			return ("invalid interface name");
 		break;
+	case ARC_JOB_KIND_BOOT_ENVIRONMENT:
+		if ((e = bootenv_check(sp)) != NULL)
+			return (e);
+		break;
 	case ARC_JOB_KIND_ZFS:
 	case ARC_JOB_KIND_ZPOOL:
 	case ARC_JOB_KIND_MOUNT:

@@ -303,6 +303,7 @@ usage(void)
 	    "    clamav mirrors mirror ... | start\n"
 	    "    netstore [nfs | iscsi | hast]\n"
 	    "    system [file | host]\n"
+	    "    bectl [list | create name | activate [-t] name | rename old new | destroy name]\n"
 	    "    smtpd\n"
 	    "    smtpd conf form.json | table name file | enable yes|no |\n"
 	    "        pause|resume mta|mda|smtp | schedule|remove id|all | update name\n"
@@ -6029,6 +6030,41 @@ cmd_system(cbl_conn *conn, int argc, char **argv)
 	return (ydata_out("system", error, data, ebuf));
 }
 
+/* The host's boot environments, and changes through guarded jobs. */
+static int
+cmd_bectl(cbl_conn *conn, int argc, char **argv)
+{
+	struct arc_job_spec	 sp;
+	ucl_object_t		*data;
+	const char		*names[] = { "boot-environments" };
+	char			 ebuf[256];
+	int			 error, first = 2;
+
+	if (netjail != NULL)
+		xo_errx(2, "bectl manages boot environments on the host");
+	if (argc == 1 || (argc == 2 && strcmp(argv[1], "list") == 0)) {
+		ytold_begin(conn);
+		error = yr_system(conn, NULL, names, nitems(names), &data, ebuf,
+		    sizeof(ebuf));
+		return (ydata_out("bectl", error, data, ebuf));
+	}
+	memset(&sp, 0, sizeof(sp));
+	sp.has_kind = true;
+	sp.kind = ARC_JOB_KIND_BOOT_ENVIRONMENT;
+	sp.verb = argv[1];
+	if (argc > 2 && strcmp(sp.verb, "activate") == 0 &&
+	    strcmp(argv[2], "-t") == 0) {
+		sp.verb = "activate-once";
+		first++;
+	}
+	if (argc <= first)
+		usage();
+	sp.names.v = (const char *const *)(uintptr_t)&argv[first];
+	sp.names.n = (size_t)(argc - first);
+	sp.safe = safe;
+	return (submit(conn, &sp));
+}
+
 /* geom class subcommand [word ...] [-P passfile]: geom(8), a job; a
  * GELI passphrase read from passfile. */
 static int
@@ -9137,6 +9173,7 @@ main(int argc, char *argv[])
 		static const char *const dryable[] = { "start", "stop",
 		    "restart", "kill", "enable", "disable", "service",
 		    "interface", "route", "neigh", "sysctl", "kmod", "reboot",
+		    "bectl",
 		    "job-cancel", "pkg-upgrade", "pkg-install",
 		    "pkg-audit-fetch", "pkg-bootstrap", "instance-restart",
 		    "sslproxy", "zfs",
@@ -9314,6 +9351,8 @@ main(int argc, char *argv[])
 		rc = cmd_monitor(conn, argc, argv);
 	else if (strcmp(argv[0], "system") == 0)
 		rc = cmd_system(conn, argc, argv);
+	else if (strcmp(argv[0], "bectl") == 0)
+		rc = cmd_bectl(conn, argc, argv);
 	else if (strcmp(argv[0], "geom") == 0)
 		rc = cmd_geom(conn, argc, argv);
 	else if (strcmp(argv[0], "sysfile") == 0)

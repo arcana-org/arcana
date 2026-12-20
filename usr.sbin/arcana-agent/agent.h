@@ -46,6 +46,7 @@
 #define	PATH_KLDLOAD_BIN	"/sbin/kldload"
 #define	PATH_KLDUNLOAD_BIN	"/sbin/kldunload"
 #define	PATH_ZFS_BIN		"/sbin/zfs"
+#define	PATH_BECTL_BIN		"/sbin/bectl"
 #define	PATH_GPART_BIN		"/sbin/gpart"
 #define	PATH_CAMCONTROL_BIN	"/sbin/camcontrol"
 #define	PATH_MOUNT_BIN		"/sbin/mount"
@@ -155,6 +156,7 @@ struct opts {
 	const char	*kldload_bin;
 	const char	*kldunload_bin;
 	const char	*zfs_bin;
+	const char	*bectl_bin;
 	const char	*gpart_bin;
 	const char	*camcontrol_bin;
 	const char	*mount_bin;
@@ -1676,6 +1678,12 @@ char		*geom_title(const struct arc_job_spec *);
 int		 do_geom_job(struct work *, const struct arc_job_spec *,
 		    const char **);
 struct ucl_object_s *geom_classes_json(struct work *);
+/* superbia/bootenv.c: the host's boot environments. */
+void		 bootenv_read(struct work *, struct ucl_object_s *);
+const char	*bootenv_check(const struct arc_job_spec *);
+int		 do_bootenv_job(struct work *, const struct arc_job_spec *,
+		     const char **);
+
 /* superbia/sysfiles.c: the system's own configuration files. */
 void		 do_system(struct work *, const char *const *, size_t,
 		    struct json_rsp *);

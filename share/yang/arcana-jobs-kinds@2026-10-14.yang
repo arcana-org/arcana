@@ -199,6 +199,9 @@ submodule arcana-jobs-kinds {
       enum freebsd-build {
         value 58;
       }
+      enum boot-environment {
+        value 59;
+      }
     }
     description
       "A kind of job, by its number in arcana.yaml's job-kind.";
@@ -2461,6 +2464,32 @@ submodule arcana-jobs-kinds {
             type uint32;
             description
               "Duration in seconds";
+          }
+        }
+      }
+      case boot-environment {
+        container boot-environment {
+          presence
+            "This kind of job.";
+          description
+            "A ZFS boot environment (destroys: verb=destroy)";
+          leaf verb {
+            type enumeration {
+              enum create;
+              enum activate;
+              enum activate-once;
+              enum rename;
+              enum destroy;
+            }
+            mandatory true;
+            description
+              "Verb";
+          }
+          leaf-list args {
+            type string;
+            ordered-by user;
+            description
+              "Arguments";
           }
         }
       }

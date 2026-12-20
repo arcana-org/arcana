@@ -24,7 +24,7 @@ module arcana-system {
      tree and classes, GELI, periodic(8)'s variables, rc.conf's
      service jails, racct, the hardening sysctls and dma(8)'s smart
      host.  A running jail's own daemons' files and settings by the
-     read's jail.  Changes are jobs of kind sysfile and geom.  The system
+     read's jail.  Changes are jobs of kind sysfile, geom and boot-environment.  The system
      operation of arcana.yaml converted (Y-3); ietf-ntp (RFC 9249)
      is what NTP's part would be once ntp.conf is written from a
      model.";
@@ -63,8 +63,9 @@ module arcana-system {
         leaf-list name {
           type string;
           description
-            "The files by name, and host for the host's settings;
-             none, all.";
+            "The files by name, host for the host's settings, or
+             boot-environments for the host's ZFS boot environments.
+             With no names, read all.";
         }
         leaf jail {
           type string;
@@ -77,6 +78,33 @@ module arcana-system {
         }
       }
       output {
+        leaf boot-environments-available {
+          type boolean;
+          description
+            "Whether the host has a readable ZFS boot environment inventory.";
+        }
+        list boot-environment {
+          key "name";
+          description
+            "The native boot environment listing on the host.";
+          leaf name {
+            type string;
+          }
+          leaf active {
+            type string;
+            description
+              "N for running, R for next reboot, T for one boot, or -.";
+          }
+          leaf mountpoint {
+            type string;
+          }
+          leaf used {
+            type string;
+          }
+          leaf created {
+            type string;
+          }
+        }
         list file {
           key "name";
           description

@@ -75,6 +75,7 @@ struct opts opts = {
 	.kldload_bin = PATH_KLDLOAD_BIN,
 	.kldunload_bin = PATH_KLDUNLOAD_BIN,
 	.zfs_bin = PATH_ZFS_BIN,
+	.bectl_bin = PATH_BECTL_BIN,
 	.gpart_bin = PATH_GPART_BIN,
 	.camcontrol_bin = PATH_CAMCONTROL_BIN,
 	.mount_bin = PATH_MOUNT_BIN,
@@ -160,7 +161,7 @@ enum { OPT_ROOT = 1000, OPT_BIRD_WATCH, OPT_SCTP_ALSO, OPT_TELEGRAM_API,
     OPT_SMTPD_CONF, OPT_SMTPD_DIR, OPT_PKG_IDLE, OPT_JOBS_CONF,
     OPT_SPEEDER_LOG, OPT_SSLPROXY_CONF, OPT_SSLPROXY_DIR, OPT_SSLPROXY_WATCH, OPT_SMTPD_WATCH, OPT_NACM, OPT_SUBSCRIPTIONS,
     OPT_RTADVCTL, OPT_FEATURES, OPT_STAMP_PORT,
-    OPT_STAMP_CLOCK, OPT_STAMPD_KEYS, OPT_ROUTES_CACHE, OPT_BUILD_USER,
+    OPT_STAMP_CLOCK, OPT_STAMPD_KEYS, OPT_ROUTES_CACHE, OPT_BUILD_USER, OPT_BECTL,
     OPT_BMP_PORT, OPT_ARCHIVE, OPT_PFKEY, OPT_TERMINAL_LOGIN,
     OPT_TERMINAL_IDLE, OPT_REPO_REACH, OPT_RC_SUBR, OPT_DEV, OPT_DEVD_PIPE,
     OPT_ALLOC_FAULT, OPT_TERMINAL_USERS, OPT_TERMINAL_GETENT,
@@ -197,6 +198,7 @@ static const struct option longopts[] = {
 	{ "subscriptions", required_argument, NULL, OPT_SUBSCRIPTIONS },
 	/* Whom a build runs as, a user nothing else is (build.c). */
 	{ "build-user", required_argument, NULL, OPT_BUILD_USER },
+	{ "bectl", required_argument, NULL, OPT_BECTL },
 	/* Of hello's features, those named: an agent before the others,
 	 * as a test of what a console sends it has it. */
 	{ "features", required_argument, NULL, OPT_FEATURES },
@@ -727,6 +729,9 @@ main(int argc, char *argv[])
 			break;
 		case OPT_NACM:
 			opts.nacm_file = optarg;
+			break;
+		case OPT_BECTL:
+			opts.bectl_bin = optarg;
 			break;
 		case OPT_BUILD_USER:
 			opts.build_user = optarg;

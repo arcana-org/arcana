@@ -34478,6 +34478,78 @@ EOS
 	chmod +x fake-sysctl
 }
 
+atf_test_case boot_environments cleanup
+boot_environments_head()
+{
+	atf_set descr "Host boot environments listed and changed by guarded bectl jobs"
+}
+boot_environments_body()
+{
+	local d
+
+	d=$(pwd)
+	mkdir -p edge/etc
+	printf 'edge 7 new %s/edge\n' "$d" > jails
+	{
+		printf 'running\tN\t/\t3G\t2026-12-01 10:00\n'
+		printf 'next\tR\t-\t2G\t2026-12-02 10:00\n'
+		printf 'once\tT\t-\t1G\t2026-12-03 10:00\n'
+		printf 'mounted\t-\t/mnt/boot env\t1G\t2026-12-04 10:00\n'
+		printf 'idle\t-\t-\t1G\t2026-12-05 10:00\n'
+	} > be.state
+	cat > fake-bectl <<'EOS'
+#!/bin/sh
+case "$*" in
+check) [ ! -e unsupported ] ;;
+'list -H') [ ! -e broken-list ] && cat be.state ;;
+'create trial')
+	printf 'trial\t-\t-\t32K\t2026-12-06 10:00\n' >> be.state ;;
+'activate -t trial')
+	sed -i '' -e 's/^once[[:blank:]]T/once	-/' -e 's/^trial[[:blank:]]-/trial	T/' be.state ;;
+'activate trial')
+	sed -i '' -e 's/^next[[:blank:]]R/next	-/' -e 's/^trial[[:blank:]]T/trial	RT/' be.state ;;
+'rename idle saved') sed -i '' 's/^idle[[:blank:]]/saved	/' be.state ;;
+'destroy saved') sed -i '' '/^saved[[:blank:]]/d' be.state ;;
+*) printf 'unexpected bectl command\n' >&2; exit 99 ;;
+esac
+EOS
+	chmod +x fake-bectl
+	export FAKESYSCTL="security.jail.jailed=0"
+	DAEMON_ARGS="--bectl $d/fake-bectl"
+	start_daemon
+	atf_check -o match:'"mountpoint":"/mnt/boot env"' -o match:'"name":"running"' \
+	    "$JGC" -c "$SOCK" bectl list
+	cp be.state original
+	atf_check -o match:'bectl.*create.*trial' -o match:'not run' \
+	    "$JGC" -n -c "$SOCK" bectl create trial
+	atf_check cmp original be.state
+	for name in running next once mounted; do
+		atf_check -s exit:1 -o match:'active|selected|mounted' \
+		    "$JGC" -c "$SOCK" bectl destroy "$name"
+	done
+	atf_check -s exit:1 -o match:'occupied' "$JGC" -c "$SOCK" bectl create idle
+	atf_check -s exit:1 -o match:'occupied' "$JGC" -c "$SOCK" bectl rename idle next
+	atf_check -s exit:2 -o ignore -e match:'host' \
+	    "$JGC" -j edge -c "$SOCK" bectl create trial
+	atf_check cmp original be.state
+
+	atf_check -o match:done "$JGC" -c "$SOCK" bectl create trial
+	atf_check -o match:done "$JGC" -c "$SOCK" bectl activate -t trial
+	atf_check -o match:done "$JGC" -c "$SOCK" bectl activate trial
+	atf_check -o match:done "$JGC" -c "$SOCK" bectl rename idle saved
+	atf_check -o match:done "$JGC" -c "$SOCK" bectl destroy saved
+	atf_check -o match:'^trial[[:blank:]]RT' -o not-match:'^(idle|saved)[[:blank:]]' cat be.state
+
+	touch broken-list
+	atf_check -s exit:1 -o match:'bectl list' "$JGC" -c "$SOCK" bectl destroy trial
+	touch unsupported
+	atf_check -o match:'"boot_environments_available":false' "$JGC" -c "$SOCK" bectl
+}
+boot_environments_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case ipfw_ext6
 ipfw_ext6_head()
 {
@@ -42932,6 +43004,7 @@ atf_init_test_cases()
 	atf_add_test_case l2
 	atf_add_test_case fw_trace
 	atf_add_test_case firewall
+	atf_add_test_case boot_environments
 	atf_add_test_case ipfw_ext6
 	atf_add_test_case nat64_inventory
 	atf_add_test_case nat64_agent_loss

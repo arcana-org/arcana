@@ -5,6 +5,13 @@ module: arcana-system
         |  +---w name*   string
         |  +---w jail?   string
         +--ro output
+           +--ro boot-environments-available?   boolean
+           +--ro boot-environment* [name]
+           |  +--ro name          string
+           |  +--ro active?       string
+           |  +--ro mountpoint?   string
+           |  +--ro used?         string
+           |  +--ro created?      string
            +--ro file* [name]
            |  +--ro name       string
            |  +--ro path?      string
@@ -57,4 +64,4 @@ module: arcana-system
            |     +--ro tls?            enumeration
            |     +--ro user?           string
            |     +--ro password-set?   boolean
-           +--ro jail?   string
+           +--ro jail?                          string

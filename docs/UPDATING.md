@@ -12,6 +12,16 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Console 0.495.53 and Agent 0.352.61
+
+**Device → System → Boot environments** lists ZFS boot environments on
+FreeBSD hosts and shows which one is running or selected for boot.
+The panel and `arcanactl bectl` support create, rename, delete, and
+default or one-time activation. Activation leaves the running system
+up. Rename and delete require an unmounted environment with no active
+or boot selection flag. Use `arcanactl -n bectl` before a change to
+check its prerequisites and see the native command.
+
 ## Console 0.495.52 and Agent 0.352.60
 
 Rename a listed boot route with

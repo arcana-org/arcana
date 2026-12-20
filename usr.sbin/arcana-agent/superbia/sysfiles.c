@@ -734,8 +734,9 @@ do_system(struct work *w, const char *const *names, size_t n,
 	rsp->ok = false;
 	for (i = 0; i < n; i++)
 		if (names[i] == NULL || (!known(names[i]) &&
-		    strcmp(names[i], "host") != 0)) {
-			rsp->error = "system reads its files by name, and host";
+		    strcmp(names[i], "host") != 0 &&
+		    strcmp(names[i], "boot-environments") != 0)) {
+			rsp->error = "system reads its files by name, host, and boot-environments";
 			return;
 		}
 	top = ucl_object_typed_new(UCL_OBJECT);
@@ -753,6 +754,10 @@ do_system(struct work *w, const char *const *names, size_t n,
 	}
 	ucl_object_insert_key(top, fo, "files", 0, false);
 	put_s(top, "jail", w->jail);
+	for (i = 0; i < n && strcmp(names[i], "boot-environments") != 0; i++)
+		;
+	if (w->jail == NULL && (n == 0 || i < n))
+		bootenv_read(w, top);
 	for (i = 0; i < n && strcmp(names[i], "host") != 0; i++)
 		;
 	/* A jail's settings: its periodic and its dma alone, the rest

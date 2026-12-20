@@ -1368,6 +1368,33 @@ With
 a running jail's file, or its user's crontab by its own crontab(1); with
 .Fl s ,
 the file or the crontab put back as it was unless confirmed.
+.It Cm bectl Op Cm list
+List the host's ZFS boot environments.
+The active flags show the running environment
+.Pq Li N ,
+the default at reboot
+.Pq Li R ,
+and the environment selected for one boot
+.Pq Li T .
+.It Cm bectl Cm create Ar name
+Create an environment from the running ZFS boot environment.
+.It Cm bectl Cm activate Op Fl t Ar name
+Select the default boot environment.
+Use
+.Fl t
+to select the environment for one boot only.
+Activation does not reboot the host.
+.It Cm bectl Cm rename Ar old Ar new
+.It Cm bectl Cm destroy Ar name
+Rename or delete an inactive, unmounted boot environment.
+Arcana refuses environments that are running or selected for a future boot.
+Deletion uses
+.Xr bectl 8
+and may remove the automatically created origin snapshot.
+These jobs work only on the host.
+Use
+.Fl n
+to preview their commands and guards.
 .It Cm geom Ar class subcommand Oo Ar word ... Oc Op Fl P Ar passfile
 A GEOM class's command, as
 .Xr geom 8

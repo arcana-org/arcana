@@ -2,7 +2,7 @@
   "ietf-sid-file:sid-file": {
     "module-name": "arcana-system",
     "module-revision": "2026-10-29",
-    "sid-file-version": 2,
+    "sid-file-version": 3,
     "description": "RFC 9595's experimental range, for now (share/yang/SIDS.md): 98 000, 20, listed first so that new items go there; 85 300, 100.",
     "dependency-revision": [
       {
@@ -320,6 +320,41 @@
         "namespace": "data",
         "identifier": "/arcana-system:system/read/output/jail",
         "sid": "98001"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-system:system/read/output/boot-environment",
+        "sid": "98002"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-system:system/read/output/boot-environment/active",
+        "sid": "98003"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-system:system/read/output/boot-environment/created",
+        "sid": "98004"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-system:system/read/output/boot-environment/mountpoint",
+        "sid": "98005"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-system:system/read/output/boot-environment/name",
+        "sid": "98006"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-system:system/read/output/boot-environment/used",
+        "sid": "98007"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-system:system/read/output/boot-environments-available",
+        "sid": "98008"
       }
     ]
   }

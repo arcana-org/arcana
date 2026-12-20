@@ -578,6 +578,12 @@ kinds:
     needs: verb address
     uses: port seconds
     values: verb=tcp-stream|tcp-maerts|tcp-rr|udp-stream|udp-rr
+  - kind: boot-environment
+    title: A ZFS boot environment
+    needs: verb args
+    host: Boot environments belong to the host.
+    values: verb=create|activate|activate-once|rename|destroy
+    destroys: verb=destroy
   - kind: freebsd-build
     title: Build FreeBSD world, kernel and base packages from /usr/src
     needs: kernconf

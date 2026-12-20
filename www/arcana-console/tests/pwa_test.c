@@ -17860,6 +17860,63 @@ part_forms_system(void)
 	dock_closed();
 }
 
+ATF_TC_WITH_CLEANUP(pwa_boot_environments);
+ATF_TC_HEAD(pwa_boot_environments, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "System boot environments require "
+	    "typed confirmation to delete an inactive environment");
+	atf_tc_set_md_var(tc, "timeout", "90");
+}
+ATF_TC_BODY(pwa_boot_environments, tc)
+{
+
+	prologue(tc, 1);
+	run("window.beJobs = []; const fetch0 = window.fetch; "
+	    "window.fetch = (u, o) => { const path = String(u.url || u); "
+	    "const response = (obj, status = 200) => Promise.resolve("
+	    "new Response(JSON.stringify(obj), {status, headers: "
+	    "{'Content-Type': 'application/yang-data+json'}})); "
+	    "if (path.endsWith('/arcana-system:system/read')) "
+	    "return response({'arcana-system:output': "
+	    "{'boot-environments-available': true, 'boot-environment': "
+	    "[['running', 'N', '/'], ['next', 'R', '-'], ['once', 'T', '-'], "
+	    "['mounted', '-', '/mnt/other'], ['idle', '-', '-']].map("
+	    "([name, active, mountpoint]) => "
+	    "({name, active, mountpoint, used: '1M', created: '2026-12-01'}))"
+	    "}}); const body = o && String(o.body); "
+	    "if (body?.includes('\"boot-environment\"')) { beJobs.push(body); "
+	    "return response({'ietf-restconf:errors': {error: "
+	    "[{'error-message': 'Fixture captured boot environment job'}]}}, "
+	    "503); } return fetch0(u, o); };");
+	host_tab("system");
+	wait_js("document.querySelector('button[data-act=sv-be-delete]"
+	    "[data-arg=idle]')", 15);
+	ATF_CHECK(js_true("document.querySelectorAll("
+	    "'button[data-act=sv-be-delete]').length === 1"));
+	ATF_CHECK(js_true("document.querySelectorAll("
+	    "'form[data-form=sv-be-rename] option').length === 1 && "
+	    "document.querySelector('form[data-form=sv-be-rename] option')"
+	    ".value === 'idle'"));
+	click_when("button[data-act=sv-be-delete][data-arg=idle]", 5);
+	wait_js("document.querySelector('.modal input[name=typed]')", 5);
+	run("const f = document.querySelector('form[data-form=confirm]'); "
+	    "f.typed.value = 'other'; f.requestSubmit();");
+	wait_js("document.querySelector('.modal').textContent."
+	    "includes('Type idle to confirm')", 5);
+	ATF_CHECK(js_true("beJobs.length === 0"));
+	run("const f = document.querySelector('form[data-form=confirm]'); "
+	    "f.typed.value = 'idle'; f.requestSubmit();");
+	queued_run();
+	wait_js("beJobs.length === 1 && beJobs[0].includes('\"destroy\"') "
+	    "&& beJobs[0].includes('\"idle\"')", 15);
+}
+ATF_TC_CLEANUP(pwa_boot_environments, tc)
+{
+
+	browser_stop();
+}
+
 ATF_TC_WITH_CLEANUP(pwa_forms_system);
 ATF_TC_HEAD(pwa_forms_system, tc)
 {
@@ -20595,6 +20652,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pwa_pkg_busy_scope);
 	ATF_TP_ADD_TC(tp, pwa_pkg_vulnerable);
 	ATF_TP_ADD_TC(tp, pwa_forms_storage);
+	ATF_TP_ADD_TC(tp, pwa_boot_environments);
 	ATF_TP_ADD_TC(tp, pwa_forms_system);
 	ATF_TP_ADD_TC(tp, pwa_forms_mail);
 	ATF_TP_ADD_TC(tp, pwa_mail_host_scope);
