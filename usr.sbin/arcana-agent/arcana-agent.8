@@ -100,6 +100,8 @@
 .Fl -ipsec-boot
 .Op Fl 5 Ar directory
 .Nm
+.Fl -geneve-boot
+.Nm
 .Fl V
 .Sh DESCRIPTION
 .Nm
@@ -1065,6 +1067,13 @@ says what to put in the candidate, and its
 .Pa subscription-token
 action hands the host a token in it, for a console that knows its hosts by
 their tokens (web.conf's notif_auth) rather than their certificates.
+.It Fl -geneve-boot
+Restore confirmed managed Geneve L3 tunnels in the current host or
+VNET jail from the private boot records.
+Normally called by
+.Pa arcana_geneve
+after ordinary interfaces are configured.
+A pending retirement or conflicting boot owner prevents recreation.
 .It Fl -ipsec-boot
 Run once in the current network stack and exit.
 The

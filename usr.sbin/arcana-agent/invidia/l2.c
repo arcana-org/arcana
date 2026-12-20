@@ -18,14 +18,23 @@
  */
 
 #include <sys/param.h>
+#include <sys/time.h>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
 
 #include <ctype.h>
+#include <errno.h>
+#include <err.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
 #include <ucl.h>
 
 #include "agent.h"
+#include "geneve_store.h"
 
 #define	L2_WORDS	96
 
@@ -776,14 +785,138 @@ geneve_words(struct work *w, const struct arc_job_spec *sp, const char **out,
 	return (NULL);
 }
 
+enum geneve_step {
+	GV_SET_TUNFIB = 1, GV_SET_FIB = 2, GV_SET_MTU = 4, GV_SET_INET = 8,
+	GV_SET_INET6 = 16, GV_SET_OUTER = 32, GV_SET_UP = 64
+};
+#define	GV_ADDRESSES (GV_SET_INET | GV_SET_INET6)
+
+enum geneve_field {
+	GV_ID, GV_LOCAL, GV_REMOTE, GV_FIB, GV_TUNFIB, GV_MTU, GV_INET,
+	GV_INET6, GV_FIELDS
+};
+
+struct geneve_stage {
+	const char	*value[GV_FIELDS];
+	int		 af;
+	uint32_t	 id;
+	struct if_change link;
+};
+
+static const char *const stage_keys[GV_FIELDS] = {
+	"id", "local", "remote", "fib", "tunnelfib", "mtu", "inet", "inet6"
+};
+_Static_assert(2 * GV_FIELDS == GENEVE_RECEIPT_WORDS,
+    "Geneve receipt must store all stage arguments");
+
+static bool
+geneve_unicast(int af, const char *word, void *bytes)
+{
+	struct in_addr	*v4;
+	struct in6_addr	*v6;
+	uint32_t	 n;
+
+	if (inet_pton(af, word, bytes) != 1)
+		return (false);
+	if (af == AF_INET) {
+		v4 = bytes;
+		n = ntohl(v4->s_addr);
+		return (n != INADDR_ANY && n != INADDR_BROADCAST &&
+		    !IN_MULTICAST(n));
+	}
+	v6 = bytes;
+	return (!IN6_IS_ADDR_UNSPECIFIED(v6) && !IN6_IS_ADDR_MULTICAST(v6) &&
+	    !IN6_IS_ADDR_LINKLOCAL(v6) && !IN6_IS_ADDR_V4MAPPED(v6));
+}
+
+static bool
+geneve_inner_addr(int af, const char *cidr)
+{
+	struct in6_addr	 raw;
+	char		 text[INET6_ADDRSTRLEN];
+	const char	*slash;
+
+	slash = strchr(cidr, '/');
+	if (slash == NULL || (size_t)(slash - cidr) >= sizeof(text) ||
+	    strcmp(slash, af == AF_INET ? "/31" : "/127") != 0)
+		return (false);
+	memcpy(text, cidr, slash - cidr);
+	text[slash - cidr] = '\0';
+	return (geneve_unicast(af, text, &raw));
+}
+
+static bool
+geneve_unit(const char *name)
+{
+
+	return (ifname_ok(name) && strncmp(name, "geneve", 6) == 0 &&
+	    name[6] != '\0' && name[6 + strspn(name + 6, "0123456789")] == '\0');
+}
+
+static const char *
+geneve_stage_parse(const struct arc_job_spec *sp, struct geneve_stage *plan)
+{
+	struct in6_addr	 local, remote;
+	const char	*name;
+	size_t		 i, field, n;
+
+	name = sp->interface;
+	if (!geneve_unit(name))
+		return ("staging requires a numbered Geneve interface");
+	if (!sp->safe)
+		return ("Geneve stage requires a timed safe job");
+	memset(plan, 0, sizeof(*plan));
+	if (sp->names.n != 2 * GV_FIELDS)
+		return ("Geneve stage needs id, local, remote, fib, tunnelfib, "
+		    "mtu, inet and inet6 once each");
+	for (i = 0; i < sp->names.n; i += 2) {
+		for (field = 0; field < GV_FIELDS; field++)
+			if (strcmp(sp->names.v[i], stage_keys[field]) == 0)
+				break;
+		if (field == GV_FIELDS || plan->value[field] != NULL)
+			return ("unexpected or repeated Geneve stage option");
+		plan->value[field] = sp->names.v[i + 1];
+	}
+	if (!number_ok(plan->value[GV_ID], 0, 16777215) ||
+	    !number_ok(plan->value[GV_FIB], 0, 65535) ||
+	    !number_ok(plan->value[GV_TUNFIB], 0, 65535) ||
+	    !number_ok(plan->value[GV_MTU], 1280, 65535))
+		return ("invalid VNI, FIB, tunnel FIB or dual-stack MTU");
+	plan->af = strchr(plan->value[GV_LOCAL], ':') != NULL ?
+	    AF_INET6 : AF_INET;
+	n = plan->af == AF_INET ? sizeof(struct in_addr) : sizeof(local);
+	if (!geneve_unicast(plan->af, plan->value[GV_LOCAL], &local) ||
+	    !geneve_unicast(plan->af, plan->value[GV_REMOTE], &remote) ||
+	    memcmp(&local, &remote, n) == 0)
+		return ("Geneve needs distinct unicast endpoints of one family");
+	if (!geneve_inner_addr(AF_INET, plan->value[GV_INET]) ||
+	    !geneve_inner_addr(AF_INET6, plan->value[GV_INET6]))
+		return ("Geneve inner addresses must be an IPv4 /31 and IPv6 /127");
+	plan->id = (uint32_t)atoi(plan->value[GV_ID]);
+	plan->link.fib = atoi(plan->value[GV_FIB]);
+	plan->link.tunnelfib = atoi(plan->value[GV_TUNFIB]);
+	plan->link.mtu = (unsigned int)atoi(plan->value[GV_MTU]);
+	return (NULL);
+}
+
 /* What is wrong with the job, or NULL: said before it is queued. */
 const char *
 l2_check(const struct arc_job_spec *sp)
 {
 	struct work	 w;
+	struct geneve_stage plan;
 	const char	*out[L2_WORDS], *e;
 	int		 n;
 
+	if (sp->kind == ARC_JOB_KIND_GENEVE && sp->verb != NULL) {
+		if (strcmp(sp->verb, "stage") == 0)
+			return (geneve_stage_parse(sp, &plan));
+		if (strcmp(sp->verb, "destroy") == 0)
+			return (sp->safe && sp->names.n == 0 &&
+			    geneve_unit(sp->interface) ? NULL :
+			    "Geneve destroy requires a numbered managed tunnel "
+			    "and a timed safe job with no other arguments");
+	}
 	if (sp->names.n > 32)
 		return ("too many words");
 	work_init(&w);
@@ -1164,9 +1297,690 @@ bridge_change_needed(struct work *w, const struct arc_job_spec *sp,
 	return (-1);
 }
 
-/* Do the job and record the stages a safe job can take back. */
+static const char *
+geneve_scope(struct work *w)
+{
+	struct jinfo	 ji;
+	long		 jailed;
+
+	if (w->jail != NULL) {
+		if (jail_named(w, w->jail, &ji) < 0 || ji.jid != w->jid ||
+		    !ji.vnet || ji.dying || strcmp(ji.path, w->jroot) != 0)
+			return ("Geneve VNET scope changed or is no longer running");
+		return (NULL);
+	}
+	jailed = sysctl_int_here(w, "security.jail.jailed");
+	if (jailed == 0 || (jailed == 1 &&
+	    sysctl_int_here(w, "security.jail.vnet") == 1))
+		return (NULL);
+	return ("Geneve requires the host or a VNET jail");
+}
+
+static int
+geneve_ifconfig(struct work *w, const char *name, const char *const args[],
+    int n, bool create, struct execres *res, const char **errp)
+{
+
+	if ((*errp = geneve_scope(w)) != NULL)
+		return (-1);
+	return (l2_ifconfig(w, name, args, n, create, res, errp));
+}
+
+static bool
+geneve_owned(struct work *w, const char *name, const struct l2_change *change)
+{
+	char		 descr[256];
+	unsigned int	 index, mtu;
+	int		 fib, tfib;
+
+	if (geneve_scope(w) != NULL || !if_index_read(w, name, &index) ||
+	    index != change->geneve_index || index == 0)
+		return (false);
+	if_current(w, name, &mtu, &fib, &tfib, descr, sizeof(descr));
+	return (mtu != 0 && strcmp(descr, change->geneve_tag) == 0 &&
+	    if_index_read(w, name, &index) && index == change->geneve_index);
+}
+
+static bool
+geneve_end_matches(int af, const char *actual, const char *expected)
+{
+	unsigned char	 a[16], e[16];
+	char		 buf[INET6_ADDRSTRLEN];
+	const char	*end;
+
+	if (actual == NULL)
+		return (false);
+	if (af == AF_INET6) {
+		if (*actual++ != '[' || (end = strchr(actual, ']')) == NULL ||
+		    strcmp(end + 1, ":6081") != 0)
+			return (false);
+	} else if ((end = strchr(actual, ':')) == NULL ||
+	    strcmp(end, ":6081") != 0)
+		return (false);
+	if ((size_t)(end - actual) >= sizeof(buf))
+		return (false);
+	memcpy(buf, actual, end - actual);
+	buf[end - actual] = '\0';
+	return (inet_pton(af, buf, a) == 1 && inet_pton(af, expected, e) == 1 &&
+	    memcmp(a, e, af == AF_INET ? 4 : 16) == 0);
+}
+
+static bool
+geneve_config_matches(struct work *w, const char *name,
+    const struct geneve_stage *plan, bool configured)
+{
+	const char	*argv[] = { opts.ifconfig_bin, "-v", name, NULL };
+	const ucl_object_t *id;
+	ucl_object_t	*g;
+	struct execres	 res;
+	const char	*mode;
+	bool		 same;
+
+	if (run_read_max(w, __DECONST(char **, argv), &res, ARC_MAX_JSON) != 0 ||
+	    res.truncated || res.errlen != 0 || res.outlen == 0 ||
+	    res.out[res.outlen - 1] != '\n' ||
+	    memchr(res.out, '\0', res.outlen) != NULL ||
+	    (g = geneve_of(w, name, res.out)) == NULL)
+		return (false);
+	mode = ucl_object_tostring(ucl_object_lookup(g, "mode"));
+	id = ucl_object_lookup(g, "id");
+	same = mode != NULL && strcmp(mode, "l3") == 0 &&
+	    ucl_object_lookup(g, "group") == NULL &&
+	    !ucl_object_toboolean(ucl_object_lookup(g, "external"));
+	if (configured) {
+		same = same && id != NULL && ucl_object_toint(id) == plan->id &&
+		    geneve_end_matches(plan->af, ucl_object_tostring(
+		    ucl_object_lookup(g, "local")), plan->value[GV_LOCAL]) &&
+		    geneve_end_matches(plan->af, ucl_object_tostring(
+		    ucl_object_lookup(g, "remote")), plan->value[GV_REMOTE]);
+	} else {
+		same = same && id == NULL && ucl_object_lookup(g, "local") ==
+		    NULL && ucl_object_lookup(g, "remote") == NULL;
+	}
+	ucl_object_unref(g);
+	return (same);
+}
+
+static bool
+geneve_address_matches(int af, const char *address, int prefix, const char *cidr)
+{
+	unsigned char	 actual[16], wanted[16];
+	char		 addr[INET6_ADDRSTRLEN];
+	const char	*end;
+
+	end = strchr(cidr, '/');
+	if (prefix != (af == AF_INET ? 31 : 127))
+		return (false);
+	strlcpy(addr, cidr, (size_t)(end - cidr) + 1);
+	return (inet_pton(af, address, actual) == 1 &&
+	    inet_pton(af, addr, wanted) == 1 &&
+	    memcmp(actual, wanted, af == AF_INET ? 4 : 16) == 0);
+}
+
+/* Exactly the planned pair, with an optional automatically added
+ * link-local IPv6 address. Never undo an interface with foreign aliases. */
+static bool
+geneve_stage_addresses(struct work *w, const char *name,
+    const struct geneve_stage *plan, unsigned int allowed, bool complete)
+{
+	struct in6_addr		 ll;
+	ucl_object_t		*iface;
+	const ucl_object_t	*list, *addr, *plen;
+	ucl_object_iter_t	 it = NULL;
+	const char		*family, *value;
+	char			 text[INET6_ADDRSTRLEN];
+	size_t			 len;
+	bool			 have4 = false, have6 = false, linklocal = false;
+	bool			 ok = false;
+	int			 prefix;
+
+	if (if_snapshot(w, name, &iface) != 0 || iface == NULL)
+		return (false);
+	list = ucl_object_lookup(iface, "addresses");
+	if (list == NULL || ucl_object_type(list) != UCL_ARRAY)
+		goto out;
+	while ((addr = ucl_object_iterate(list, &it, true)) != NULL) {
+		family = ucl_object_tostring(ucl_object_lookup(addr, "family"));
+		value = ucl_object_tostring(ucl_object_lookup(addr, "address"));
+		plen = ucl_object_lookup(addr, "prefixlen");
+		if (family == NULL || value == NULL || plen == NULL ||
+		    ucl_object_type(plen) != UCL_INT)
+			goto out;
+		prefix = (int)ucl_object_toint(plen);
+		if (strcmp(family, "inet") == 0 && !have4 &&
+		    (allowed & GV_SET_INET) != 0 &&
+		    geneve_address_matches(AF_INET, value, prefix,
+		    plan->value[GV_INET])) {
+			have4 = true;
+			continue;
+		}
+		if (strcmp(family, "inet6") != 0)
+			goto out;
+		if (!have6 && (allowed & GV_SET_INET6) != 0 &&
+		    geneve_address_matches(AF_INET6, value, prefix,
+		    plan->value[GV_INET6])) {
+			have6 = true;
+			continue;
+		}
+		len = strcspn(value, "%");
+		if (linklocal || prefix != 64 || len >= sizeof(text))
+			goto out;
+		strlcpy(text, value, len + 1);
+		if (inet_pton(AF_INET6, text, &ll) != 1 ||
+		    !IN6_IS_ADDR_LINKLOCAL(&ll))
+			goto out;
+		linklocal = true;
+	}
+	ok = !complete || (have4 && have6);
+out:
+	ucl_object_unref(iface);
+	return (ok);
+}
+
+static const char *
+geneve_boot_conflicts(struct work *w, const char *name)
+{
+	static const char *const settings[] = { "create_args_%s", "ifconfig_%s",
+	    "ifconfig_%s_ipv6", "ifconfig_%s_descr" };
+	const char	*raw, *err, *key;
+	char		*list, *item;
+	size_t		 i;
+
+	if (rc_read(w, "cloned_interfaces", &raw, &err) != 0)
+		return (err);
+	if (raw != NULL) {
+		list = wstrdup(w, raw);
+		while ((item = strsep(&list, " \t")) != NULL)
+			if (strcmp(item, name) == 0)
+				return ("Geneve has an existing cloned_interfaces boot owner");
+	}
+	for (i = 0; i < nitems(settings); i++) {
+		key = wfmt(w, settings[i], name);
+		if (rc_read(w, key, &raw, &err) != 0)
+			return (err);
+		if (raw != NULL && raw[0] != '\0')
+			return (wfmt(w, "Geneve has existing boot setting %s", key));
+	}
+	return (NULL);
+}
+
+static bool
+geneve_stage_matches(struct work *w, const char *name,
+    const struct geneve_stage *plan, const struct l2_change *change,
+    bool raised)
+{
+	char		 descr[256];
+	unsigned int	 mtu;
+	int		 fib, tfib;
+	bool		 up;
+
+	if_current(w, name, &mtu, &fib, &tfib, descr, sizeof(descr));
+	return (mtu == plan->link.mtu && fib == plan->link.fib &&
+	    tfib == plan->link.tunnelfib && if_is_up(w, name, &up) &&
+	    up == raised && (!raised || (if_link(w, name, &up) && up)) &&
+	    geneve_config_matches(w, name, plan, true) &&
+	    geneve_stage_addresses(w, name, plan, GV_ADDRESSES, true) &&
+	    geneve_owned(w, name, change));
+}
+
+static int
+geneve_stage_live(struct work *w, const struct arc_job_spec *sp,
+    struct l2_change *change, const char **errp)
+{
+	static const char *const create[] = { "genevemode", "l3" };
+	static const char *const down[] = { "down" };
+	static const char *const up[] = { "up" };
+	struct geneve_stage	 plan;
+	struct execres		 res;
+	const char		*name, *mark[2], *conf[6], *inet[3], *inet6[3];
+	const char		*mtu_cmd[2], *fib_cmd[2], *tfib_cmd[2];
+	unsigned int		 index, mtu;
+	int			 fib, tfib;
+	long			 nfibs;
+	bool			 raised;
+	char			 descr[256];
+
+	name = sp->interface;
+	if ((*errp = geneve_scope(w)) != NULL ||
+	    (*errp = geneve_stage_parse(sp, &plan)) != NULL)
+		return (-1);
+	if (sp->persist && (*errp = geneve_boot_conflicts(w, name)) != NULL)
+		return (-1);
+	nfibs = sysctl_int_here(w, "net.fibs");
+	if (plan.link.fib >= nfibs || plan.link.tunnelfib >= nfibs) {
+		*errp = "could not verify both FIBs in the target network stack";
+		return (-1);
+	}
+	if (!if_index_read(w, name, &index) || index != 0) {
+		*errp = "Geneve name is occupied or its absence could not be verified";
+		return (-1);
+	}
+	if (geneve_ifconfig(w, name, create, nitems(create), true, &res, errp) != 0)
+		return (-1);
+	mark[0] = "description";
+	mark[1] = w->dry ? "arcana-geneve-(new tag)" :
+	    wfmt(w, "arcana-geneve-%08x%08x%08x%08x", arc4random(),
+	    arc4random(), arc4random(), arc4random());
+	if (!w->dry && (!if_index_read(w, name, &change->geneve_index) ||
+	    change->geneve_index == 0 || !geneve_config_matches(w, name, &plan,
+	    false))) {
+		*errp = "Geneve creation could not be verified; inspect the clone";
+		return (-1);
+	}
+	change->geneve_tag = mark[1];
+	if (geneve_ifconfig(w, name, mark, nitems(mark), false, &res, errp) != 0) {
+		if (!w->dry && geneve_owned(w, name, change))
+			change->created = name;
+		return (-1);
+	}
+	if (!w->dry && !geneve_owned(w, name, change)) {
+		*errp = "Geneve clone identity could not be verified";
+		return (-1);
+	}
+	if (!w->dry) {
+		if_current(w, name, &mtu, &fib, &tfib, descr, sizeof(descr));
+		if (mtu == 0 || fib < 0 || tfib < 0 ||
+		    strcmp(descr, change->geneve_tag) != 0) {
+			*errp = "could not read the fresh Geneve clone settings";
+			return (-1);
+		}
+		change->created = name;
+		change->geneve_original.mtu = mtu;
+		change->geneve_original.fib = fib;
+		change->geneve_original.tunnelfib = tfib;
+	}
+	/* A preview has only described the clone. Use the same argv as
+	 * live operation so the generic existing-interface check cannot
+	 * mistake the planned clone for a missing interface. */
+	tfib_cmd[0] = "tunnelfib";
+	tfib_cmd[1] = plan.value[GV_TUNFIB];
+	fib_cmd[0] = "fib";
+	fib_cmd[1] = plan.value[GV_FIB];
+	mtu_cmd[0] = "mtu";
+	mtu_cmd[1] = plan.value[GV_MTU];
+	change->geneve_steps |= GV_SET_TUNFIB;
+	if (geneve_ifconfig(w, name, tfib_cmd, nitems(tfib_cmd), false, &res,
+	    errp) != 0)
+		return (-1);
+	change->geneve_steps |= GV_SET_FIB;
+	if (geneve_ifconfig(w, name, fib_cmd, nitems(fib_cmd), false, &res,
+	    errp) != 0)
+		return (-1);
+	change->geneve_steps |= GV_SET_MTU;
+	if (geneve_ifconfig(w, name, mtu_cmd, nitems(mtu_cmd), false, &res,
+	    errp) != 0)
+		return (-1);
+	if (!w->dry) {
+		if_current(w, name, &mtu, &fib, &tfib, descr, sizeof(descr));
+		if (mtu != plan.link.mtu || fib != plan.link.fib ||
+		    tfib != plan.link.tunnelfib || !geneve_owned(w, name, change) ||
+		    !geneve_config_matches(w, name, &plan, false)) {
+			*errp = "Geneve MTU and both FIBs did not read back before addressing";
+			return (-1);
+		}
+	}
+	change->geneve_fixed = !w->dry;
+	/*
+	 * SIOCSIFADDR may set IFF_UP. Leave the VNI and endpoints unset
+	 * so nothing can forward while the inner addresses are installed.
+	 */
+	inet[0] = "inet";
+	inet[1] = plan.value[GV_INET];
+	inet[2] = "alias";
+	inet6[0] = "inet6";
+	inet6[1] = plan.value[GV_INET6];
+	inet6[2] = "alias";
+	change->geneve_steps |= GV_SET_INET;
+	if (geneve_ifconfig(w, name, inet, nitems(inet), false, &res, errp) != 0)
+		return (-1);
+	change->geneve_steps |= GV_SET_INET6;
+	if (geneve_ifconfig(w, name, inet6, nitems(inet6), false, &res,
+	    errp) != 0 || geneve_ifconfig(w, name, down, nitems(down), false,
+	    &res, errp) != 0)
+		return (-1);
+	if (!w->dry && (!geneve_owned(w, name, change) ||
+	    !if_is_up(w, name, &raised) || raised ||
+	    !geneve_stage_addresses(w, name, &plan, GV_ADDRESSES, true))) {
+		*errp = "both inner addresses must read back on the down Geneve clone";
+		return (-1);
+	}
+	conf[0] = "geneveid";
+	conf[1] = plan.value[GV_ID];
+	conf[2] = "genevelocal";
+	conf[3] = plan.value[GV_LOCAL];
+	conf[4] = "geneveremote";
+	conf[5] = plan.value[GV_REMOTE];
+	change->geneve_steps |= GV_SET_OUTER;
+	if (geneve_ifconfig(w, name, conf, nitems(conf), false, &res, errp) != 0)
+		return (-1);
+	if (!w->dry && !geneve_stage_matches(w, name, &plan, change, false)) {
+		*errp = "Geneve configuration did not read back before bring-up";
+		return (-1);
+	}
+	change->geneve_steps |= GV_SET_UP;
+	if (geneve_ifconfig(w, name, up, nitems(up), false, &res, errp) != 0)
+		return (-1);
+	if (!w->dry && !geneve_stage_matches(w, name, &plan, change, true)) {
+		*errp = "Geneve did not read back as an operational configured link";
+		return (-1);
+	}
+	change->geneve_ready = !w->dry;
+	return (0);
+}
+
+static bool
+geneve_partial_matches(struct work *w, const char *name,
+    const struct geneve_stage *plan, const struct l2_change *change)
+{
+	const struct if_change *orig = &change->geneve_original;
+	char		 descr[256];
+	unsigned int	 mtu, steps;
+	int		 fib, tfib;
+	bool		 up;
+
+	steps = change->geneve_steps;
+	if_current(w, name, &mtu, &fib, &tfib, descr, sizeof(descr));
+	if (change->geneve_fixed) {
+		if (mtu != plan->link.mtu || fib != plan->link.fib ||
+		    tfib != plan->link.tunnelfib)
+			return (false);
+	} else if ((mtu != orig->mtu &&
+	    ((steps & GV_SET_MTU) == 0 || mtu != plan->link.mtu)) ||
+	    (fib != orig->fib &&
+	    ((steps & GV_SET_FIB) == 0 || fib != plan->link.fib)) ||
+	    (tfib != orig->tunnelfib &&
+	    ((steps & GV_SET_TUNFIB) == 0 || tfib != plan->link.tunnelfib)))
+		return (false);
+	if (!if_is_up(w, name, &up) ||
+	    (up && (steps & (GV_ADDRESSES | GV_SET_UP)) == 0) ||
+	    !geneve_stage_addresses(w, name, plan, steps, false))
+		return (false);
+	if (geneve_config_matches(w, name, plan, false))
+		return (true);
+	return ((steps & GV_SET_OUTER) != 0 &&
+	    (!up || (steps & GV_SET_UP) != 0) &&
+	    geneve_config_matches(w, name, plan, true));
+}
+
+static void
+geneve_receipt_spec(struct arc_job_spec *sp, const char *name,
+    const struct geneve_receipt *receipt)
+{
+
+	memset(sp, 0, sizeof(*sp));
+	sp->kind = ARC_JOB_KIND_GENEVE;
+	sp->has_kind = true;
+	sp->verb = "stage";
+	sp->safe = true;
+	sp->persist = receipt->mode == GENEVE_RECEIPT_BOOT;
+	sp->interface = name;
+	sp->names.v = receipt->args;
+	sp->names.n = GENEVE_RECEIPT_WORDS;
+}
+
+static const char *
+geneve_publish(struct work *w, const struct arc_job_spec *sp,
+    struct l2_change *change, const struct stat *previous)
+{
+	struct geneve_stage	 plan;
+	struct geneve_receipt	 next = { 0 };
+	const char		*err;
+	size_t			 i;
+
+	if ((err = geneve_stage_parse(sp, &plan)) != NULL)
+		return (err);
+	if (sp->persist &&
+	    (err = geneve_boot_conflicts(w, sp->interface)) != NULL)
+		return (err);
+	if ((err = geneve_scope(w)) != NULL)
+		return (err);
+	if (!geneve_stage_matches(w, sp->interface, &plan, change, true))
+		return ("Geneve changed before its configuration could be kept");
+	next.mode = sp->persist ? GENEVE_RECEIPT_BOOT : GENEVE_RECEIPT_LIVE;
+	next.index = change->geneve_index;
+	strlcpy(next.tag, change->geneve_tag, sizeof(next.tag));
+	for (i = 0; i < GV_FIELDS; i++) {
+		next.args[2 * i] = stage_keys[i];
+		next.args[2 * i + 1] = plan.value[i];
+	}
+	next.args[GV_ID * 2 + 1] = wfmt(w, "%u", plan.id);
+	next.args[GV_MTU * 2 + 1] = wfmt(w, "%u", plan.link.mtu);
+	next.args[GV_FIB * 2 + 1] = wfmt(w, "%d", plan.link.fib);
+	next.args[GV_TUNFIB * 2 + 1] = wfmt(w, "%d", plan.link.tunnelfib);
+	if ((err = geneve_receipt_save(w, sp->interface, &next, previous)) != NULL)
+		return (err);
+	{
+		struct geneve_receipt readback;
+
+		if (geneve_receipt_read(w, sp->interface, &readback) != 0 ||
+		    readback.mode != next.mode || readback.index != next.index ||
+		    strcmp(readback.tag, next.tag) != 0)
+			return ("managed Geneve receipt did not read back");
+		for (i = 0; i < nitems(next.args); i++)
+			if (strcmp(next.args[i], readback.args[i]) != 0)
+				return ("managed Geneve boot arguments changed");
+	}
+	return (NULL);
+}
+
+static const char *
+geneve_retire_ready(struct work *w, const char *name,
+    const struct geneve_receipt *receipt, bool *absent)
+{
+	struct arc_job_spec	 plan_spec;
+	struct geneve_stage	 plan;
+	struct l2_change	 identity = {
+	    .geneve_index = receipt->index,
+	    .geneve_tag = receipt->tag
+	};
+	const char		*err;
+	unsigned int		 index, mtu;
+	int			 fib, tfib;
+	char			 descr[256];
+
+	if ((err = geneve_scope(w)) != NULL)
+		return (err);
+	if (!if_index_read(w, name, &index))
+		return ("could not read the managed Geneve clone identity");
+	*absent = index == 0;
+	if (*absent)
+		return (NULL);
+	if (!geneve_owned(w, name, &identity))
+		return ("managed Geneve identity changed; removal refused");
+	geneve_receipt_spec(&plan_spec, name, receipt);
+	if (geneve_stage_parse(&plan_spec, &plan) != NULL ||
+	    !geneve_config_matches(w, name, &plan, true))
+		return ("managed Geneve endpoints or mode changed");
+	if_current(w, name, &mtu, &fib, &tfib, descr, sizeof(descr));
+	if (mtu != plan.link.mtu || fib != plan.link.fib ||
+	    tfib != plan.link.tunnelfib)
+		return ("managed Geneve MTU or FIB settings changed");
+	if (!if_removal_idle(w, name, index))
+		return ("managed Geneve must be idle, down and unnumbered in all FIBs");
+	return (NULL);
+}
+
+static int
+geneve_retire_prepare(struct work *w, const struct arc_job_spec *sp,
+    struct l2_change *change, const char **errp)
+{
+	static const char *const destroy[] = { "destroy" };
+	struct execres		 res;
+	struct geneve_receipt	*receipt;
+	const char		*name = sp->interface;
+	bool			 absent;
+
+	receipt = wcalloc(w, 1, sizeof(*receipt));
+	if (geneve_receipt_read(w, name, receipt) != 0) {
+		*errp = "could not read a valid receipt for the managed Geneve";
+		return (-1);
+	}
+	if ((*errp = geneve_retire_ready(w, name, receipt, &absent)) != NULL)
+		return (-1);
+	if (w->dry && !absent && geneve_ifconfig(w, name, destroy, nitems(destroy),
+	    false, &res, errp) != 0)
+		return (-1);
+	change->geneve_retiring = receipt;
+	return (0);
+}
+
+static const char *
+geneve_retire_finish(struct work *w, const char *name,
+    const struct geneve_receipt *pending)
+{
+	static const char *const destroy[] = { "destroy" };
+	struct geneve_receipt	 current;
+	struct execres		 res;
+	const char		*err;
+	unsigned int		 index;
+	bool			 absent;
+
+	if (geneve_receipt_read(w, name, &current) != 0 ||
+	    current.version.st_dev != pending->version.st_dev ||
+	    current.version.st_ino != pending->version.st_ino ||
+	    current.version.st_size != pending->version.st_size ||
+	    timespeccmp(&current.version.st_mtim, &pending->version.st_mtim,
+	    !=) || timespeccmp(&current.version.st_ctim,
+	    &pending->version.st_ctim, !=))
+		return ("managed Geneve receipt changed before confirmation");
+	if ((err = geneve_retire_ready(w, name, &current, &absent)) != NULL)
+		return (err);
+	/*
+	 * Stop boot recreation before attempting destruction. A failed
+	 * destroy keeps the retiring receipt so the same clone can be
+	 * verified again without ever reviving it at boot.
+	 */
+	if (current.mode != GENEVE_RECEIPT_RETIRING) {
+		current.mode = GENEVE_RECEIPT_RETIRING;
+		if ((err = geneve_receipt_save(w, name, &current,
+		    &pending->version)) != NULL)
+			return (err);
+		if (geneve_receipt_read(w, name, &current) != 0 ||
+		    current.mode != GENEVE_RECEIPT_RETIRING ||
+		    current.index != pending->index ||
+		    strcmp(current.tag, pending->tag) != 0)
+			return ("Geneve retirement state did not read back");
+	}
+	if ((err = geneve_retire_ready(w, name, &current, &absent)) != NULL)
+		return (err);
+	if (!absent && geneve_ifconfig(w, name, destroy, nitems(destroy), false,
+	    &res, &err) != 0)
+		return (err);
+	if (!if_index_read(w, name, &index) || index != 0)
+		return ("could not verify the managed Geneve clone was removed");
+	return (geneve_receipt_remove(w, name, &current.version));
+}
+
+const char *
+l2_geneve_confirm(struct work *w, const struct arc_job_spec *sp,
+    struct l2_change *change)
+{
+	const char	*err;
+	struct geneve_receipt existing;
+
+	if (change->geneve_retiring != NULL)
+		return (geneve_retire_finish(w, sp->interface,
+		    change->geneve_retiring));
+	err = geneve_publish(w, sp, change, NULL);
+	/* An error after publication can leave a receipt on disk. Avoid
+	 * removing the clone behind a receipt whose fate is uncertain. */
+	if (err != NULL && geneve_receipt_read(w, sp->interface, &existing) != 1)
+		change->created = NULL;
+	return (err);
+}
+
+static const char *
+geneve_restore_one(struct work *w, const char *name,
+    const struct geneve_receipt *receipt)
+{
+	struct arc_job_spec	 sp;
+	struct geneve_stage	 plan;
+	struct l2_change	 change = { 0 };
+	struct geneve_receipt	 observed;
+	const char		*err, *undo_error;
+	unsigned int		 index;
+
+	geneve_receipt_spec(&sp, name, receipt);
+	if ((err = geneve_stage_parse(&sp, &plan)) != NULL)
+		return (err);
+	if ((err = geneve_boot_conflicts(w, name)) != NULL)
+		return (err);
+	if (!if_index_read(w, name, &index))
+		return ("could not inspect the Geneve name");
+	if (index != 0) {
+		change.geneve_index = receipt->index;
+		change.geneve_tag = receipt->tag;
+		return (geneve_stage_matches(w, name, &plan, &change, true) ?
+		    NULL : "refusing to adopt an existing Geneve interface");
+	}
+	if (geneve_stage_live(w, &sp, &change, &err) == 0)
+		err = geneve_publish(w, &sp, &change, &receipt->version);
+	/* With an updated receipt, even a failed fsync may have
+	 * transferred ownership to the file. */
+	if (err != NULL && change.created != NULL &&
+	    geneve_receipt_read(w, name, &observed) == 0 &&
+	    observed.index == receipt->index &&
+	    strcmp(observed.tag, receipt->tag) == 0 &&
+	    l2_undo_live(w, &sp, &change, &undo_error) != 0)
+		warnx("%s: %s", name, undo_error);
+	return (err);
+}
+
 int
-do_l2_job(struct work *w, const struct arc_job_spec *sp,
+geneve_boot(void)
+{
+	size_t n, i;
+	const char **names, *err;
+	int			 result = 0;
+	long			 jailed;
+	struct work		 inventory;
+
+	work_init(&inventory);
+	jailed = sysctl_int_here(&inventory, "security.jail.jailed");
+
+	if (jailed != 0 && (jailed != 1 ||
+	    sysctl_int_here(&inventory, "security.jail.vnet") != 1)) {
+		warnx("Geneve boot requires the host or a VNET jail");
+		work_free(&inventory);
+		return (1);
+	}
+	err = geneve_receipt_list(&inventory, &names, &n);
+	if (err != NULL) {
+		warnx("%s", err);
+		work_free(&inventory);
+		return (1);
+	}
+	for (i = 0; i < n; i++) {
+		struct geneve_receipt	receipt;
+		struct work		w;
+		int		 lock, rc;
+
+		work_init(&w);
+		lock = geneve_lifecycle_lock(&w, false);
+		if (lock == -1)
+			err = "managed Geneve operation is busy or its lock is unsafe";
+		else {
+			err = NULL;
+			rc = geneve_receipt_read(&w, names[i], &receipt);
+			if (rc < 0)
+				err = "unreadable boot receipt";
+			else if (rc == 0 && receipt.mode == GENEVE_RECEIPT_BOOT)
+				err = geneve_restore_one(&w, names[i], &receipt);
+			close(lock);
+		}
+		if (err != NULL) {
+			warnx("%s: %s", names[i], err);
+			result = 1;
+		}
+		work_free(&w);
+	}
+	work_free(&inventory);
+	return (result);
+}
+
+/* Do the job and record the stages a safe job can take back. */
+static int
+l2_execute(struct work *w, const struct arc_job_spec *sp,
     struct l2_change *change, const char **errp)
 {
 	struct execres	 res;
@@ -1175,8 +1989,21 @@ do_l2_job(struct work *w, const struct arc_job_spec *sp,
 	int		 n, rc;
 	bool		 create, live_needed, member_up, up;
 
-	if (change != NULL)
-		memset(change, 0, sizeof(*change));
+	if (sp->kind == ARC_JOB_KIND_GENEVE && sp->verb != NULL) {
+		if (strcmp(sp->verb, "stage") == 0) {
+			struct geneve_receipt existing;
+
+			if (geneve_receipt_read(w, sp->interface, &existing) != 1) {
+				*errp = "managed Geneve receipt already exists or could not be read";
+				return (-1);
+			}
+			if ((*errp = geneve_receipt_space(w)) != NULL)
+				return (-1);
+			return (geneve_stage_live(w, sp, change, errp));
+		}
+		if (strcmp(sp->verb, "destroy") == 0)
+			return (geneve_retire_prepare(w, sp, change, errp));
+	}
 	e = sp->kind == ARC_JOB_KIND_BRIDGE ? bridge_words(sp, out, &n) :
 	    geneve_words(w, sp, out, &n);
 	if (e != NULL) {
@@ -1265,6 +2092,44 @@ do_l2_job(struct work *w, const struct arc_job_spec *sp,
 }
 
 int
+do_l2_job(struct work *w, const struct arc_job_spec *sp,
+    struct l2_change *change, const char **errp)
+{
+	struct geneve_receipt receipt;
+	bool	 stage, retire;
+	int	 lock, rc;
+
+	if (change != NULL)
+		memset(change, 0, sizeof(*change));
+	if (sp->kind != ARC_JOB_KIND_GENEVE || sp->verb == NULL ||
+	    !geneve_unit(sp->interface))
+		return (l2_execute(w, sp, change, errp));
+	stage = strcmp(sp->verb, "stage") == 0;
+	retire = strcmp(sp->verb, "destroy") == 0;
+	lock = -1;
+	if (!w->dry && (stage || retire || sp->persist)) {
+		lock = geneve_lifecycle_lock(w, !retire);
+		if (lock == -1 && (stage || retire || errno != ENOENT)) {
+			*errp = "managed Geneve operation is busy or its lock is unsafe";
+			return (-1);
+		}
+		if (lock != -1 && change != NULL) {
+			change->geneve_locked = true;
+			change->geneve_lock = lock;
+		}
+	}
+	if (sp->persist && !stage && !retire &&
+	    geneve_receipt_read(w, sp->interface, &receipt) != 1) {
+		*errp = "a managed Geneve receipt owns persistence for this interface";
+		rc = -1;
+	} else
+		rc = l2_execute(w, sp, change, errp);
+	if (lock != -1 && change == NULL)
+		close(lock);
+	return (rc);
+}
+
+int
 l2_undo_live(struct work *w, const struct arc_job_spec *sp,
     const struct l2_change *change, const char **errp)
 {
@@ -1276,8 +2141,33 @@ l2_undo_live(struct work *w, const struct arc_job_spec *sp,
 	if (change->created != NULL) {
 		static const char *const destroy[] = { "destroy" };
 
-		return (l2_ifconfig(w, change->created, destroy, nitems(destroy),
-		    false, &res, errp));
+		struct geneve_stage plan;
+		unsigned int index;
+
+		if (change->geneve_tag == NULL)
+			return (l2_ifconfig(w, change->created, destroy,
+			    nitems(destroy), false, &res, errp));
+		if (!geneve_owned(w, change->created, change)) {
+			*errp = "Geneve clone identity changed; inspect the live interface";
+			return (-1);
+		}
+		if (geneve_stage_parse(sp, &plan) != NULL ||
+		    (change->geneve_ready ?
+		    !geneve_stage_matches(w, change->created, &plan, change,
+		    true) : !geneve_partial_matches(w, change->created, &plan,
+		    change))) {
+			*errp = "Geneve configuration changed before rollback";
+			return (-1);
+		}
+		if (geneve_ifconfig(w, change->created, destroy, nitems(destroy),
+		    false, &res, errp) != 0)
+			return (-1);
+		if (!w->dry && (!if_index_read(w, change->created, &index) ||
+		    index != 0)) {
+			*errp = "Geneve rollback could not verify removal";
+			return (-1);
+		}
+		return (0);
 	}
 	rc = 0;
 	if (change->bridge_live) {

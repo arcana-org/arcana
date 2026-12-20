@@ -371,7 +371,9 @@ check_spec(const struct arc_job_spec *sp, int *error)
 		    strcmp(sp->verb, "deletem") == 0 || strcmp(sp->verb,
 		    "vlanfilter") == 0 || strcmp(sp->verb, "flag") == 0 ||
 		    strcmp(sp->verb, "static") == 0)) || (sp->kind ==
-		    ARC_JOB_KIND_GENEVE && strcmp(sp->verb, "create") == 0)))
+		    ARC_JOB_KIND_GENEVE && (strcmp(sp->verb, "create") == 0 ||
+		    strcmp(sp->verb, "stage") == 0 ||
+		    strcmp(sp->verb, "destroy") == 0))))
 			return ("only addm, deletem, vlanfilter, flag and static "
 			    "of a bridge, and a geneve made, are taken back: "
 			    "not in safe mode");

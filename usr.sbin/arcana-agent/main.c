@@ -167,7 +167,7 @@ enum { OPT_ROOT = 1000, OPT_BIRD_WATCH, OPT_SCTP_ALSO, OPT_TELEGRAM_API,
     OPT_ALLOC_FAULT, OPT_TERMINAL_USERS, OPT_TERMINAL_GETENT,
     OPT_TERMINAL_NOLOGIN, OPT_TEST_UNREGISTER, OPT_CRONTAB,
     OPT_IPSEC_WATCH_FILE, OPT_IPSEC_WATCH, OPT_IPSEC_VICI, OPT_IPSEC_BOOT,
-    OPT_IPSEC_OWNER };
+    OPT_GENEVE_BOOT, OPT_IPSEC_OWNER };
 static const struct option longopts[] = {
 	/* The system's files read and written under a directory: a test's
 	 * tree (config-export, config-apply). */
@@ -204,6 +204,7 @@ static const struct option longopts[] = {
 	{ "features", required_argument, NULL, OPT_FEATURES },
 	{ "ipsec-owner", required_argument, NULL, OPT_IPSEC_OWNER },
 	{ "ipsec-boot", no_argument, NULL, OPT_IPSEC_BOOT },
+	{ "geneve-boot", no_argument, NULL, OPT_GENEVE_BOOT },
 	{ "ipsec-watch-file", required_argument, NULL, OPT_IPSEC_WATCH_FILE },
 	{ "ipsec-watch", required_argument, NULL, OPT_IPSEC_WATCH },
 	{ "ipsec-vici", required_argument, NULL, OPT_IPSEC_VICI },
@@ -336,7 +337,8 @@ usage(void)
 	    "                 [--terminal-nologin file]\n"
 	    "                 [--jobs-conf file] [--nacm file] [--build-user user]\n"
 	    "                 [--subscriptions file] [--features list]\n"
-	    "       arcana-agent --ipsec-boot [-5 swanctl-directory]\n");
+	    "       arcana-agent --ipsec-boot [-5 swanctl-directory]\n"
+	    "       arcana-agent --geneve-boot\n");
 	exit(2);
 }
 
@@ -630,10 +632,10 @@ main(int argc, char *argv[])
 	pid_t		 other;
 	pthread_t	 tid;
 	sigset_t	 stopset;
-	bool		 network, ipsec_boot;
+	bool		 network, ipsec_boot, geneve_restore;
 	int		 ch, i, nl, error;
 
-	ipsec_boot = false;
+	ipsec_boot = geneve_restore = false;
 	cafile = certfile = keyfile = vici = NULL;
 	pidpath = PATH_PIDFILE;
 	gid = (gid_t)-1;
@@ -797,6 +799,9 @@ main(int argc, char *argv[])
 			break;
 		case OPT_IPSEC_BOOT:
 			ipsec_boot = true;
+			break;
+		case OPT_GENEVE_BOOT:
+			geneve_restore = true;
 			break;
 		case OPT_IPSEC_VICI:
 			if (strcmp(optarg, "off") != 0 && (optarg[0] != '/' ||
@@ -1093,6 +1098,10 @@ main(int argc, char *argv[])
 	 * have 022 again (agent_spawn()).
 	 */
 	(void)umask(077);
+	if (geneve_restore && ipsec_boot)
+		errx(1, "choose one boot operation");
+	if (geneve_restore)
+		return (geneve_boot());
 	if (ipsec_boot)
 		return (ipsec_route_boot());
 	/* Before any thread: they all inherit the mask. */

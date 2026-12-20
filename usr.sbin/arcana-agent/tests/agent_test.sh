@@ -19534,6 +19534,433 @@ bridge_noop_flag_cleanup()
 	stop_daemon
 }
 
+atf_test_case geneve_preview cleanup
+geneve_preview_head()
+{
+	atf_set descr 'Geneve create and queued undo are previewed without changing the tunnel or boot configuration'
+}
+geneve_preview_body()
+{
+	local id
+
+	bridge_recovery_start
+	touch allow-tunnel-configuration
+	atf_check -o match:'geneve7 create genevemode l3: not run' \
+	    -o match:'geneve7 geneveid 7 .* up: not run' \
+	    -o match:'within 90 s' -o not-match:'would fail' \
+	    "$JGC" -n -s -p -W 90 -j edge -c "$SOCK" geneve geneve7 create \
+	    mode l3 id 7 local 192.0.2.1 remote 192.0.2.2
+	atf_check -s exit:1 test -e tunnel-exists
+	bridge_recovery_check
+
+	atf_check -o save:queued.out "$JGC" -q -s -W 90 -j edge -c "$SOCK" \
+	    geneve geneve7 create mode l3 id 7 local 192.0.2.1 remote 192.0.2.2
+	id=$(queued_id queued.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the Geneve job did not wait for confirmation"
+	atf_check test -e tunnel-exists
+	atf_check -o match:'geneve7 destroy: not run' -o not-match:'undo would fail' \
+	    "$JGC" -n -c "$SOCK" job-cancel "$id"
+	atf_check test -e tunnel-exists
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check_equal "$id" "$(safe_settled)"
+	atf_check -s exit:1 test -e tunnel-exists
+	bridge_recovery_check
+}
+geneve_preview_cleanup()
+{
+	stop_daemon
+}
+
+geneve_stage_fixture()
+{
+	local d
+
+	d=$(pwd)
+	mkdir -p edge/etc edge/var/db sibling/etc
+	printf 'edge 4 new %s/edge\nsibling 8 new %s/sibling\n' "$d" "$d" > jails
+	cat > fake-helper <<'EOF'
+#!/bin/sh
+[ "$2" = 4 ] || exit 1
+case "$3 $4" in
+"sysctl-int net.fibs") echo 4 ;;
+"index geneve8") if [ -f live/index ]; then cat live/index; else echo 0; fi ;;
+"up geneve8"|"link geneve8") [ -d live ] && cat live/up ;;
+"interface-idle geneve8")
+	[ "$5" = "$(cat live/index)" ] && [ "$(cat live/up)" = 0 ] &&
+	    [ ! -e live/inet ] && [ ! -e live/inet6 ] && [ ! -e busy ] &&
+	    echo unused ;;
+"current geneve8") [ -d live ] && printf '%s\t%s\t%s\t%s\n' \
+    "$(cat live/mtu)" "$(cat live/fib)" "$(cat live/tunnelfib)" "$(cat live/descr)" ;;
+"prefix geneve8")
+	case "$5" in
+	192.0.2.4) cat live/inet ;;
+	2001:db8:8::2) cat live/inet6 ;;
+	*) exit 1 ;;
+	esac ;;
+"interfaces -")
+	printf '{"interfaces":['
+	if [ -d live ]; then
+		printf '{"name":"geneve8","up":%s,"addresses":[' \
+		    "$(if [ "$(cat live/up)" = 1 ]; then echo true; else echo false; fi)"
+		[ ! -f live/inet ] || printf '{"family":"inet","address":"192.0.2.4","prefixlen":31}'
+		[ ! -f live/inet6 ] || printf ',{"family":"inet6","address":"2001:db8:8::2","prefixlen":127}'
+		printf ']}'
+	fi
+	printf ']}\n' ;;
+*) exit 1 ;;
+esac
+EOF
+	cat > fake-ifconfig <<'EOF'
+#!/bin/sh
+[ "$1 $2" = '-j 4' ] || exit 1
+shift 2
+case "$*" in
+'-v geneve8')
+	[ -d live ] || exit 1
+	printf 'geneve8: flags=0<> mtu %s\n\tgeneve mode: l3\n' "$(cat live/mtu)"
+	if [ -f live/id ]; then
+		printf '\t\tvirtual network identifier (vni): %s\n' "$(cat live/id)"
+		printf '\t\tlocal: %s:6081\n\t\tremote: %s:6081\n' \
+		    "$(cat live/local)" "$(cat live/remote)"
+	else
+		printf '\t\tvirtual network identifier (vni): not configured\n'
+	fi
+	exit ;;
+esac
+printf '%s\n' "$*" >> geneve.commands
+case "$*" in
+'geneve8 create genevemode l3')
+	mkdir live || exit 1
+	echo 17 > live/index
+	echo 1500 > live/mtu
+	echo 0 > live/fib
+	echo 0 > live/tunnelfib
+	echo 0 > live/up
+	: > live/descr ;;
+'geneve8 description '*) echo "$3" > live/descr ;;
+'geneve8 mtu '*) echo "$3" > live/mtu ;;
+'geneve8 fib '*) echo "$3" > live/fib ;;
+'geneve8 tunnelfib '*) [ -f drop-fib ] || echo "$3" > live/tunnelfib ;;
+'geneve8 inet 192.0.2.4/31 alias'|'geneve8 inet alias 192.0.2.4/31')
+	[ "$(cat live/tunnelfib)" = 1 ] && [ ! -e live/id ] || exit 1
+	echo '192.0.2.4/31' > live/inet
+	echo 1 > live/up ;;
+'geneve8 inet6 2001:db8:8::2/127 alias'|'geneve8 inet6 alias 2001:db8:8::2/127')
+	[ "$(cat live/tunnelfib)" = 1 ] && [ ! -e live/id ] || exit 1
+	echo '2001:db8:8::2/127' > live/inet6
+	echo 1 > live/up ;;
+'geneve8 geneveid 63 genevelocal 198.51.100.11 geneveremote 198.51.100.12')
+	[ "$(cat live/up)" = 0 ] && [ -e live/inet ] && [ -e live/inet6 ] || exit 1
+	echo "$3" > live/id
+	echo "$5" > live/local
+	echo "$7" > live/remote
+	[ ! -f foreign-fib ] || echo 0 > live/tunnelfib ;;
+'geneve8 geneveid 64') echo "$3" > live/id ;;
+'geneve8 down') echo 0 > live/up ;;
+'geneve8 up') [ -e live/id ] && echo 1 > live/up ;;
+'geneve8 destroy')
+	[ ! -e ignore-destroy ] || exit 0
+	rm -f live/index live/up live/mtu live/fib live/tunnelfib live/descr \
+	    live/id live/local live/remote live/inet live/inet6
+	rmdir live ;;
+*) echo 'unexpected fixture ifconfig command' >&2; exit 1 ;;
+esac
+EOF
+	chmod +x fake-ifconfig fake-helper
+	start_daemon
+}
+
+atf_test_case geneve_stage_l3 cleanup
+geneve_stage_l3_head()
+{
+	atf_set descr 'Stage Geneve FIBs and MTU before numbered forwarding, with scoped preview and rollback'
+}
+geneve_stage_l3_body()
+{
+	local id
+
+	geneve_stage_fixture
+	set -- geneve geneve8 stage id 63 local 198.51.100.11 remote 198.51.100.12 \
+	    fib 2 tunnelfib 1 mtu 1420 inet 192.0.2.4/31 inet6 2001:db8:8::2/127
+	atf_check -o match:'geneve8 tunnelfib 1: not run' \
+	    -o match:'geneve8 inet6 .*2001:db8:8::2/127.*: not run' \
+	    -o match:'geneve8 up: not run' -o not-match:'would fail' \
+	    "$JGC" -n -s -j edge -c "$SOCK" "$@"
+	atf_check -s exit:1 test -e live
+	atf_check -s exit:1 test -e geneve.commands
+	touch drop-fib
+	atf_check -s exit:1 -o match:'FIB.*read back|FIB.*readback' \
+	    "$JGC" -s -j edge -c "$SOCK" "$@"
+	atf_check -s exit:1 test -e live
+	atf_check -o not-match:'inet[6]? |geneveremote|^geneve8 up$' cat geneve.commands
+	unlink drop-fib
+	: > geneve.commands
+	atf_check -o save:queued.out "$JGC" -q -s -W 60 -j edge -c "$SOCK" "$@"
+	id=$(queued_id queued.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the staged Geneve job did not wait for confirmation"
+	atf_check -o inline:'2\n' cat live/fib
+	atf_check -o inline:'1\n' cat live/tunnelfib
+	atf_check -o inline:'1420\n' cat live/mtu
+	atf_check -o inline:'1\n' cat live/up
+	atf_check -o inline:'192.0.2.4/31\n' cat live/inet
+	atf_check -o inline:'2001:db8:8::2/127\n' cat live/inet6
+	atf_check -o match:'geneve8 destroy: not run' "$JGC" -n -c "$SOCK" job-cancel "$id"
+	atf_check test -e live
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check_equal "$id" "$(safe_settled)"
+	atf_check -s exit:1 test -e live
+
+	atf_check -o save:queued.out "$JGC" -q -s -j edge -c "$SOCK" "$@"
+	id=$(queued_id queued.out)
+	wait_match "^ *$id failed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the staged Geneve job did not expire"
+	atf_check -s exit:1 -o match:'not confirmed within .*undone' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check test ! -e live
+
+	atf_check -o save:queued.out "$JGC" -q -s -W 60 -j edge -c "$SOCK" "$@"
+	id=$(queued_id queued.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the second staged Geneve job did not wait for confirmation"
+	echo 18 > live/index
+	: > geneve.commands
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check_equal "$id" "$(safe_settled)"
+	atf_check -s exit:1 -o match:'Geneve.*identity changed' "$JGC" -c "$SOCK" job "$id"
+	atf_check -o empty cat geneve.commands
+	atf_check -o inline:'18\n' cat live/index
+
+	# Reset only the fixture files. Real external changes remain owned
+	# by the administrator and are never cleaned up by Arcana.
+	rm -r live
+	touch foreign-fib
+	: > geneve.commands
+	atf_check -s exit:1 -o match:'did not read back before bring-up' \
+	    -o match:'configuration changed before rollback' "$JGC" -s -j edge -c "$SOCK" "$@"
+	atf_check -o not-match:'^geneve8 (up|destroy)$' cat geneve.commands
+	atf_check test -e live
+	rm -r live
+	unlink foreign-fib
+	atf_check -o save:queued.out "$JGC" -q -s -W 60 -j edge -c "$SOCK" "$@"
+	id=$(queued_id queued.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the staged Geneve job did not wait"
+	touch ignore-destroy
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check_equal "$id" "$(safe_settled)"
+	atf_check -s exit:1 -o match:'could not verify removal' "$JGC" -c "$SOCK" job "$id"
+	atf_check test -e live
+}
+geneve_stage_l3_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case geneve_stage_managed cleanup
+geneve_stage_managed_head()
+{
+	atf_set descr 'Geneve publishes verified boot intent and only destroys after confirmation'
+}
+geneve_stage_managed_body()
+{
+	local id receipt operation
+
+	geneve_stage_fixture
+	receipt=edge/var/db/arcana/geneve/geneve8
+	atf_check -o save:queued.out "$JGC" -q -s -p -W 60 -j edge -c "$SOCK" \
+	    geneve geneve8 stage id 63 local 198.51.100.11 remote 198.51.100.12 \
+	    fib 2 tunnelfib 1 mtu 1420 inet 192.0.2.4/31 inet6 2001:db8:8::2/127
+	id=$(queued_id queued.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the Geneve job did not wait for confirmation"
+	atf_check test ! -e "$receipt"
+	atf_check -o ignore "$JGC" -c "$SOCK" action jobs/job "$id" confirm
+	wait_match "^ *$id done" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the Geneve boot receipt was not confirmed"
+	atf_check -o match:'boot' -o match:'192.0.2.4/31' \
+	    -o match:'2001:db8:8::2/127' cat "$receipt"
+	atf_check test ! -e sibling/var
+	atf_check -o match:'would fail: .*idle' "$JGC" -n -s -j edge -c "$SOCK" \
+	    geneve geneve8 destroy
+	echo 0 > live/up
+	rm live/inet live/inet6
+	echo 3 > live/fib
+	atf_check -o match:'would fail: .*MTU or FIB settings changed' \
+	    "$JGC" -n -s -j edge -c "$SOCK" geneve geneve8 destroy
+	echo 2 > live/fib
+	cp "$receipt" receipt.before
+	atf_check -o match:'geneve8 destroy: not run' -o not-match:'would fail' \
+	    "$JGC" -n -s -j edge -c "$SOCK" geneve geneve8 destroy
+	atf_check cmp receipt.before "$receipt"
+
+	for operation in cancel busy remove; do
+		atf_check -o save:queued.out "$JGC" -q -s -W 60 -j edge -c "$SOCK" \
+		    geneve geneve8 destroy
+		id=$(queued_id queued.out)
+		wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+		    atf_fail "Geneve removal didn't wait"
+		case "$operation" in
+		cancel)
+			atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+			atf_check_equal "$id" "$(safe_settled)" ;;
+		busy)
+			touch busy
+			atf_check -o ignore "$JGC" -c "$SOCK" action jobs/job "$id" confirm
+			wait_match "^ *$id failed" "$JGC" -c "$SOCK" jobs ||
+			    atf_fail "Geneve removal didn't notice a new user"
+			unlink busy ;;
+		remove)
+			atf_check -o ignore "$JGC" -c "$SOCK" action jobs/job "$id" confirm
+			wait_match "^ *$id done" "$JGC" -c "$SOCK" jobs ||
+			    atf_fail "Geneve removal did not finish"
+			break ;;
+		esac
+		atf_check cmp receipt.before "$receipt"
+		atf_check test -e live
+	done
+	atf_check test ! -e "$receipt"
+	atf_check test ! -e live
+	atf_check test ! -e sibling/var
+}
+geneve_stage_managed_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case geneve_legacy_persist_managed cleanup
+geneve_legacy_persist_managed_head()
+{
+	atf_set descr 'A legacy persistent set cannot take ownership of a managed Geneve'
+}
+geneve_legacy_persist_managed_body()
+{
+	local receipt
+
+	geneve_stage_fixture
+	receipt=edge/var/db/arcana/geneve/geneve8
+	printf 'hostname="edge.example"\n' > edge/etc/rc.conf
+	atf_check -o ignore "$JGC" -s -p -W 60 -j edge -c "$SOCK" \
+	    geneve geneve8 stage id 63 local 198.51.100.11 remote 198.51.100.12 \
+	    fib 2 tunnelfib 1 mtu 1420 inet 192.0.2.4/31 inet6 2001:db8:8::2/127
+	atf_check -o match:'^boot 17 arcana-geneve-' cat "$receipt"
+	cp "$receipt" receipt.before
+	cp edge/etc/rc.conf rc.before
+	: > geneve.commands
+	: > sysrc.log
+
+	atf_check -s exit:1 -o match:'[Mm]anaged Geneve|Geneve.*receipt' \
+	    "$JGC" -p -j edge -c "$SOCK" geneve geneve8 set id 64
+	atf_check -o empty cat geneve.commands
+	atf_check -o inline:'63\n' cat live/id
+	atf_check cmp rc.before edge/etc/rc.conf
+	atf_check -o not-match:'ifconfig_geneve8=' cat sysrc.log
+	atf_check cmp receipt.before "$receipt"
+}
+geneve_legacy_persist_managed_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case geneve_boot_pending_destroy cleanup
+geneve_boot_pending_destroy_head()
+{
+	atf_set descr 'Boot defers to a pending destroy of an absent managed Geneve'
+}
+geneve_boot_pending_destroy_body()
+{
+	local d id receipt
+
+	geneve_stage_fixture
+	d=$(pwd)
+	receipt=edge/var/db/arcana/geneve/geneve8
+	mkdir -p "$(dirname "$receipt")"
+	(umask 077; cat > "$receipt") <<'EOF'
+arcana-geneve 1
+boot 17 arcana-geneve-00112233445566778899aabbccddeeff
+id 63 local 198.51.100.11 remote 198.51.100.12 fib 2 tunnelfib 1 mtu 1420 inet 192.0.2.4/31 inet6 2001:db8:8::2/127
+EOF
+	cp "$receipt" receipt.before
+	cat > boot-sysctl <<'EOF'
+#!/bin/sh
+[ "$*" = '-n security.jail.jailed' ] || exit 1
+echo 0
+EOF
+	# Detect boot proceeding after reading the receipt. Return a boot
+	# owner to stop that path before it can inspect host interfaces.
+	cat > boot-sysrc <<'EOF'
+#!/bin/sh
+: > boot.rc-read
+[ "$*" = '-i -n cloned_interfaces' ] || exit 1
+echo geneve8
+EOF
+	chmod +x boot-sysctl boot-sysrc
+	atf_check -o save:queued.out "$JGC" -q -s -W 60 -j edge -c "$SOCK" \
+	    geneve geneve8 destroy
+	id=$(queued_id queued.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "Geneve removal did not wait for confirmation"
+	atf_check -s exit:1 -e ignore "$JGD" --root "$d/edge" \
+	    -I "$d/fake-ifconfig" -Q "$d/boot-sysctl" -y "$d/boot-sysrc" \
+	    --geneve-boot
+	atf_check test ! -e boot.rc-read
+	atf_check cmp receipt.before "$receipt"
+	atf_check test ! -e live
+	atf_check test ! -e geneve.commands
+
+	atf_check -o ignore "$JGC" -c "$SOCK" action jobs/job "$id" confirm
+	wait_match "^ *$id done" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "Geneve removal did not finish"
+	atf_check test ! -e "$receipt"
+	atf_check test ! -e live
+	atf_check test ! -e geneve.commands
+}
+geneve_boot_pending_destroy_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case geneve_boot_receipts
+geneve_boot_receipts_head()
+{
+	atf_set descr 'Boot ignores live-only and retiring Geneve receipts, rejects malformed files and shared jails'
+}
+geneve_boot_receipts_body()
+{
+	local d receipt
+
+	programs
+	d=$(pwd)
+	receipt="$d/root/var/db/arcana/geneve/geneve8"
+	mkdir -p "$(dirname "$receipt")"
+	cat > boot-sysctl <<'EOF'
+#!/bin/sh
+case "$*" in
+'-n security.jail.jailed') if [ -f shared-stack ]; then echo 1; else echo 0; fi ;;
+'-n security.jail.vnet') echo 0 ;;
+*) exit 1 ;;
+esac
+EOF
+	chmod +x boot-sysctl
+	umask 077
+	for state in live retiring; do
+		printf '%s\n' 		    'arcana-geneve 1' 		    "$state 17 arcana-geneve-00112233445566778899aabbccddeeff" \
+		    'id 63 local 198.51.100.11 remote 198.51.100.12 fib 2 tunnelfib 1 mtu 1420 inet 192.0.2.4/31 inet6 2001:db8:8::2/127' \
+		    > "$receipt"
+		cp "$receipt" expected
+		atf_check "$JGD" --root "$d/root" -i /usr/bin/false -Q "$d/boot-sysctl" \
+		    --geneve-boot
+		atf_check cmp expected "$receipt"
+	done
+	echo bad >> "$receipt"
+	atf_check -s exit:1 -e match:'unreadable boot receipt' "$JGD" \
+	    --root "$d/root" -i /usr/bin/false -Q "$d/boot-sysctl" --geneve-boot
+	touch shared-stack
+	atf_check -s exit:1 -e match:'requires the host or a VNET jail' "$JGD" \
+	    --root "$d/root" -i /usr/bin/false -Q "$d/boot-sysctl" --geneve-boot
+}
+
 atf_test_case geneve_recovery_partial cleanup
 geneve_recovery_partial_head()
 {
@@ -43161,6 +43588,12 @@ atf_init_test_cases()
 	atf_add_test_case bridge_recovery_timeout
 	atf_add_test_case bridge_noop_vlanfilter
 	atf_add_test_case bridge_noop_flag
+	atf_add_test_case geneve_preview
+	atf_add_test_case geneve_stage_l3
+	atf_add_test_case geneve_stage_managed
+	atf_add_test_case geneve_legacy_persist_managed
+	atf_add_test_case geneve_boot_pending_destroy
+	atf_add_test_case geneve_boot_receipts
 	atf_add_test_case geneve_recovery_partial
 	atf_add_test_case bridge_recovery_boot_write
 	atf_add_test_case geneve_recovery_boot_write

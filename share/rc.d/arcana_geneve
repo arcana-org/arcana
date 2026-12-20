@@ -1,0 +1,25 @@
+#!/bin/sh
+#
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# PROVIDE: arcana_geneve
+# REQUIRE: netif ldconfig
+# BEFORE: routing NETWORKING arcana_agent
+# KEYWORD: nojailvnet
+
+. /etc/rc.subr
+
+name=arcana_geneve
+rcvar=arcana_geneve_enable
+start_cmd=arcana_geneve_start
+stop_cmd=:
+
+arcana_geneve_start()
+{
+	"%%PREFIX%%/sbin/arcana-agent" --geneve-boot
+}
+
+load_rc_config "$name"
+: "${arcana_geneve_enable:=YES}"
+arcana_geneve_svcj=NO
+run_rc_command "$1"

@@ -1190,7 +1190,7 @@ submodule arcana-jobs-kinds {
           presence
             "This kind of job.";
           description
-            "A geneve tunnel";
+            "A geneve tunnel (destroys: verb=destroy)";
           leaf verb {
             type string;
             mandatory true;
@@ -1203,12 +1203,6 @@ submodule arcana-jobs-kinds {
             description
               "Interface";
           }
-          leaf-list args {
-            type string;
-            ordered-by user;
-            description
-              "Arguments";
-          }
           leaf jail {
             type string;
             description
@@ -1218,6 +1212,12 @@ submodule arcana-jobs-kinds {
             type boolean;
             description
               "Kept for a boot";
+          }
+          leaf-list args {
+            type string;
+            ordered-by user;
+            description
+              "Arguments";
           }
         }
       }

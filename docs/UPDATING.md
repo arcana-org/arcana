@@ -47,6 +47,40 @@ data directory, and check the minority refuses writes. See the
 [witness tutorial](https://arcana-org.github.io/arcana-docs/install/witness.html)
 and [lab measurements](notes/console-cluster.md#isolated-freebsd-checks).
 
+## Agent 0.352.62
+
+### Managed L3 Geneve fallback
+
+Use a numeric Geneve unit and safe mode to stage an L3 fallback.
+Supply both FIBs and the two inner addresses explicitly.
+
+```sh
+arcanactl -n -s -p -W 90 -j edge geneve geneve8 stage id 63 \
+    local 198.51.100.11 remote 198.51.100.12 fib 0 tunnelfib 1 \
+    mtu 1420 inet 192.0.2.4/31 inet6 2001:db8:8::2/127
+```
+
+Replace `-n` with `-q` to queue the stage and test the link before
+confirmation. Read its status with `arcanactl job ID` and preview
+the inverse with `arcanactl -n job-cancel ID`. Confirm explicitly with
+`arcanactl action jobs/job ID confirm` to record ownership. A synchronous
+submission or `arcanactl job -w ID` confirms as soon as the job is ready. With `-p`, the `arcana_geneve` service reads the record at
+boot after ordinary interfaces have been configured. A VNET managed
+from its parent needs the matching agent and rc service installed
+inside that VNET for boot restore. Existing rc.conf owners block
+managed persistence.
+
+Use `arcanactl -q -s -j edge geneve geneve8 destroy` on a down,
+unnumbered and unused managed tunnel. Confirm the job to withdraw boot intent and
+remove the verified clone. If destruction reports an uncertain result,
+the retiring record prevents recreation at boot while the operator
+checks the live interface.
+
+Install the matching Agent, CLI and `arcana_geneve` rc service together.
+A managed tunnel owns its persistent settings. Legacy `geneve ... set -p`
+refuses to add competing rc.conf settings, and boot defers restoration
+while a safe Geneve operation holds the scoped lock.
+
 ## Console 0.495.53 and Agent 0.352.61
 
 **Device → System → Boot environments** lists ZFS boot environments on

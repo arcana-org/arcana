@@ -1031,6 +1031,8 @@ void		 if_current(struct work *, const char *, unsigned int *, int *,
 bool		 if_is_up(struct work *, const char *, bool *);
 bool		 if_link(struct work *, const char *, bool *);
 bool		 if_exists(struct work *, const char *);
+bool		 if_index_read(struct work *, const char *, unsigned int *);
+bool		 if_removal_idle(struct work *, const char *, unsigned int);
 const char	*if_counters_text(struct work *, const char *);
 const char	*fib_routes_text(struct work *, const char *);
 int		 rt_count(int, int, uint32_t *);
@@ -2028,18 +2030,31 @@ bool		 sysctl_value_ok(const char *);
 int		 do_l2(struct work *, bool, struct net_rsp *);
 const char	*bridge_holding(struct work *, const char *);
 const char	*l2_check(const struct arc_job_spec *);
+struct geneve_receipt;
 struct l2_change {
+	struct geneve_receipt	*geneve_retiring;
+	unsigned int		 geneve_index;
+	const char		*geneve_tag;
+	unsigned int		 geneve_steps;
+	struct if_change	 geneve_original;
+	bool			 geneve_fixed;
 	struct rc_boot_setting	 saved[3];
 	const char		*created;
 	size_t			 nsaved;
 	bool			 bridge_live;
 	bool			 member_raised;
+	bool			 geneve_ready;
+	bool			 geneve_locked;
+	int			 geneve_lock;
 };
 char		*l2_title(const struct arc_job_spec *);
 int		 do_l2_job(struct work *, const struct arc_job_spec *,
 		    struct l2_change *, const char **);
 int		 l2_undo_live(struct work *, const struct arc_job_spec *,
 		    const struct l2_change *, const char **);
+const char	*l2_geneve_confirm(struct work *, const struct arc_job_spec *,
+		    struct l2_change *);
+int		 geneve_boot(void);
 int		 do_ipfw(struct work *, struct net_rsp *);
 int		 do_fw_trace(struct work *, const char *, uint32_t, uint32_t,
 		    struct json_rsp *);

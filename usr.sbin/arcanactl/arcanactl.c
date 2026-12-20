@@ -377,6 +377,9 @@ usage(void)
 	    "    bridge name set option value\n"
 	    "    bridge name ifset member option value\n"
 	    "    geneve name create | set option value ...\n"
+	    "    geneve name stage id vni local address remote address\n"
+	    "        fib N tunnelfib N mtu N inet IPv4/31 inet6 IPv6/127\n"
+	    "    geneve name destroy\n"
 	    "    geneve name flush [all]\n"
 	    "    ipfw [keep] add number rule ...\n"
 	    "    ipfw managed-add number rule ... (requires -s)\n"
@@ -9179,7 +9182,7 @@ main(int argc, char *argv[])
 		    "sslproxy", "zfs",
 		    "zpool", "signal", "renice", "crashes", "cron", "smtpd",
 		    "nfs", "jailconf", "allow", "wg", "ipfw", "ipsec",
-		    "carp", "ng" };
+		    "carp", "geneve", "ng" };
 
 		for (i = 0; i < (int)nitems(dryable); i++)
 			if (strcmp(argv[0], dryable[i]) == 0)

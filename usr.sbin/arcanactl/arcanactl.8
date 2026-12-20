@@ -2576,6 +2576,36 @@ id, local, remote, group, dev, localport, remoteport, portrange, ttl
 df
 .Pq set, unset or inherit ,
 maxaddr, timeout, and learn, external and dscpinherit, each on or off.
+.It Cm geneve Ar name Cm stage Cm id Ar vni Cm local Ar address Cm remote Ar address Cm fib Ar n Cm tunnelfib Ar n Cm mtu Ar n Cm inet Ar ipv4/31 Cm inet6 Ar ipv6/127
+Stage a numbered L3 tunnel in a safe job
+.Pq Fl s .
+Both FIBs and the MTU are set and read back before adding either
+inner address.
+The outer endpoints stay unset until both inner addresses are in place.
+With
+.Fl p ,
+confirmation also records the settings for the
+.Nm arcana_geneve
+boot service.
+Use
+.Fl n
+to preview the commands and
+.Fl n Cm job-cancel Ar id
+to preview the pending inverse.
+Use
+.Fl q
+to leave the staged change waiting for an explicit confirmation.
+Read the job with
+.Cm job Ar id ;
+.Cm job Fl w Ar id
+confirms when the job is ready.
+.It Cm geneve Ar name Cm destroy
+Queue a confirmation-first removal of a managed tunnel.
+Use
+.Fl q Fl s
+to confirm separately.
+The tunnel must be down, unnumbered, and unused in every FIB.
+The agent rechecks the clone and its receipt after confirmation.
 .It Cm ipfw Oo Cm keep Oc Cm add Ar number Ar rule ...
 .It Cm ipfw Oo Cm keep Oc Cm delete Ar number Op Ar rule ...
 .It Cm ipfw Oo Cm keep Oc Cm replace Ar number new-number rule ... Op Fl \-was Ar old-rule ...

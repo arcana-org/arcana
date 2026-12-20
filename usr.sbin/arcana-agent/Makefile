@@ -8,7 +8,7 @@ SRCS+=		yjson.c
 SRCS+=		admit.c ynacm.c secrets.c certs.c ssh.c tlsfiles.c confedit.c confread.c host.c kernel.c ntp.c rtadvd.c sysctl.c transport.c bundle.c l2.c ipfw.c netstore.c sysfiles.c cron.c geomjob.c bootenv.c \
 		yagent.c yhost.c yhw.c ysshd.c ysystem.c ysysedit.c yboot.c yreads.c
 # Invidia: the network.
-SRCS+=		sa.c pfkey.c sadb.c address.c interfaces.c netgraph.c netflow.c network.c netdump.c nlroute.c fwmatch.c pathcheck.c neigh.c carp.c capture.c parts.c pcb.c rcconf.c \
+SRCS+=		sa.c pfkey.c sadb.c address.c interfaces.c netgraph.c netflow.c network.c netdump.c nlroute.c fwmatch.c pathcheck.c neigh.c carp.c capture.c parts.c pcb.c rcconf.c geneve_store.c \
 		routes.c rtimes.c nat64lsn.c ipfw_input.c scope.c sdwan.c vnet.c wireguard.c wgbase.c feeds.c \
 		yif.c yip.c yni.c yrt.c rcroutes.c rcarcana.c ynetconf.c yifedit.c rtadv.c ylne.c lneroot.c yfw.c yng.c ysd.c \
 		yts.c ywg.c yserve.c yarcana.c ynotif.c ynet.c ysap.c cfgfiles.c acl.c ikeless.c
@@ -79,15 +79,16 @@ LDADD+=		-lfetch -ljail -lgeom -lmemstat -lprocstat -ldevstat -lnv -lutil -lpthr
 # (share/rc.d/arcana_relay, as it is) and SSLproxy's for SSL inspection
 # (share/rc.d/arcana_sslproxy).
 FILESGROUPS+=	RC
-RC=		arcana_agent.sh arcana_wireguard.sh arcana_ipsec.sh \
+RC=		arcana_agent.sh arcana_wireguard.sh arcana_ipsec.sh arcana_geneve.sh \
 		${ARC_TOP}/share/rc.d/arcana_relay \
 		${ARC_TOP}/share/rc.d/arcana_sslproxy
 RCDIR=		${PREFIX}/etc/rc.d
 RCNAME_arcana_agent.sh=	arcana_agent
 RCNAME_arcana_wireguard.sh=	arcana_wireguard
 RCNAME_arcana_ipsec.sh=	arcana_ipsec
+RCNAME_arcana_geneve.sh=	arcana_geneve
 RCMODE=		0555
-CLEANFILES+=	arcana_agent.sh arcana_wireguard.sh arcana_ipsec.sh
+CLEANFILES+=	arcana_agent.sh arcana_wireguard.sh arcana_ipsec.sh arcana_geneve.sh
 arcana_agent.sh: arcana_agent.in
 	sed -e 's|%%PREFIX%%|${PREFIX}|g' ${.ALLSRC} > ${.TARGET}
 
@@ -95,6 +96,9 @@ arcana_wireguard.sh: ${ARC_TOP}/share/rc.d/arcana_wireguard
 	sed -e 's|%%PREFIX%%|${PREFIX}|g' ${.ALLSRC} > ${.TARGET}
 
 arcana_ipsec.sh: ${ARC_TOP}/share/rc.d/arcana_ipsec
+	sed -e 's|%%PREFIX%%|${PREFIX}|g' ${.ALLSRC} > ${.TARGET}
+
+arcana_geneve.sh: ${ARC_TOP}/share/rc.d/arcana_geneve
 	sed -e 's|%%PREFIX%%|${PREFIX}|g' ${.ALLSRC} > ${.TARGET}
 
 HAS_TESTS=

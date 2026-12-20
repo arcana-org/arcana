@@ -961,6 +961,10 @@ undo_forget(struct qjob *j)
 {
 	int	i;
 
+	if (j->l2_change.geneve_locked) {
+		close(j->l2_change.geneve_lock);
+		j->l2_change.geneve_locked = false;
+	}
 	if (j->undo_secret != NULL) {
 		explicit_bzero(j->undo_secret, strlen(j->undo_secret));
 		free(j->undo_secret);
@@ -1659,6 +1663,15 @@ confirm_apply(struct qjob *j)
 		    nat64_settle(&j->w, j->firewall_change.nat64, true) :
 		    ipfw_add_confirm(&j->w, &j->firewall_change);
 		return (e == NULL ? NULL : undo(j, e));
+	}
+	if (j->l2_change.geneve_tag != NULL ||
+	    j->l2_change.geneve_retiring != NULL) {
+		if (undo_jail_scope(&j->w, "Geneve change", &e) != 0)
+			return (e);
+		e = l2_geneve_confirm(&j->w, &j->spec, &j->l2_change);
+		if (e != NULL && j->l2_change.created != NULL)
+			return (undo(j, e));
+		return (e);
 	}
 	if (j->ipsec_change.route != NULL) {
 		if (undo_jail_scope(&j->w, "IPsec route", &e) != 0)
@@ -2569,6 +2582,8 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 		error = NULL;
 		ok = do_l2_job(w, sp, sp->safe ? &j->l2_change : NULL,
 		    &error) == 0;
+		if (ok && j->l2_change.geneve_retiring != NULL)
+			j->undo_none = true;
 		break;
 	case ARC_JOB_KIND_BOOT_ENVIRONMENT:
 		ok = do_bootenv_job(w, sp, &error) == 0;
@@ -3539,6 +3554,14 @@ dry_refusal(struct work *w, const struct arc_job_spec *sp, bool undo)
 		    sp->names.n >= 2 && (strcmp(sp->names.v[1], "add") == 0 ||
 		    strcmp(sp->names.v[1], "delete") == 0 ||
 		    strcmp(sp->names.v[1], "create") == 0))
+			return (NULL);
+		break;
+	case ARC_JOB_KIND_GENEVE:
+		/* Creation and removal of the clone already use traced steps.
+		 * Setting options and flushing live entries have no inverse. */
+		if (sp->verb != NULL && (strcmp(sp->verb, "create") == 0 ||
+		    strcmp(sp->verb, "stage") == 0 ||
+		    strcmp(sp->verb, "destroy") == 0))
 			return (NULL);
 		break;
 	case ARC_JOB_KIND_CARP:

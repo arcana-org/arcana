@@ -418,8 +418,9 @@ kinds:
     uses: jail persist safe
   - kind: geneve
     title: A geneve tunnel
-    needs: verb interface args
-    uses: jail persist safe
+    needs: verb interface
+    uses: jail persist safe args
+    destroys: verb=destroy
   - kind: process
     title: A process signalled or reniced
     needs: verb args

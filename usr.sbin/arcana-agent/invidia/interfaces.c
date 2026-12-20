@@ -2110,6 +2110,29 @@ ipsec_unused(const char *ifname, const char *arg, bool bound)
 	return (found && if_nametoindex(ifname) == idx);
 }
 
+/* if_nametoindex() also returns zero when enumeration failed. */
+static bool
+host_index_known(const char *name, unsigned int *index)
+{
+	struct ifaddrs *all, *ifa;
+
+	*index = if_nametoindex(name);
+	if (*index != 0)
+		return (true);
+	if (getifaddrs(&all) != 0)
+		return (false);
+	for (ifa = all; ifa != NULL; ifa = ifa->ifa_next)
+		if (ifa->ifa_addr != NULL &&
+		    ifa->ifa_addr->sa_family == AF_LINK &&
+		    strcmp(ifa->ifa_name, name) == 0) {
+			*index = ((struct sockaddr_dl *)(void *)ifa->ifa_addr)->sdl_index;
+			freeifaddrs(all);
+			return (*index != 0);
+		}
+	freeifaddrs(all);
+	return (true);
+}
+
 /*
  * What the daemon asks of the interfaces in its own process, answered
  * as text: the same question is put to the helper when it is about a
@@ -2149,11 +2172,15 @@ ifq_text(const char *what, const char *ifname, const char *arg)
 	} else if (strcmp(what, "exists") == 0) {
 		out = strdup(if_nametoindex(ifname) != 0 ? "1" : "0");
 	} else if (strcmp(what, "index") == 0) {
-		if (asprintf(&out, "%u", if_nametoindex(ifname)) == -1)
+		unsigned int index;
+
+		if (host_index_known(ifname, &index) &&
+		    asprintf(&out, "%u", index) == -1)
 			out = NULL;
 	} else if ((strcmp(what, "ipsec-unused") == 0 ||
-	    strcmp(what, "ipsec-idle") == 0) && arg != NULL) {
-		if (ipsec_unused(ifname, arg, strcmp(what, "ipsec-idle") == 0))
+	    strcmp(what, "ipsec-idle") == 0 ||
+	    strcmp(what, "interface-idle") == 0) && arg != NULL) {
+		if (ipsec_unused(ifname, arg, strcmp(what, "ipsec-unused") != 0))
 			out = strdup("unused");
 	} else if (strcmp(what, "ipsec-current") == 0) {
 		unsigned int	 idx;
@@ -2235,16 +2262,43 @@ if_exists(struct work *w, const char *ifname)
 	return ((a = ifq(w, "exists", ifname, NULL)) != NULL && a[0] == '1');
 }
 
+/* Zero means absent only when the scoped read succeeded. */
+bool
+if_index_read(struct work *w, const char *name, unsigned int *index)
+{
+	const char	*s;
+	char		*end;
+	unsigned long	 n;
+
+	s = ifq(w, "index", name, NULL);
+	if (s == NULL || s[0] < '0' || s[0] > '9')
+		return (false);
+	errno = 0;
+	n = strtoul(s, &end, 10);
+	if (errno != 0 || n > UINT_MAX ||
+	    (*end != '\0' && strcmp(end, "\n") != 0))
+		return (false);
+	*index = (unsigned int)n;
+	return (true);
+}
+
 static unsigned int
 if_index(struct work *w, const char *name)
 {
-	const char	*s;
-	unsigned int	 index;
-	char		 extra;
+	unsigned int	index;
 
-	s = ifq(w, "index", name, NULL);
-	return (s != NULL && sscanf(s, "%u %c", &index, &extra) == 1 ?
-	    index : 0);
+	return (if_index_read(w, name, &index) ? index : 0);
+}
+
+/* A down, unnumbered interface with no path referencing it in any FIB. */
+bool
+if_removal_idle(struct work *w, const char *name, unsigned int index)
+{
+	const char	*result;
+
+	result = ifq(w, "interface-idle", name, wfmt(w, "%u", index));
+	return (result != NULL && (strcmp(result, "unused") == 0 ||
+	    strcmp(result, "unused\n") == 0));
 }
 
 /* Has it its link, where w works?  False when it could not be told
