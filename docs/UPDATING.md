@@ -12,6 +12,82 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Console 0.495.52 and Agent 0.352.60
+
+Rename a listed boot route with
+`arcanactl -n -F 1 route keep add 192.0.2.0/24 name edge4`.
+Remove `-n` to save the change. The console offers **Rename** under
+kept routes. A RESTCONF `arcana-jobs:submit` change has this form.
+
+```json
+{"route":{"destination":"192.0.2.0/24","fib":1,"verb":"keep","persist":true,"route-name":["edge4"]}}
+```
+
+Omit the gateway. Arcana preserves the route arguments and list position.
+It compares destinations numerically, so equivalent IPv6 spellings in
+the same FIB count as duplicate routes. It refuses ambiguous destinations,
+occupied names, shadowed assignments and detected shell references. Use an explicit IPv4 or IPv6 /0 when
+both families have a named default. The boot edit has no confirmation
+timer. A failed save attempts to restore the original assignments in
+reverse order. If restoration fails, inspect the reported key before retrying.
+External scripts and indirect shell references require manual review.
+
+Use `arcanactl -n neigh rename 192.0.2.2 name edge4` for a static ARP
+or NDP pair. The neighbour job adds the rename verb and a one-element
+pair-name list. Update the agent and client together before using this
+form. Interface, jail and service profile names also identify runtime
+objects and are outside this boot-only operation.
+
+The global `-F` now selects the ping routing table. An option after
+`ping` takes precedence, including `-F 0`.
+
+An individual live IPFW add preview under a custom boot script compares
+the ordered set 0 text without parsing the old snapshot. The candidate
+still goes through the native parser. Preview and safe add require
+the complete ordered listing through the default rule in set 31. A
+concurrent change in any set stops rollback before it can reorder
+same-number rules. Review the live listing if the job reports that it
+could not undo the change. Full apply retains its validation.
+
+Preview a live NAT64LSN creation with
+`arcanactl -n -s -W 300 -j edge ipfw set 1 nat64lsn demo create prefix4 192.0.2.0/28`.
+An equivalent job uses `verb=nat64lsn` and the argument list
+`demo create set 1 prefix4 192.0.2.0/28`. Omit the set for set 0.
+The agent compares all ordered rules and the NAT64LSN inventory across
+sets. It refuses a collision, an incomplete read, a stateful destroy or
+replacement, and safe persistence. Only the log and allow_private flags
+are supported alongside the prefixes. Inspect the job before confirming
+it. A failed or interrupted creation with uncertain ownership requires
+manual review. Avoid concurrent writers. The kernel has no atomic
+compare-and-delete for these checks.
+
+Safe creation requires a rollback helper that can watch the agent before
+the create runs. The agent arms the helper only after verifying the exact
+new object and unchanged rules. If the agent dies while confirmation is
+pending, the helper immediately rechecks the original VNET, rules,
+inventory and state activity before attempting removal. Review the
+target manually if the agent died before arming, the helper also died,
+or a check failed. The watch does not survive a reboot.
+
+In **Firewall → NAT**, preview a live NAT64LSN create on the selected
+host or VNET. Leave the rollback interval blank for the default, or
+choose 10 to 3600 seconds. Review the addition and timer, then submit.
+Press **Confirm** in the activity dock to keep it. Opening a job from
+another client under **Jobs** leaves its rollback timer running. The
+agent attempts rollback on expiry, cancellation or orderly shutdown.
+
+To repair a **local copy** containing IPv6 extension header descriptions,
+run `arcanactl ipfw repair-ext6hdr < snapshot > candidate` with a fresh
+output path. Compare the files. This offline filter only translates known
+display labels on add lines and never submits a job. Arcana now uses the
+same conversion when replaying listed rules.
+
+Underlay monitor reads report `local-only` when the target is loopback or
+the probing host or VNET owns the address. Missing means unknown.
+For a local WireGuard relay, enter the remote relay address in Overlay
+Quality. The view shows handshake age separately and omits local probes
+from remote charts. Existing monitor settings stay in place.
+
 ## Agent 0.352.59
 
 Use `arcanactl -n job-cancel ID` to check a pending WireGuard rollback.

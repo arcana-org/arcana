@@ -5094,24 +5094,39 @@ spec_from_json(const ucl_object_t *o, struct arc_job_spec *sp)
 		if (sp->jail != NULL && sp->jail[0] != '\0')
 			return ("a jail is restarted (jail-action), not rebooted");
 		break;
+	case ARC_JOB_KIND_NEIGHBOUR:
 	case ARC_JOB_KIND_ROUTE:
-		/* The name rc.conf keeps it by: one word, or none. */
-		names = ucl_object_lookup(o, "route_name");
+		/* One boot list name, or none. */
+		names = ucl_object_lookup(o, sp->kind == ARC_JOB_KIND_ROUTE ?
+		    "route_name" : "pair_name");
 		if (ucl_array_size(names) > 1 || (names != NULL &&
 		    ucl_object_type(names) != UCL_ARRAY))
-			return ("a route's route_name is a list of one name");
-		if ((v = ucl_array_head(names)) != NULL && ucl_object_type(v) ==
-		    UCL_STRING && ucl_object_tostring(v)[0] != '\0') {
+			return ("a boot name is a list of one name");
+		if ((v = ucl_array_head(names)) != NULL) {
+			if (ucl_object_type(v) != UCL_STRING ||
+			    ucl_object_tostring(v)[0] == '\0')
+				return ("a boot name must be a non-empty string");
 			nv = xcalloc(1, sizeof(*nv));
 			nv[0] = xstrdup(ucl_object_tostring(v));
 			sp->names.v = nv;
 			sp->names.n = 1;
 		}
-		if (sp->destination == NULL || (!sp->remove && sp->gateway ==
-		    NULL && (sp->verb == NULL || sp->names.n == 0)))
-			return ("a route job needs a destination, and a "
-			    "gateway to add one (or keep and a name to rename "
-			    "one kept)");
+		if (sp->kind == ARC_JOB_KIND_NEIGHBOUR) {
+			if (sp->verb == NULL || sp->address == NULL)
+				return ("a neighbour needs a verb and an address");
+			if ((strcmp(sp->verb, "rename") == 0) != (sp->names.n == 1))
+				return ("only a neighbour rename takes one pair_name");
+			break;
+		}
+		if (sp->destination == NULL)
+			return ("a route job needs a destination");
+		if (!sp->remove && (sp->gateway == NULL ||
+		    sp->gateway[0] == '\0') && (sp->verb == NULL ||
+		    strcmp(sp->verb, "keep") != 0 || !sp->persist ||
+		    sp->names.n != 1 || sp->has_metric || sp->has_weight ||
+		    sp->source != NULL))
+			return ("to rename a boot route, use keep, persist and "
+			    "one route_name without a gateway or route options");
 		break;
 	case ARC_JOB_KIND_IF_VNET:
 		if (sp->interface == NULL || sp->jail == NULL)

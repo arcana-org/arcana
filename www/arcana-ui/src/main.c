@@ -2341,6 +2341,11 @@ dispatch(const char *act, const char *arg, const char *value)
 		app.settings_schema = !app.settings_schema;
 	} else if (strcmp(act, "op-retry") == 0) {
 		op_retry(atoi(arg));
+	} else if (strcmp(act, "op-confirm") == 0) {
+		struct op *o;
+
+		if ((o = op_find(atoi(arg))) != NULL)
+			op_confirm(o);
 	} else if (strcmp(act, "op-cancel") == 0) {
 		struct op *o;
 

@@ -73,10 +73,18 @@ neigh_check(const struct arc_job_spec *sp)
 {
 
 	if (sp->verb == NULL || (strcmp(sp->verb, "add") != 0 &&
-	    strcmp(sp->verb, "delete") != 0))
-		return ("a neighbour is added or deleted");
+	    strcmp(sp->verb, "delete") != 0 && strcmp(sp->verb, "rename") != 0))
+		return ("a neighbour is added, deleted or renamed");
 	if (family_of(sp->address) == 0)
 		return ("a neighbour is an IPv4 or IPv6 address");
+	if (strcmp(sp->verb, "rename") == 0) {
+		if (!sp->persist || sp->live || sp->temporary || sp->lladdr != NULL ||
+		    sp->names.n != 1 || !rc_name_ok(sp->names.v[0]) ||
+		    strlen(sp->names.v[0]) > 64)
+			return ("a boot pair rename needs persist and one valid "
+			    "name, without live, temporary or a link address");
+	} else if (sp->names.n != 0)
+		return ("only a boot pair rename takes a name");
 	if (strcmp(sp->verb, "add") == 0 && !lladdr_ok(sp->lladdr))
 		return ("a neighbour's link address is six bytes of hex, "
 		    "00:11:22:33:44:55");
@@ -101,28 +109,82 @@ pair_name(struct work *w, const char *addr)
 	return (n);
 }
 
-/* sysrc, in the scope of the job's jail, its output dropped. */
-static int
-sysrc(struct work *w, const char *a1, const char *a2, const char *a3,
-    const char **errp)
+/* Compare addresses numerically, including an IPv6 link's zone. */
+static bool
+pair_matches(struct work *w, int fam, const char *addr, const char *value)
 {
-	struct execres	 res;
-	char		*argv[5];
-	int		 n;
+	unsigned char	 a[16], b[16];
+	const char	*zone;
+	char		*first;
+	int		 af;
 
-	n = 0;
-	argv[n++] = (char *)(uintptr_t)opts.sysrc_bin;
-	argv[n++] = (char *)(uintptr_t)a1;
-	if (a2 != NULL)
-		argv[n++] = (char *)(uintptr_t)a2;
-	if (a3 != NULL)
-		argv[n++] = (char *)(uintptr_t)a3;
-	argv[n] = NULL;
-	if (run_exec(w, scope_argv(w, argv), &res) != 0) {
-		if (errp != NULL)
-			*errp = wtext(w, exec_error(w, &res, "sysrc"));
+	first = wstrndup(w, value, strcspn(value, " \t"));
+	zone = strchr(addr, '%');
+	if (!rc_same(zone, strchr(first, '%')))
+		return (false);
+	first[strcspn(first, "%")] = '\0';
+	if (zone != NULL)
+		addr = wstrndup(w, addr, (size_t)(zone - addr));
+	af = fam == 4 ? AF_INET : AF_INET6;
+	return (inet_pton(af, first, a) == 1 && inet_pton(af, addr, b) == 1 &&
+	    memcmp(a, b, fam == 4 ? 4 : 16) == 0);
+}
+
+/*
+ * Find a listed pair by address before any live operation. An explicit
+ * boot name must keep working on subsequent persistent adds and deletes.
+ */
+static int
+pair_find(struct work *w, const struct arc_job_spec *sp, int fam,
+    const char *prefix, const char *list, const char **name, const char **errp)
+{
+	const char	*words, *v, *value, *generated;
+	char		*copy, *it, *word;
+	bool		 occupied;
+
+	*name = value = NULL;
+	occupied = false;
+	generated = pair_name(w, sp->address);
+	if (rc_read(w, list, &words, errp) != 0)
+		return (-1);
+	copy = wstrdup(w, words != NULL ? words : "");
+	for (it = copy; (word = strsep(&it, " \t")) != NULL; ) {
+		if (*word == '\0')
+			continue;
+		if (!rc_name_ok(word)) {
+			*errp = wfmt(w, "invalid name in %s", list);
+			return (-1);
+		}
+		if (strcmp(word, generated) == 0)
+			occupied = true;
+		if (rc_read(w, wfmt(w, "%s%s", prefix, word), &v, errp) != 0)
+			return (-1);
+		if (v == NULL || !pair_matches(w, fam, sp->address, v))
+			continue;
+		if (*name != NULL) {
+			*errp = wfmt(w, "multiple boot pairs for %s", sp->address);
+			return (-1);
+		}
+		*name = word;
+		value = v;
+	}
+	if (strcmp(sp->verb, "rename") == 0) {
+		if (*name == NULL) {
+			*errp = wfmt(w, "no listed boot pair for %s", sp->address);
+			return (-1);
+		}
+		return (rc_rename_listed(w, list, words, prefix, *name,
+		    sp->names.v[0], value, errp));
+	}
+	if (*name != NULL)
+		return (0);
+	if (rc_read(w, wfmt(w, "%s%s", prefix, generated), &v, errp) != 0)
+		return (-1);
+	if (occupied || (v != NULL && !pair_matches(w, fam, sp->address, v))) {
+		*errp = wfmt(w, "boot pair name %s is occupied", generated);
 		return (-1);
 	}
+	*name = generated;
 	return (0);
 }
 
@@ -130,7 +192,7 @@ int
 do_neigh(struct work *w, const struct arc_job_spec *sp, const char **errp)
 {
 	struct execres	 res;
-	const char	*prog, *list, *name, *e;
+	const char	*prog, *list, *prefix, *name = NULL, *e;
 	char		*argv[7];
 	bool		 add;
 	int		 n, fam;
@@ -139,6 +201,14 @@ do_neigh(struct work *w, const struct arc_job_spec *sp, const char **errp)
 		return (-1);
 	add = strcmp(sp->verb, "add") == 0;
 	fam = family_of(sp->address);
+	list = fam == 4 ? "static_arp_pairs" : "static_ndp_pairs";
+	prefix = fam == 4 ? "static_arp_" : "static_ndp_";
+	if (sp->persist) {
+		if (pair_find(w, sp, fam, prefix, list, &name, errp) != 0)
+			return (-1);
+		if (strcmp(sp->verb, "rename") == 0)
+			return (0);
+	}
 	prog = tool(w, fam == 4 ? "arp" : "ndp");
 	if (prog == NULL) {
 		*errp = fam == 4 ? "the host has no arp(8)" :
@@ -171,18 +241,17 @@ do_neigh(struct work *w, const struct arc_job_spec *sp, const char **errp)
 	}
 	if (!sp->persist)
 		return (0);
-	list = fam == 4 ? "static_arp_pairs" : "static_ndp_pairs";
-	name = pair_name(w, sp->address);
 	if (!add) {
-		(void)sysrc(w, wfmt(w, "%s-=%s", list, name), NULL, NULL,
-		    NULL);
-		(void)sysrc(w, "-i", "-x", wfmt(w, "static_%s_%s", fam == 4 ?
-		    "arp" : "ndp", name), NULL);
+		if (rc_set(w, list, "-=", name, errp) != 0)
+			return (-1);
+		if (rc_unset(w, wfmt(w, "%s%s", prefix, name)) != 0) {
+			*errp = wfmt(w, "could not unset %s%s", prefix, name);
+			return (-1);
+		}
 		return (0);
 	}
-	if (sysrc(w, wfmt(w, "static_%s_%s=%s %s", fam == 4 ? "arp" : "ndp",
-	    name, sp->address, sp->lladdr), NULL, NULL, errp) != 0 ||
-	    sysrc(w, wfmt(w, "%s+=%s", list, name), NULL, NULL, errp) != 0)
+	if (rc_set(w, wfmt(w, "%s%s", prefix, name), "=",
+	    wfmt(w, "%s %s", sp->address, sp->lladdr), errp) != 0)
 		return (-1);
-	return (0);
+	return (rc_set(w, list, "+=", name, errp));
 }

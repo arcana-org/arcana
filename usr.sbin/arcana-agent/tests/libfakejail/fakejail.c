@@ -101,6 +101,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/ip_fw.h>
+#include <netinet6/ip_fw_nat64.h>
 #include <arpa/inet.h>
 #include <netlink/netlink.h>
 #include <netlink/netlink_route.h>
@@ -1047,6 +1048,14 @@ kevent(int kq, const struct kevent *changelist, int nchanges,
 	if ((file = getenv("FAKEJAIL")) == NULL)
 		return (fn(kq, changelist, nchanges, eventlist, nevents,
 		    timeout));
+	/* A denied watch of the parent must prevent safe creation. */
+	if (nchanges == 1 && changelist[0].filter == EVFILT_PROC &&
+	    changelist[0].ident == (uintptr_t)getppid() &&
+	    (changelist[0].fflags & NOTE_EXIT) != 0 &&
+	    access("deny-parent-watch", F_OK) == 0) {
+		errno = EPERM;
+		return (-1);
+	}
 	for (jail = false, i = 0; i < nchanges; i++)
 		jail |= changelist[i].filter == EVFILT_JAIL;
 	if (!jail && kq != fk_kq)
@@ -1740,6 +1749,60 @@ fw_xget(void *buf, socklen_t *lenp)
 	return (0);
 }
 
+static int
+fw_lsn(void *val, socklen_t *lenp)
+{
+	ipfw_obj_lheader	*h = val;
+	ipfw_obj_header		*oh = val;
+	ipfw_obj_data		*od;
+	ipfw_nat64lsn_cfg	*c;
+	ipfw_nat64lsn_stg_v1	*g;
+	struct ipfw_nat64lsn_stats *stats;
+	FILE			*f;
+	char			 mode[20];
+
+	if ((f = fopen(getenv("FAKEIPFW"), "re")) == NULL)
+		return (-1);
+	if (fscanf(f, "%19s", mode) != 1)
+		mode[0] = '\0';
+	fclose(f);
+	if (h->opheader.opcode == IP_FW_NAT64LSN_LIST) {
+		if (*lenp < sizeof(*h) + 2 * sizeof(*c))
+			return (-1);
+		h->count = 2;
+		h->objsize = sizeof(*c);
+		c = (ipfw_nat64lsn_cfg *)(h + 1);
+		strlcpy(c->name, "demo", sizeof(c->name));
+		c->set = 1;
+		c->plen4 = 28;
+		inet_pton(AF_INET, "192.0.2.0", &c->prefix4);
+		c[1] = c[0];
+		c[1].set = strcmp(mode, "duplicate") == 0;
+		*lenp = sizeof(*h) + 2 * sizeof(*c);
+	} else if (*lenp < sizeof(*oh) || oh->ntlv.set != 1 ||
+	    strcmp(oh->ntlv.name, "demo") != 0)
+		return (-1);
+	else if (oh->opheader.opcode == IP_FW_NAT64LSN_STATS) {
+		if (*lenp < sizeof(*oh) + sizeof(ipfw_obj_ctlv) + sizeof(*stats))
+			return (-1);
+		stats = (void *)((ipfw_obj_ctlv *)(oh + 1) + 1);
+		stats->screated = strcmp(mode, "used") == 0;
+	} else {
+		od = (void *)(oh + 1);
+		if (*lenp < sizeof(*oh) + sizeof(*od) + sizeof(*g) ||
+		    od->head.type != IPFW_TLV_OBJDATA)
+			return (-1);
+		od->head.length = sizeof(*od) + sizeof(*g);
+		g = (ipfw_nat64lsn_stg_v1 *)(od + 1);
+		g->next.index = 0xff;
+		g->count = strcmp(mode, "active") == 0;
+		*lenp = sizeof(*oh) + od->head.length;
+	}
+	if (strcmp(mode, "short") == 0)
+		(*lenp)--;
+	return (0);
+}
+
 int
 getsockopt(int s, int level, int name, void *val, socklen_t *lenp)
 {
@@ -1752,6 +1815,10 @@ getsockopt(int s, int level, int name, void *val, socklen_t *lenp)
 			errno = EINVAL;
 			return (-1);
 		}
+		if (op->opcode == IP_FW_NAT64LSN_LIST ||
+		    op->opcode == IP_FW_NAT64LSN_STATS ||
+		    op->opcode == IP_FW_NAT64LSN_LIST_STATES)
+			return (fw_lsn(val, lenp));
 		if (op->opcode == IP_FW_XGET)
 			return (fw_xget(val, lenp));
 		errno = EOPNOTSUPP;

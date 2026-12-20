@@ -12815,6 +12815,93 @@ ATF_TC_BODY(restconf_keyed_get, tc)
 	resp_free(&r);
 }
 
+CONSOLE_TC(route_rename, "Rename a listed route by destination and FIB "
+    "through arcana-jobs without sending a live route change")
+ATF_TC_BODY(route_rename, tc)
+{
+	struct authn	a;
+	struct resp	r;
+	char		id[16], n[16];
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	r3_host("here", "jgd.sock", id, sizeof(id));
+	put("rc.conf", "static_routes=\"one old two\"\n"
+	    "route_old=\"192.0.2.0/24 -iface lo0 -fib 1 -mtu 1420\"\n");
+	put("route.log", "");
+	r3_submit(id, "{\"route\":{\"destination\":\"192.0.2.0/24\","
+	    "\"fib\":1,\"verb\":\"keep\",\"persist\":true,"
+	    "\"route-name\":[\"edge4\"]}}", &r);
+	EXPECT(&r, 200);
+	snprintf(n, sizeof(n), "%s", jstr(&r, "id.0"));
+	resp_free(&r);
+	r3_job_wait(id, n, &r);
+	ATF_CHECK_STREQ("rename boot route 192.0.2.0/24 in FIB 1 as edge4",
+	    jstr(&r, "title"));
+	resp_free(&r);
+	ATF_CHECK(system("grep -qx 'static_routes=\"one edge4 two\"' rc.conf "
+	    "&& grep -qx 'route_edge4=\"192.0.2.0/24 -iface lo0 -fib 1 "
+	    "-mtu 1420\"' rc.conf && ! grep -q '^route_old=' rc.conf && "
+	    "test ! -s route.log") == 0);
+
+	/* The job may spell the destination differently from rc.conf. */
+	put("rc.conf", "ipv6_static_routes=\"old other\"\n"
+	    "ipv6_route_old=\"2001:db8:2::/64 -iface lo0 -fib 1 -mtu 1420\"\n"
+	    "ipv6_route_other=\"2001:db8:2::/64 -iface lo1 -fib 0\"\n");
+	r3_submit(id, "{\"route\":{\"destination\":\"2001:0DB8:0002::/64\","
+	    "\"fib\":1,\"verb\":\"keep\",\"persist\":true,"
+	    "\"route-name\":[\"edge6\"]}}", &r);
+	EXPECT(&r, 200);
+	snprintf(n, sizeof(n), "%s", jstr(&r, "id.0"));
+	resp_free(&r);
+	r3_job_wait(id, n, &r);
+	resp_free(&r);
+	ATF_CHECK(system("grep -qx 'ipv6_static_routes=\"edge6 other\"' rc.conf "
+	    "&& grep -qx 'ipv6_route_edge6=\"2001:db8:2::/64 -iface lo0 "
+	    "-fib 1 -mtu 1420\"' rc.conf && grep -qx 'ipv6_route_other="
+	    "\"2001:db8:2::/64 -iface lo1 -fib 0\"' rc.conf && "
+	    "! grep -q '^ipv6_route_old=' rc.conf && test ! -s route.log") == 0);
+}
+
+CONSOLE_TC(neighbour_rename, "Rename a boot pair through arcana-jobs")
+ATF_TC_BODY(neighbour_rename, tc)
+{
+	struct authn	a;
+	struct resp	r;
+	char		id[16], n[16];
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	r3_host("here", "jgd.sock", id, sizeof(id));
+	put("rc.conf", "static_arp_pairs=\"one old two\"\n"
+	    "static_arp_old=\"192.0.2.2 02:00:00:00:00:01\"\n");
+	r3_submit(id, "{\"neighbour\":{\"address\":\"192.0.2.2\","
+	    "\"verb\":\"rename\",\"persist\":true,"
+	    "\"pair-name\":[\"edge4\"]}}", &r);
+	EXPECT(&r, 200);
+	snprintf(n, sizeof(n), "%s", jstr(&r, "id.0"));
+	resp_free(&r);
+	r3_job_wait(id, n, &r);
+	ATF_CHECK_STREQ("rename boot pair 192.0.2.2 as edge4", jstr(&r, "title"));
+	resp_free(&r);
+	ATF_CHECK(system("grep -qx 'static_arp_pairs=\"one edge4 two\"' rc.conf "
+	    "&& grep -qx 'static_arp_edge4=\"192.0.2.2 02:00:00:00:00:01\"' "
+	    "rc.conf && ! grep -q '^static_arp_old=' rc.conf") == 0);
+	put("rc.conf", "static_ndp_pairs=\"old\"\n"
+	    "static_ndp_old=\"fe80::2%em0 02:00:00:00:00:02\"\n");
+	r3_submit(id, "{\"neighbour\":{\"address\":\"fe80:0::2%em0\","
+	    "\"verb\":\"rename\",\"persist\":true,"
+	    "\"pair-name\":[\"edge6\"]}}", &r);
+	EXPECT(&r, 200);
+	snprintf(n, sizeof(n), "%s", jstr(&r, "id.0"));
+	resp_free(&r);
+	r3_job_wait(id, n, &r);
+	resp_free(&r);
+	ATF_CHECK(system("grep -qx 'static_ndp_pairs=\"edge6\"' rc.conf "
+	    "&& grep -qx 'static_ndp_edge6=\"fe80::2%em0 02:00:00:00:00:02\"' "
+	    "rc.conf && ! grep -q '^static_ndp_old=' rc.conf") == 0);
+}
+
 CONSOLE_TC(services, "Services listed, acted on and configured through "
     "arcana-services: a GET, its actions, its configuration committed with "
     "the warnings accepted")
@@ -39170,6 +39257,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, nacm_console);
 	ATF_TP_ADD_TC(tp, job_user);
 	ATF_TP_ADD_TC(tp, restconf_keyed_get);
+	ATF_TP_ADD_TC(tp, route_rename);
+	ATF_TP_ADD_TC(tp, neighbour_rename);
 	ATF_TP_ADD_TC(tp, services);
 	ATF_TP_ADD_TC(tp, agent_update);
 	ATF_TP_ADD_TC(tp, agent_health_probe);

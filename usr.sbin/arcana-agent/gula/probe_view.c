@@ -555,15 +555,58 @@ json_reply(struct work *w, ucl_object_t *top, struct json_rsp *rsp)
 	return (0);
 }
 
+static void
+underlay_scope(struct work *w, struct local_addrs **head,
+    const struct target *t, ucl_object_t *o)
+{
+	struct in6_addr	 v6;
+	struct in_addr	 v4;
+	const char	*lines;
+	char		 buf[INET6_ADDRSTRLEN];
+	size_t		 len;
+	bool		 local;
+
+	if (!t->underlay && !(is_monitor(t) && strncmp(t->id, "ul-", 3) == 0))
+		return;
+	if (inet_pton(AF_INET6, t->address, &v6) == 1 &&
+	    IN6_IS_ADDR_V4MAPPED(&v6))
+		memcpy(&v4, v6.s6_addr + 12, sizeof(v4));
+	else if (inet_pton(AF_INET, t->address, &v4) != 1) {
+		if (inet_pton(AF_INET6, t->address, &v6) != 1 ||
+		    inet_ntop(AF_INET6, &v6, buf, sizeof(buf)) == NULL)
+			return;
+		local = IN6_IS_ADDR_LOOPBACK(&v6) || IN6_IS_ADDR_UNSPECIFIED(&v6);
+		goto check;
+	}
+	if (inet_ntop(AF_INET, &v4, buf, sizeof(buf)) == NULL)
+		return;
+	local = IN_LOOPBACK(ntohl(v4.s_addr)) || v4.s_addr == INADDR_ANY;
+check:
+	if (!local) {
+		lines = probe_local_addresses(w, head, t->jail);
+		if (lines == NULL)
+			return;
+		len = strlen(buf);
+		for (; *lines != '\0'; lines = strchr(lines, '\n') + 1)
+			if (strncmp(lines, buf, len) == 0 && lines[len] == '\n') {
+				local = true;
+				break;
+			}
+	}
+	ucl_object_insert_key(o, ucl_object_frombool(local), "local-only",
+	    0, false);
+}
+
 /* The SD-WAN targets, or the monitors (mon), of the snapshot as JSON
  * {key: [...], "time", "probing"}. */
 static int
 targets_read(struct work *w, bool mon, const char *key, uint64_t after,
     bool raw, struct json_rsp *rsp)
 {
-	struct snap	*s;
-	ucl_object_t	*top, *arr;
-	double		 now;
+	struct snap		*s;
+	struct local_addrs	*scopes = NULL;
+	ucl_object_t		*top, *arr, *o;
+	double			 now;
 	int		 i;
 
 	top = ucl_object_typed_new(UCL_OBJECT);
@@ -571,9 +614,11 @@ targets_read(struct work *w, bool mon, const char *key, uint64_t after,
 	now = now_s();
 	s = snap_get();
 	for (i = 0; s != NULL && i < s->n; i++)
-		if (is_monitor(&s->v[i].t) == mon)
-			ucl_array_append(arr, target_json(&s->v[i], now, after,
-			    raw));
+		if (is_monitor(&s->v[i].t) == mon) {
+			o = target_json(&s->v[i], now, after, raw);
+			underlay_scope(w, &scopes, &s->v[i].t, o);
+			ucl_array_append(arr, o);
+		}
 	ucl_object_insert_key(top, arr, key, 0, false);
 	ucl_object_insert_key(top, ucl_object_fromint(time(NULL)), "time", 0,
 	    false);

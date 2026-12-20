@@ -1287,6 +1287,8 @@ target_obj(const struct arcana_probe_target_state *t,
 	PUT_INT(o, "fib", t, fib);
 	put_str(o, "state", t->has_state && t->state < nitems(states) ?
 	    states[t->state] : "unknown");
+	if (t->has_local_only)
+		put(o, "local-only", ucl_object_frombool(t->local_only));
 	put_str(o, "error", t->error);
 	put_time(o, "since", t->since);
 	PUT_INT(o, "interval", t, interval);

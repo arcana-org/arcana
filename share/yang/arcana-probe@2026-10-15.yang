@@ -784,6 +784,14 @@ module arcana-probe {
       description
         "The table it is reached by.";
     }
+    leaf local-only {
+      type boolean;
+      description
+        "For an underlay probe, true when the measured address is
+         loopback or belongs to the probing network stack. Such a
+         reply cannot establish remote reachability. Absent if the
+         scope could not be checked or the probe is not an underlay.";
+    }
     leaf state {
       type enumeration {
         enum unknown {

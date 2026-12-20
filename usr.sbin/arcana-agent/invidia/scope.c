@@ -49,6 +49,8 @@
 #include <net/if.h>
 #include <net/pfkeyv2.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
+#include <ifaddrs.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1315,6 +1317,35 @@ scope_helper(int argc, char **argv)
 		    strerror(errno));
 		return (1);
 	}
+	if (strcmp(argv[1], "probe-addresses") == 0 && argc == 2) {
+		struct ifaddrs	*list, *a;
+		const void	*addr;
+		char		 buf[INET6_ADDRSTRLEN];
+		int		 af;
+
+		if (getifaddrs(&list) != 0)
+			return (1);
+		for (a = list; a != NULL; a = a->ifa_next) {
+			if (a->ifa_addr == NULL)
+				continue;
+			af = a->ifa_addr->sa_family;
+			if (af == AF_INET)
+				addr = &((struct sockaddr_in *)(void *)
+				    a->ifa_addr)->sin_addr;
+			else if (af == AF_INET6)
+				addr = &((struct sockaddr_in6 *)(void *)
+				    a->ifa_addr)->sin6_addr;
+			else
+				continue;
+			if (inet_ntop(af, addr, buf, sizeof(buf)) == NULL ||
+			    puts(buf) == EOF) {
+				freeifaddrs(list);
+				return (1);
+			}
+		}
+		freeifaddrs(list);
+		return (fflush(stdout) == 0 ? 0 : 1);
+	}
 	/* The routing tables, through netlink(4). */
 	if (strncmp(argv[1], "route", 5) == 0)
 		return (route_helper(argc - 1, argv + 1));
@@ -1456,6 +1487,8 @@ scope_helper(int argc, char **argv)
 		}
 		return (fd_send(fd));
 	}
+	if (strncmp(argv[1], "nat64lsn-", 9) == 0)
+		return (nat64_helper(argc - 1, argv + 1));
 	/* The jail's firewall's socket, for IP_FW3. */
 	if (strcmp(argv[1], "ipfw-socket") == 0 && argc == 2) {
 		int	fd;

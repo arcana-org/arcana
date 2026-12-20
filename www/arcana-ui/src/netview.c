@@ -285,12 +285,16 @@ kept_table(struct html *h, const ucl_object_t *data)
 			snprintf(v, sizeof(v), "%lld %s", (long long)jint(r,
 			    "fib", 0), jstr(r, "name") != NULL ? jstr(r,
 			    "name") : "");
-			h_raw(h, "<button class=\"icon\" data-act=\"kept-rename\" "
-			    "title=\"Keep it by another name, its words as they "
-			    "are\"");
-			h_attr(h, "data-arg", dest);
+			h_raw(h, "<button data-act=\"kept-rename\" "
+			    "title=\"Rename boot route\" aria-label=\"Rename boot route\"");
+			if (strcmp(dest, "default") == 0)
+				h_attr(h, "data-arg", jstr(r, "family") != NULL &&
+				    strcmp(jstr(r, "family"), "inet6") == 0 ?
+				    "::/0" : "0.0.0.0/0");
+			else
+				h_attr(h, "data-arg", dest);
 			h_attr(h, "data-value", v);
-			h_raw(h, ">✎</button>");
+			h_raw(h, ">Rename</button>");
 			snprintf(v, sizeof(v), "%lld", (long long)jint(r, "fib",
 			    0));
 			h_raw(h, "<button class=\"icon\" data-act=\"kept-forget\" "

@@ -1117,6 +1117,7 @@ probe_target(const ucl_object_t *t, const ucl_object_t *c, bool monitor)
 	    strcmp(jstr(t, "family"), "ipv6") == 0 ? "inet6" : "inet"));
 	cp(o, "jail", t, "jail");
 	cp(o, "class", t, "class");
+	cp(o, "local-only", t, "local-only");
 	put(o, "state", ucl_object_fromstring(jstr(t, "state") != NULL ?
 	    jstr(t, "state") : "unknown"));
 	cp(o, "error", t, "error");

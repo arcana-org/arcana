@@ -49,6 +49,7 @@
 #include "yreads.h"
 #include "ystream.h"
 #include "zprog.h"
+#include "ipfw_input.h"
 
 #define	PATH_SOCKET	"unix:/var/run/arcana-agent.sock"
 #define	MAX_FRAME	(8 * 1024 * 1024)
@@ -88,6 +89,7 @@ static int	request_ms;	/* -T: an answer waited for so long, 0 as
 				 * the command's own */
 static bool	persist;	/* -p: keep the change in rc.conf too */
 static uint32_t	fib;		/* -F: the routing table */
+static bool	fib_given;	/* Explicit zero also selects a table. */
 static const char *netjail;	/* -j: the vnet jail whose network it is */
 
 static const char *job_states[] = {
@@ -226,10 +228,12 @@ usage(void)
 	    "        [udpencap [udpport port]] (GRE)\n"
 	    "    route [keep] add destination gateway[@share][,gateway[@share]...] [metric n]\n"
 	    "        [weight n] [source address] [name word]\n"
+	    "    route keep add destination name word  (rename at boot only, -F selects FIB)\n"
 	    "    route [keep] delete destination [gateway] [metric n] [name word]\n"
 	    "    route get address\n"
 	    "    traceroute address\n"
 	    "    ping [-c count] [-s size] [-S source] [-F fib] address\n"
+	    "        ping -F overrides global -F, including -F 0\n"
 	    "    resolvers\n"
 	    "    reboot\n"
 	    "    sdwan [stamp | intervals | probes | rules | steer | bird |\n"
@@ -286,6 +290,7 @@ usage(void)
 	    "        files\n"
 	    "    jailconf template name file | untemplate name\n"
 	    "    neigh add address lladdr [temp] | delete address\n"
+	    "    neigh rename address name word  (boot only)\n"
 	    "    carp add interface address vhid=n [word=value ...] [key] |\n"
 	    "        set interface vhid=n [word=value ...] [key] |\n"
 	    "        remove interface address vhid=n\n"
@@ -378,8 +383,10 @@ usage(void)
 	    "    ipfw [keep] replace number new-number rule ...\n"
 	    "    ipfw alias name addr address ... | ports 80,443 | value word | delete\n"
 	    "    ipfw apply [-a ipfw-custom-boot] [-a ipfw-set1] | enable | disable | zero [number]\n"
-	    "    ipfw table | nat | nat64lsn | nat64stl | nat64clat | nptv6 | "
+	    "    ipfw nat64lsn name create [set 0..30] prefix4 net [prefix6 net] [log] [allow_private]\n"
+	    "    ipfw table | nat | nat64stl | nat64clat | nptv6 | "
 	    "pipe |\n        queue | sched name word ...\n"
+	    "    ipfw repair-ext6hdr < snapshot > reviewed-copy (offline)\n"
 	    "    ipfw rules [-r | -w file [-n]]\n"
 	    "    ipfw trace address [seconds [packets]]\n"
 	    "    storage disks | pools | datasets | mounts | importable | health\n"
@@ -4788,7 +4795,7 @@ cmd_ping(cbl_conn *conn, int argc, char **argv)
 	int		 ch, pcount, psize, error;
 
 	pcount = psize = -1;
-	pfib = -1;
+	pfib = fib_given ? (long)fib : -1;
 	source = NULL;
 	optreset = optind = 1;
 	while ((ch = getopt(argc, argv, "c:F:s:S:")) != -1) {
@@ -4978,6 +4985,8 @@ cmd_interface(cbl_conn *conn, int argc, char **argv)
 				continue;
 			}
 			if (strcmp(argv[i], "name") == 0) {
+				if (sp.names.n != 0)
+					usage();
 				/* What rc.conf keeps it by: route_<name>. */
 				sp.names.v = (const char *const *)(uintptr_t)
 				    &argv[i + 1];
@@ -5000,7 +5009,8 @@ cmd_interface(cbl_conn *conn, int argc, char **argv)
 		}
 		/* keep add destination name word: the kept one renamed. */
 		if (i != argc || (!sp.remove && sp.gateway == NULL &&
-		    (sp.verb == NULL || sp.names.n == 0)))
+		    (sp.verb == NULL || sp.names.n == 0 || sp.has_metric ||
+		    sp.has_weight || sp.source != NULL)))
 			usage();
 		goto send;
 	}
@@ -5607,6 +5617,17 @@ cmd_neigh(cbl_conn *conn, int argc, char **argv)
 	memset(&sp, 0, sizeof(sp));
 	sp.has_kind = true;
 	sp.kind = ARC_JOB_KIND_NEIGHBOUR;
+	if (argc == 5 && strcmp(argv[1], "rename") == 0 &&
+	    strcmp(argv[3], "name") == 0) {
+		sp.verb = argv[1];
+		sp.address = argv[2];
+		sp.names.v = (const char *const *)(uintptr_t)&argv[4];
+		sp.names.n = 1;
+		sp.persist = true;
+		sp.safe = safe;
+		sp.jail = netjail;
+		return (submit(conn, &sp));
+	}
 	if (argc >= 4 && argc <= 5 && strcmp(argv[1], "add") == 0) {
 		sp.lladdr = argv[3];
 		if (argc == 5) {
@@ -7558,6 +7579,15 @@ cmd_ipfw(cbl_conn *conn, int argc, char **argv)
 
 	if (argc < 2)
 		usage();
+	/* Accept ipfw(8)'s set prefix as well as the job's set option. */
+	if (argc >= 6 && strcmp(argv[1], "set") == 0 &&
+	    strcmp(argv[3], "nat64lsn") == 0 && strcmp(argv[5], "create") == 0) {
+		char	*set = argv[1], *num = argv[2];
+
+		memmove(argv + 1, argv + 3, 3 * sizeof(*argv));
+		argv[4] = set;
+		argv[5] = num;
+	}
 	if (strcmp(argv[1], "trace") == 0) {
 		/* arcana-firewall's trace, of the host's or the jail's. */
 		ucl_object_t	*data;
@@ -8935,6 +8965,47 @@ cmd_job_cancel(cbl_conn *conn, int argc, char **argv)
 	return (0);
 }
 
+/* Keep the complete result until every group has been recognized. */
+static int
+repair_ext6hdr(void)
+{
+	const size_t	 limit = 1024 * 1024;
+	char		*buf, *line, *next, *out, *word;
+	size_t		 n, len, number;
+	bool		 newline;
+
+	if ((buf = malloc(limit + 1)) == NULL)
+		xo_err(1, "malloc");
+	n = fread(buf, 1, limit + 1, stdin);
+	if (ferror(stdin))
+		xo_err(1, "read");
+	if (n > limit || memchr(buf, '\0', n) != NULL)
+		xo_errx(1, "expected a text snapshot of at most 1 MiB");
+	buf[n] = '\0';
+	number = 0;
+	next = out = buf;
+	while ((line = strsep(&next, "\n")) != NULL) {
+		number++;
+		newline = next != NULL;
+		word = line + strspn(line, " \t");
+		if (strncmp(word, "add", 3) == 0 &&
+		    (word[3] == ' ' || word[3] == '\t') &&
+		    !ipfw_ext6_input(word))
+			xo_errx(1, "unknown IPv6 extension header on line %zu",
+			    number);
+		len = strlen(line);
+		memmove(out, line, len);
+		out += len;
+		if (newline)
+			*out++ = '\n';
+	}
+	len = out - buf;
+	if (fwrite(buf, 1, len, stdout) != len || fflush(stdout) != 0)
+		xo_err(1, "write");
+	free(buf);
+	return (0);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -8974,6 +9045,7 @@ main(int argc, char *argv[])
 			name = optarg;
 			break;
 		case 'F':
+			fib_given = true;
 			fib = (uint32_t)strtonum(optarg, 0, 65535, &errstr);
 			if (errstr != NULL)
 				xo_errx(2, "-F %s: %s", optarg, errstr);
@@ -9016,6 +9088,12 @@ main(int argc, char *argv[])
 	argv += optind;
 	if (argc < 1)
 		usage();
+	if (argc >= 2 && strcmp(argv[0], "ipfw") == 0 &&
+	    strcmp(argv[1], "repair-ext6hdr") == 0) {
+		if (argc != 2)
+			usage();
+		return (repair_ext6hdr());
+	}
 	/*
 	 * What Casper opens for us once in capability mode, and no other
 	 * file: to read, the command's own words and the file behind an
@@ -9058,7 +9136,7 @@ main(int argc, char *argv[])
 	if (dryrun) {
 		static const char *const dryable[] = { "start", "stop",
 		    "restart", "kill", "enable", "disable", "service",
-		    "interface", "route", "sysctl", "kmod", "reboot",
+		    "interface", "route", "neigh", "sysctl", "kmod", "reboot",
 		    "job-cancel", "pkg-upgrade", "pkg-install",
 		    "pkg-audit-fetch", "pkg-bootstrap", "instance-restart",
 		    "sslproxy", "zfs",
@@ -9083,7 +9161,9 @@ main(int argc, char *argv[])
 		    (strcmp(argv[1], "delete") != 0 && strcmp(argv[1],
 		    "dump-delete") != 0))) || (strcmp(argv[0],
 		    "jailconf") == 0 && (argc < 2 || strcmp(argv[1],
-		    "files") == 0)) || (strcmp(argv[0], "ipfw") == 0 &&
+		    "files") == 0)) || (strcmp(argv[0], "neigh") == 0 &&
+		    (argc < 2 || strcmp(argv[1], "rename") != 0)) ||
+		    (strcmp(argv[0], "ipfw") == 0 &&
 		    (argc < 2 || strcmp(argv[1], "rules") == 0 ||
 		    strcmp(argv[1], "trace") == 0)))
 			xo_errx(2, "-n: %s is no job that can be run dry",

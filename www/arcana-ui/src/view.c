@@ -1565,9 +1565,7 @@ dock(struct html *h)
 			if (o->job > 0) {
 				h_fmt(h, " · job %lld%s", o->job, o->waiting ?
 				    ", host away, it runs on there" : "");
-				/* A safe change the host has made and waits to
-				 * hear about: reading it confirms it; unread,
-				 * the host undoes it at its time. */
+				/* The timer runs on the host, even while offline. */
 				if (o->state == OP_RUNNING && o->confirm_by > 0)
 					h_fmt(h, ", made in safe mode: undone in "
 					    "%lld s unless confirmed",
@@ -1585,6 +1583,14 @@ dock(struct html *h)
 				h_txt(h, dur);
 				h_raw(h, "</span>");
 			}
+			if (o->state == OP_RUNNING && o->job > 0 &&
+			    (o->what == JOB_WATCH || o->what == JOB_NAT64LSN) &&
+			    o->confirm_by > (long long)(arc_now() / 1000) &&
+			    !o->waiting)
+				h_fmt(h, "<button class=\"small\" "
+				    "data-act=\"op-confirm\" data-arg=\"%d\" "
+				    "title=\"Keep this change and stop its "
+				    "rollback timer\">Confirm</button>", o->id);
 			if (o->state == OP_FAILED && o->again != NULL)
 				h_fmt(h, "<button class=\"ghost small retry\" "
 				    "data-act=\"op-retry\" data-arg=\"%d\" "
@@ -3083,14 +3089,14 @@ modal(struct html *h)
 		h_txt(h, app.confirm.arg);
 		h_fmt(h, "</b> (table %d) as <code>", atoi(app.confirm.value));
 		h_txt(h, app.confirm.title);
-		h_raw(h, "</code>, kept by another name: its words stay as "
-		    "they are. The kernel's table is not touched.</p>"
-		    "<label>Name<input name=\"name\" spellcheck=\"false\" "
-		    "autocomplete=\"off\" autofocus");
+		h_raw(h, "</code> will keep its arguments and list position. "
+		    "The live routing table stays unchanged.</p>"
+		    "<label>New name<input name=\"name\" spellcheck=\"false\" "
+		    "maxlength=\"64\" required autocomplete=\"off\" autofocus");
 		h_attr(h, "value", app.confirm.title);
-		h_raw(h, "><small>The host or the interface it goes by: "
-		    "router1, edge2_gre0. Letters, digits and _.</small>"
-		    "</label>");
+		h_raw(h, "><small>Use a unique name of up to 64 letters, "
+		    "digits and underscores. Start with a letter or underscore."
+		    "</small></label>");
 		break;
 	case MODAL_WF_RUN:
 		if (!workflows_modal(h))

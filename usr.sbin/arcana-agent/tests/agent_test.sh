@@ -16100,6 +16100,206 @@ safe_route_delete_cleanup()
 	stop_daemon
 }
 
+route_rename_setup()
+{
+	printf '#!/bin/sh\necho "$*" >> route.calls\nexit 1\n' > fake-helper
+	chmod +x fake-helper
+	start_daemon
+	cat > rc.conf <<'EOF'
+static_routes="first  old last"
+route_first="192.0.2.0/24 198.51.100.2"
+route_old="192.0.2.0/24 -gateway 198.51.100.1 -fib 1 -mtu 1400"
+route_last="203.0.113.0/24 -iface lo0"
+ipv6_static_routes="old"
+ipv6_route_old="2001:db8:2::/64 -iface lo0 -fib 1 -metric 9"
+unrelated="old"
+EOF
+	cp rc.conf before
+	: > route.calls
+}
+
+atf_test_case route_rename cleanup
+route_rename_head()
+{
+	atf_set descr 'Boot-only route rename preserves list position, route words, family, FIB and jail'
+}
+route_rename_body()
+{
+	local r
+
+	route_rename_setup
+	atf_check -o match:'route_new' -o match:'static_routes' -o match:'route_old' \
+	    "$JGC" -n -c "$SOCK" -F 1 route keep add 192.0.2.0/24 name new
+	atf_check cmp before rc.conf
+	atf_check -o ignore "$JGC" -c "$SOCK" -F 1 route keep add 192.0.2.0/24 name new
+	sed -e 's/  old last/  new last/' -e 's/^route_old=/route_new=/' before | sort > want
+	sort rc.conf > got
+	atf_check cmp want got
+	cp rc.conf after
+	atf_check -o ignore "$JGC" -c "$SOCK" -F 1 route keep add 192.0.2.0/24 name new
+	atf_check cmp after rc.conf
+
+	r=$(pwd)/route-jail
+	mkdir -p "$r/etc"
+	printf 'gateway 4 new %s\n' "$r" > jails
+	cp before "$r/etc/rc.conf"
+	atf_check -o ignore "$JGC" -c "$SOCK" -F 1 -j gateway route keep add 2001:db8:2::/64 name v6
+	sed 's/^ipv6_\(.*\)old/ipv6_\1v6/' before | sort > want
+	sort "$r/etc/rc.conf" > got
+	atf_check cmp want got
+	atf_check cmp after rc.conf
+
+	# Match the numeric destination, but retain the original spelling,
+	# FIB and arguments in the saved value.
+	atf_check -o ignore "$JGC" -c "$SOCK" -F 1 -j gateway route keep add \
+	    2001:0DB8:0002:0000:0000:0000:0000:0000/64 name expanded
+	sed 's/^ipv6_\(.*\)old/ipv6_\1expanded/' before | sort > want
+	sort "$r/etc/rc.conf" > got
+	atf_check cmp want got
+	atf_check cmp after rc.conf
+
+	# Two named defaults need a family. An explicit /0 selects it.
+	cat > rc.conf <<'EOF'
+static_routes="v4"
+route_v4="default 192.0.2.1 -metric 2"
+ipv6_static_routes="v6"
+ipv6_route_v6="default 2001:db8::1 -metric 3"
+EOF
+	cp rc.conf defaults
+	atf_check -s exit:1 -o match:'multiple boot routes' \
+	    "$JGC" -c "$SOCK" route keep add default name new
+	atf_check cmp defaults rc.conf
+	atf_check -o ignore "$JGC" -c "$SOCK" route keep add ::/0 name new
+	atf_check -o match:'^route_v4="default 192.0.2.1 -metric 2"$' \
+	    -o match:'^ipv6_route_new="default 2001:db8::1 -metric 3"$' \
+	    -o not-match:'route_v6' cat rc.conf
+	atf_check -o empty cat route.calls
+}
+route_rename_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case route_rename_refuse cleanup
+route_rename_refuse_head()
+{
+	atf_set descr 'A boot rename refuses occupied keys, ambiguous routes and unsafe assignments before writing'
+}
+route_rename_refuse_body()
+{
+	local scenario
+
+	route_rename_setup
+	for scenario in empty unlisted listed duplicate expression reference newref; do
+		cp before rc.conf
+		case "$scenario" in
+		empty) echo 'route_new=""' >> rc.conf ;;
+		unlisted) echo 'route_new="192.0.2.0/24 198.51.100.4 -fib 1"' >> rc.conf ;;
+		listed) sed -i '' 's/  old last/  old new last/' rc.conf ;;
+		duplicate)
+			echo 'route_alt="192.0.2.0/24 198.51.100.3 -fib 1"' >> rc.conf
+			sed -i '' 's/  old last/  old alt last/' rc.conf ;;
+		expression) sed -i '' 's/-mtu 1400/-mtu $mtu/' rc.conf ;;
+		reference) echo 'another="$route_old"' >> rc.conf ;;
+		newref) echo 'another="$route_new"' >> rc.conf ;;
+		esac
+		cp rc.conf expected
+		atf_check -s exit:1 -o ignore -e ignore "$JGC" -c "$SOCK" -F 1 \
+		    route keep add 192.0.2.0/24 name new
+		atf_check cmp expected rc.conf
+	done
+	cp before rc.conf
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -c "$SOCK" -F 1 \
+	    route keep add 192.0.2.0/24 name 1bad
+	atf_check -s not-exit:0 -o ignore -e ignore "$JGC" -c "$SOCK" -F 1 \
+	    route keep add 192.0.2.0/24 name new metric 4
+	atf_check cmp before rc.conf
+	# A second spelling in the same FIB is still a second route.
+	sed -i '' 's/^ipv6_static_routes="old"/ipv6_static_routes="old alt"/' rc.conf
+	echo 'ipv6_route_alt="2001:0DB8:0002:0000:0000:0000:0000:0000/64 -iface lo1 -fib 1"' >> rc.conf
+	cp rc.conf expected
+	atf_check -s exit:1 -o match:'multiple boot routes' "$JGC" -c "$SOCK" \
+	    -F 1 route keep add 2001:db8:2::/64 name new
+	atf_check cmp expected rc.conf
+	atf_check -o empty cat route.calls
+}
+route_rename_refuse_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case route_rename_failure cleanup
+route_rename_failure_head()
+{
+	atf_set descr 'Failure at each boot rename write restores the original keys and list, including write-then-fail'
+}
+route_rename_failure_body()
+{
+	local scenario timing
+
+	route_rename_setup
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+case "$*" in
+*route_new=*) phase=create ;;
+*'static_routes=first  old last') phase=restore ;;
+*static_routes=*) phase=list ;;
+*' -x route_old') phase=remove ;;
+*) exec ./fake-sysrc.original "$@" ;;
+esac
+if [ "$phase" = list ] && [ -f edit-during-list ]; then
+	./fake-sysrc.original "$@" >/dev/null || exit 1
+	exec ./fake-sysrc.original 'route_new=203.0.113.0/24 -iface lo0'
+fi
+if [ -f "$phase.fail" ]; then
+	rm "$phase.fail"
+	if [ -f after ]; then
+		./fake-sysrc.original "$@" >/dev/null || exit 1
+	fi
+	echo "fixture failed at $phase" >&2
+	exit 1
+fi
+exec ./fake-sysrc.original "$@"
+EOF
+	chmod +x fake-sysrc
+	sort before > want
+	for scenario in create list remove; do
+		for timing in before after; do
+			touch "$scenario.fail"
+			[ "$timing" = before ] || touch after
+			atf_check -s exit:1 -o match:'rename' "$JGC" -c "$SOCK" -F 1 \
+			    route keep add 192.0.2.0/24 name new
+			atf_check test ! -e "$scenario.fail"
+			sort rc.conf > got
+			atf_check cmp want got
+			rm -f after
+		done
+	done
+	# A separate edit of the replacement during the list write must
+	# survive. Restore the reference and retain the original key.
+	touch edit-during-list
+	atf_check -s exit:1 -o match:'route_new' "$JGC" -c "$SOCK" -F 1 \
+	    route keep add 192.0.2.0/24 name new
+	atf_check -o match:'^static_routes="first  old last"$' \
+	    -o match:'^route_new="203.0.113.0/24 -iface lo0"$' \
+	    -o match:'^route_old=' cat rc.conf
+	rm edit-during-list
+	cp before rc.conf
+	# If rollback cannot switch the list back, keep its target defined.
+	touch remove.fail restore.fail
+	atf_check -s exit:1 -o match:'Rollback failed' "$JGC" -c "$SOCK" -F 1 \
+	    route keep add 192.0.2.0/24 name new
+	atf_check -o match:'^static_routes="first  new last"$' \
+	    -o match:'^route_new="192.0.2.0/24 -gateway 198.51.100.1 -fib 1 -mtu 1400"$' \
+	    -o match:'^route_old=' cat rc.conf
+	atf_check -o empty cat route.calls
+}
+route_rename_failure_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case safe_route_persist cleanup
 safe_route_persist_head()
 {
@@ -29719,6 +29919,52 @@ sslproxy_rc_cleanup()
 	:
 }
 
+atf_test_case monitor_local cleanup
+monitor_local_head()
+{
+	atf_set descr "A WireGuard relay probe's locality is the target VNET's and follows the measured address"
+}
+monitor_local_body()
+{
+	local addr
+
+	mkdir edge sibling
+	printf 'edge 4 new %s/edge\nsibling 8 new %s/sibling\n' "$(pwd)" "$(pwd)" > jails
+	cat > fake-helper <<'EOF'
+#!/bin/sh
+# No socket, only the target's own interface addresses.
+[ "$3" = probe-addresses ] || exit 1
+case "$2" in
+4) echo 192.0.2.10 ;;
+8) echo 192.0.2.20 ;;
+*) exit 1 ;;
+esac
+EOF
+	chmod +x fake-helper
+	start_daemon
+	for addr in 127.8.0.2 ::1 ::ffff:127.0.0.1 192.0.2.10; do
+		atf_check -o match:done "$JGC" -c "$SOCK" -j edge monitor set \
+		    name=ul-wg0 interface=wg0 address="$addr"
+		atf_check -o match:'"local-only":true' "$JGC" -c "$SOCK" monitor summary
+	done
+	atf_check -o match:done "$JGC" -c "$SOCK" -j edge monitor set \
+	    name=ul-wg0 interface=wg0 address=192.0.2.20
+	atf_check -o match:'"local-only":false' -o not-match:'"local-only":true' \
+	    "$JGC" -c "$SOCK" monitor after 0
+	atf_check -o match:done "$JGC" -c "$SOCK" -j sibling monitor set \
+	    name=ul-wg0 interface=wg0 address=192.0.2.20
+	atf_check -o match:'"local-only":true' -o match:'"local-only":false' \
+	    "$JGC" -c "$SOCK" monitor summary
+	atf_check -o match:done "$JGC" -c "$SOCK" -j edge monitor set \
+	    name=ov-wg0 interface=wg0 address=192.0.2.11
+	atf_check -o match:'"id":"ov-wg0"' -o match:'"samples":\[\]' \
+	    "$JGC" -c "$SOCK" monitor
+}
+monitor_local_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case monitor_summary cleanup
 monitor_summary_head()
 {
@@ -31212,6 +31458,16 @@ EOS
 	    -o match:'"rtt_avg": ?1.617' -o match:'"sequence": ?2' \
 	    -o match:'"ttl": ?63' -o match:'"rtt": ?1.234' cat p4.json
 	atf_check -o inline:'ping -4 -n -c 3 -s 56 -W 1000 192.0.2.1\n' cat ping.log
+	# No option leaves the inherited table alone. Explicit zero selects
+	# table zero. The subcommand's value wins over the global option.
+	atf_check test ! -e setfib.log
+	atf_check -o match:'setfib -F 1 .*/tools/ping -4 -n -c 1 ' \
+	    "$JGC" -t -F 1 -c "$SOCK" ping -c 1 192.0.2.1
+	atf_check -o ignore "$JGC" -F 0 -c "$SOCK" ping -c 1 192.0.2.1
+	atf_check -o ignore "$JGC" -F 3 -c "$SOCK" ping -F 0 -c 1 192.0.2.1
+	atf_check -o ignore "$JGC" -F 0 -c "$SOCK" ping -F 7 -c 1 192.0.2.1
+	atf_check -o ignore "$JGC" -F 2 -c "$SOCK" ping -F 5 -c 1 192.0.2.1
+	atf_check -o inline:'1\n0\n0\n7\n5\n' awk '{print $3}' setfib.log
 	# IPv6, a source, a size, a FIB by setfib.
 	atf_check -o match:'"family": ?"ipv6"' -o match:'"ttl": ?64' \
 	    -o match:'"from": ?"2001:db8::"' \
@@ -31228,6 +31484,9 @@ EOS
 	atf_check -o match:'"received": ?2' \
 	    "$JGC" -j web -c "$SOCK" ping -c 1 -F 2 192.0.2.1
 	atf_check -o match:'^jexec 7 .*/tools/setfib -F 2 .*/tools/ping -4 -n -c 1 ' \
+	    cat jexec.log
+	atf_check -o ignore "$JGC" -F 3 -j web -c "$SOCK" ping -c 1 192.0.2.1
+	atf_check -o match:'^jexec 7 .*/tools/setfib -F 3 .*/tools/ping -4 -n -c 1 ' \
 	    cat jexec.log
 	# What is not one refused.
 	atf_check -s exit:1 -e match:'does not match pattern' -o ignore \
@@ -34219,6 +34478,321 @@ EOS
 	chmod +x fake-sysctl
 }
 
+atf_test_case ipfw_ext6
+ipfw_ext6_head()
+{
+	atf_set descr "IPv6 extension display text round trips through native ipfw -n offline"
+}
+ipfw_ext6_body()
+{
+	local flags
+
+	programs
+	flags=frag,hopopt,route,rthdr0,rthdr2,dstopt,ah,esp
+	atf_check -o save:shown /sbin/ipfw -n add 69 deny ip6 from any to any ext6hdr "$flags" out
+	atf_check -o match:'extension header: fragmentation,hop options' cat shown
+	sed 's/^/add /' shown > broken
+	atf_check -s not-exit:0 -o ignore -e match:'unrecognised option.*extension' \
+	    /sbin/ipfw -n /dev/stdin < broken
+	atf_check -o save:fixed "$JGC" -c unix:/absent ipfw repair-ext6hdr < broken
+	atf_check -o match:" ext6hdr $flags out" cat fixed
+	atf_check -o file:shown /sbin/ipfw -n /dev/stdin < fixed
+	atf_check -o file:fixed "$JGC" ipfw repair-ext6hdr < fixed
+	cat > input <<'EOF'
+# extension header: fragmentation
+add 1 count ip from any to any // extension header: fragmentation
+add 2 count ip6 from any to any not extension header: routing options in // text
+EOF
+	sed '3s/extension header: routing options/ext6hdr route/' input > expected
+	atf_check -o file:expected "$JGC" ipfw repair-ext6hdr < input
+	echo 'add 3 deny ip6 from any to any extension header: fragmentation,mystery' >> input
+	atf_check -s exit:1 -e match:'line 4' -o empty "$JGC" ipfw repair-ext6hdr < input
+}
+atf_test_case nat64_inventory
+nat64_inventory_head()
+{
+	atf_set descr "The scoped NAT64LSN reader detects short, ambiguous and active kernel replies"
+}
+nat64_inventory_body()
+{
+	local mode
+
+	programs
+	[ -f "$FJL" ] || atf_fail "missing fake kernel"
+	set -- env LD_PRELOAD="$FJL" FAKEIPFW="$(pwd)/lsn" "$JGD" --scope-helper 0
+	echo normal > lsn
+	atf_check -o match:'^set 0 nat64lsn demo prefix4 192.0.2.0/28' \
+	    -o match:'^set 1 nat64lsn demo prefix4 192.0.2.0/28' \
+	    -o match:'^end$' "$@" nat64lsn-list
+	atf_check -o inline:'unused\n' "$@" nat64lsn-unused 1 demo
+	for mode in short duplicate; do
+		echo "$mode" > lsn
+		atf_check -s exit:1 -o not-match:'^end$' "$@" nat64lsn-list
+	done
+	for mode in active used short; do
+		echo "$mode" > lsn
+		atf_check -s exit:1 "$@" nat64lsn-unused 1 demo
+	done
+}
+
+nat64_fixture()
+{
+	local d d1
+
+	d=$(pwd)
+	mkdir edge sibling shared
+	printf 'edge 4 new %s/edge\nsibling 8 new %s/sibling\nshared 7 inherit %s/shared\n' \
+	    "$d" "$d" "$d" > jails
+	cp jails inventory
+	cat > fake-jexec <<'EOF'
+#!/bin/sh
+[ "$1" = 4 ] && cd edge || exit 1
+shift
+exec "$@"
+EOF
+	cat > fake-helper <<'EOF'
+#!/bin/sh
+[ "$2" = 4 ] && cd edge || exit 1
+if [ "$3" = nat64lsn-unused ]; then
+	[ "$4 $5" = '1 demo' ] && [ ! -f busy ] || exit 1
+	echo unused
+	exit 0
+fi
+[ "$3" = nat64lsn-list ] && [ ! -f fail ] || exit 1
+cat objects
+[ -f short ] || echo end
+EOF
+	cat > fake-ipfw <<'EOF'
+#!/bin/sh
+echo "$*" >> log
+case "$*" in
+"-n set "*)
+	[ ! -f reject ] || { echo 'parser rejection' >&2; exit 65; } ;;
+"-S list") cat rules ;;
+"set 1 nat64lsn demo create "*)
+	cat new >> objects
+	[ ! -f interrupted ] || kill -TERM "$$"
+	[ ! -f partial ] || exit 1
+	[ ! -f reorder ] || sed -i '' '1,2{1h;2G;1d;}' rules ;;
+"set 1 nat64lsn demo destroy")
+	[ -f stuck ] || sed -i '' '/^set 1 nat64lsn demo /d' objects ;;
+*) exit 65 ;;
+esac
+EOF
+	chmod +x fake-jexec fake-helper fake-ipfw
+	cat > before <<'EOF'
+00012 set 0 nat64lsn demo ip6 from any to any
+00012 set 0 count ip from any to any
+65535 set 31 deny ip from any to any
+EOF
+	echo 'set 1 nat64lsn demo prefix4 192.0.2.0/28 prefix6 64:ff9b::/96 states_chunks 1 host_del_age 3600 pg_del_age 900 tcp_syn_age 10 tcp_close_age 180 tcp_est_age 7200 udp_age 120 icmp_age 60 jmaxlen 2048 flags 0' > edge/new
+	sed 's/^set 1/set 0/' edge/new > initial
+	cat initial edge/new > after
+	for d1 in . sibling edge; do
+		cp initial "$d1/objects"
+		cp before "$d1/rules"
+	done
+	DAEMON_ARGS="-h $d/fake-ipfw"
+	start_daemon
+}
+
+atf_test_case nat64_agent_loss cleanup
+nat64_agent_loss_head()
+{
+	atf_set descr "After a hard agent exit only an unchanged, idle NAT64LSN create can be undone"
+}
+nat64_agent_loss_body()
+{
+	local action id i pid
+
+	for action in lost changed reordered used restarted; do
+		mkdir "$action"
+		cd "$action"
+		nat64_fixture
+		atf_check -o save:q "$JGC" -c "$SOCK" -j edge -q -s -W 30 \
+		    ipfw set 1 nat64lsn demo create prefix4 192.0.2.0/28
+		id=$(queued_id q)
+		wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+		    atf_fail "create did not reach the confirmation timer"
+		atf_check cmp after edge/objects
+		case "$action" in
+		changed) sed -i '' '2s/flags 0/flags 1/' edge/objects ;;
+		reordered) sed -i '' '1,2{1h;2G;1d;}' edge/rules ;;
+		used) touch edge/busy ;;
+		restarted) printf 'edge 9 new %s/edge\n' "$(pwd)" > jails ;;
+		esac
+		cp edge/rules pending.rules
+		cp edge/objects pending.objects
+		pid=$(cat daemon.pid)
+		kill -KILL "$pid" || atf_fail "cannot stop the fixture agent"
+		wait "$pid" 2>/dev/null || :
+		rm daemon.pid
+		for i in $(seq 1 100); do
+			grep -q 'NAT64LSN after agent exit:' daemon.out && break
+			sleep 0.05
+		done
+		if [ "$action" = lost ]; then
+			atf_check cmp initial edge/objects
+			atf_check -o inline:'1\n' grep -c '^set 1 nat64lsn demo destroy$' edge/log
+			atf_check -o match:'NAT64LSN after agent exit: undone' cat daemon.out
+		else
+			atf_check cmp pending.objects edge/objects
+			atf_check -o not-match:destroy cat edge/log
+			atf_check -o match:'NAT64LSN after agent exit: .*review' cat daemon.out
+		fi
+		atf_check cmp pending.rules edge/rules
+		atf_check cmp initial objects
+		atf_check cmp initial sibling/objects
+		atf_check cmp before rules
+		atf_check cmp before sibling/rules
+		atf_check test ! -e log
+		atf_check test ! -e sibling/log
+		cd ..
+	done
+}
+nat64_agent_loss_cleanup()
+{
+	for d in lost changed reordered used restarted; do
+		[ ! -f "$d/daemon.pid" ] || (cd "$d" && stop_daemon)
+	done
+}
+
+atf_test_case nat64_create cleanup
+nat64_create_head()
+{
+	atf_set descr "Only a verified new NAT64LSN object in this VNET can be taken back"
+}
+nat64_create_body()
+{
+	local d d1 id action
+
+	d=$(pwd)
+	nat64_fixture
+	set -- -c "$SOCK" -j edge ipfw nat64lsn demo create set 1 prefix4 192.0.2.0/28 prefix6 64:ff9b::/96
+	atf_check -o match:'\+ set 1 nat64lsn demo prefix4 192.0.2.0/28' \
+	    -o match:'within 300 s' -o not-match:'would fail' "$JGC" -n -s -W 300 "$@"
+	atf_check -o match:'^-n set 1 nat64lsn demo create prefix4' \
+	    -o not-match:'^set ' cat edge/log
+	atf_check /sbin/ipfw -n set 1 nat64lsn demo create prefix4 192.0.2.0/28 \
+	    prefix6 64:ff9b::/96 log allow_private
+	atf_check -o match:'prefix6 64:ff9b::/96' -o match:'flags 3' \
+	    -o not-match:'would fail' "$JGC" -n -c "$SOCK" -j edge \
+	    ipfw set 1 nat64lsn demo create prefix4 192.0.2.0/28 log allow_private
+	sed -i '' '1s/set 0/set 1/' edge/rules
+	atf_check -o match:'would fail: .*reference' "$JGC" -n "$@"
+	sed -n '1,2p' before > edge/rules
+	atf_check -o match:'would fail: .*incomplete' "$JGC" -n "$@"
+	cp before edge/rules
+	atf_check -o match:'would fail: .*already exists' "$JGC" -n -c "$SOCK" \
+	    -j edge ipfw nat64lsn demo create prefix4 192.0.2.0/28
+	for action in fail short reject; do
+		touch edge/$action
+		atf_check -o match:'would fail:' "$JGC" -n "$@"
+		rm edge/$action
+	done
+	atf_check -o match:'would fail: .*shared' "$JGC" -n -c "$SOCK" \
+	    -j shared ipfw nat64lsn demo create prefix4 192.0.2.0/28
+	for action in 'destroy' 'replace' 'create prefix4 192.0.2.1/28' \
+	    'create prefix4 192.0.2.0/28 prefix4 192.0.2.0/27' \
+	    'create set 31 prefix4 192.0.2.0/28' 'create prefix4 192.0.2.0/28 swap_conf'; do
+		atf_check -s exit:1 -o ignore -e ignore "$JGC" -c "$SOCK" -j edge ipfw nat64lsn demo $action
+	done
+	atf_check cmp initial edge/objects
+	atf_check cmp before edge/rules
+	# A supervisor that cannot watch the parent is a preflight failure.
+	: > edge/log
+	touch deny-parent-watch
+	atf_check -s exit:1 -o match:'NAT64LSN rollback helper' "$JGC" -s "$@"
+	atf_check cmp initial edge/objects
+	atf_check -o not-match:'^set ' cat edge/log
+	rm deny-parent-watch
+	for action in expire cancel changed other busy referenced restart stuck refused confirm; do
+		cp initial edge/objects
+		cp before edge/rules
+		: > edge/log
+		if [ "$action" = expire ]; then
+			atf_check -o save:q "$JGC" -q -s "$@"
+		else
+			atf_check -o save:q "$JGC" -q -s -W 30 "$@"
+		fi
+		id=$(queued_id q)
+		wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+		    atf_fail "NAT64LSN create did not reach confirmation"
+		atf_check cmp after edge/objects
+		atf_check cmp before edge/rules
+		if [ "$action" = cancel ]; then
+			atf_check -o match:'set 1 nat64lsn demo destroy: not run' \
+			    "$JGC" -n -c "$SOCK" job-cancel "$id"
+			atf_check cmp after edge/objects
+			atf_check -o not-match:destroy cat edge/log
+		fi
+		case "$action" in
+		changed|refused) sed -i '' '2s/flags 0/flags 1/' edge/objects ;;
+		other) sed -i '' '1s/flags 0/flags 2/' edge/objects ;;
+		busy|stuck) touch edge/$action ;;
+		referenced) sed -i '' '1s/set 0/set 1/' edge/rules ;;
+		restart) printf 'edge 9 new %s/edge\n' "$d" > jails ;;
+		confirm)
+			atf_check -o match:'done' "$JGC" -c "$SOCK" job -w "$id"
+			atf_check cmp after edge/objects
+			atf_check -o not-match:destroy cat edge/log
+			continue ;;
+		esac
+		cp edge/objects pending
+		if [ "$action" = refused ]; then
+			atf_check -s exit:1 -o match:'review' "$JGC" -c "$SOCK" job -w "$id"
+		elif [ "$action" != expire ]; then
+			atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+		fi
+		wait_match "^ *$id failed" "$JGC" -c "$SOCK" jobs ||
+		    atf_fail "NAT64LSN rollback did not settle"
+		case "$action" in
+		expire|cancel)
+			atf_check -s exit:1 -o match:'undone' "$JGC" -c "$SOCK" job "$id"
+			atf_check cmp initial edge/objects
+			atf_check cmp before edge/rules ;;
+		*)
+			atf_check -s exit:1 -o not-match:': undone' "$JGC" -c "$SOCK" job "$id"
+			atf_check cmp pending edge/objects
+			[ "$action" = stuck ] || atf_check -o not-match:destroy cat edge/log ;;
+		esac
+		cp inventory jails
+		rm -f edge/busy edge/stuck
+	done
+	for action in partial interrupted reorder; do
+		cp initial edge/objects
+		: > edge/log
+		touch edge/$action
+		atf_check -s exit:1 -o match:'review' "$JGC" -s "$@"
+		atf_check cmp after edge/objects
+		atf_check -o not-match:destroy cat edge/log
+		rm edge/$action
+	done
+	# A normal daemon stop wakes the timer and verifies rollback.
+	cp initial edge/objects
+	cp before edge/rules
+	: > edge/log
+	atf_check -o save:q "$JGC" -q -s -W 30 "$@"
+	id=$(queued_id q)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "NAT64LSN create was not waiting at shutdown"
+	atf_check cmp after edge/objects
+	stop_daemon
+	rm daemon.pid
+	atf_check cmp initial edge/objects
+	atf_check cmp before edge/rules
+	atf_check -o match:'^set 1 nat64lsn demo destroy$' cat edge/log
+	for d1 in . sibling; do
+		atf_check cmp initial "$d1/objects"
+		atf_check cmp before "$d1/rules"
+		atf_check test ! -f "$d1/log"
+	done
+}
+nat64_create_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case firewall_preview cleanup
 firewall_preview_head()
 {
@@ -34256,7 +34830,12 @@ echo "$*" >> fw.log
 case "$*" in
 "-n add "*bogus*) echo "invalid action bogus" >&2; exit 65 ;;
 "-n add "*) shift 2; echo "$*" ;;
-"-n /dev/stdin") sed 's/^add //' ;;
+"-n /dev/stdin")
+	awk '/ extension$/ {
+		print "Line " NR ": unrecognised option extension" > "/dev/stderr"
+		exit 65
+	}
+	{ sub(/^add /, ""); print }' ;;
 "-q add "*) [ ! -f no-change ] || exit 0
 	shift 2; n=$1; shift; printf '%05d set 0 %s\n' "$n" "$*" >> live
 	sort -s -n -o live live ;;
@@ -34265,7 +34844,11 @@ case "$*" in
 "-S list 46") grep '^00046 ' live ;;
 "-q /dev/stdin")
 	while read -r line; do
+		echo "$line" >> replay
 		case "$line" in
+		"add 45 "*" extension header:"*) exit 65 ;;
+		"add 45 "*" ext6hdr frag out")
+			echo '00045 set 0 deny ip6 from any to any extension header: fragmentation out' >> live ;;
 		"set 0 delete 45") sed -i '' '/^00045 set 0 /d' live ;;
 		"set 0 delete 46") sed -i '' '/^00046 set 0 /d' live ;;
 		"add 45 "*) printf '00045 set 0 %s\n' "${line#add 45 }" >> live ;;
@@ -34281,6 +34864,9 @@ esac
 EOF
 	chmod +x fake-jexec fake-helper fake-ipfw
 	printf '00045 set 0 count ip from any to any\n' > edge/live
+	# Newer FreeBSD emits an extra rule in reserved set 31 before
+	# the actual default. A truncated list can therefore end at 65535.
+	printf '%s\n' '65535 set 31 count ip from any to any not // orphaned dynamic states counter' >> edge/live
 	printf '65535 set 31 deny ip from any to any\n' >> edge/live
 	cp edge/live live.before
 	cp edge/live live
@@ -34300,6 +34886,34 @@ EOF
 	    "$JGC" -c "$SOCK" -j shared -n ipfw add 45 count ip from any to any
 	atf_check cmp live.before edge/live
 	atf_check test ! -e "edge$d/fw/kept.rules"
+	# A partial list cannot prove the insertion position.
+	sed '$d' live.before > edge/live
+	atf_check -o match:'would fail: .*incomplete' -o not-match:'insert at' \
+	    "$JGC" -c "$SOCK" -j edge -n -s ipfw add 45 count ip from any to any
+	sed 's/set 31/set 30/' live.before > edge/live
+	atf_check -o match:'would fail: .*incomplete' -o not-match:'insert at' \
+	    "$JGC" -c "$SOCK" -j edge -n -s ipfw add 45 count ip from any to any
+	cp live.before edge/live
+	# A stale snapshot must not go through the parser for a live-only
+	# add. Still report textual drift and reject a bad candidate.
+	awk 'BEGIN { for (i = 1; i <= 68; i++)
+	    print "add " i " count ip from any to any"
+	    print "add 69 deny ip6 from any to any extension" }' > stale
+	cp stale "edge$d/fw/kept.rules"
+	: > edge/fw.log
+	atf_check -o match:'insert at position 2:' -o match:'drift' \
+	    -o not-match:'would fail|unrecognised option|/dev/stdin' \
+	    "$JGC" -c "$SOCK" -s -n -j edge ipfw add 45 deny ip6 from any to any out
+	atf_check -o match:'would fail: .*invalid action bogus' \
+	    "$JGC" -c "$SOCK" -n -j edge ipfw add 45 bogus
+	atf_check -o match:'^-n add 45 deny ip6' -o not-match:'^-q |/dev/stdin' cat edge/fw.log
+	atf_check cmp live.before edge/live
+	atf_check cmp stale "edge$d/fw/kept.rules"
+	atf_check -o match:'would fail: .*Line 69: unrecognised option extension' \
+	    "$JGC" -c "$SOCK" -n -j edge ipfw apply
+	atf_check cmp live.before edge/live
+	atf_check cmp stale "edge$d/fw/kept.rules"
+	rm "edge$d/fw/kept.rules"
 	atf_check -o match:'write: .*kept.rules in edge' -o not-match:'would fail' \
 	    "$JGC" -p -c "$SOCK" -j edge -n ipfw add 45 deny ip6 from any to any out
 	atf_check test ! -e "edge$d/fw/kept.rules"
@@ -34317,6 +34931,7 @@ EOF
 	# An identical rule already precedes a different rule at this number.
 	# Keeping the new copy and taking it back must preserve that order.
 	printf '00045 set 0 deny ip6 from any to any out\n00045 set 0 count ip from any to any\n' > edge/live
+	tail -1 live.before >> edge/live
 	cp edge/live same.before
 	# A successful exit without an insertion must never roll back the
 	# pre-existing copy.
@@ -34325,11 +34940,15 @@ EOF
 	    "$JGC" -c "$SOCK" -s -j edge ipfw add 45 deny ip6 from any to any out
 	atf_check cmp same.before edge/live
 	unlink edge/no-change
-	echo '00045 set 2 count ip from any to any' >> edge/live
+	sed -i '' '2a\
+00045 set 2 count ip from any to any
+' edge/live
 	atf_check -o match:'would fail: .*reorder rules across sets' \
 	    "$JGC" -c "$SOCK" -s -n -j edge ipfw add 45 count ip from any to any
 	cp same.before edge/live
-	cat same.before same.before | sed -n '1,3s/^00045 set 0 /add 00045 /p' > same.kept
+	sed -n 's/^00045 set 0 /add 00045 /p' same.before > same.kept
+	head -1 same.kept > added.rule
+	cat added.rule >> same.kept
 	atf_check -o save:q.out "$JGC" -c "$SOCK" -q -s -W 30 -p -j edge \
 	    ipfw add 45 deny ip6 from any to any out
 	id=$(queued_id q.out)
@@ -34340,6 +34959,26 @@ EOF
 	atf_check_equal "$id" "$(safe_settled)"
 	atf_check cmp same.before edge/live
 	atf_check test ! -e "edge$d/fw/kept.rules"
+	# A new peer in set 2 must not be reordered on cancellation.
+	atf_check -o save:q.out "$JGC" -c "$SOCK" -q -s -W 30 -j edge \
+	    ipfw add 45 deny ip6 from any to any out
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "no rule waiting before the concurrent edit"
+	sed -i '' '1a\
+00045 set 2 count ip from any to any
+' edge/live
+	cp edge/live concurrent
+	: > edge/replay
+	atf_check -o match:'undo would fail: .*ordered live rules' \
+	    "$JGC" -n -c "$SOCK" job-cancel "$id"
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check_equal "$id" "$(safe_settled)"
+	atf_check -s exit:1 -o match:'could not be undone: .*ordered live rules' \
+	    "$JGC" -c "$SOCK" job "$id"
+	atf_check cmp concurrent edge/live
+	atf_check -o empty cat edge/replay
+	cp same.before edge/live
 	# A jail restarted under the same name and path has a new identity.
 	atf_check -o save:q.out "$JGC" -c "$SOCK" -q -s -W 30 -j edge \
 	    ipfw add 45 deny ip6 from any to any out
@@ -34355,6 +34994,24 @@ EOF
 	    "$JGC" -c "$SOCK" job "$id"
 	atf_check cmp before-cancel edge/fw.log
 	cp inventory jails
+	cp live.before edge/live
+	# The old peer's displayed extension is not replayable as printed.
+	echo '00045 set 0 deny ip6 from any to any extension header: fragmentation out' > edge/live
+	echo '65535 set 31 deny ip from any to any' >> edge/live
+	cp edge/live ext.before
+	echo 'add 00045 deny ip6 from any to any ext6hdr frag out' > "edge$d/fw/kept.rules"
+	atf_check -o match:'rule text matches in order' -o not-match:'would fail' \
+	    "$JGC" -c "$SOCK" -n -j edge ipfw add 46 count ip from any to any
+	(echo '# arcana-managed-ipfw-v1'; cat "edge$d/fw/kept.rules") > "edge$d/fw/kept.rules.managed"
+	atf_check -o match:'after confirmation' -o not-match:'would fail' \
+	    "$JGC" -c "$SOCK" -s -n -j edge ipfw managed-add 46 count ip from any to any
+	rm "edge$d/fw/kept.rules" "edge$d/fw/kept.rules.managed"
+	atf_check -o save:q.out "$JGC" -c "$SOCK" -q -s -j edge \
+	    ipfw add 45 deny ip6 from any to any out
+	id=$(queued_id q.out)
+	atf_check_equal "$id" "$(safe_settled)"
+	atf_check cmp ext.before edge/live
+	atf_check -o match:'add 45 deny ip6 from any to any ext6hdr frag out' cat edge/replay
 	cp live.before edge/live
 	# A custom script includes only an explicitly prepared fragment.
 	# It and the regular kept file stay untouched until confirmation.
@@ -35191,10 +35848,15 @@ case "\$*" in
 "-n add "*) shift 2; echo "\$*" ;;
 "-q add "*) n="\${*#-q add }"; printf '%05d set 0 %s\n' "\${n%% *}" "\${n#* }" >> $(pwd)/live.rules ;;
 "list 1001") printf '01001 allow tcp from any to me6 22 in\n' ;;
+"set 0 nat64lsn n1 create "*) touch $(pwd)/lsn.created ;;
 # set 0's rules, as they are now: live.rules.
 "-S list") if [ -f $(pwd)/list-truncated ]; then
 	jot -b '00001 set 0 count ip from any to any' 500000
-	elif [ -f $(pwd)/live.rules ]; then cat $(pwd)/live.rules; fi ;;
+	else
+		[ ! -f $(pwd)/live.rules ] || cat $(pwd)/live.rules
+		grep -q '^65535 ' $(pwd)/live.rules 2>/dev/null ||
+		    echo '65535 set 31 deny ip from any to any'
+	fi ;;
 "-S list "*)
 	if [ -f $(pwd)/refuse-live-rule-read ]; then
 		echo "ipfw: could not read live rules" >&2
@@ -35629,10 +36291,26 @@ add 00010 set 1 allow ip from table(T46) to any
 	# rc.d/ipfw.
 	atf_check -o match:'^firewall_nat_enable="YES"$' \
 	    -o not-match:'dummynet_enable' cat rc.conf
+	# The full rule list and set-aware inventory used by creation.
+	cp fake-helper helper.before
+	cat > fake-helper <<EOS
+#!/bin/sh
+if [ "\$3" = nat64lsn-list ]; then
+	[ ! -f $(pwd)/lsn.created ] || echo 'set 0 nat64lsn n1 prefix4 192.0.2.9/32 prefix6 64:ff9b::/96 states_chunks 1 host_del_age 3600 pg_del_age 900 tcp_syn_age 10 tcp_close_age 180 tcp_est_age 7200 udp_age 120 icmp_age 60 jmaxlen 2048 flags 0'
+	echo end
+	exit 0
+fi
+exec $(pwd)/helper.before "\$@"
+EOS
+	[ ! -f live.rules ] || mv live.rules saved.rules
+	echo '65535 set 31 deny ip from any to any' > live.rules
 	# Object lines in the order given, so one is made before it is
 	# configured, all before the rules.
 	atf_check -o ignore "$JGC" -p -c "$SOCK" ipfw nat64lsn n1 create \
 	    prefix4 192.0.2.9/32 prefix6 64:ff9b::/96
+	rm live.rules
+	[ ! -f saved.rules ] || mv saved.rules live.rules
+	mv helper.before fake-helper
 	atf_check -o ignore "$JGC" -p -c "$SOCK" ipfw nat64lsn n1 config allow_private
 	atf_check -o inline:'nat 1 config if em0 same_ports|nat64lsn n1 create prefix4 192.0.2.9/32 prefix6 64:ff9b::/96|nat64lsn n1 config allow_private|' \
 	    sh -c "grep -v '^#' fw/ipfw.rules | grep -v '^add' | grep . | tr '\n' '|'"
@@ -38916,6 +39594,86 @@ multicast_cleanup()
 	stop_daemon
 }
 
+atf_test_case neighbour_rename cleanup
+neighbour_rename_head()
+{
+	atf_set descr 'Rename boot-only ARP and NDP pairs, then update or remove them under the selected name'
+}
+neighbour_rename_body()
+{
+	local r p
+
+	mkdir tools
+	for p in arp ndp; do
+		printf '#!/bin/sh\necho "%s $*" >> %s/neigh.log\n' "$p" "$(pwd)" > tools/$p
+		chmod +x tools/$p
+	done
+	DAEMON_ARGS="-2 $(pwd)/tools"
+	start_daemon
+	cat > rc.conf <<'EOF'
+static_arp_pairs="first router last"
+static_arp_router="192.0.2.2 02:00:00:00:00:01"
+static_arp_first="192.0.2.1 02:00:00:00:00:02"
+static_ndp_pairs="router"
+static_ndp_router="fe80::2%em0 02:00:00:00:00:03"
+EOF
+	cp rc.conf before
+	atf_check -o match:'static_arp_edge' "$JGC" -c "$SOCK" -n neigh rename 192.0.2.2 name edge
+	atf_check -s exit:1 -o ignore "$JGC" -c "$SOCK" neigh rename 192.0.2.2 name first
+	atf_check -s exit:1 -o ignore "$JGC" -c "$SOCK" neigh rename 192.0.2.2 name last
+	atf_check -s exit:1 -o ignore "$JGC" -c "$SOCK" neigh rename 'fe80::2%em1' name edge
+	atf_check cmp before rc.conf
+	# A cleanup that takes effect and then fails must restore the ARP
+	# entry and list, without touching the same name in the NDP list.
+	mv fake-sysrc fake-sysrc.original
+	cat > fake-sysrc <<'EOF'
+#!/bin/sh
+case "$*" in
+*' -x static_arp_router')
+	./fake-sysrc.original "$@" >/dev/null || exit 1
+	touch removed
+	exit 1 ;;
+esac
+exec ./fake-sysrc.original "$@"
+EOF
+	chmod +x fake-sysrc
+	atf_check -s exit:1 -o match:'rename failed' "$JGC" -c "$SOCK" \
+	    neigh rename 192.0.2.2 name edge
+	atf_check test -e removed
+	sort before > want
+	sort rc.conf > got
+	atf_check cmp want got
+	atf_check test ! -e neigh.log
+	mv fake-sysrc.original fake-sysrc
+	atf_check -o ignore "$JGC" -c "$SOCK" neigh rename 192.0.2.2 name edge
+	sed 's/arp_router/arp_edge/;s/first router last/first edge last/' before | sort > want
+	sort rc.conf > got
+	atf_check cmp want got
+	r=$(pwd)/pair-jail
+	mkdir -p "$r/etc"
+	printf 'edge 4 new %s\n' "$r" > jails
+	cp before "$r/etc/rc.conf"
+	atf_check -o ignore "$JGC" -j edge -c "$SOCK" neigh rename 'fe80:0::2%em0' name lan
+	sed '/^static_ndp/s/router/lan/' before | sort > want
+	sort "$r/etc/rc.conf" > jail.got
+	atf_check cmp want jail.got
+	sort rc.conf > check
+	atf_check cmp got check
+	atf_check test ! -e neigh.log
+
+	# Later persisted changes find the same pair by address.
+	atf_check -o ignore "$JGC" -c "$SOCK" -p neigh add 192.0.2.2 02:00:00:00:00:04
+	atf_check -o match:'^static_arp_edge="192.0.2.2 02:00:00:00:00:04"$' \
+	    -o not-match:'arcana_192' cat rc.conf
+	atf_check -o ignore "$JGC" -c "$SOCK" -p neigh delete 192.0.2.2
+	atf_check -o not-match:'static_arp_edge' -o match:'^static_arp_pairs="first last"$' cat rc.conf
+	atf_check -o inline:'arp -s 192.0.2.2 02:00:00:00:00:04\narp -d 192.0.2.2\n' cat neigh.log
+}
+neighbour_rename_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case neighbours cleanup
 neighbours_head()
 {
@@ -42104,6 +42862,7 @@ atf_init_test_cases()
 	atf_add_test_case sslproxy_jail
 	atf_add_test_case sslproxy_rc
 	atf_add_test_case monitors
+	atf_add_test_case monitor_local
 	atf_add_test_case monitor_summary
 	atf_add_test_case sysfiles
 	atf_add_test_case sysfile_jail
@@ -42142,6 +42901,7 @@ atf_init_test_cases()
 	atf_add_test_case safe_ipfw_switch_jail_primary
 	atf_add_test_case safe_ipfw_legacy_raw_read
 	atf_add_test_case safe_ipfw_switch_refuse_origin
+	atf_add_test_case neighbour_rename
 	atf_add_test_case neighbours
 	atf_add_test_case multicast
 	atf_add_test_case clamav
@@ -42172,6 +42932,10 @@ atf_init_test_cases()
 	atf_add_test_case l2
 	atf_add_test_case fw_trace
 	atf_add_test_case firewall
+	atf_add_test_case ipfw_ext6
+	atf_add_test_case nat64_inventory
+	atf_add_test_case nat64_agent_loss
+	atf_add_test_case nat64_create
 	atf_add_test_case firewall_preview
 	atf_add_test_case firewall_apply
 	atf_add_test_case firewall_feeds
@@ -42181,6 +42945,9 @@ atf_init_test_cases()
 	atf_add_test_case safe_sysctl
 	atf_add_test_case out_of_memory
 	atf_add_test_case safe_route_delete
+	atf_add_test_case route_rename
+	atf_add_test_case route_rename_refuse
+	atf_add_test_case route_rename_failure
 	atf_add_test_case safe_route_persist
 	atf_add_test_case safe_route_ecmp
 	atf_add_test_case safe_bird

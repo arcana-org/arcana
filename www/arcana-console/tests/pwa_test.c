@@ -2008,7 +2008,9 @@ part_nettab_kinds(void)
 	    "'Content-Type': 'application/yang-data+json', 'X-Arcana': '1' }, "
 	    "body: JSON.stringify({ 'arcana-jobs:input': { change: [{ "
 	    "monitor: { verb: 'set', args: ['name=gre9', 'interface=gre9', "
-	    "'address=192.0.2.9', 'loss-max=2'] } }] } }) })).then(r => { "
+	    "'address=192.0.2.9', 'loss-max=2'] } }, { monitor: { verb: "
+	    "'set', args: ['name=ul-wg0', 'interface=wg0', 'address=127.0.0.2'] "
+	    "} }] } }) })).then(r => { "
 	    "window.mset = r.ok; });");
 	wait_js("window.mset === true", 10);
 	run("document.querySelector('button.tab[data-arg=network]').click()");
@@ -2016,6 +2018,14 @@ part_nettab_kinds(void)
 	wait_js("[...document.querySelectorAll('table.mon tbody tr.mon')]"
 	    ".some(r => r.textContent.includes('gre9') && r.textContent."
 	    "includes('192.0.2.9'))", 20);
+	wait_js("[...document.querySelectorAll('table.mon tr.mon')].some(r => "
+	    "r.textContent.includes('ul-wg0') && r.textContent.includes("
+	    "'Local only'))", 20);
+	click_when("button[data-act=mon-remove][data-arg=ul-wg0]", 10);
+	wait_js("document.querySelector('form[data-form=confirm]')", 5);
+	run("document.querySelector('form[data-form=confirm]').requestSubmit()");
+	queued_run();
+	wait_js("!document.querySelector('[data-act=mon-remove][data-arg=ul-wg0]')", 20);
 	shot("7t-tunnel-quality");
 	click_when("button[data-act=mon-edit][data-arg=gre9]", 10);
 	wait_js("document.querySelector('form[data-form=mon-set] input"
@@ -2629,6 +2639,8 @@ part_nettab_ifaces(void)
 	ATF_CHECK(js_true("document.querySelector('button[data-act=net-kind]"
 	    "[data-arg=routes].on') !== null"));
 	shot("7k-kept-routes");
+	ATF_CHECK(js_true("document.querySelector('button[data-act=kept-rename]"
+	    "[data-arg=\"10.88.0.0/16\"]').textContent === 'Rename'"));
 	run("document.querySelector('button[data-act=kept-rename][data-arg="
 	    "\"10.88.0.0/16\"]').click()");
 	wait_js("document.querySelector('form[data-form=kept-rename]') && "
@@ -15926,6 +15938,115 @@ ATF_TC_CLEANUP(pwa_firewall_files, tc)
 	browser_stop();
 }
 
+ATF_TC_WITH_CLEANUP(pwa_firewall_safe);
+ATF_TC_HEAD(pwa_firewall_safe, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "Watching another client's NAT64LSN "
+	    "create leaves it waiting for confirmation");
+	atf_tc_set_md_var(tc, "timeout", "100");
+}
+ATF_TC_BODY(pwa_firewall_safe, tc)
+{
+	int	i;
+
+	prologue(tc, 1);
+	/* Submit outside the page's own queue, as another client would. */
+	run("window.lsnReads = window.lsnConfirms = 0; const orig = fetch; "
+	    "window.fetch = (u, o) => { const a = String(u); "
+	    "if (a.includes('arcana-jobs:jobs/job=')) { "
+	    "if (a.endsWith('/read')) window.lsnReads++; "
+	    "if (a.endsWith('/confirm')) window.lsnConfirms++; } "
+	    "return orig(u, o); }; fetch('/restconf/data/arcana-console:"
+	    "hosts').then(r => r.json()).then(j => fetch('/restconf/data/"
+	    "arcana-fleet:fleet/host=' + j['arcana-console:hosts'].host[0].id "
+	    "+ '/arcana-jobs:submit', { method: 'POST', headers: { "
+	    "'Content-Type': 'application/yang-data+json', 'X-Arcana': '1' }, "
+	    "body: JSON.stringify({ 'arcana-jobs:input': { change: [{ "
+	    "safe: true, 'safe-wait': 45, ipfw: { verb: 'nat64lsn', "
+	    "live: true, args: ['demo','create','set','1','prefix4',"
+	    "'192.0.2.0/28'] } }] } }) })).then(r => window.lsnOK = r.ok);");
+	wait_js("window.lsnOK", 10);
+	click_when("button.tab[data-arg=jobs]", 10);
+	click_when("table.jobs tr.j-unconfirmed", 15);
+	wait_js("window.lsnReads >= 2 || window.lsnConfirms > 0", 10);
+	ATF_REQUIRE(js_true("window.lsnConfirms === 0"));
+	ATF_REQUIRE(access("demo.obj", F_OK) == 0);
+	click_when("table.jobs tr.j-unconfirmed button[data-act=job-cancel]",
+	    5);
+	for (i = 0; i < 200 && access("demo.obj", F_OK) == 0; i++)
+		usleep(50000);
+	ATF_CHECK(access("demo.obj", F_OK) == -1 && errno == ENOENT);
+	ATF_CHECK(js_true("window.lsnConfirms === 0"));
+	wait_js("!document.querySelector('.dock [data-act=op-confirm]')", 10);
+	run("document.querySelector('.dock > header').click()");
+	/* The page's own create first previews the very same change. */
+	fw_open();
+	click_when(".fwrail li[data-act=fw-sect][data-arg='-5']", 10);
+	wait_js("document.querySelector('form[data-form=fw-lsn]')", 5);
+	run("window.lsnTry = () => { const f = document.querySelector("
+	    "'form[data-form=fw-lsn]'); f.instance.value = 'demo'; "
+	    "f.set.value = '1'; f.prefix4.value = '192.0.2.0/28'; "
+	    "f.seconds.value = '300'; f.requestSubmit(); }; window.lsnTry()");
+	wait_js("document.querySelector('form[data-form=confirm]')?."
+	    "textContent.includes('+ set 1 nat64lsn demo prefix4')", 10);
+	ATF_CHECK(js_true("document.querySelector('form[data-form=confirm]')"
+	    ".textContent.includes('within 300 s')"));
+	ATF_REQUIRE(access("demo.obj", F_OK) == -1 && errno == ENOENT);
+	ATF_CHECK(system("grep -q '^ipfw -n set 1 nat64lsn demo create "
+	    "prefix4 192.0.2.0/28' ipfw.log") == 0);
+	run("document.querySelector('form[data-form=confirm]').requestSubmit()");
+	click_when("button[data-act=queue-run]", 5);
+	wait_js("document.querySelector('.dock [data-act=op-confirm]')", 10);
+	ATF_CHECK(js_true("window.lsnConfirms === 0"));
+	ATF_REQUIRE(access("demo.obj", F_OK) == 0);
+	click_when(".dock [data-act=op-confirm]", 5);
+	wait_js("window.lsnConfirms === 1 && [...document.querySelectorAll("
+	    "'.dock .o-ok')].some(o => o.textContent.includes('demo'))", 10);
+	ATF_REQUIRE(access("demo.obj", F_OK) == 0);
+	run("window.lsnTry()");
+	wait_js("[...document.querySelectorAll('.toast')].some(o => "
+	    "o.textContent.includes('already exists'))", 10);
+	ATF_CHECK(js_true("!document.querySelector('form[data-form=confirm]') "
+	    "&& !document.querySelector('button[data-act=queue-run]')"));
+	ATF_CHECK(system("test $(grep -c '^ipfw set 1 nat64lsn demo create ' "
+	    "ipfw.log) -eq 2 && test $(grep -c '^ipfw set 1 nat64lsn demo "
+	    "destroy$' ipfw.log) -eq 1") == 0);
+
+	/* The same name and set in a VNET are independent of the host. */
+	dock_closed();
+	click_when(".fwrail li[data-act=fw-jail][data-arg=gw]", 10);
+	wait_js("document.querySelector('table.fw-layout')", 10);
+	click_when(".fwrail li[data-act=fw-sect][data-arg='-5']", 10);
+	wait_js("document.querySelector('form[data-form=fw-lsn]')", 10);
+	run("window.lsnTry()");
+	wait_js("document.querySelector('form[data-form=confirm]')?."
+	    "textContent.includes('lab / gw')", 10);
+	ATF_CHECK(access("jroot/demo.obj", F_OK) == -1 && errno == ENOENT);
+	ATF_CHECK(system("grep -q '^jexec 4 .*ipfw -n set 1 nat64lsn demo "
+	    "create ' jexec.log") == 0);
+	run("document.querySelector('form[data-form=confirm]').requestSubmit()");
+	click_when("button[data-act=queue-run]", 5);
+	wait_js("document.querySelector('.dock [data-act=op-confirm]')", 10);
+	ATF_REQUIRE(access("jroot/demo.obj", F_OK) == 0);
+	ATF_CHECK(js_true("document.querySelector('.dock .o-running')"
+	    ".textContent.includes('gw') && /29[0-9] s|300 s/.test(document."
+	    "querySelector('.dock .o-running').textContent)"));
+	click_when(".dock .o-running [data-act=op-cancel]", 5);
+	for (i = 0; i < 200 && access("jroot/demo.obj", F_OK) == 0; i++)
+		usleep(50000);
+	ATF_CHECK(access("jroot/demo.obj", F_OK) == -1 && errno == ENOENT);
+	ATF_CHECK(access("demo.obj", F_OK) == 0);
+	ATF_CHECK(js_true("window.lsnConfirms === 1"));
+	ATF_CHECK(system("! grep -Eq 'flush|set swap|delete set|-q /dev/stdin' "
+	    "ipfw.log") == 0);
+}
+ATF_TC_CLEANUP(pwa_firewall_safe, tc)
+{
+
+	browser_stop();
+}
+
 ATF_TC_WITH_CLEANUP(pwa_firewall_objects);
 ATF_TC_HEAD(pwa_firewall_objects, tc)
 {
@@ -20429,6 +20550,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pwa_storage_system);
 	ATF_TP_ADD_TC(tp, pwa_system_jail);
 	ATF_TP_ADD_TC(tp, pwa_cron_jail);
+	ATF_TP_ADD_TC(tp, pwa_firewall_safe);
 	ATF_TP_ADD_TC(tp, pwa_firewall_objects);
 	ATF_TP_ADD_TC(tp, pwa_storage_mail);
 	ATF_TP_ADD_TC(tp, pwa_flows_netstore);

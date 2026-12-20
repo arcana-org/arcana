@@ -1264,7 +1264,7 @@ view_text(struct html *h)
 }
 
 static void	fw_job(struct server *, const char *, const char *);
-static void	rule_args(struct html *, const char *);
+static void	ipfw_args(struct html *, const char *, bool);
 
 /* Packets a second a rule took since the look before; -1 unknown. */
 static double
@@ -1291,12 +1291,9 @@ object_job(struct server *s, const char *verb, const char *words, bool keep)
 	char		title[220];
 
 	memset(&b, 0, sizeof(b));
-	h_strf(&b, "{\"kind\":\"ipfw\",\"verb\":\"%s\",\"args\":[\"\"", verb);
-	rule_args(&b, words);
+	h_strf(&b, "{\"kind\":\"ipfw\",\"verb\":\"%s\",\"args\":[", verb);
+	ipfw_args(&b, words, false);
 	h_strf(&b, "]%s}", keep ? ",\"persist\":true" : "");
-	/* rule_args begins each word with a comma: the first has none. */
-	memmove(strstr(b.s, "[\"\",") + 1, strstr(b.s, "[\"\",") + 4, strlen(
-	    strstr(b.s, "[\"\",") + 4) + 1);
 	snprintf(title, sizeof(title), "ipfw %s %.180s", verb, words);
 	fw_job(s, b.s, title);
 	free(b.s);
@@ -1530,7 +1527,7 @@ view_tables(struct html *h)
 static void
 view_objects(struct html *h)
 {
-	static const char *const kinds[] = { "nat", "nat64lsn", "nat64stl",
+	static const char *const kinds[] = { "nat", "nat64stl",
 	    "nat64clat", "nptv6", "pipe", "queue", "sched" };
 	const ucl_object_t	*o;
 	ucl_object_iter_t	 it;
@@ -1539,9 +1536,8 @@ view_objects(struct html *h)
 	h_raw(h, "<h4 class=\"family\">NAT</h4><p class=\""
 	    "dim\">What a rule names by a number or a name and is made "
 	    "apart from the rules: a NAT instance (<code>nat 1 config if "
-	    "em0 same_ports</code>), NAT64 and NPTv6 (<code>nat64lsn NAT64 "
-	    "create prefix4 192.0.2.0/24</code>), or anything else in "
-	    "ipfw's own words; dummynet's pipes and queues are under QoS."
+	    "em0 same_ports</code>), NAT64 or NPTv6. Dummynet's pipes "
+	    "and queues are under QoS."
 	    " The words are ipfw's; with <b>keep</b> they are a line of the "
 	    "kept rules too.</p>");
 	/* A NAT instance, asked for by what it is, not in ipfw's words. */
@@ -1568,6 +1564,24 @@ view_objects(struct html *h)
 	    "tcp 10.0.0.5:80 8080\"></textarea><label class=\"toggle\"><input "
 	    "type=\"checkbox\" name=\"persist\" checked><span>keep</span>"
 	    "</label><button class=\"small\">Configure</button></form>");
+	h_raw(h, "<form data-form=\"fw-lsn\" class=\"fw-obj\">"
+	    "<b>NAT64LSN</b><label>Name<input name=\"instance\" required "
+	    "maxlength=\"63\" size=\"12\" placeholder=\"translator\"></label>"
+	    "<label>Set<input name=\"set\" type=\"number\" required min=\"0\" "
+	    "max=\"30\" value=\"0\"></label><label>IPv4 pool<input "
+	    "name=\"prefix4\" required maxlength=\"18\" spellcheck=\"false\" "
+	    "placeholder=\"192.0.2.0/28\"></label><label>IPv6 prefix<input "
+	    "name=\"prefix6\" required maxlength=\"49\" spellcheck=\"false\" "
+	    "value=\"64:ff9b::/96\"></label><label>Rollback after (s)"
+	    "<input name=\"seconds\" type=\"number\" min=\"10\" max=\"3600\" "
+	    "placeholder=\"Default\"></label><span class=\"opts\">"
+	    "<label class=\"toggle\"><input type=\"checkbox\" name=\"log\">"
+	    "<span>Log</span></label><label class=\"toggle\"><input "
+	    "type=\"checkbox\" name=\"allow_private\"><span>Allow private "
+	    "addresses</span></label></span><button class=\"small\">"
+	    "Preview create</button></form><p class=\"dim\">Live only. "
+	    "After creation, use Confirm in the activity dock to keep the "
+	    "instance. Rollback requires an unchanged, unused instance.</p>");
 	h_raw(h, "<form data-form=\"fw-object\" class=\"fw-add\" title=\""
 	    "Anything else, in ipfw's own words\"><select name=\"kind\">");
 	for (i = 0; i < nitems(kinds); i++)
@@ -3277,7 +3291,7 @@ qos_form(const ucl_object_t *f)
 		memset(&b, 0, sizeof(b));
 		h_strf(&b, "{\"kind\":\"ipfw\",\"verb\":\"add\",\"args\":[\"%d\"",
 		    atoi(num));
-		rule_args(&b, words);
+		ipfw_args(&b, words, true);
 		h_strf(&b, "],\"live\":true,\"persist\":%s}", keep ? "true" :
 		    "false");
 		snprintf(title, sizeof(title), "ipfw add %d %.140s", atoi(num),
@@ -3289,6 +3303,141 @@ qos_form(const ucl_object_t *f)
 	return (true);
 }
 
+/* Only the latest preview for the firewall still on screen may be sent. */
+static struct {
+	char		sid[9], jail[256], title[160];
+	char		*json;
+	unsigned	serial;
+	int		wait;
+	bool		ready;
+} lsn;
+
+static bool
+lsn_here(struct server *s)
+{
+
+	return (s != NULL && app.node == NODE_HOST && app.tab == TAB_FIREWALL &&
+	    fw.sect == FW_OBJECTS && strcmp(s->id, lsn.sid) == 0 &&
+	    strcmp(fw.sid, lsn.sid) == 0 && strcmp(fw.jail, lsn.jail) == 0 &&
+	    s->safe_wait == lsn.wait);
+}
+
+static void
+lsn_cb(int status, const ucl_object_t *o, const char *err, void *arg)
+{
+	struct server		*s;
+	const ucl_object_t	*t;
+	ucl_object_iter_t	 it = NULL;
+	const char		*delta = NULL, *note, *st, *label;
+	char			 body[1024], seq[24];
+	unsigned		 serial = *(unsigned *)arg;
+	int			 n;
+	bool			 failed = false, root = false;
+
+	free(arg);
+	s = cur_server();
+	if (serial != lsn.serial || !lsn_here(s) || app.modal != MODAL_NONE)
+		return;
+	if (status != 200 || o == NULL) {
+		toast(true, "NAT64LSN preview failed: %s", err != NULL ? err :
+		    "no reply");
+		return;
+	}
+	/* A dry run can report a failed step with HTTP 200. */
+	while ((t = ucl_object_iterate(jget(o, "step"), &it, true)) != NULL) {
+		st = jstr(t, "status");
+		if (st == NULL || strcmp(st, "ok") != 0)
+			failed = true;
+		if (jint(t, "parent", 0) == -1)
+			root = true;
+		label = jstr(t, "label");
+		if (label != NULL && strcmp(label, "NAT64LSN") == 0)
+			delta = jstr(t, "detail");
+	}
+	note = jstr(o, "note.0");
+	if (failed || !root || delta == NULL || strncmp(delta, "+ set ", 6) !=
+	    0 || note == NULL) {
+		toast(true, "%s", failed && note != NULL ? note :
+		    "Incomplete NAT64LSN preview");
+		return;
+	}
+	n = snprintf(body, sizeof(body), "%s%s%s\n%s\n%s\n"
+	    "Live only. Confirm separately in the activity dock.",
+	    s->name, lsn.jail[0] != '\0' ? " / " : " · ", lsn.title, delta,
+	    note);
+	if (n < 0 || (size_t)n >= sizeof(body)) {
+		toast(true, "NAT64LSN preview too long to show safely");
+		return;
+	}
+	lsn.ready = true;
+	snprintf(seq, sizeof(seq), "%u", serial);
+	confirm("Create NAT64LSN", body, app.queue_on ? "Queue" : "Create",
+	    false, "", "do-fw-lsn", seq, "");
+}
+
+static void
+lsn_preview(struct server *s, const ucl_object_t *f)
+{
+	struct html	 b = { 0 };
+	const char	*name, *set, *v4, *v6, *seconds;
+	unsigned	*serial;
+	int		 n, wait;
+	char		*qn, *q4, *q6, *qj;
+
+	lsn.ready = false;
+	lsn.serial++;
+	name = jstr(f, "instance");
+	set = digits(f, "set", 2);
+	v4 = jstr(f, "prefix4");
+	v6 = jstr(f, "prefix6");
+	if (name == NULL || *name == '\0' || strlen(name) > 63 ||
+	    set == NULL || *set == '\0' || atoi(set) > 30 ||
+	    v4 == NULL || *v4 == '\0' || strlen(v4) > 18 ||
+	    v6 == NULL || *v6 == '\0' || strlen(v6) > 49) {
+		toast(true, "Enter the name, set 0–30 and both network prefixes");
+		return;
+	}
+	snprintf(lsn.sid, sizeof(lsn.sid), "%s", s->id);
+	snprintf(lsn.jail, sizeof(lsn.jail), "%s", fw.jail);
+	lsn.wait = s->safe_wait;
+	if (!lsn_here(s))
+		return;
+	seconds = digits(f, "seconds", 4);
+	if (seconds == NULL || (*seconds != '\0' && (atoi(seconds) < 10 ||
+	    atoi(seconds) > 3600))) {
+		toast(true, "Rollback takes 10 to 3600 seconds");
+		return;
+	}
+	wait = *seconds != '\0' ? atoi(seconds) : lsn.wait;
+	n = snprintf(lsn.title, sizeof(lsn.title), "%s%sCreate NAT64LSN %s "
+	    "in set %s", lsn.jail, *lsn.jail ? ": " : "", name, set);
+	if (n < 0 || (size_t)n >= sizeof(lsn.title)) {
+		toast(true, "Target name too long to identify in the queue");
+		return;
+	}
+	qn = json_quote(name);
+	q4 = json_quote(v4);
+	q6 = json_quote(v6);
+	qj = json_quote(lsn.jail);
+	h_strf(&b, "{\"kind\":\"ipfw\",\"verb\":\"nat64lsn\","
+	    "\"safe\":true,\"safe_wait\":%d,\"live\":true,"
+	    "\"args\":[%s,\"create\",\"set\",\"%s\",\"prefix4\","
+	    "%s,\"prefix6\",%s%s%s]%s%s}",
+	    wait, qn, set, q4, q6, jbool(f, "log") ? ",\"log\"" : "",
+	    jbool(f, "allow_private") ? ",\"allow_private\"" : "",
+	    lsn.jail[0] ? ",\"jail\":" : "", lsn.jail[0] ? qj : "");
+	free(qj);
+	free(q6);
+	free(q4);
+	free(qn);
+	free(lsn.json);
+	lsn.json = h_take(&b);
+	if ((serial = malloc(sizeof(*serial))) == NULL)
+		abort();
+	*serial = lsn.serial;
+	job_preview(s, lsn.json, lsn_cb, serial);
+}
+
 /* The forms of the views above; true when form is one of them. */
 static bool
 more_form(const char *form, const ucl_object_t *f)
@@ -3297,6 +3446,11 @@ more_form(const char *form, const ucl_object_t *f)
 	const char	*a, *b;
 	char		 words[500];
 
+	if (strcmp(form, "fw-lsn") == 0) {
+		if ((s = cur_server()) != NULL)
+			lsn_preview(s, f);
+		return (true);
+	}
 	if (strcmp(form, "fw-alias") == 0) {
 		a = jstr(f, "name") != NULL ? jstr(f, "name") : "";
 		b = jstr(f, "value") != NULL ? jstr(f, "value") : "";
@@ -4506,9 +4660,9 @@ fw_job(struct server *s, const char *json, const char *title)
 	job_send_host(s, withjail, title, JOB_FIREWALL, fw.jail);
 }
 
-/* The words of a rule as the job's args, after its number. */
+/* A rule follows its number. Object arguments start an empty array. */
 static void
-rule_args(struct html *b, const char *rule)
+ipfw_args(struct html *b, const char *rule, bool numbered)
 {
 	char	*copy, *p, *w, *q;
 	bool	 first;
@@ -4520,8 +4674,10 @@ rule_args(struct html *b, const char *rule)
 		if (*w == '\0')
 			continue;
 		/* "add" before the rule says what is known. */
-		if (first && strcmp(w, "add") == 0)
+		if (numbered && first && strcmp(w, "add") == 0)
 			continue;
+		if (numbered || !first)
+			h_raw(b, ",");
 		first = false;
 		/* No shell reads it: its quotes are not ipfw's. */
 		if (strlen(w) >= 2 && (w[0] == '"' || w[0] == '\'') &&
@@ -4530,7 +4686,7 @@ rule_args(struct html *b, const char *rule)
 			w++;
 		}
 		q = json_quote(w);
-		h_strf(b, ",%s", q);
+		h_raw(b, q);
 		free(q);
 	}
 	free(copy);
@@ -4625,7 +4781,7 @@ firewall_form(const char *form, const ucl_object_t *f)
 		if (was_live || was_kept) {
 			h_strf(&b, "{\"kind\":\"ipfw\",\"verb\":\"replace\","
 			    "\"args\":[\"%lld\",\"%d\"", fw.edit, num);
-			rule_args(&b, rule);
+			ipfw_args(&b, rule, true);
 			q = json_quote(row_words(row));
 			h_strf(&b, "],\"text\":%s,\"live\":%s,\"persist\":%s}", q,
 			    jbool(f, "live") ? "true" : "false", jbool(f,
@@ -4662,7 +4818,7 @@ firewall_form(const char *form, const ucl_object_t *f)
 		}
 	}
 	h_strf(&b, "{\"kind\":\"ipfw\",\"verb\":\"add\",\"args\":[\"%d\"", num);
-	rule_args(&b, rule);
+	ipfw_args(&b, rule, true);
 	h_strf(&b, "],\"live\":%s,\"persist\":%s}", jbool(f, "live") ? "true" :
 	    "false", jbool(f, "persist") ? "true" : "false");
 	snprintf(title, sizeof(title), "ipfw add %d %.140s", num, rule);
@@ -4690,6 +4846,19 @@ firewall_action(const char *act, const char *arg, const char *value)
 		return (false);
 	if ((s = cur_server()) == NULL)
 		return (true);
+	if (strcmp(act, "do-fw-lsn") == 0) {
+		char seq[24];
+
+		snprintf(seq, sizeof(seq), "%u", lsn.serial);
+		if (!lsn.ready || strcmp(arg, seq) != 0 || !lsn_here(s)) {
+			toast(true, "Firewall or timer changed. Preview again.");
+			return (true);
+		}
+		lsn.ready = false;
+		job_send_host(s, lsn.json, lsn.title, JOB_NAT64LSN, lsn.jail);
+		lsn.json = NULL;
+		return (true);
+	}
 	if (strcmp(act, "fw-qos-new") == 0 || strcmp(act, "fw-qos-edit") == 0) {
 		snprintf(qos.kind, sizeof(qos.kind), "%s", arg);
 		qos.num = act[7] == 'e' && value != NULL ? atol(value) : 0;
@@ -4895,7 +5064,7 @@ firewall_action(const char *act, const char *arg, const char *value)
 		memset(&b, 0, sizeof(b));
 		h_strf(&b, "{\"kind\":\"ipfw\",\"verb\":\"delete\",\"args\":"
 		    "[\"%d\"", atoi(arg));
-		rule_args(&b, row_words(row));
+		ipfw_args(&b, row_words(row), true);
 		h_strf(&b, "],\"live\":%s,\"persist\":%s}", strcmp(value, "kept") ==
 		    0 ? "false" : "true", strcmp(value, "live") == 0 ? "false" :
 		    "true");

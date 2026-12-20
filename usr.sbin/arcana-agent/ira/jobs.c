@@ -253,6 +253,13 @@ title_words(const struct arc_job_spec *sp)
 		    "down");
 		break;
 	case ARC_JOB_KIND_ROUTE:
+		if (!sp->remove && sp->verb != NULL && sp->names.n == 1 &&
+		    (sp->gateway == NULL || sp->gateway[0] == '\0')) {
+			rc = asprintf(&t, "rename boot route %s in FIB %u as %s",
+			    sp->destination, sp->has_fib ? sp->fib : 0,
+			    sp->names.v[0]);
+			break;
+		}
 		rc = asprintf(&t, "route %s %s%s%s%s%s%s%s%s%s", sp->remove ?
 		    "delete" : "add", sp->destination, sp->gateway != NULL ?
 		    " via " : "", sp->gateway != NULL ? sp->gateway : "",
@@ -343,6 +350,11 @@ title_words(const struct arc_job_spec *sp)
 		    NULL && strcmp(sp->verb, "rehash") != 0 ? sp->path : "");
 		break;
 	case ARC_JOB_KIND_NEIGHBOUR:
+		if (strcmp(sp->verb, "rename") == 0 && sp->names.n == 1) {
+			rc = asprintf(&t, "rename boot pair %s as %s", sp->address,
+			    sp->names.v[0]);
+			break;
+		}
 		rc = asprintf(&t, "neighbour %s %s%s%s%s%s", sp->verb,
 		    sp->address, sp->lladdr != NULL && strcmp(sp->verb, "add") ==
 		    0 ? " " : "", sp->lladdr != NULL && strcmp(sp->verb, "add") ==
@@ -723,11 +735,13 @@ safe_wait(const struct arc_job_spec *sp)
 static const char *
 await_confirm(struct qjob *j)
 {
+	struct nat64_guard *guard;
 	struct timespec	ts;
 	bool		confirmed, rejected, stopping, publish;
 	const char	*why;
 	int		step;
 
+	guard = j->firewall_change.guard;
 	publish = ipsec_route_pending(j->ipsec_change.route);
 	step = step_begin(&j->w, STEP_DAEMON, "safe mode", publish ?
 	    "pending publication, waiting %d s for confirmation" :
@@ -748,6 +762,11 @@ await_confirm(struct qjob *j)
 	j->state = ARC_JOB_STATE_RUNNING;
 	yang_changed(YANG_JOBS);
 	pthread_mutex_unlock(&jobs_lock);
+	if (guard != NULL && !nat64_guard_stop(guard)) {
+		why = "lost the NAT64LSN rollback helper";
+		step_end(&j->w, step, false, "%s", why);
+		return (why);
+	}
 	if (confirmed && !rejected) {
 		step_end(&j->w, step, true, publish ?
 		    "confirmation received, rechecking before publication "
@@ -1632,10 +1651,13 @@ confirm_apply(struct qjob *j)
 	const char	*e;
 	int		 step;
 
-	if (j->spec.kind == ARC_JOB_KIND_IPFW && j->firewall_change.add != NULL) {
+	if (j->spec.kind == ARC_JOB_KIND_IPFW &&
+	    (j->firewall_change.add != NULL || j->firewall_change.nat64 != NULL)) {
 		if (undo_jail_scope(&j->w, "firewall change", &e) != 0)
 			return (e);
-		e = ipfw_add_confirm(&j->w, &j->firewall_change);
+		e = j->firewall_change.nat64 != NULL ?
+		    nat64_settle(&j->w, j->firewall_change.nat64, true) :
+		    ipfw_add_confirm(&j->w, &j->firewall_change);
 		return (e == NULL ? NULL : undo(j, e));
 	}
 	if (j->ipsec_change.route != NULL) {
@@ -2099,6 +2121,8 @@ undo_steps(struct qjob *j, struct work *w, const char **ep)
 		 */
 		if (strcmp(sp->verb, "apply") == 0)
 			e = ipfw_settle(w, false);
+		else if (strcmp(sp->verb, "nat64lsn") == 0)
+			e = nat64_settle(w, j->firewall_change.nat64, false);
 		else if (strcmp(sp->verb, "add") == 0 ||
 		    strcmp(sp->verb, "managed-add") == 0 ||
 		    strcmp(sp->verb, "table") == 0) {
@@ -2681,6 +2705,11 @@ run(struct qjob *j, bool no_change_lock)
 		work_fault(&j->w, "job");
 		ok = run_kind(j, &j->w, &held, &error);
 	}
+	/* A failed create never waits for confirmation. Reap its watcher
+	 * before the ordinary rollback path can touch the object. */
+	if (j->firewall_change.guard != NULL &&
+	    (!ok || j->w.oom || work_oom_seen()))
+		(void)nat64_guard_stop(j->firewall_change.guard);
 	/*
 	 * Out of memory at work (work.c): the job fails, whatever its kind
 	 * made of what it had, and a safe change is taken back, its undo
@@ -3442,6 +3471,10 @@ dry_refusal(struct work *w, const struct arc_job_spec *sp, bool undo)
 		if (undo)
 			break;
 		return (NULL);
+	case ARC_JOB_KIND_NEIGHBOUR:
+		if (!undo && sp->verb != NULL && strcmp(sp->verb, "rename") == 0)
+			return (NULL);
+		break;
 	case ARC_JOB_KIND_SERVICE_ACTION:
 	case ARC_JOB_KIND_SERVICE_CONFIG:
 	case ARC_JOB_KIND_ADDRESS:
@@ -3493,6 +3526,8 @@ dry_refusal(struct work *w, const struct arc_job_spec *sp, bool undo)
 		/* Add checks the target's parser. Apply stops before staging. */
 		if (sp->verb != NULL && (strcmp(sp->verb, "add") == 0 ||
 		    strcmp(sp->verb, "managed-add") == 0 ||
+		    (strcmp(sp->verb, "nat64lsn") == 0 && sp->names.n >= 2 &&
+		    strcmp(sp->names.v[1], "create") == 0) ||
 		    (!undo && strcmp(sp->verb, "apply") == 0)))
 			return (NULL);
 		/* A table's entries added or deleted, a table made: ipfw

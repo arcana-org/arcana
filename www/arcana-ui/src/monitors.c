@@ -182,6 +182,8 @@ monitor_row(struct html *h, const char *ifname, const ucl_object_t *m)
 	h_raw(h, "</td><td><code>");
 	h_txt(h, jstr(m, "address"));
 	h_raw(h, "</code>");
+	if (jbool(m, "local-only"))
+		h_raw(h, "<small>Local only · remote reachability unknown</small>");
 	if (jint(m, "fib", 0) > 0)
 		h_fmt(h, "<small>fib %lld</small>", (long long)jint(m, "fib", 0));
 	h_fmt(h, "</td><td><span class=\"chip st-%s\"", strcmp(st, "up") == 0 ?
@@ -224,7 +226,7 @@ monitor_row(struct html *h, const char *ifname, const ucl_object_t *m)
 void
 view_monitors(struct html *h, struct server *s, const ucl_object_t *ifaces)
 {
-	const ucl_object_t	*o, *m;
+	const ucl_object_t	*o, *m, *ul;
 	ucl_object_iter_t	 it;
 	const char		*name, *far;
 	int			 tunnels;
@@ -254,13 +256,15 @@ view_monitors(struct html *h, struct server *s, const ucl_object_t *ifaces)
 		if (app.filter[0] != '\0' && strstr(name, app.filter) == NULL)
 			continue;
 		tunnels++;
-		if ((m = monitor_of(name, false)) != NULL) {
+		m = monitor_of(name, false);
+		if (m != NULL)
 			monitor_row(h, name, m);
-			/* Its underlay too, where measured. */
-			if ((m = monitor_of(name, true)) != NULL)
-				monitor_row(h, name, m);
+		if ((ul = monitor_of(name, true)) != NULL) {
+			monitor_row(h, name, ul);
 			continue;
 		}
+		if (m != NULL)
+			continue;
 		far = far_end(o);
 		h_raw(h, "<tr class=\"mon off\"><td><b>");
 		h_txt(h, name);

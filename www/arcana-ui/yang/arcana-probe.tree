@@ -120,21 +120,22 @@ module: arcana-probe
      |  +--ro probing?   boolean
      |  +--ro time?      yang:date-and-time
      |  +--ro target*
-     |  |  +--ro id?         string
-     |  |  +--ro address?    inet:ip-address-no-zone
-     |  |  +--ro family?     enumeration
-     |  |  +--ro fib?        uint16
-     |  |  +--ro state?      enumeration
-     |  |  +--ro error?      string
-     |  |  +--ro since?      yang:date-and-time
-     |  |  +--ro interval?   uint32
-     |  |  +--ro size?       uint16
-     |  |  +--ro eval?       uint32
-     |  |  +--ro dscp?       uint8
-     |  |  +--ro sent?       uint64
-     |  |  +--ro received?   uint64
-     |  |  +--ro misses?     uint32
-     |  |  +--ro last-rtt?   ms
+     |  |  +--ro id?           string
+     |  |  +--ro address?      inet:ip-address-no-zone
+     |  |  +--ro family?       enumeration
+     |  |  +--ro fib?          uint16
+     |  |  +--ro local-only?   boolean
+     |  |  +--ro state?        enumeration
+     |  |  +--ro error?        string
+     |  |  +--ro since?        yang:date-and-time
+     |  |  +--ro interval?     uint32
+     |  |  +--ro size?         uint16
+     |  |  +--ro eval?         uint32
+     |  |  +--ro dscp?         uint8
+     |  |  +--ro sent?         uint64
+     |  |  +--ro received?     uint64
+     |  |  +--ro misses?       uint32
+     |  |  +--ro last-rtt?     ms
      |  |  +--ro now
      |  |  |  +--ro sent?       uint32
      |  |  |  +--ro received?   uint32
@@ -142,7 +143,7 @@ module: arcana-probe
      |  |  |  +--ro ipdv?       ms
      |  |  |  +--ro loss?       decimal64
      |  |  |  +--ro age?        ms
-     |  |  +--ro kept?       uint32
+     |  |  +--ro kept?         uint32
      |  |  +--ro sample* [time]
      |  |  |  +--ro time              yang:date-and-time
      |  |  |  +--ro delay?            ms
@@ -157,7 +158,7 @@ module: arcana-probe
      |  |  |  +--ro delay-forward?    ms
      |  |  |  +--ro delay-backward?   ms
      |  |  |  +--ro one-way?          enumeration
-     |  |  +--ro class?      string
+     |  |  +--ro class?        string
      |  |  +--ro pm
      |  |  |  +--ro measurement-interval?      uint32
      |  |  |  +--ro low-percentile?            percentile
@@ -233,7 +234,7 @@ module: arcana-probe
      |  |  |        +--ro jitter-round-trip*   uint32
      |  |  |        +--ro jitter-forward*      uint32
      |  |  |        +--ro jitter-backward*     uint32
-     |  |  +--ro jail?       string
+     |  |  +--ro jail?         string
      |  +--ro edge*
      |     +--ro jail?   string
      |     +--ro interface* [name]
@@ -263,21 +264,22 @@ module: arcana-probe
            +--ro probing?   boolean
            +--ro time?      yang:date-and-time
            +--ro target*
-              +--ro id?         string
-              +--ro address?    inet:ip-address-no-zone
-              +--ro family?     enumeration
-              +--ro fib?        uint16
-              +--ro state?      enumeration
-              +--ro error?      string
-              +--ro since?      yang:date-and-time
-              +--ro interval?   uint32
-              +--ro size?       uint16
-              +--ro eval?       uint32
-              +--ro dscp?       uint8
-              +--ro sent?       uint64
-              +--ro received?   uint64
-              +--ro misses?     uint32
-              +--ro last-rtt?   ms
+              +--ro id?           string
+              +--ro address?      inet:ip-address-no-zone
+              +--ro family?       enumeration
+              +--ro fib?          uint16
+              +--ro local-only?   boolean
+              +--ro state?        enumeration
+              +--ro error?        string
+              +--ro since?        yang:date-and-time
+              +--ro interval?     uint32
+              +--ro size?         uint16
+              +--ro eval?         uint32
+              +--ro dscp?         uint8
+              +--ro sent?         uint64
+              +--ro received?     uint64
+              +--ro misses?       uint32
+              +--ro last-rtt?     ms
               +--ro now
               |  +--ro sent?       uint32
               |  +--ro received?   uint32
@@ -285,7 +287,7 @@ module: arcana-probe
               |  +--ro ipdv?       ms
               |  +--ro loss?       decimal64
               |  +--ro age?        ms
-              +--ro kept?       uint32
+              +--ro kept?         uint32
               +--ro sample* [time]
               |  +--ro time              yang:date-and-time
               |  +--ro delay?            ms
@@ -300,7 +302,7 @@ module: arcana-probe
               |  +--ro delay-forward?    ms
               |  +--ro delay-backward?   ms
               |  +--ro one-way?          enumeration
-              +--ro class?      string
+              +--ro class?        string
               +--ro pm
               |  +--ro measurement-interval?      uint32
               |  +--ro low-percentile?            percentile
@@ -376,4 +378,4 @@ module: arcana-probe
               |        +--ro jitter-round-trip*   uint32
               |        +--ro jitter-forward*      uint32
               |        +--ro jitter-backward*     uint32
-              +--ro jail?       string
+              +--ro jail?         string

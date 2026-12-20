@@ -862,6 +862,8 @@ widget_quality(struct html *h)
 			h_txt(h, s->name);
 			h_raw(h, "</td><td>");
 			h_txt(h, jstr(node, "id"));
+			if (jbool(node, "local-only"))
+				h_raw(h, "<small>Local only</small>");
 			h_raw(h, "</td>");
 			if (has_delay && has_jitter)
 				h_fmt(h, "<td>%.1f ms</td><td>%.1f ms</td>", delay, jitter);
@@ -1376,15 +1378,14 @@ view_jobs(struct html *h, struct server *s)
 		h_txt(h, id);
 		h_raw(h, "</td><td class=\"st\">");
 		h_txt(h, st);
-		/* A safe change waiting: undone by the host at its time
-		 * unless the console reaches it again (reading it is that). */
+		/* Inspecting a job from another client leaves its timer armed. */
 		if (strcmp(st, "unconfirmed") == 0 && jint(j, "confirm_by", 0) >
 		    0) {
 			long long left = jint(j, "confirm_by", 0) - (long long)(
 			    arc_now() / 1000);
 
-			snprintf(buf, sizeof(buf), "undone in %lld s", left > 0 ?
-			    left : 0);
+			snprintf(buf, sizeof(buf), "%lld s to confirm in "
+			    "activity", left > 0 ? left : 0);
 			h_raw(h, "<small>");
 			h_txt(h, buf);
 			h_raw(h, "</small>");

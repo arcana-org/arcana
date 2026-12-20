@@ -354,6 +354,9 @@ int		 conf_write(const char *, const char *, const char *,
 		    const char **);
 int		 targets_parse(struct work *, const char *, struct target *,
 		    char *, size_t, const char *, const char **);
+struct local_addrs;
+const char	*probe_local_addresses(struct work *, struct local_addrs **,
+		    const char *);
 bool		 is_monitor(const struct target *);
 bool		 targets_swap(struct target **, int *, struct target *, int,
 		    const char *, const char *);

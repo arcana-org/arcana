@@ -9737,6 +9737,7 @@ view_lookup(struct html *h, const struct server *s)
 #define	TQ_TICK_MS	5000
 
 struct tqend {
+	char	handshake[64];
 	int	node;			/* in tn[] */
 	char	ifname[32];
 	int	fib, tfib;
@@ -9814,6 +9815,7 @@ addr_in(const char *addr, const char *net, int plen)
 static void
 tq_end_under(struct tqend *e)
 {
+	const struct thost	*t;
 	const ucl_object_t	*o, *a;
 	ucl_object_iter_t	 it, ait;
 
@@ -9821,8 +9823,16 @@ tq_end_under(struct tqend *e)
 	e->self = false;
 	if (e->far_outer[0] == '\0' || e->node < 0 || e->node >= ntn)
 		return;
+	if (addr_in(e->far_outer, "127.0.0.0", 8) ||
+	    addr_same(e->far_outer, "::1") ||
+	    addr_in(e->far_outer, "::ffff:127.0.0.0", 104)) {
+		e->self = true;
+		return;
+	}
+	if ((t = thost(tn[e->node].key, false)) == NULL)
+		return;
 	it = NULL;
-	while ((o = ucl_object_iterate(jget(hosts[e->node].ifs, "interfaces"),
+	while ((o = ucl_object_iterate(jget(t->ifs, "interfaces"),
 	    &it, true)) != NULL) {
 		ait = NULL;
 		while ((a = ucl_object_iterate(jget(o, "addresses"), &ait,
@@ -9846,12 +9856,21 @@ tq_end_under(struct tqend *e)
 
 /* Why an end's underlay is not measured; NULL where it is. */
 static const char *
-tq_under_why(const struct tqend *e, char *buf, size_t len)
+tq_under_why(const struct tqend *e, const ucl_object_t *m, char *buf,
+    size_t len)
 {
+	struct tqend	measured;
 
-	if (e->self) {
-		snprintf(buf, len, "the far end's outer address is this host's "
-		    "own (a relay here): no underlay to probe");
+	/* A relay's remote probe can differ from the WireGuard endpoint. */
+	if (m != NULL && jstr(m, "address") != NULL) {
+		measured = *e;
+		snprintf(measured.far_outer, sizeof(measured.far_outer),
+		    "%s", jstr(m, "address"));
+		tq_end_under(&measured);
+		e = &measured;
+	}
+	if (e->self || jbool(m, "local-only")) {
+		snprintf(buf, len, "Local only · remote reachability unknown");
 		return (buf);
 	}
 	if (e->carrier[0] != '\0') {
@@ -9915,7 +9934,7 @@ tq_ifobj(struct thost *t, const char *name)
 	return (if_named(t, name));
 }
 
-static void
+static struct tqpair *
 tq_add(int i, const char *ifn, const ucl_object_t *o, int p, const char *pf,
     const ucl_object_t *fo, const char *kind)
 {
@@ -9923,13 +9942,13 @@ tq_add(int i, const char *ifn, const ucl_object_t *o, int p, const char *pf,
 	char		 ka[160], kb[160];
 
 	if (ntqp == TQ_PAIRS)
-		return;
+		return (NULL);
 	snprintf(ka, sizeof(ka), "%s/%s", tn[i].key, ifn);
 	if (p >= 0) {
 		snprintf(kb, sizeof(kb), "%s/%s", tn[p].key, pf);
 		/* Each pair once, from its first end. */
 		if (strcmp(ka, kb) > 0)
-			return;
+			return (NULL);
 	}
 	q = &tqp[ntqp++];
 	memset(q, 0, sizeof(*q));
@@ -9941,6 +9960,27 @@ tq_add(int i, const char *ifn, const ucl_object_t *o, int p, const char *pf,
 	snprintf(q->kind, sizeof(q->kind), "%s", kind);
 	snprintf(q->key, sizeof(q->key), "%s%s%s", ka, p >= 0 ? " " : "",
 	    p >= 0 ? kb : "");
+	return (q);
+}
+
+static void
+tq_peer(struct tqend *e, const ucl_object_t *peer, const ucl_object_t *wg)
+{
+	char	age[32];
+	int64_t	hs, now;
+
+	tq_host(jstr(peer, "endpoint"), e->far_outer, sizeof(e->far_outer));
+	tq_end_under(e);
+	hs = jint(peer, "latest-handshake", 0);
+	now = jint(wg, "now", 0);
+	if (hs <= 0 || now < hs)
+		snprintf(e->handshake, sizeof(e->handshake), "%s",
+		    hs == 0 ? "never" : "unknown");
+	else {
+		vpn_age(age, sizeof(age), now - hs);
+		snprintf(e->handshake, sizeof(e->handshake), "%s%s", age,
+		    now - hs >= 180 ? " (stale)" : "");
+	}
 }
 
 /* The fleet's tunnels, paired. */
@@ -9951,7 +9991,7 @@ tq_build(void)
 	ucl_object_iter_t	 it, fit, wit, pit, fwit, fpit;
 	struct thost		*t, *ft;
 	const char		*kind, *n, *other, *mykey;
-	char			 host[64];
+	struct tqpair		*q;
 	int			 i, p, k;
 
 	ntqp = 0;
@@ -10005,16 +10045,12 @@ tq_build(void)
 				p = other != NULL ? node_index(hosts[k].sid) : -1;
 				if (p == -1)
 					other = NULL;
-				tq_add(i, n, tq_ifobj(t, n), p, other != NULL ? other :
-				    "", other != NULL ? tq_ifobj(&hosts[k], other) :
-				    NULL, "WireGuard");
-				if (ntqp == 0 || strcmp(tqp[ntqp - 1].a.ifname, n) !=
-				    0 || tqp[ntqp - 1].a.node != i)
+				q = tq_add(i, n, tq_ifobj(t, n), p, other != NULL ?
+				    other : "", other != NULL ? tq_ifobj(&hosts[k],
+				    other) : NULL, "WireGuard");
+				if (q == NULL)
 					continue;
-				/* This end's far outer: its peer's endpoint. */
-				tq_host(jstr(pr, "endpoint"), host, sizeof(host));
-				snprintf(tqp[ntqp - 1].a.far_outer, sizeof(
-				    tqp[0].a.far_outer), "%s", host);
+				tq_peer(&q->a, pr, t->wg);
 				/* The far end's, its peer of this end's key. */
 				fwit = NULL;
 				while (other != NULL && (fw = ucl_object_iterate(
@@ -10030,11 +10066,7 @@ tq_build(void)
 						    "public-key") != NULL && strcmp(
 						    jstr(fp, "public-key"), mykey) ==
 						    0) {
-							tq_host(jstr(fp, "endpoint"),
-							    host, sizeof(host));
-							snprintf(tqp[ntqp - 1].b.
-							    far_outer, sizeof(tqp[0].
-							    b.far_outer), "%s", host);
+							tq_peer(&q->b, fp, hosts[k].wg);
 						}
 				}
 			}
@@ -10329,7 +10361,8 @@ static void
 tq_end_name(const struct tqend *e, char *buf, size_t len)
 {
 
-	snprintf(buf, len, "%s · %s", tn[e->node].label, e->ifname);
+	snprintf(buf, len, "%s · %s%s%s", tn[e->node].label, e->ifname,
+	    e->handshake[0] != '\0' ? " · handshake " : "", e->handshake);
 }
 
 static void
@@ -10385,9 +10418,9 @@ tq_view(struct html *h)
 		h_txt(h, q->kind);
 		h_raw(h, "</td>");
 		for (k = 0; k < 4; k++)
-			tq_cell(h, ms[k], k == 2 ? tq_under_why(&q->a, why,
-			    sizeof(why)) : k == 3 && q->has_b ? tq_under_why(&q->b,
-			    why, sizeof(why)) : NULL);
+			tq_cell(h, ms[k], k == 2 ? tq_under_why(&q->a, ms[k],
+			    why, sizeof(why)) : k == 3 && q->has_b ?
+			    tq_under_why(&q->b, ms[k], why, sizeof(why)) : NULL);
 		h_raw(h, "<td class=\"acts\">");
 		if (ms[0] == NULL && ms[1] == NULL && ms[2] == NULL && ms[3] ==
 		    NULL) {
@@ -10422,6 +10455,10 @@ tq_view(struct html *h)
 		tq_end_name(&q->a, an, sizeof(an));
 		if (q->has_b)
 			tq_end_name(&q->b, bn, sizeof(bn));
+		if (tq_under_why(&q->a, ms[2], why, sizeof(why)) != NULL)
+			ms[2] = NULL;
+		if (q->has_b && tq_under_why(&q->b, ms[3], why, sizeof(why)) != NULL)
+			ms[3] = NULL;
 		snprintf(names[0], sizeof(names[0]), "overlay, A → B");
 		snprintf(names[1], sizeof(names[1]), "overlay, B → A");
 		snprintf(names[2], sizeof(names[2]), "underlay, A → B");
@@ -10482,14 +10519,15 @@ tq_modal_end(struct html *h, const char *side, const struct tqend *e,
 	    "\"two\"><label>Underlay: probe<input spellcheck=\"false\" "
 	    "autocomplete=\"off\"");
 	h_fmt(h, " name=\"%s_ul\"", side);
-	h_attr(h, "value", tq_under_why(e, why, sizeof(why)) != NULL ? "" :
-	    ul != NULL ? jstr(ul, "address") : e->far_outer);
+	h_attr(h, "value", ul != NULL ? jstr(ul, "address") :
+	    tq_under_why(e, NULL, why, sizeof(why)) != NULL ? "" : e->far_outer);
 	h_raw(h, "><small>");
-	if (tq_under_why(e, why, sizeof(why)) != NULL) {
+	if (tq_under_why(e, ul, why, sizeof(why)) != NULL) {
 		h_txt(h, why);
-		h_raw(h, "; empty: not measured.");
-	} else
-		h_raw(h, "The far end's outer address; empty: not measured.");
+		h_raw(h, ". ");
+	}
+	h_raw(h, "Enter the remote relay or outer address. Leave empty to "
+	    "skip the underlay probe.");
 	h_raw(h, "</small></label><label>in FIB<input inputmode=\"numeric\"");
 	h_fmt(h, " name=\"%s_ulfib\"", side);
 	snprintf(buf, sizeof(buf), "%lld", ul != NULL ? (long long)jint(ul,

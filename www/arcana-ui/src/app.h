@@ -493,6 +493,7 @@ enum {
 	JOB_CRASHES,		/* a core taken away (crashes.c) */
 	JOB_NETPERF,
 	JOB_FREEBSD_BUILD,
+	JOB_NAT64LSN,		/* keep only on explicit confirmation */
 };
 
 /* A change held back to be sent with others as one batch. */
@@ -838,6 +839,7 @@ void		 ops_load(void);
 void		 op_trace_fetch(struct op *);
 void		 job_send(struct server *, char *, const char *, int,
 		    const char *);
+void		 job_preview(struct server *, const char *, api_cb *, void *);
 void		 job_send_host(struct server *, char *, const char *, int,
 		    const char *);
 void		 job_send_many(struct server *, struct queued *, int, int);
@@ -893,6 +895,7 @@ void		 fmt_bytes(char *, size_t, int64_t);
 void		 notes_load(const char *, const char *, const char *, bool);
 void		 agent_build(struct server *, const char *, enum arc_build_mode);
 void		 agent_restarts(double);
+void		 op_confirm(struct op *);
 void		 op_cancel(struct op *);
 void		 op_done(struct op *, bool, const ucl_object_t *, const char *);
 void		 chflags_retry(struct server *);

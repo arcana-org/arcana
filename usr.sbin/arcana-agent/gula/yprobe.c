@@ -736,6 +736,7 @@ yprobe_state_from_json(const char *json, cbl_yarena *a,
 					v[k].has_state = true;
 					v[k].state = (int)i;
 				}
+		v[k].local_only = yj_yes(e, "local-only", &v[k].has_local_only);
 		v[k].error = yj_str(a, e, "error");
 		if (yj_num(e, "since", &n))
 			v[k].since = datetime(a, n);

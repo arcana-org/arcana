@@ -343,6 +343,7 @@ module: arcana-jobs
     |  |     |  |     +---w temporary?   boolean
     |  |     |  |     +---w live?        boolean
     |  |     |  |     +---w persist?     boolean
+    |  |     |  |     +---w pair-name*   string
     |  |     |  +--:(cert)
     |  |     |  |  +---w cert!
     |  |     |  |     +---w verb    enumeration
@@ -759,6 +760,7 @@ module: arcana-jobs
        |  |  |  |     +---w temporary?   boolean
        |  |  |  |     +---w live?        boolean
        |  |  |  |     +---w persist?     boolean
+       |  |  |  |     +---w pair-name*   string
        |  |  |  +--:(cert)
        |  |  |  |  +---w cert!
        |  |  |  |     +---w verb    enumeration

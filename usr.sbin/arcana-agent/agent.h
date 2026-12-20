@@ -135,6 +135,7 @@
 #define	TRACE_DEPTH		16
 
 struct opts {
+	bool		 foreground;	/* send logs to standard error */
 	const char	*jail_conf;
 	const char	*jail_conf_d;
 	const char	*jail_bin;
@@ -1090,6 +1091,9 @@ int		 rc_boot_write(struct work *, struct rc_boot_setting *,
 		    const char *, const char *, const char *, const char **);
 int		 rc_boot_restore(struct work *, const struct rc_boot_setting *,
 		    const char *, const char **);
+int		 rc_rename_listed(struct work *, const char *, const char *,
+		    const char *, const char *, const char *, const char *,
+		    const char **);
 bool		 rc_name_ok(const char *);
 bool		 rc_value_ok(const char *);
 const char	*rc_list_append(struct work *, const char *, const char *);
@@ -2050,6 +2054,8 @@ int		 ipfw_kept_undo(struct work *, const char *, const char **);
 const char	*ipfw_check(const struct arc_job_spec *);
 char		*ipfw_title(const struct arc_job_spec *);
 struct ipfw_job_change {
+	struct nat64_plan	*nat64;
+	struct nat64_guard	*guard;
 	struct ipfw_add_plan	*add;
 	struct rc_boot_setting	*modules;
 	struct rc_boot_setting	 boot_enable, boot_type;
@@ -2061,6 +2067,14 @@ struct ipfw_job_change {
 	bool			 was_on;
 	bool			 live;
 };
+int		 nat64_helper(int, char **);
+int		 nat64_guard_main(void);
+bool		 nat64_guard_stop(struct nat64_guard *);
+const char	*ipfw_ordered_rules(struct work *);
+const char	*nat64_check(const struct arc_job_spec *);
+const char	*nat64_create(struct work *, const struct arc_job_spec *,
+		    struct ipfw_job_change *);
+const char	*nat64_settle(struct work *, const struct nat64_plan *, bool);
 const char	*ipfw_add_confirm(struct work *, const struct ipfw_job_change *);
 const char	*ipfw_add_undo(struct work *, const struct ipfw_job_change *, long);
 int		 do_ipfw_job(struct work *, const struct arc_job_spec *,

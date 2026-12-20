@@ -153,7 +153,6 @@ struct opts opts = {
 	.devd_pipe = "/var/run/devd.seqpacket.pipe",
 };
 
-static bool	foreground;
 
 enum { OPT_ROOT = 1000, OPT_BIRD_WATCH, OPT_SCTP_ALSO, OPT_TELEGRAM_API,
     OPT_POUDRIERE, OPT_POUDRIERE_ETC, OPT_IFMCSTAT, OPT_FRESHCLAM_CONF,
@@ -348,7 +347,7 @@ logmsg(int pri, const char *fmt, ...)
 	if (pri == LOG_DEBUG && !opts.debug)
 		return;
 	va_start(ap, fmt);
-	if (foreground) {
+	if (opts.foreground) {
 		fprintf(stderr, "arcana-agent: ");
 		vfprintf(stderr, fmt, ap);
 		fputc('\n', stderr);
@@ -640,6 +639,13 @@ main(int argc, char *argv[])
 	nl = 0;
 	/* Run again by the daemon, to look at a jail from inside it: a
 	 * word no one gives as an option (-Q is sysctl's). */
+	if (argc == 6 && strcmp(argv[1], "--nat64-guard") == 0) {
+		opts.foreground = strcmp(argv[2], "-F") == 0;
+		opts.ipfw_bin = argv[3];
+		opts.jexec_bin = argv[4];
+		opts.helper_bin = argv[5];
+		return (nat64_guard_main());
+	}
 	if (argc >= 2 && strcmp(argv[1], "--scope-helper") == 0)
 		return (scope_helper(argc - 2, argv + 2));
 	if (argc == 5 && strcmp(argv[1], "--test-profile-child") == 0)
@@ -870,7 +876,7 @@ main(int argc, char *argv[])
 			opts.debug = true;
 			break;
 		case 'F':
-			foreground = true;
+			opts.foreground = true;
 			break;
 		case 'f':
 			opts.jail_conf = optarg;
@@ -1119,7 +1125,7 @@ main(int argc, char *argv[])
 	pfh = NULL;
 	/* Who started it, while that can still be seen (exec_orphans()). */
 	exec_note_ancestors();
-	if (!foreground) {
+	if (!opts.foreground) {
 		if ((pfh = pidfile_open(pidpath, 0600, &other)) == NULL) {
 			if (errno == EEXIST)
 				errx(1, "already running, pid %d", (int)other);

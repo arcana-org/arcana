@@ -172,6 +172,44 @@ const char *const kind_names[] = { "auto", "stamp", "icmp" };
 const char *const state_names[] = { "unknown", "up", "down", "ended",
     "error" };
 
+/* Once per network in this read. Never substitute the host for a
+ * missing VNET, or treat a failed address read as proof of remoteness. */
+struct local_addrs {
+	const char		*jail;
+	const char		*lines;
+	struct local_addrs	*next;
+};
+
+const char *
+probe_local_addresses(struct work *w, struct local_addrs **head,
+    const char *jail)
+{
+	struct local_addrs	*a;
+	struct execres		 r;
+	const char		*saved, *root, *e;
+	int			 jid;
+
+	for (a = *head; a != NULL; a = a->next)
+		if (strcmp(a->jail, jail) == 0)
+			return (a->lines);
+	a = wcalloc(w, 1, sizeof(*a));
+	a->jail = jail;
+	a->next = *head;
+	*head = a;
+	saved = w->jail;
+	root = w->jroot;
+	jid = w->jid;
+	if (scope_enter(w, jail, &e) == 0 && run_read(w, helper_argv(w,
+	    "probe-addresses", 0, NULL), &r) == 0 && !r.truncated &&
+	    r.errlen == 0 && r.outlen != 0 && r.out[r.outlen - 1] == '\n' &&
+	    memchr(r.out, '\0', r.outlen) == NULL)
+		a->lines = wstrndup(w, r.out, r.outlen);
+	w->jail = saved;
+	w->jroot = root;
+	w->jid = jid;
+	return (a->lines);
+}
+
 bool
 is_monitor(const struct target *t)
 {

@@ -1,7 +1,7 @@
 PROG=		arcanactl
 SRCS=		arcanactl.c yjsonin.c yqueue.c ychange.c ystore.c ygula.c \
 		yevjson.c ytshoot.c ytsjson.c yprobes.c yhostjson.c ysdwan.c \
-		yreads.c yflat.c ystream.c zprog.c
+		yreads.c yflat.c ystream.c zprog.c ipfw_input.c
 # RFC 7951's JSON in, arcana-jobs, arcana-storage, what runs and was
 # written down, packets and paths followed, arcana-probe, the host and
 # its agent, arcana-sdwan, the host's daemons and files: the console's; a program compressed for

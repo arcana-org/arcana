@@ -63,7 +63,12 @@ fields:
   - field: route_name
     type: list
     label: Name
-    help: What rc.conf keeps the route by (route_<name>), letters, digits and _; empty for the name it has, or arc_ and its destination.
+    help: One name of up to 64 letters, digits and underscores, starting with a letter or underscore. To rename a boot route, set verb to keep, enable persist, select its FIB and omit the gateway.
+    attribute: names
+  - field: pair_name
+    type: list
+    label: New boot pair name
+    help: For rename only. One unused name in static_arp_pairs or static_ndp_pairs. Enable persist and leave live off.
     attribute: names
   - field: packages
     type: list
@@ -461,8 +466,8 @@ kinds:
   - kind: neighbour
     title: An ARP or NDP neighbour set by hand, or taken away
     needs: verb address
-    uses: jail lladdr temporary live persist
-    values: verb=add|delete
+    uses: jail lladdr temporary live persist pair_name
+    values: verb=add|delete|rename
     destroys: verb=delete
   - kind: cert
     title: A certificate OpenSSL trusts, added, taken away, trusted or not

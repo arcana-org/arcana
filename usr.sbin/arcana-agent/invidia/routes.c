@@ -175,21 +175,34 @@ kept_parse(struct work *w, const char *name, const char *value,
 }
 
 /*
- * Two spellings of one destination: 10.0.0.1 and 10.0.0.1/32, a
- * default by any of its names.
+ * parse_dest() has normalized defaults and prefix lengths. Compare the
+ * numeric address so that a compressed IPv6 spelling cannot hide a
+ * second match. Keep the original route words for rc.conf.
  */
 static bool
 same_dest(struct work *w, const char *a, const char *b)
 {
-	const char	*full[2], *s;
-	int		 i;
+	unsigned char	 addr[2][sizeof(struct in6_addr)];
+	const char	*prefix[2], *s, *slash;
+	int		 af, i;
 
+	if (strcmp(a, b) == 0)
+		return (true);
+	af = strchr(a, ':') != NULL ? AF_INET6 : AF_INET;
 	for (i = 0; i < 2; i++) {
 		s = i == 0 ? a : b;
-		full[i] = strcmp(s, "default") == 0 || strchr(s, '/') != NULL ?
-		    s : wfmt(w, "%s/%d", s, strchr(s, ':') != NULL ? 128 : 32);
+		slash = strchr(s, '/');
+		if (slash != NULL) {
+			prefix[i] = slash + 1;
+			s = wstrndup(w, s, (size_t)(slash - s));
+		} else
+			prefix[i] = af == AF_INET6 ? "128" : "32";
+		if (inet_pton(af, s, addr[i]) != 1)
+			return (false);
 	}
-	return (strcmp(full[0], full[1]) == 0);
+	return (strcmp(prefix[0], prefix[1]) == 0 &&
+	    memcmp(addr[0], addr[1], af == AF_INET6 ?
+	    sizeof(struct in6_addr) : sizeof(struct in_addr)) == 0);
 }
 
 /*
@@ -216,50 +229,62 @@ kept_find(struct work *w, const char *pfx, const char *dest, uint32_t fib,
 	}
 	return (false);
 }
+
 /*
- * The route rc.conf keeps to dest in table fib, of either family, kept
- * by name instead: its words as they are, whoever wrote them.
+ * Name-only changes select one boot entry, never the first of several
+ * routes to the same destination. A literal /0 still names its family.
  */
 static int
-route_rename(struct work *w, const char *dest, uint32_t fib,
+route_rename(struct work *w, const char *dest, int af, uint32_t fib,
     const char *name, const char **errp)
 {
-	struct kept	 k, other;
-	const char	*pfx, *list, *v, *e;
+	struct kept	 k, match = { 0 };
+	const char	*list, *words, *v, *prefix, *selected, *entries, *key;
+	char		*copy, *it, *word;
 	int		 i;
 
 	if (name == NULL || name[0] == '\0') {
-		*errp = "a route kept is renamed by a name, or changed by a "
-		    "gateway";
+		*errp = "a boot route rename needs a name";
 		return (-1);
 	}
+	selected = entries = key = NULL;
 	for (i = 0; i < 2; i++) {
-		pfx = i == 0 ? "" : "ipv6_";
-		if (kept_find(w, pfx, dest, fib, &k))
-			break;
+		if (af != AF_UNSPEC && af != (i == 0 ? AF_INET : AF_INET6))
+			continue;
+		list = i == 0 ? "static_routes" : "ipv6_static_routes";
+		prefix = i == 0 ? "route_" : "ipv6_route_";
+		if (rc_read(w, list, &words, errp) != 0)
+			return (-1);
+		if (words == NULL)
+			continue;
+		copy = wstrdup(w, words);
+		for (it = copy; (word = strsep(&it, " \t")) != NULL; ) {
+			if (*word == '\0')
+				continue;
+			if (rc_read(w, wfmt(w, "%s%s", prefix, word), &v,
+			    errp) != 0)
+				return (-1);
+			if (v == NULL || !kept_parse(w, word, v, &k) ||
+			    k.fib != fib || !same_dest(w, k.dest, dest))
+				continue;
+			if (selected != NULL) {
+				*errp = wfmt(w, "multiple boot routes to %s in FIB "
+				    "%u; specify a unique destination", dest, fib);
+				return (-1);
+			}
+			match = k;
+			selected = list;
+			entries = words;
+			key = prefix;
+		}
 	}
-	if (i == 2) {
+	if (selected == NULL) {
 		*errp = wfmt(w, "rc.conf keeps no route to %s in FIB %u", dest,
 		    fib);
 		return (-1);
 	}
-	if (strcmp(k.name, name) == 0)
-		return (0);
-	list = i == 0 ? "static_routes" : "ipv6_static_routes";
-	if ((v = rc_get(w, wfmt(w, "%sroute_%s", pfx, name))) != NULL &&
-	    (!kept_parse(w, name, v, &other) || other.fib != fib ||
-	    !same_dest(w, other.dest, dest))) {
-		*errp = wfmt(w, "rc.conf keeps another route by the name %s: "
-		    "%s", name, v);
-		return (-1);
-	}
-	if (rc_set(w, wfmt(w, "%sroute_%s", pfx, name), "=", k.value,
-	    errp) != 0 || rc_set(w, list, "+=", name, errp) != 0)
-		return (-1);
-	e = NULL;
-	(void)rc_set(w, list, "-=", k.name, &e);
-	rc_unset(w, wfmt(w, "%sroute_%s", pfx, k.name));
-	return (0);
+	return (rc_rename_listed(w, selected, entries, key, match.name, name,
+	    match.value, errp));
 }
 
 /*
@@ -711,9 +736,25 @@ do_route_tracked(struct work *w, const char *destination, const char *gateway,
 		    "address with or without a prefix length", destination);
 		return (-1);
 	}
-	if (more->rc_only && !remove && (gateway == NULL || gateway[0] ==
-	    '\0'))
-		return (route_rename(w, dest, fib, more->name, errp));
+	if (more->rc_only && !persist) {
+		*errp = "a route kept in rc.conf alone is one to keep: say so";
+		return (-1);
+	}
+	if (more->name != NULL && more->name[0] != '\0' &&
+	    (!rc_name_ok(more->name) || strlen(more->name) > 64)) {
+		*errp = wfmt(w, "%s cannot name a route in rc.conf: letters, "
+		    "digits and _, not first a digit, 64 at most", more->name);
+		return (-1);
+	}
+	if (more->rc_only && !remove && (gateway == NULL ||
+	    gateway[0] == '\0')) {
+		if (more->metric != 0 || more->weight != 0 ||
+		    (more->source != NULL && more->source[0] != '\0')) {
+			*errp = "a route rename takes only a name";
+			return (-1);
+		}
+		return (route_rename(w, dest, af, fib, more->name, errp));
+	}
 	iface = false;
 	gaf = AF_UNSPEC;
 	if (gateway != NULL && strchr(gateway, ',') != NULL) {
@@ -846,16 +887,6 @@ do_route_tracked(struct work *w, const char *destination, const char *gateway,
 		    '\0' ? more->source : "-";
 	}
 	added = false;
-	if (more->rc_only && !persist) {
-		*errp = "a route kept in rc.conf alone is one to keep: say so";
-		return (-1);
-	}
-	if (more->name != NULL && more->name[0] != '\0' &&
-	    (!rc_name_ok(more->name) || strlen(more->name) > 64)) {
-		*errp = wfmt(w, "%s cannot name a route in rc.conf: letters, "
-		    "digits and _, not first a digit, 64 at most", more->name);
-		return (-1);
-	}
 	list = af == AF_INET ? "static_routes" : "ipv6_static_routes";
 	if (change != NULL && persist) {
 		exec_set_secret(true);

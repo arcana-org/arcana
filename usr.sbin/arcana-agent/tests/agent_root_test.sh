@@ -6470,11 +6470,16 @@ ping_fib_body()
 	    jexec "$PING_A" route -n get -fib 1 "$PING_DST"
 	atf_check -s not-exit:0 -o ignore -e ignore \
 	    jexec "$PING_A" route -n get -fib 0 "$PING_DST"
-	atf_check -s exit:1 -o ignore -e match:'(unreachable|No route to host)' \
-	    "$JGC" -c "$SOCK" -j "$PING_A" ping -c 1 -F 0 "$PING_DST"
+	# The CLI prints the ping report even when the destination is
+	# unreachable. Check the report to distinguish FIB 0 from FIB 1.
+	atf_check -o match:'"received": ?0' \
+	    -o match:'(unreachable|No route to host)' \
+	    "$JGC" -F 1 -c "$SOCK" -j "$PING_A" ping -c 1 -F 0 "$PING_DST"
 	atf_check -o match:'"transmitted": ?1' -o match:'"received": ?1' \
 	    -o match:'"from": ?"192\.0\.2\.2"' \
-	    "$JGC" -c "$SOCK" -j "$PING_A" ping -c 1 -F 1 "$PING_DST"
+	    "$JGC" -F 1 -c "$SOCK" -j "$PING_A" ping -c 1 "$PING_DST"
+	atf_check -o match:'"received": ?1' \
+	    "$JGC" -F 0 -c "$SOCK" -j "$PING_A" ping -c 1 -F 1 "$PING_DST"
 }
 ping_fib_cleanup()
 {
@@ -6572,6 +6577,108 @@ cron_run_jail_cleanup()
 {
 	[ -f daemon.pid ] && kill "$(cat daemon.pid)" 2>/dev/null
 	[ -f cron.jail ] && jail -r "$CRON_JAIL" >/dev/null 2>&1
+	true
+}
+
+# Read the independent ipfw(8) views, with no packet counters. Keep
+# host data in the case directory and compare it without printing it.
+LSN_A=arc-tlsna
+LSN_B=arc-tlsnb
+
+lsn_views()
+{
+	local prefix j
+
+	prefix=$1
+	atf_check -o save:"$prefix.host.rules" /sbin/ipfw -S list
+	atf_check -o save:"$prefix.host.objects" /sbin/ipfw -v nat64lsn all list
+	for j in "$LSN_A" "$LSN_B"; do
+		atf_check -o save:"$prefix.$j.rules" jexec "$j" /sbin/ipfw -S list
+		atf_check -o save:"$prefix.$j.objects" jexec "$j" /sbin/ipfw -v \
+		    nat64lsn all list
+	done
+}
+
+lsn_check()
+{
+	local j
+
+	lsn_views now
+	for j in host "$LSN_A" "$LSN_B"; do
+		atf_check cmp "before.$j.rules" "now.$j.rules"
+		if [ "$j" = "$LSN_A" ]; then
+			atf_check cmp "$1" "now.$j.objects"
+		else
+			atf_check cmp "before.$j.objects" "now.$j.objects"
+		fi
+	done
+}
+
+atf_test_case safe_nat64_jail cleanup
+safe_nat64_jail_head()
+{
+	atf_set "descr" "NAT64LSN preview, expiry and confirmation in one of two VNETs"
+	atf_set "require.user" "root"
+	atf_set "require.progs" "jail jexec /rescue/ipfw /sbin/ipfw"
+	atf_set "is.exclusive" "true"
+}
+safe_nat64_jail_body()
+{
+	local d j safe_job
+
+	umask 077
+	d=$(pwd)
+	programs
+	# Do not load a module for this case. ipfw list alone can silently
+	# accept a failed object read. Require a working kernel API too.
+	"$JGD" --scope-helper 0 nat64lsn-list >/dev/null 2>&1 ||
+	    atf_skip "requires ipfw and NAT64LSN already available"
+	mkdir -p root/etc root/var/run
+	for j in "$LSN_A" "$LSN_B"; do
+		if jls -d -j "$j" >/dev/null 2>&1; then
+			atf_skip "a jail named $j already exists"
+		fi
+		mkdir -p "$j/sbin"
+		cp /rescue/ipfw "$j/sbin/ipfw"
+		jail -c name="$j" path="$d/$j" host.hostname="$j" vnet persist ||
+		    atf_fail "cannot create test VNET"
+		touch "$j.owned"
+		atf_check -o ignore jexec "$j" /sbin/ipfw nat64lsn demo create \
+		    prefix4 198.51.100.0/28
+	done
+	DAEMON_ARGS="--root $d/root -J ipfw.rules --archive $d/archive -w 6"
+	start_daemon
+	lsn_views before
+	for j in "$LSN_A" "$LSN_B"; do
+		atf_check -o match:'^nat64lsn demo prefix4 198.51.100.0/28 ' \
+		    cat "before.$j.objects"
+	done
+	# Only the set and the pool differ from the existing object.
+	sed 's/^nat64lsn demo prefix4 198.51.100.0/set 1 nat64lsn demo prefix4 192.0.2.0/' \
+	    "before.$LSN_A.objects" > extra
+	cat "before.$LSN_A.objects" extra > created
+	set -- -j "$LSN_A" ipfw set 1 nat64lsn demo create prefix4 192.0.2.0/28
+	atf_check -o match:'\+ set 1 nat64lsn demo prefix4 192.0.2.0/28' \
+	    -o not-match:'would fail' "$JGC" -n -s -c "$SOCK" "$@"
+	lsn_check "before.$LSN_A.objects"
+	safe_pending "$@"
+	lsn_check created
+	safe_expired
+	lsn_check "before.$LSN_A.objects"
+	safe_pending "$@"
+	atf_check -o match:'done' "$JGC" -c "$SOCK" job -w "$safe_job"
+	lsn_check created
+}
+safe_nat64_jail_cleanup()
+{
+	local j
+
+	[ -f daemon.pid ] && kill "$(cat daemon.pid)" 2>/dev/null
+	for j in "$LSN_A" "$LSN_B"; do
+		[ -f "$j.owned" ] || continue
+		[ "$(jls -j "$j" path 2>/dev/null)" = "$(pwd)/$j" ] &&
+		    jail -r "$j" >/dev/null 2>&1
+	done
 	true
 }
 
@@ -7884,6 +7991,7 @@ atf_init_test_cases()
 	atf_add_test_case route_fib
 	atf_add_test_case ping_fib
 	atf_add_test_case cron_run_jail
+	atf_add_test_case safe_nat64_jail
 	atf_add_test_case safe_ipfw_table_jail
 	atf_add_test_case devd_watch
 	atf_add_test_case yang_tunnel

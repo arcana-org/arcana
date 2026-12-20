@@ -11,7 +11,7 @@
  * canonical file.
  */
 
-#include <sys/types.h>
+#include <sys/param.h>
 
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -920,6 +920,7 @@ struct service_boot_var {
 	const char		   *key;
 	struct service_boot_layer *layers;
 	size_t			    n;
+	size_t			    create_at;
 	bool			    removes;
 };
 
@@ -1142,7 +1143,7 @@ service_boot_apply(struct work *w, struct service_boot_change *change,
 		*errp = wfmt(w, "the boot files for %s changed before writing", key);
 		return (-1);
 	}
-	target = &var->layers[0];
+	target = &var->layers[var->create_at];
 	for (i = 0; i < var->n; i++) {
 		layer = &var->layers[i];
 		expected = layer->attempted ? layer->assigned : layer->before;
@@ -1215,6 +1216,178 @@ service_boot_undo(struct work *w, struct service_boot_change *change,
 		}
 	}
 	return (*errp == NULL ? 0 : -1);
+}
+
+/*
+ * Defining a previously absent key can change a parameter expansion as
+ * surely as removing the old one. Refuse both, including in other layers.
+ * Treat even a quoted or commented reference conservatively.
+ */
+static bool
+rc_mentions(const char *text, const char *key)
+{
+	const char	*p;
+	size_t		 len;
+
+	len = strlen(key);
+	for (p = text; (p = strchr(p, '$')) != NULL; ) {
+		p++;
+		if (*p == '{') {
+			p++;
+			if (*p == '#')
+				p++;
+		}
+		if (strncmp(p, key, len) == 0 && p[len] != '_' &&
+		    !isalnum((unsigned char)p[len]))
+			return (true);
+	}
+	return (false);
+}
+
+static int
+rename_references(struct work *w, const struct service_boot_var *var,
+    const char *other, const char **errp)
+{
+	const char	*file;
+	char		*text;
+	size_t		 i, len;
+	bool		 unsafe;
+
+	for (i = 0; i < var->n; i++) {
+		file = var->layers[i].file;
+		text = scope_slurp(w, file, &len);
+		if (text == NULL) {
+			if (errno == ENOENT && var->layers[i].before == NULL)
+				continue;
+			*errp = wfmt(w, "cannot check boot references in %s", file);
+			return (-1);
+		}
+		unsafe = strlen(text) != len || rc_mentions(text, var->key) ||
+		    rc_mentions(text, other);
+		explicit_bzero(text, len);
+		if (unsafe) {
+			*errp = wfmt(w, "cannot safely rename a key referenced "
+			    "in %s", file);
+			return (-1);
+		}
+	}
+	return (0);
+}
+
+/*
+ * Move a literal assignment and its single reference in a boot list.
+ * Keep the name in position. Publish the replacement before changing
+ * the list, and keep the old assignment until the list is verified.
+ */
+int
+rc_rename_listed(struct work *w, const char *list, const char *words,
+    const char *prefix, const char *old, const char *name, const char *value,
+    const char **errp)
+{
+	struct service_boot_change change = { 0 }, one;
+	struct service_boot_layer *layer;
+	struct arc_variable vars[3] = { 0 };
+	const char	*before[3], *after[3], *raw, *e, *failed;
+	char		*copy, *it, *word, *at;
+	size_t		 i, j, owner;
+
+	if (!rc_name_ok(name) || strlen(name) > 64 || !rc_name_ok(old)) {
+		*errp = "invalid boot entry name";
+		return (-1);
+	}
+	if (strcmp(old, name) == 0)
+		return (0);
+	copy = wstrdup(w, words);
+	at = NULL;
+	for (it = copy; (word = strsep(&it, " \t")) != NULL; ) {
+		if (strcmp(word, name) == 0 ||
+		    (strcmp(word, old) == 0 && at != NULL)) {
+			*errp = wfmt(w, "rename would duplicate a name in %s", list);
+			return (-1);
+		}
+		if (strcmp(word, old) == 0)
+			at = word;
+	}
+	if (at == NULL) {
+		*errp = wfmt(w, "%s is not listed in %s", old, list);
+		return (-1);
+	}
+	vars[0].key = wfmt(w, "%s%s", prefix, name);
+	vars[1].key = list;
+	vars[2].key = wfmt(w, "%s%s", prefix, old);
+	vars[2].remove = true;
+	before[0] = after[2] = NULL;
+	before[1] = words;
+	before[2] = after[0] = value;
+	after[1] = wfmt(w, "%.*s%s%s", (int)(at - copy), words, name,
+	    words + (at - copy) + strlen(old));
+	if (rc_read(w, vars[0].key, &raw, errp) != 0)
+		return (-1);
+	if (raw != NULL) {
+		*errp = wfmt(w, "%s is already defined", vars[0].key);
+		return (-1);
+	}
+	if (service_boot_prepare(w, &change, vars, nitems(vars), errp) != 0)
+		return (-1);
+	if (change.n != nitems(vars)) {
+		*errp = "a boot entry cannot also be its own list";
+		return (-1);
+	}
+	if (rename_references(w, &change.vars[2], vars[0].key, errp) != 0)
+		return (-1);
+	/* A shadowed assignment cannot be moved without losing a layer. */
+	owner = 0;
+	for (i = 0; i < nitems(vars); i++) {
+		raw = NULL;
+		for (j = 0; j < change.vars[i].n; j++) {
+			layer = &change.vars[i].layers[j];
+			if (layer->before == NULL)
+				continue;
+			if (raw != NULL)
+				goto conflict;
+			raw = layer->before;
+			if (i == 2)
+				owner = j;
+		}
+		if (!rc_same(raw, before[i]))
+			goto conflict;
+	}
+	change.vars[0].create_at = owner;
+	for (i = 0; i < nitems(vars); i++) {
+		if (service_boot_apply(w, &change, vars[i].key, after[i],
+		    &failed) != 0)
+			goto rollback;
+		/* A later write may have raced an edit of an earlier key. */
+		for (j = 0; !w->dry && j <= i; j++) {
+			if (rc_read(w, vars[j].key, &raw, &failed) == 0 &&
+			    rc_same(raw, after[j]))
+				continue;
+			failed = wfmt(w, "could not verify %s", vars[j].key);
+			goto rollback;
+		}
+	}
+	return (0);
+conflict:
+	*errp = wfmt(w, "%s changed or has multiple definitions", vars[i].key);
+	return (-1);
+rollback:
+	/* Never remove the replacement while the list may still need it. */
+	one = change;
+	one.n = 1;
+	for (j = i + 1; !w->dry && j > 0; j--) {
+		one.vars = &change.vars[j - 1];
+		if (service_boot_undo(w, &one, &e) == 0) {
+			if (rc_read(w, vars[j - 1].key, &raw, &e) == 0 &&
+			    rc_same(raw, before[j - 1]))
+				continue;
+			e = wfmt(w, "could not verify %s", vars[j - 1].key);
+		}
+		*errp = wfmt(w, "rename failed: %s. Rollback failed: %s",
+		    failed, e);
+		return (-1);
+	}
+	*errp = wfmt(w, "rename failed: %s", failed);
+	return (-1);
 }
 
 /* Unsetting one local literal must not expose a second assignment. */

@@ -46,10 +46,14 @@ host in
 .Ar uri .
 .It Fl F Ar fib
 The routing table that
-.Cm route
-and
+.Cm route ,
 .Cm net routes
-work in, when not the first.
+and
+.Cm ping
+work in.
+For
+.Cm ping ,
+an explicit zero selects table 0.
 .It Fl j Ar jail
 Work in a running jail instead of the host.
 On the network of a jail that has one of its own
@@ -1585,6 +1589,16 @@ arcana-probe's
 action with
 .Ic monitors ,
 printed as the JSON the monitors operation gave.
+.Pp
+For an underlay monitor named
+.Li ul- Ns Ar interface ,
+the optional
+.Li local-only
+field is true for loopback or an address assigned in the probing network.
+Such replies tell you only about the local endpoint.
+A missing field leaves locality unknown.
+For WireGuard over a local UDP relay, use the remote relay's address as
+the underlay monitor target and the peer's inner address for the overlay.
 .It Cm monitor set Cm name Ns = Ns Ar name Oo Ar key Ns = Ns Ar value ... Oc
 A tunnel measured from now on, by ICMP echo through its routing table,
 or a monitor of that name changed (its samples kept when it probes the
@@ -2055,6 +2069,16 @@ action, printed as the JSON the ssh operation gave.
 An ARP or NDP neighbour set by hand, now; with
 .Fl p
 kept for a boot too.
+.It Cm neigh Cm rename Ar address Cm name Ar word
+Rename one listed static ARP or NDP pair at boot only.
+The address, including an IPv6 zone if present, selects the pair.
+Its value and list position are preserved.
+Future persistent additions and deletions use the selected name.
+For example,
+.Bd -literal -offset indent
+arcanactl -n neigh rename 192.0.2.2 name edge4
+arcanactl -n neigh rename fe80::2%em0 name edge6
+.Ed
 .It Cm carp Cm add Ar interface address Cm vhid= Ns Ar n Oo Ar word Ns = Ns Ar value ... Oc Oo Cm key Oc | Cm set Ar interface Cm vhid= Ns Ar n Oo Ar word Ns = Ns Ar value ... Oc Oo Cm key Oc | Cm remove Ar interface address Cm vhid= Ns Ar n
 An address
 .Xr carp 4
@@ -2545,8 +2569,17 @@ Kernel acceptance can still depend on the objects available at execution.
 For a live add the preview shows the insertion position in the ordered
 .Ql ipfw -S list
 output, including rules from other sets.
-Safe jobs compare that listing after insertion and at confirmation.
-Rollback checks it against the original listing.
+For a custom boot script, the preview compares numbered kept rules with
+set 0 in order, using the exact text.
+Different spellings can report drift.
+The live-only preview validates just the proposed rule.
+.Cm apply
+still requires a successful comparison using the native parser.
+The listing must end with the default rule in set 31.
+Safe jobs compare the full listing after insertion and at confirmation.
+Rollback checks the expected order across all sets before removing
+the addition and verifies the original order afterwards.
+If another writer changed the order, inspect the target manually.
 For a safe addition or table change that saves rules, the kept file
 must be absent or a regular file.
 Rollback preserves later edits to the file or its permissions and
@@ -2647,7 +2680,43 @@ Turn the firewall on or off, with
 in
 .Xr rc.conf 5
 too, or clear the counters.
-.It Cm ipfw table | nat | nat64lsn | nat64stl | nat64clat | nptv6 | pipe | queue | sched Ar name Ar word ...
+.It Xo Cm ipfw nat64lsn Ar name Cm create
+.Op Cm set Ar number
+.Cm prefix4 Ar network
+.Op Cm prefix6 Ar network
+.Op Cm log
+.Op Cm allow_private
+.Xc
+Create one stateful NAT64 instance in the selected network.
+The set defaults to 0 and may be 0 through 30.
+The native order
+.Cm ipfw set Ar number Cm nat64lsn Ar name Cm create
+is also accepted.
+The IPv6 prefix defaults to
+.Li 64:ff9b::/96 .
+For example, preview a timed change in a VNET jail with
+.Bd -literal -offset indent
+arcanactl -j edge -n -s -W 300 ipfw nat64lsn demo create \e
+    set 1 prefix4 192.0.2.0/28 prefix6 64:ff9b::/96
+.Ed
+.Pp
+The target's parser checks the command.
+The preview shows the added object and refuses a duplicate name in its set.
+Safe creation is live only.
+Confirmation rechecks the ordered rules and all sets' NAT64LSN instances.
+Cancellation or expiry can remove only the verified addition, with unchanged
+rules, no reference and no evidence of state use.
+If verification fails, inspect the target manually.
+These checks and removal are separate kernel operations.
+Avoid concurrent changes to the same firewall.
+Stateful destroy and replacement are refused.
+Outside safe mode,
+.Cm config
+supports only the log and allow_private flags and their negative forms.
+Custom queue and age settings are outside this operation.
+An interrupted command without a verified result requires manual review.
+The confirmation timer is held in memory and cannot survive an agent crash.
+.It Cm ipfw table | nat | nat64stl | nat64clat | nptv6 | pipe | queue | sched Ar name Ar word ...
 What a rule names and is not one, in
 .Xr ipfw 8 Ns 's
 own words:
@@ -2683,6 +2752,17 @@ It leaves a changed entry or a newly populated table in place and
 reports the conflict.
 The saved rules are checked and restored independently.
 The check and the inverse command are separate operations.
+.It Cm ipfw repair-ext6hdr
+Read a copy of a kept rules file from standard input, at most 1 MiB.
+Convert the IPv6 extension header descriptions printed by
+.Xr ipfw 8
+in add commands to
+.Cm ext6hdr
+options, leaving comments intact.
+Write the result to standard output without contacting an agent.
+Use separate input and output files.
+Review the diff and check the resulting commands with the native parser
+before considering any change to a kept file.
 .It Cm ipfw rules Oo Fl r | Fl w Ar file Oo Fl n Oc Oc Oo Fl a Ar warning Oc ...
 The kept rules, a file of
 .Xr ipfw 8
@@ -3176,16 +3256,25 @@ alone, the kernel's table left as it is: for one another program
 such as
 .Xr bird 8
 puts in the table.
-.Cm keep add
-with a
-.Cm name
-and no
-.Ar gateway
-renames the route
+.It Cm route keep add Ar destination Cm name Ar word
+Rename one listed static route in
 .Xr rc.conf 5
-keeps to
-.Ar destination ,
-its words as they are, whoever wrote them.
+without changing the live table.
+Omit the gateway and all route options.
+The original route arguments and list position are preserved.
+Select the routing table with
+.Fl F .
+When both families have a named default, use
+.Li 0.0.0.0/0
+or
+.Li ::/0 .
+An occupied name, ambiguous destination, or assignment that cannot be
+restored stops the rename.
+Preview an IPv4 and an IPv6 rename with
+.Bd -literal -offset indent
+arcanactl -n -F 1 route keep add 192.0.2.0/24 name edge4
+arcanactl -n -F 1 route keep add 2001:db8:2::/64 name edge6
+.Ed
 .It Cm route Oo Cm keep Oc Cm delete Ar destination Oo Ar gateway Oc Oo Cm metric Ar n Oc Oo Cm name Ar word Oc
 Delete the route to
 .Ar destination ;
@@ -3344,9 +3433,18 @@ bytes, each answered within a second or lost, from
 and in routing table
 .Ar fib
 .Pq Xr setfib 1
-when given; with
+when given.
+The
+.Fl F
+after
+.Cm ping
+overrides a global
+.Fl F ,
+including when either is zero.
+Without either option, ping inherits the process routing table.
+With
 .Fl j ,
-from the jail, by its own ping.
+the jail runs its own ping.
 As JSON: each reply, and the statistics.
 .It Cm resolvers
 The DNS resolvers configured, of the host or with

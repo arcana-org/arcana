@@ -680,6 +680,30 @@ that checks the same clone and refuses a replacement or a link in use.
   ("one that died is not undone after"), so BIRD's next start reads a
   change nobody confirmed.  Safe mode takes an unconfirmed change back
   elsewhere: put the file back here too?
+- L3 Geneve fallback migration (after route-based IPsec). Support
+  nonmutating preview of creation and undo, plus safe, explicit removal
+  after a confirmed creation. Stage the complete interface in one job
+  so a pending confirmation cannot block dependent changes. Set outer
+  `tunnelfib=1`, the requested fixed MTU and inner IPv4 /31 and IPv6 /127
+  addresses before bringing the interface up. Verify each live effect,
+  timed rollback, conflict refusal and persistence across restart.
+  Exercise partial failures and host/VNET isolation with fixtures first.
+
+- Add optional syslog delivery for Arcana events. Cover severity and
+  facility mapping, redaction, unavailable receivers and duplicate
+  suppression with a local fixture.
+
+## Verified in a disposable FreeBSD VM
+
+- Native NAT64LSN creation and single IPv6 rule changes passed preview,
+  timeout rollback and explicit confirmation in one VNET. Independent
+  inventories showed the host and sibling stayed unchanged. Fakes cover
+  NAT64LSN agent loss, state use and drift.
+- Native ping verified that the global FIB reaches a peer reachable only
+  from that FIB and that an explicit subcommand FIB takes precedence.
+- A real WireGuard pair passed traffic through UDPspeeder with fresh
+  handshakes. Arcana classified the loopback target as local-only and a
+  separate remote relay target as remote. Both probes returned replies.
 
 ## Not yet run for real
 
@@ -1046,6 +1070,12 @@ Written and tested with stand-ins only:
   The `safe_if_destroy` and `safe_if_destroy_rc_expression` cases
   check shell expressions in the clone list and interface settings,
   including later edits with the same expanded value.
+- Boot-only route rename preserves the route arguments, FIB and list
+  position. The `route_rename*` cases exercise IPv4, IPv6, ambiguous
+  defaults, occupied names, boot references, failed writes and rollback.
+  Static ARP and NDP pairs share this operation. Their later persistent
+  updates resolve the selected name by address and zone. The console
+  tests submit both kinds of rename over RESTCONF.
 - Safe route jobs track live changes and boot writes independently.
   `agent_test:safe_route_persist` checks failed list updates on the host
   and in a vnet jail, a failed deletion, and an unconfirmed rename of a

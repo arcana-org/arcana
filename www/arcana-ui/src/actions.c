@@ -846,6 +846,7 @@ job_finished(struct op *op, bool ok, const char *err)
 	case JOB_SYSCTL:
 		refresh_sysctl(s, true);
 		break;
+	case JOB_NAT64LSN:
 	case JOB_FIREWALL:
 		firewall_job_done(title, ok, err);
 		refresh_firewall(s, true);
@@ -1026,10 +1027,41 @@ job_confirm_cb(int status, const ucl_object_t *o, const char *err,
     void *arg)
 {
 
-	(void)status;
+	struct ctx	*c = arg;
+	struct op	*op;
+
 	(void)o;
-	(void)err;
-	(void)arg;
+	if (c == NULL)
+		return;
+	if (status != 200 && status != 204)
+		toast(true, "Confirmation failed: %s", err != NULL ? err :
+		    "no reply");
+	if ((op = op_find(c->op)) != NULL)
+		op->next_poll = arc_now();
+	free(c);
+}
+
+static bool
+manual_confirm(const struct op *op)
+{
+
+	return (op->what == JOB_WATCH || op->what == JOB_NAT64LSN);
+}
+
+/* Keep the exact job shown in the dock, even after changing tabs. */
+void
+op_confirm(struct op *op)
+{
+	struct ctx	*c;
+	char		 url[300];
+
+	if (!manual_confirm(op) || op->state != OP_RUNNING || op->job <= 0 ||
+	    op->confirm_by <= (long long)(arc_now() / 1000) || op->waiting)
+		return;
+	c = ctx_new();
+	c->op = op->id;
+	rc_action(job_path(url, sizeof(url), op->sid, op->job, "confirm"),
+	    NULL, NULL, job_confirm_cb, c);
 }
 
 static void
@@ -1067,9 +1099,9 @@ job_poll_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 	if (jstr(o, "state") != NULL)
 		snprintf(op->stage, sizeof(op->stage), "%s", jstr(o, "state"));
 	/*
-	 * A safe change the host waits to hear about: shown with the time
-	 * it has, and confirmed (the console dials the host anew for it,
-	 * the proof that it is still reached).
+	 * Opening another client's job must leave its timer armed.
+	 * Ordinary safe changes submitted here still use a fresh
+	 * connection as their proof that the host is reachable.
 	 */
 	op->confirm_by = jstr(o, "state") != NULL && strcmp(jstr(o, "state"),
 	    "unconfirmed") == 0 ? jint(o, "confirm-by", 0) : 0;
@@ -1086,7 +1118,7 @@ job_poll_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 	else if (sse_jobs_up() && op->confirm_by == 0)
 		op->next_poll = arc_now() + JOB_SAFE_MS;
 	op->poll_again = false;
-	if (op->confirm_by != 0) {
+	if (op->confirm_by != 0 && !manual_confirm(op)) {
 		job_path(url, sizeof(url), op->sid, op->job, "confirm");
 		rc_read(url, NULL, NULL, job_confirm_cb, NULL);
 	}
@@ -1232,6 +1264,7 @@ job_change(struct html *b, const char *json, const struct server *s)
 	ucl_object_t		*o, *f;
 	ucl_object_iter_t	 it = NULL;
 	char			 key[64], *p, *t;
+	int			 wait = s->safe_wait;
 	bool			 safe = false;
 
 	if ((o = json_parse(json)) == NULL || jstr(o, "kind") == NULL) {
@@ -1244,6 +1277,11 @@ job_change(struct html *b, const char *json, const struct server *s)
 	while ((v = ucl_object_iterate(o, &it, true)) != NULL) {
 		if (strcmp(ucl_object_key(v), "kind") == 0)
 			continue;
+		/* A previewed timer travels with the queued change. */
+		if (strcmp(ucl_object_key(v), "safe_wait") == 0) {
+			wait = (int)ucl_object_toint(v);
+			continue;
+		}
 		if (strcmp(ucl_object_key(v), "safe") == 0) {
 			safe = ucl_object_toboolean(v);
 			continue;
@@ -1258,12 +1296,27 @@ job_change(struct html *b, const char *json, const struct server *s)
 	free(t);
 	if (safe) {
 		h_raw(b, ",\"safe\":true");
-		if (s->safe_wait > 0)
-			h_strf(b, ",\"safe-wait\":%d", s->safe_wait);
+		if (wait > 0)
+			h_strf(b, ",\"safe-wait\":%d", wait);
 	}
 	h_raw(b, "}");
 	ucl_object_unref(f);
 	ucl_object_unref(o);
+}
+
+/* Use the same wire fields and host timer as submit, without queueing. */
+void
+job_preview(struct server *s, const char *json, api_cb *cb, void *arg)
+{
+	struct html	b = { 0 };
+	char		url[300];
+
+	h_raw(&b, "{\"change\":[");
+	job_change(&b, json, s);
+	h_raw(&b, "]}");
+	rc_h(url, sizeof(url), s->id, "arcana-jobs:dry-run");
+	rc_read(url, b.s, NULL, cb, arg);
+	free(b.s);
 }
 
 /* Send the batch (n jobs, with an op each) to the server. */
@@ -1295,9 +1348,10 @@ jobs_submit(struct server *s, struct queued *q, int n)
 		snprintf(op->target, sizeof(op->target), "%s", q[i].target);
 		/* Kept as it was sent, for when it fails and is tried again:
 		 * but not one with a key in it, which is kept nowhere. */
-		op->again = q[i].json != NULL && strstr(q[i].json,
-		    "PRIVATE KEY") == NULL && strstr(q[i].json,
-		    "\"preshared_key\"") == NULL ? strdup(q[i].json) : NULL;
+		op->again = op->what != JOB_NAT64LSN && q[i].json != NULL &&
+		    strstr(q[i].json, "PRIVATE KEY") == NULL &&
+		    strstr(q[i].json, "\"preshared_key\"") == NULL ?
+		    strdup(q[i].json) : NULL;
 		sub->ops[sub->nops++] = op->id;
 		if (i == 0) {
 			app.trace_op = op->id;

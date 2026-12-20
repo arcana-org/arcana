@@ -2,7 +2,7 @@
   "ietf-sid-file:sid-file": {
     "module-name": "arcana-probe",
     "module-revision": "2026-10-15",
-    "sid-file-version": 9,
+    "sid-file-version": 10,
     "description": "RFC 9595's experimental range, for now (share/yang/SIDS.md): 72 000, 100, and 80 300, 100.",
     "dependency-revision": [
       {
@@ -1931,6 +1931,16 @@
         "namespace": "data",
         "identifier": "/arcana-probe:probes/target/up",
         "sid": "92778"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-probe:probes/read/output/target/local-only",
+        "sid": "92779"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-probe:probes/state/target/local-only",
+        "sid": "92780"
       }
     ]
   }

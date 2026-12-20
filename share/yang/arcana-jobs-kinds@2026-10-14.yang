@@ -1676,6 +1676,7 @@ submodule arcana-jobs-kinds {
             type enumeration {
               enum add;
               enum delete;
+              enum rename;
             }
             mandatory true;
             description
@@ -1711,6 +1712,12 @@ submodule arcana-jobs-kinds {
             type boolean;
             description
               "Kept for a boot";
+          }
+          leaf-list pair-name {
+            type string;
+            ordered-by user;
+            description
+              "New boot pair name";
           }
         }
       }
