@@ -11902,6 +11902,11 @@ row()
 	n=$((n + 1))
 }
 fib=$1
+if [ "$fib" = 3 ] && [ -f checkpoint-fib-drift ] &&
+    grep -q '^# arcana address 1 ' swanctl/conf.d/.arcana.address.77; then
+	echo 'replacement clone' > ipsec-tag
+	rm checkpoint-fib-drift
+fi
 if [ "$fib" = 0 ]; then
 	[ ! -f addr4 ] || {
 		loop=lo0
@@ -11932,6 +11937,12 @@ if [ "$*" = -a ]; then
 	if [ -f fail-armed ] && ! cmp -s prior-prepared ipsec-watch.conf &&
 	    grep -q 'prepared-' ipsec-watch.conf; then
 		mv fail-armed fail-watch-directory-sync
+	fi
+	if [ -f pause-checkpoint ] && [ -f swanctl/conf.d/.arcana.address.77 ] &&
+	    grep -Eq "^# arcana address 2 [0-9a-f]{32} $(cat pause-checkpoint) " \
+	    swanctl/conf.d/.arcana.address.77; then
+		echo ready > checkpoint-read
+		while [ -f pause-checkpoint ]; do sleep 0.05; done
 	fi
 	if [ -f pause-prepared ] && grep -q 'prepared-' ipsec-watch.conf; then
 		echo ready > prepared-read
@@ -11979,6 +11990,12 @@ if [ -f pause-first ]; then
 	echo ready > first-write
 	while [ -f pause-first ]; do sleep 0.05; done
 	echo released > first-write
+fi
+if [ -f pause-before-v4 ] &&
+    [ "$*" = 'ipsec7 inet 10.77.0.0 10.77.0.1 netmask 255.255.255.254 alias' ]; then
+	echo ready > before-v4
+	while [ -f pause-before-v4 ]; do sleep 0.05; done
+	exit 1
 fi
 echo "$*" >> writes
 case "$*" in
@@ -12166,13 +12183,16 @@ ipsec_address_prepared_body()
 	stop_daemon
 	DAEMON_ARGS="--ipsec-watch 1 --ipsec-vici off"
 	start_daemon
-	atf_check -s exit:1 -o match:'needs inspection' "$JGC" -s -c "$SOCK" $address
+	atf_check -s exit:1 -o match:'plan lock' "$JGC" -s -c "$SOCK" $address
 	atf_check -o empty cat writes
 	atf_check test -f autoll
 	atf_check cmp pending-watch ipsec-watch.conf
 	rm pause-first
 	wait_match '^released$' cat first-write || atf_fail "write still outstanding"
 	wait_match 'inet6 -auto_linklocal' cat writes || atf_fail "helper did not finish"
+	wait_match '^unlocked$' lockf -kn -t 0 swanctl/.arcana-address.77.lock echo unlocked ||
+	    atf_fail "helper did not release its lock"
+	atf_check -s exit:1 -o match:'needs inspection' "$JGC" -s -c "$SOCK" $address
 	atf_check cmp pending-watch ipsec-watch.conf
 	stop_daemon
 	atf_check -o match:'IPsec address fence.*another watch registry' cat alternate-preview
@@ -12180,6 +12200,223 @@ ipsec_address_prepared_body()
 ipsec_address_prepared_cleanup()
 {
 	rm -f pause-prepared pause-first
+	stop_daemon
+}
+
+ipsec_address_checkpoint_pause()
+{
+	local phase="$1" i id
+
+	: > writes
+	rm -f checkpoint-read
+	echo "$phase" > pause-checkpoint
+	atf_check -o save:queued "$JGC" -s -q -W 30 -c "$SOCK" $address
+	id=$(queued_id queued)
+	for i in $(seq 1 100); do
+		[ ! -f checkpoint-read ] || break
+		if "$JGC" -c "$SOCK" jobs | grep -Eq "^ *$id (unconfirmed|failed)"; then
+			atf_fail "addressing passed step $phase without a recovery checkpoint"
+		fi
+		sleep 0.05
+	done
+	atf_check test -f checkpoint-read
+	ipsec_address_interrupt checkpoint-read
+	rm pause-checkpoint
+}
+
+atf_test_case ipsec_address_checkpoint cleanup
+ipsec_address_checkpoint_head()
+{
+	atf_set descr "Resume a verified partial address addition on the original clone"
+}
+ipsec_address_checkpoint_body()
+{
+	local cfg address unaddress phase id fence retry confirm_window
+
+	DAEMON_ARGS="--ipsec-watch 30 --ipsec-vici off"
+	ipsec_address_fixture prepare
+	fence=swanctl/conf.d/.arcana.address.77
+	cat > all-writes <<'EOF'
+ipsec7 inet6 -auto_linklocal
+ipsec7 inet6 -ifdisabled
+ipsec7 inet 10.77.0.0 10.77.0.1 netmask 255.255.255.254 alias
+ipsec7 inet6 fe80::1%ipsec7/64 alias
+ipsec7 inet6 2001:db8:77::/127 alias
+EOF
+	for phase in 1 2 3 4; do
+		ipsec_address_checkpoint_pause "$phase"
+		head -n "$phase" all-writes > prefix
+		tail -n "+$((phase + 1))" all-writes > suffix
+		atf_check cmp prefix writes
+		ipsec_address_pending ipsec-watch.conf
+		cp "$fence" before-fence
+		cp ipsec-watch.conf before-watch
+		: > writes
+		start_daemon
+
+		if [ "$phase" = 3 ]; then
+			touch extra-local
+			atf_check -s exit:1 -o match:'checkpoint.*changed' \
+			    "$JGC" -s -c "$SOCK" $address
+			rm extra-local
+			atf_check -s exit:1 -o match:'checkpoint.*changed' \
+			    "$JGC" -s -c "$SOCK" $(echo "$address" | sed 's/fe80::1/fe80::2/')
+			atf_check -s exit:1 -o match:'needs inspection' \
+			    "$JGC" -s -c "$SOCK" $unaddress
+			sed 's/addressing-[0-9a-f]*$/addressing-00000000000000000000000000000000/' \
+			    before-watch > other-watch
+			cp other-watch ipsec-watch.conf
+			atf_check -s exit:1 -o match:'checkpoint.*changed' \
+			    "$JGC" -s -c "$SOCK" $address
+			atf_check cmp other-watch ipsec-watch.conf
+			cp before-watch ipsec-watch.conf
+			cp sas before-sas
+			printf 'list-sas reply {\n}\n' > sas
+			atf_check -s exit:1 -o match:'no matching installed ESP tunnel' \
+			    "$JGC" -s -c "$SOCK" $address
+			mv before-sas sas
+			atf_check -o empty cat writes
+			atf_check cmp before-fence "$fence"
+			atf_check cmp before-watch ipsec-watch.conf
+		fi
+		retry=$address
+		confirm_window=30
+		if [ "$phase" = 2 ]; then
+			confirm_window=10
+		elif [ "$phase" = 4 ]; then
+			retry=$(echo "$address" | sed 's/fe80::1/fe80:0::1/')
+		fi
+		atf_check -o match:'verified IPsec address checkpoint' -o not-match:'would fail' \
+		    "$JGC" -n -s -c "$SOCK" $retry
+		atf_check -o empty cat writes
+		atf_check cmp before-fence "$fence"
+		atf_check cmp before-watch ipsec-watch.conf
+		atf_check -o save:queued "$JGC" -s -q -W "$confirm_window" -c "$SOCK" $retry
+		id=$(queued_id queued)
+		wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+		    atf_fail "resumed address operation did not reach confirmation"
+		atf_check cmp suffix writes
+		atf_check cmp before-watch ipsec-watch.conf
+		if [ "$phase" = 2 ]; then
+			wait_match 'not confirmed.*undone' "$JGC" -c "$SOCK" job "$id" ||
+			    atf_fail "resumed address operation did not roll back on expiry"
+		elif [ "$phase" = 3 ]; then
+			atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+			atf_check -s exit:1 -o match:'undone' "$JGC" -c "$SOCK" job -w "$id"
+		else
+			atf_check -o match:'done' "$JGC" -c "$SOCK" job -w "$id"
+			atf_check test -f addr4
+			atf_check test -f addrll
+			atf_check test -f addr6
+			atf_check -o match:'done' "$JGC" -s -c "$SOCK" $unaddress
+		fi
+		atf_check test ! -e "$fence"
+		atf_check cmp enrolled ipsec-watch.conf
+		atf_check test ! -f up
+		atf_check test ! -f addr4
+		atf_check test ! -f addrll
+		atf_check test ! -f addr6
+		atf_check test -f ifdisabled
+		atf_check test -f autoll
+	done
+}
+ipsec_address_checkpoint_cleanup()
+{
+	rm -f pause-checkpoint
+	stop_daemon
+}
+
+atf_test_case ipsec_address_checkpoint_inflight cleanup
+ipsec_address_checkpoint_inflight_head()
+{
+	atf_set descr "An outstanding helper invalidates the previous address checkpoint"
+}
+ipsec_address_checkpoint_inflight_body()
+{
+	local cfg address unaddress
+
+	DAEMON_ARGS="--ipsec-watch 30 --ipsec-vici off"
+	ipsec_address_fixture prepare
+	touch pause-before-v4
+	atf_check -o ignore "$JGC" -s -q -W 30 -c "$SOCK" $address
+	ipsec_address_interrupt before-v4
+	ipsec_address_pending ipsec-watch.conf
+	cp ipsec-watch.conf before-watch
+	rm pause-before-v4
+	wait_match '^unlocked$' lockf -kn -t 0 swanctl/.arcana-address.77.lock echo unlocked ||
+	    atf_fail "helper did not release its lock"
+	atf_check test ! -f ifdisabled
+	atf_check test ! -f autoll
+	atf_check test ! -f addr4
+	atf_check test ! -f up
+	: > writes
+	start_daemon
+	atf_check -s exit:1 -o match:'needs inspection' "$JGC" -s -c "$SOCK" $address
+	atf_check cmp before-watch ipsec-watch.conf
+	atf_check -o empty cat writes
+}
+ipsec_address_checkpoint_inflight_cleanup()
+{
+	rm -f pause-before-v4
+	stop_daemon
+}
+
+atf_test_case ipsec_address_checkpoint_drift cleanup
+ipsec_address_checkpoint_drift_head()
+{
+	atf_set descr "Recheck the managed clone after the last route snapshot before resuming"
+}
+ipsec_address_checkpoint_drift_body()
+{
+	local cfg address unaddress
+
+	DAEMON_ARGS="--ipsec-watch 30 --ipsec-vici off"
+	ipsec_address_fixture prepare
+	ipsec_address_checkpoint_pause 3
+	cp ipsec-watch.conf before-watch
+	: > writes
+	start_daemon
+	touch checkpoint-fib-drift
+	atf_check -s exit:1 -o match:'could not be undone: IPsec address checkpoint invalidated' \
+	    "$JGC" -s -c "$SOCK" $address
+	atf_check test ! -f checkpoint-fib-drift
+	atf_check -o empty cat writes
+	atf_check test -f addr4
+	atf_check test ! -f addrll
+	atf_check test ! -f addr6
+	atf_check cmp before-watch ipsec-watch.conf
+}
+ipsec_address_checkpoint_drift_cleanup()
+{
+	rm -f pause-checkpoint
+	stop_daemon
+}
+
+atf_test_case ipsec_address_checkpoint_sync cleanup
+ipsec_address_checkpoint_sync_head()
+{
+	atf_set descr "An uncertain address checkpoint publication prevents rollback"
+}
+ipsec_address_checkpoint_sync_body()
+{
+	local cfg address unaddress
+
+	export FAKE_IPSEC_CHECKPOINT_SYNC=yes
+	DAEMON_ARGS="--ipsec-watch 30 --ipsec-vici off"
+	ipsec_address_fixture prepare
+	touch swanctl/conf.d/fail-address-checkpoint-sync
+	atf_check -s exit:1 -o save:failed "$JGC" -s -c "$SOCK" $address
+	atf_check test ! -e swanctl/conf.d/fail-address-checkpoint-sync
+	atf_check -o inline:'ipsec7 inet6 -auto_linklocal\n' cat writes
+	atf_check test ! -f autoll
+	atf_check test -f ifdisabled
+	atf_check test ! -f addr4
+	atf_check test ! -f up
+	ipsec_address_pending ipsec-watch.conf
+	atf_check -o match:'checkpoint publication uncertain' cat failed
+}
+ipsec_address_checkpoint_sync_cleanup()
+{
 	stop_daemon
 }
 
@@ -44305,6 +44542,10 @@ atf_init_test_cases()
 	atf_add_test_case ipsec_route_transit_registered
 	atf_add_test_case ipsec_address_job
 	atf_add_test_case ipsec_address_prepared
+	atf_add_test_case ipsec_address_checkpoint
+	atf_add_test_case ipsec_address_checkpoint_inflight
+	atf_add_test_case ipsec_address_checkpoint_drift
+	atf_add_test_case ipsec_address_checkpoint_sync
 	atf_add_test_case ipsec_address_barrier
 	atf_add_test_case ipsec_address_tag
 	atf_add_test_case ipsec_address_overlap

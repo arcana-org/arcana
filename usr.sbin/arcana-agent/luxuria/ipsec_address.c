@@ -74,7 +74,8 @@ struct ipsec_address_change {
 	struct address_state		 before, current, next;
 	enum address_op			 last;
 	unsigned			 nfibs;
-	struct fib_routes		*before_routes, *after_routes;
+	struct fib_routes		*before_routes, *after_routes, *sample_routes;
+	unsigned			 phase, pinned_addresses;
 	bool				 attempted;
 	bool				 remove;
 	bool				 verified;
@@ -827,54 +828,6 @@ configure(struct work *w, const struct ipsec_address_change *r,
 	return (error == 0);
 }
 
-static const char *
-apply(struct work *w, struct ipsec_address_change *r, bool remove, bool undo)
-{
-	struct address_state	 got, next;
-	const enum address_op	*ops;
-	const char		*e;
-	enum address_op		 op;
-	size_t			 i, n;
-	bool			 success;
-
-	ops = remove ? del_ops : add_ops;
-	n = remove ? nitems(del_ops) : nitems(add_ops);
-	for (i = 0; i < n; i++) {
-		op = ops[i];
-		next = r->current;
-		predict(&next, op);
-		if (same_state(&next, &r->current))
-			continue;
-		if (!undo && w->cancel)
-			return ("IPsec addressing cancelled");
-		if (!w->dry) {
-			/* Detect drift even between successive inverse steps. */
-			if ((e = read_state(w, r, &got)) != NULL)
-				return (e);
-			if (!same_state(&got, &r->current))
-				return ("IPsec interface changed before address update");
-			r->attempted = true;
-			r->last = op;
-		}
-		r->next = next;
-		success = configure(w, r, op, undo);
-		if (w->dry) {
-			if (!success)
-				return ("cannot preview IPsec address update");
-			r->current = next;
-			continue;
-		}
-		if ((e = read_state(w, r, &got)) != NULL)
-			return (e);
-		if (!same_state(&got, &next))
-			return ("IPsec address update did not produce the expected state");
-		r->current = got;
-		if (!success && !undo)
-			return ("ifconfig failed during IPsec address update");
-	}
-	return (NULL);
-}
-
 /* DAD may still be running after the alias ioctl has returned. */
 static const char *
 settle(struct work *w, const struct ipsec_address_change *r,
@@ -902,16 +855,130 @@ settle(struct work *w, const struct ipsec_address_change *r,
 	}
 }
 
+/* A later alias must preserve all previously observed connected routes. */
+static bool
+same_pinned_routes(const struct ipsec_address_change *r)
+{
+	const struct fib_routes	*old, *got;
+	uint8_t			 mask;
+	unsigned		 i, family;
+
+	mask = route_mask(r->pinned_addresses);
+	for (i = 0; i < r->nfibs; i++) {
+		old = &r->after_routes[i];
+		got = &r->sample_routes[i];
+		if ((old->seen & mask) != (got->seen & mask))
+			return (false);
+		for (family = 0; family < 2; family++)
+			if ((mask & (family == 0 ? RT_V4_LOCAL : RT_V6_LOCAL)) != 0 &&
+			    (strcmp(old->loop[family], got->loop[family]) != 0 ||
+			    memcmp(old->gateway[family], got->gateway[family],
+			    sizeof(old->gateway[family])) != 0))
+				return (false);
+	}
+	return (true);
+}
+
+static const char *
+sample_checkpoint(struct work *w, struct ipsec_address_change *r,
+    unsigned phase)
+{
+	struct fib_routes	*swap;
+	const char		*e;
+
+	if ((e = settle(w, r, &r->current, false)) != NULL ||
+	    (e = read_routes(w, r, r->current.addresses, true, NULL,
+	    r->sample_routes)) != NULL ||
+	    (e = settle(w, r, &r->current, false)) != NULL)
+		return (e);
+	if (!same_pinned_routes(r))
+		return ("IPsec connected routes changed after a verified address step");
+	swap = r->after_routes;
+	r->after_routes = r->sample_routes;
+	r->sample_routes = swap;
+	r->phase = phase;
+	r->pinned_addresses = r->current.addresses;
+	return (NULL);
+}
+
+static const char *
+apply(struct work *w, struct ipsec_address_change *r, bool remove, bool undo,
+    ipsec_address_record_fn *record, void *arg)
+{
+	struct address_state	 got, next;
+	const enum address_op	*ops;
+	const char		*e;
+	enum address_op		 op;
+	size_t			 i, n;
+	bool			 success;
+
+	ops = remove ? del_ops : add_ops;
+	n = remove ? nitems(del_ops) : nitems(add_ops);
+	for (i = 0; i < n; i++) {
+		op = ops[i];
+		next = r->current;
+		predict(&next, op);
+		if (same_state(&next, &r->current))
+			continue;
+		if (!undo && w->cancel)
+			return ("IPsec addressing cancelled");
+		if (!w->dry) {
+			/* Detect drift even between successive inverse steps. */
+			if ((e = read_state(w, r, &got)) != NULL)
+				return (e);
+			if (!same_state(&got, &r->current))
+				return ("IPsec interface changed before address update");
+			if (record != NULL && r->phase != 0) {
+				if ((e = read_routes(w, r, r->current.addresses,
+				    true, r->after_routes, NULL)) != NULL ||
+				    (e = record(w, arg, 0)) != NULL ||
+				    (e = settle(w, r, &r->current, false)) != NULL ||
+				    (e = read_routes(w, r, r->current.addresses,
+				    true, r->after_routes, NULL)) != NULL ||
+				    (e = settle(w, r, &r->current, false)) != NULL)
+					return (e);
+			}
+			r->attempted = true;
+			r->last = op;
+		}
+		r->next = next;
+		success = configure(w, r, op, undo);
+		if (w->dry) {
+			if (!success)
+				return ("cannot preview IPsec address update");
+			r->current = next;
+			continue;
+		}
+		if ((e = read_state(w, r, &got)) != NULL)
+			return (e);
+		if (!same_state(&got, &next))
+			return ("IPsec address update did not produce the expected state");
+		r->current = got;
+		if (!success && !undo)
+			return ("ifconfig failed during IPsec address update");
+		if (record != NULL &&
+		    ((e = sample_checkpoint(w, r, (unsigned)i + 1)) != NULL ||
+		    (i + 1 < n && (e = record(w, arg, r->phase)) != NULL)))
+			return (e);
+	}
+	return (NULL);
+}
+
 const char *
 ipsec_address_prepare(struct work *w, const struct ipsec_address_link *link,
-    const char *v4, const char *v6, const char *ll, bool remove,
+    const char *v4, const char *v6, const char *ll, bool remove, unsigned phase,
     struct ipsec_address_change **change)
 {
 	struct ipsec_address_change	*r;
+	struct address_state		 want;
 	const char			*e;
 	int				 af, count;
+	unsigned			 i;
 
 	*change = NULL;
+	if (phase >= nitems(add_ops) ||
+	    (phase != 0 && (remove || link->tag == NULL)))
+		return ("invalid IPsec address checkpoint step");
 	if (link->index == 0 || link->local == NULL || link->remote == NULL ||
 	    !same_vnet(w) || helper_sysctl_int(w->jid, "net.fibs", &count) != 0 ||
 	    count < 1 || count > 65536 || link->fib >= (unsigned)count ||
@@ -929,6 +996,8 @@ ipsec_address_prepare(struct work *w, const struct ipsec_address_link *link,
 	r->nfibs = (unsigned)count;
 	r->before_routes = wcalloc(w, r->nfibs, sizeof(*r->before_routes));
 	r->after_routes = wcalloc(w, r->nfibs, sizeof(*r->after_routes));
+	if (!remove && link->tag != NULL)
+		r->sample_routes = wcalloc(w, r->nfibs, sizeof(*r->sample_routes));
 	if (w->oom)
 		return ("out of memory");
 	if ((e = parse_addrs(v4, v6, ll, &r->addrs)) != NULL)
@@ -937,8 +1006,26 @@ ipsec_address_prepare(struct work *w, const struct ipsec_address_link *link,
 	if (address_elsewhere(r, af, link->local) ||
 	    address_elsewhere(r, af, link->remote))
 		return ("transit prefix overlaps an outer tunnel endpoint");
-	if ((e = read_state(w, r, &r->before)) != NULL)
+	if ((e = read_state(w, r, &r->current)) != NULL)
 		return (e);
+	r->before = r->current;
+	if (phase != 0) {
+		/* The only recoverable baseline is down and empty. The
+		 * checkpoint digest verifies these reconstructed flags. */
+		r->before.addresses = 0;
+		r->before.nd6 |= ND6_DISABLED;
+		r->before.up = false;
+		want = r->before;
+		for (i = 0; i < phase; i++)
+			predict(&want, add_ops[i]);
+		if (!same_state(&r->current, &want) ||
+		    r->current.tentative || r->current.duplicated)
+			return ("IPsec address checkpoint interface state changed");
+		if ((e = sample_checkpoint(w, r, phase)) != NULL)
+			return (e);
+		*change = r;
+		return (NULL);
+	}
 	if (r->before.addresses != (remove ? ADDR_ALL : 0) ||
 	    r->before.up != remove ||
 	    (r->before.nd6 & ND6_DISABLED) != (remove ? 0 : ND6_DISABLED) ||
@@ -959,9 +1046,10 @@ ipsec_address_prepare(struct work *w, const struct ipsec_address_link *link,
  * Only the digest goes into the host registry. Include all route records,
  * even empty FIBs and local routes outside the link's own FIB.
  */
-const char *
-ipsec_address_proof(struct work *w, const struct ipsec_address_change *r,
-    const char *scope)
+static const char *
+address_state_proof(struct work *w, const struct ipsec_address_change *r,
+    const char *scope, const struct address_state *state,
+    const struct fib_routes *snapshot)
 {
 	const struct ipsec_address_link	*l = &r->link;
 	unsigned char			 md[EVP_MAX_MD_SIZE];
@@ -976,8 +1064,8 @@ ipsec_address_proof(struct work *w, const struct ipsec_address_change *r,
 	    "%u %s %s %s\n%u %u %u %u\n", scope, l->interface, l->index,
 	    l->reqid, l->mtu, l->fib, l->tunnelfib, l->local, l->remote,
 	    (unsigned)r->remove, r->addrs.v4_text, r->addrs.v6_text,
-	    r->addrs.ll_text, r->before.addresses, (unsigned)r->before.up,
-	    r->before.nd6, r->nfibs);
+	    r->addrs.ll_text, state->addresses, (unsigned)state->up,
+	    state->nd6, r->nfibs);
 	if (w->oom)
 		return (NULL);
 	n = strlen(text);
@@ -986,7 +1074,7 @@ ipsec_address_proof(struct work *w, const struct ipsec_address_change *r,
 	if (w->oom)
 		return (NULL);
 	memcpy(data, text, n);
-	memcpy(data + n, r->before_routes, routes);
+	memcpy(data + n, snapshot, routes);
 	if (EVP_Digest(data, n + routes, md, &len, EVP_sha256(), NULL) != 1 ||
 	    len != 32)
 		return (NULL);
@@ -996,6 +1084,27 @@ ipsec_address_proof(struct work *w, const struct ipsec_address_change *r,
 	for (i = 0; i < len; i++)
 		snprintf(hex + 2 * i, 3, "%02x", md[i]);
 	return (hex);
+}
+
+const char *
+ipsec_address_proof(struct work *w, const struct ipsec_address_change *r,
+    const char *scope)
+{
+
+	return (address_state_proof(w, r, scope, &r->before, r->before_routes));
+}
+
+const char *
+ipsec_address_checkpoint_proof(struct work *w,
+    const struct ipsec_address_change *r, const char *scope)
+{
+	const char	*base;
+
+	base = ipsec_address_proof(w, r, scope);
+	if (base == NULL)
+		return (NULL);
+	scope = wfmt(w, "arcana address checkpoint 1 %u %s", r->phase, base);
+	return (address_state_proof(w, r, scope, &r->current, r->after_routes));
 }
 
 const char *
@@ -1012,15 +1121,17 @@ ipsec_address_unchanged(struct work *w, const struct ipsec_address_change *r,
 }
 
 const char *
-ipsec_address_apply(struct work *w, struct ipsec_address_change *r)
+ipsec_address_apply(struct work *w, struct ipsec_address_change *r,
+    ipsec_address_record_fn *record, void *arg)
 {
 	const char *e;
 
-	if ((e = apply(w, r, r->remove, false)) != NULL || w->dry)
+	if ((e = apply(w, r, r->remove, false, record, arg)) != NULL || w->dry)
 		return (e);
 	if ((e = settle(w, r, &r->current, false)) != NULL ||
-	    (e = read_routes(w, r, r->current.addresses, true, NULL,
-	    r->after_routes)) != NULL ||
+	    (e = read_routes(w, r, r->current.addresses, true,
+	    record == NULL ? NULL : r->after_routes,
+	    record == NULL ? r->after_routes : NULL)) != NULL ||
 	    (e = settle(w, r, &r->current, false)) != NULL)
 		return (e);
 	r->verified = true;
@@ -1064,10 +1175,13 @@ ipsec_address_finish(struct work *w, const struct ipsec_address_change *saved,
 	 * original addresses and their connected routes at the end.
 	 */
 	if ((e = read_routes(w, &r, got.addresses, r.verified,
-	    r.verified ? r.after_routes : NULL, NULL)) != NULL)
+	    r.verified ? r.after_routes : NULL,
+	    r.phase != 0 ? r.sample_routes : NULL)) != NULL)
 		return (e);
+	if (r.phase != 0 && !same_pinned_routes(&r))
+		return ("IPsec checkpoint routes changed, leaving addresses alone");
 	r.current = got;
-	if ((e = apply(w, &r, !r.remove, true)) != NULL || w->dry)
+	if ((e = apply(w, &r, !r.remove, true, NULL, NULL)) != NULL || w->dry)
 		return (e);
 	return (ipsec_address_unchanged(w, &r, true));
 }

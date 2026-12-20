@@ -159,20 +159,24 @@ idle clone during cleanup.
   Arcana verifies the same watch registry, clone, addresses and FIB routes.
   An address job now records a durable guard in the scoped plan before
   running a helper. After interruption, a second Agent with another
-  watch registry cannot continue the change. Recovery of partial edits
-  still requires inspection of the original clone, installed child,
-  address set and all FIB routes before a verified address operation.
-  Start with explicit retries of managed address additions at verified
-  helper boundaries. Bind the checkpoint to the original transaction,
-  exact aliases, clone and all-FIB route state. Invalidate it durably
-  before the next helper. An interrupted helper, removal or inverse
-  needs inspection. Keep boot restoration down-only until this recovery
-  is verified with native interfaces.
+  watch registry cannot continue the change. Arcana can now resume
+  managed address additions from verified helper boundaries on explicit
+  resubmission. The checkpoint binds the original transaction,
+  clone, exact aliases and routes in every FIB. Arcana invalidates it
+  before the next helper. Updates without verified readback still
+  need inspection. Verify restart, cancellation and expiry against
+  native interfaces in an offline VM before allowing persistent
+  address intent. Boot restoration remains down-only.
 - Arcana records retirement before withdrawing the private boot plan.
   A repeated confirmed retirement can finish file cleanup after proving
   that the original clone, its routes and matching IPsec state are absent
   in that VNET. Verify crash boundaries with native VICI and rc boot in an
-  offline VM. Persisting verified inner address intent remains open.
+  offline VM.
+- Keep opt-in verified inner address intent in a separate scoped
+  record. Replay must be explicit after verifying a fresh targeted
+  load, watch, installed child and current clone. Revoke intent
+  under the same address guard before withdrawing the plan. Test
+  uncertain publication and withdrawal before rollout.
 - Exercise actual CGNAT, lost subscriptions, peer restarts and routed
   transit beyond the point-to-point peers. Verify OSPFv3 and BFD across
   the complete Arcana procedure. Keep rollout on hold until the path

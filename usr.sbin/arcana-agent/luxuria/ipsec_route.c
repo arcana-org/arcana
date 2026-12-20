@@ -102,10 +102,13 @@ struct ipsec_route_change {
 	const char		*local_addr, *remote_addr;
 	bool			 new_parent;
 	bool			 managed_clone, clone_changed, clone_retire;
-	const char		*clone_before, *fence_check;
+	const char		*clone_before, *fence_check, *fence_key;
+	const char		*checkpoint_digest;
+	unsigned		 checkpoint_step;
 	const char		*retirement_before, *retirement_clone;
 	bool			 retirement_published;
 	bool			 fenced, fence_created;
+	bool			 checkpoint_armed, address_retry;
 	struct link_state	 clone_proof;
 	unsigned		 boot_mtu, boot_fib, boot_tunnelfib;
 	const char		*path;
@@ -1348,9 +1351,9 @@ registration(struct work *w, const struct arc_job_spec *sp,
 		    strcmp(sp->conn, a->conn) != 0)
 			return ("another IPsec watch uses this binding");
 		/*
-		 * Only a numbering job may inspect a prepared row for retry.
-		 * Every later read must still see that exact transaction and
-		 * phase. An in-flight write always needs explicit inspection.
+		 * Only numbering can inspect a pending row for a retry.
+		 * The scoped checkpoint is verified after reading the plan.
+		 * Every later read must see the same transaction and phase.
 		 */
 		if (r->numbering && r->entry != NULL &&
 		    r->entry->pending != NULL) {
@@ -1364,7 +1367,8 @@ registration(struct work *w, const struct arc_job_spec *sp,
 			    db->directory != r->registry->directory)
 				return ("pending IPsec address change was replaced");
 		} else if (a->pending != NULL && !r->unwatch &&
-		    !(r->numbering && r->entry == NULL && a->prepared != NULL))
+		    !(r->numbering && r->entry == NULL && (a->prepared != NULL ||
+		    strcmp(sp->verb, "route-address") == 0)))
 			return ("IPsec address change needs inspection before "
 			    "revoking and renewing the watch");
 		if (follow != NULL) {
@@ -2276,19 +2280,49 @@ address_owner(struct work *w, const struct arc_job_spec *sp,
 }
 
 static const char *
-address_proof(struct work *w, const struct ipsec_route_change *r)
+address_scope(struct work *w, const struct ipsec_route_change *r)
 {
 	const struct ipsec_watch_item	*a = r->entry;
-	const char			*scope;
 
-	if (!r->managed_clone || r->clone_before == NULL)
+	if (!r->managed_clone || r->clone_before == NULL || a->pending == NULL)
 		return (NULL);
-	scope = wfmt(w, "%zu:%s %ju %ju %d %s %s %s %s %s\n%s",
+	return (wfmt(w, "%zu:%s %ju %ju %d %s %s %s %s %s\n%s",
 	    strlen(r->registry->path), r->registry->path,
 	    (uintmax_t)r->registry->device, (uintmax_t)r->registry->directory,
 	    w->jid, a->jail == NULL ? "-" : a->jail, a->conn, a->child,
-	    a->digest, a->pending, r->clone_before);
-	return (ipsec_address_proof(w, r->addresses, scope));
+	    a->digest, a->pending, r->clone_before));
+}
+
+#define	ADDRESS_CHECKPOINT	"# arcana address 2 "
+#define	ADDRESS_CHECKPOINT_FMT	ADDRESS_CHECKPOINT "%s %u %s\n"
+
+struct address_run {
+	const struct arc_job_spec	*spec;
+	struct ipsec_route_change	*route;
+};
+
+static const char *
+address_record(struct work *w, void *arg, unsigned phase)
+{
+	struct address_run	*run = arg;
+	struct ipsec_route_change *r = run->route;
+	const char		*e, *text, *proof;
+
+	if ((e = address_owner(w, run->spec, r)) != NULL)
+		return (e);
+	text = r->fence_check;
+	if (phase != 0) {
+		proof = ipsec_address_checkpoint_proof(w, r->addresses,
+		    address_scope(w, r));
+		if (proof == NULL)
+			return ("cannot fingerprint IPsec address checkpoint");
+		text = wfmt(w, ADDRESS_CHECKPOINT_FMT, r->fence_key, phase,
+		    proof);
+	}
+	if ((e = ipsec_overlay_receipt_write(w, r->fence, text)) != NULL)
+		return (e);
+	r->checkpoint_armed = phase != 0;
+	return (phase == 0 ? address_owner(w, run->spec, r) : NULL);
 }
 
 /*
@@ -2300,7 +2334,9 @@ static const char *
 address_fence(struct work *w, const struct arc_job_spec *sp,
     struct ipsec_route_change *r)
 {
-	const char	*current, *key, *scope, *e;
+	const char	*current, *key, *scope, *e, *record;
+	char		 owner[33], proof[65];
+	unsigned	 phase;
 
 	if ((e = ipsec_overlay_fence_read(w, r->overlay, sp->reqid, &r->fence,
 	    &current)) != NULL)
@@ -2314,6 +2350,7 @@ address_fence(struct work *w, const struct arc_job_spec *sp,
 		if (key == NULL || w->oom ||
 		    (key = fingerprint(w, key, scope)) == NULL)
 			return ("cannot scope the IPsec address fence");
+		r->fence_key = key;
 		r->fence_check = wfmt(w, "# arcana address 1 %s\n", key);
 		if (w->oom)
 			return ("cannot allocate the IPsec address fence");
@@ -2322,9 +2359,20 @@ address_fence(struct work *w, const struct arc_job_spec *sp,
 		return (NULL);
 	if (r->fence_check == NULL)
 		return ("IPsec address change needs inspection before proceeding");
-	if (strcmp(current, r->fence_check) != 0)
-		return ("IPsec address fence belongs to another watch registry");
-	return (NULL);
+	if (strcmp(current, r->fence_check) == 0)
+		return (NULL);
+	if (sscanf(current, ADDRESS_CHECKPOINT "%32[0-9a-f] %1u %64[0-9a-f]",
+	    owner, &phase, proof) != 3 || strlen(proof) != 64 || phase == 0 ||
+	    strcmp(owner, r->fence_key) != 0)
+		return ("IPsec address fence belongs to another watch registry or "
+		    "has an invalid checkpoint");
+	record = wfmt(w, ADDRESS_CHECKPOINT_FMT, owner, phase, proof);
+	if (w->oom || strcmp(record, current) != 0)
+		return ("invalid IPsec address checkpoint record");
+	r->checkpoint_digest = wstrdup(w, proof);
+	r->checkpoint_step = phase;
+	r->checkpoint_armed = true;
+	return (w->oom ? "cannot allocate IPsec address checkpoint" : NULL);
 }
 
 /*
@@ -2342,7 +2390,7 @@ address_suspend(struct work *w, const struct arc_job_spec *sp,
 	int		 step;
 
 	if (r->entry->prepared != NULL) {
-		proof = address_proof(w, r);
+		proof = ipsec_address_proof(w, r->addresses, address_scope(w, r));
 		if (proof == NULL || strcmp(r->entry->prepared, proof) != 0)
 			return ("prepared IPsec address change or original "
 			    "state differs");
@@ -2355,7 +2403,8 @@ address_suspend(struct work *w, const struct arc_job_spec *sp,
 	if (r->entry->pending == NULL || w->oom)
 		return ("cannot suspend IPsec watch for address change");
 	if (r->managed_clone) {
-		r->entry->prepared = address_proof(w, r);
+		r->entry->prepared = ipsec_address_proof(w, r->addresses,
+		    address_scope(w, r));
 		if (r->entry->prepared == NULL)
 			return ("cannot record prepared IPsec address change");
 	}
@@ -2373,6 +2422,7 @@ address_suspend(struct work *w, const struct arc_job_spec *sp,
 	if (e == NULL) {
 		r->fence_created = !r->fenced;
 		r->fenced = true;
+		r->checkpoint_armed = false;
 	}
 	return (e);
 }
@@ -3179,6 +3229,14 @@ route_execute(struct work *w, const struct arc_job_spec *sp,
 		return (e);
 	if (r->op != OP_NONE)
 		return (control_plan(w, sp, r, change));
+	if (r->numbering && r->entry->pending != NULL &&
+	    r->entry->prepared == NULL) {
+		if (r->checkpoint_step == 0 ||
+		    strcmp(sp->verb, "route-address") != 0)
+			return ("IPsec address change needs inspection before "
+			    "revoking and renewing the watch");
+		r->address_retry = true;
+	}
 	if (!r->sync) {
 		/* A failed boot may leave only the checked reservation.
 		 * Require the same absence at publication, including the reqid. */
@@ -3247,19 +3305,33 @@ route_execute(struct work *w, const struct arc_job_spec *sp,
 			.fib = r->old.fib, .tunnelfib = r->old.tunnelfib,
 			.plan_lock = r->plan_lock,
 		};
+		struct address_run run = { .spec = sp, .route = r };
+		bool remove = strcmp(sp->verb, "route-unaddress") == 0;
 
 		if ((e = address_owner(w, sp, r)) != NULL ||
 		    (e = ipsec_address_prepare(w, &link, sp->names.v[0],
-		    sp->names.v[1], sp->names.v[2],
-		    strcmp(sp->verb, "route-unaddress") == 0,
-		    &r->addresses)) != NULL ||
-		    (e = address_suspend(w, sp, r)) != NULL)
+		    sp->names.v[1], sp->names.v[2], remove,
+		    r->address_retry ? r->checkpoint_step : 0,
+		    &r->addresses)) != NULL)
+			return (e);
+		if (r->address_retry) {
+			const char *proof;
+
+			proof = ipsec_address_checkpoint_proof(w, r->addresses,
+			    address_scope(w, r));
+			if (proof == NULL || strcmp(proof, r->checkpoint_digest) != 0)
+				return ("IPsec address checkpoint or its transaction changed");
+			step = step_begin(w, STEP_FILE, "retry",
+			    "verified IPsec address checkpoint");
+			step_end(w, step, true, NULL);
+		} else if ((e = address_suspend(w, sp, r)) != NULL)
 			return (e);
 		*change = r;
 		r->attempted = true;
 		if (!w->dry && (e = address_owner(w, sp, r)) != NULL)
 			return (e);
-		e = ipsec_address_apply(w, r->addresses);
+		e = ipsec_address_apply(w, r->addresses,
+		    r->managed_clone && !remove ? address_record : NULL, &run);
 		return (e != NULL || w->dry ? e : address_owner(w, sp, r));
 	}
 	if (follow != NULL && (e = registration(w, sp, r, follow)) != NULL)
@@ -3338,11 +3410,19 @@ ipsec_route_finish(struct work *w, const struct arc_job_spec *sp,
 	if (r->numbering) {
 		if (w->dry)
 			return (NULL);
+		if (ipsec_overlay_changed(r->fence))
+			return ("IPsec address checkpoint publication uncertain, "
+			    "inspect before recovery");
 		if (r->fence != NULL &&
 		    (e = ipsec_overlay_finish(w, r->fence, true)) != NULL)
 			return (e);
-		if (!confirm && !ipsec_address_attempted(r->addresses))
-			return (address_resume(w, sp, r, false));
+		if (!confirm && !ipsec_address_attempted(r->addresses)) {
+			if (!r->address_retry)
+				return (address_resume(w, sp, r, false));
+			return (r->checkpoint_armed ?
+			    "IPsec address retry stopped, checkpoint retained" :
+			    "IPsec address checkpoint invalidated, inspect before recovery");
+		}
 		/*
 		 * Stripping our aliases can be safe after a lost SA, but
 		 * never after the transaction itself has been replaced.
@@ -3357,8 +3437,10 @@ ipsec_route_finish(struct work *w, const struct arc_job_spec *sp,
 			e = registration(w, sp, &current, NULL);
 		} else
 			e = address_owner(w, sp, r);
-		if (e != NULL || (e = ipsec_address_finish(w, r->addresses,
-		    confirm)) != NULL)
+		if (e != NULL || (!confirm && r->checkpoint_armed &&
+		    (e = ipsec_overlay_receipt_write(w, r->fence,
+		    r->fence_check)) != NULL) ||
+		    (e = ipsec_address_finish(w, r->addresses, confirm)) != NULL)
 			return (e);
 		return (address_resume(w, sp, r, true));
 	}

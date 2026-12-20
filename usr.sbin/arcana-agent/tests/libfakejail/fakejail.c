@@ -2639,6 +2639,26 @@ fsync(int fd)
 			return (-1);
 		}
 	}
+	if (getenv("FAKE_IPSEC_CHECKPOINT_SYNC") != NULL &&
+	    fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) &&
+	    faccessat(fd, "fail-address-checkpoint-sync", F_OK, 0) == 0) {
+		const char prefix[] = "# arcana address 2 ";
+		char text[sizeof(prefix) - 1];
+		ssize_t n;
+
+		marker = openat(fd, ".arcana.address.77",
+		    O_RDONLY | O_NOFOLLOW);
+		if (marker != -1) {
+			n = read(marker, text, sizeof(text));
+			close(marker);
+			if (n == (ssize_t)sizeof(text) &&
+			    memcmp(text, prefix, sizeof(text)) == 0 &&
+			    unlinkat(fd, "fail-address-checkpoint-sync", 0) == 0) {
+				errno = EIO;
+				return (-1);
+			}
+		}
+	}
 	if (getenv("FAKE_IPSEC_WATCH_SYNC") != NULL &&
 	    fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) &&
 	    faccessat(fd, "ipsec-watch.conf", F_OK, 0) == 0 &&

@@ -4054,8 +4054,15 @@ helper could start, use
 to preview the same operation with the same canonical addresses.
 The agent verifies the original watch registry, clone, addresses and
 routes before allowing a retry.
-If a helper could have started, the suspended watch blocks automatic
-endpoint updates and further address jobs for that binding.
+An interrupted addition can also resume from a verified checkpoint on the
+same managed clone.
+If the preview reports a verified checkpoint, resubmit the same
+.Cm route-address
+in safe mode and use the usual confirmation window.
+The agent runs the remaining steps and retains the original down state
+for a guarded inverse.
+If a helper could have run without verified readback, the suspended watch
+blocks automatic endpoint updates and further address jobs for that binding.
 Wait for any outstanding helper and inspect the interface, aliases,
 routes, IPv6 flags, installed child and FIBs.
 Resolve partial changes before revoking the watch with

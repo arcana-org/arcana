@@ -47,6 +47,27 @@ data directory, and check the minority refuses writes. See the
 [witness tutorial](https://arcana-org.github.io/arcana-docs/install/witness.html)
 and [lab measurements](notes/console-cluster.md#isolated-freebsd-checks).
 
+## Agent 0.352.64
+
+### Resume interrupted transit address setup
+
+Preview the same safe `route-address` with the original VNET, interface,
+connection, child, reqid and all three addresses. If the preview reports
+`verified IPsec address checkpoint`, submit it with `-q -s -W 90`.
+Arcana repeats its checks, runs the remaining helpers and waits for
+confirmation. Cancellation or expiry restores the original down,
+unnumbered interface when the inverse verifies.
+
+The checkpoint binds the completed step to the original watch transaction,
+clone receipt, IPv6 state and relevant routes in every FIB. Arcana also
+verifies the installed ESP child before continuing. Keep the watch and
+private address record in place. Arcana invalidates
+a checkpoint before the next helper. If a helper may have run without
+verified readback, inspect the clone, installed child, aliases and routes
+before resuming service. After a helper starts, interrupted removal and
+rollback also require inspection. Boot restore continues to leave the clone
+down and unnumbered.
+
 ## Agent 0.352.63
 
 ### Persistent evidence for new transit clones
