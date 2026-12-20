@@ -180,15 +180,16 @@ idle clone during cleanup.
 
 #### FreeBSD L3 Geneve fallback
 
-Retain an independent fallback task behind IPsec. Add a nonmutating
-L3 creation preview including its inverse. Stage the outer tunnel FIB
-(for example `tunnelfib 1`), fixed MTU and inner `/31` and `/127` together
-before bringing the interface up. Stage those settings in one job so a
-pending confirmation cannot block a dependent edit. Verify timed rollback,
-confirmed persistence and boot readback. Provide guarded removal after
-confirmation that checks the same clone and refuses a replacement or a
-link in use. Exercise partial failures and host/VNET isolation first with
-fixtures.
+Managed Geneve L3 staging now previews the operation and its inverse.
+One safe job verifies the outer FIB, interface FIB and MTU, stages the
+inner /31 and /127, and brings up the tunnel. Confirmation can publish
+boot intent. The rc service restores it inside a VNET when installed
+there. Confirmed removal verifies the clone is down, unnumbered and
+unused. The offline FreeBSD lab exercised the staged lifecycle.
+
+Before using this as a fallback, verify that the matching Agent and
+rc service are installed in each target VNET and plan the migration
+away from any existing rc.conf owner.
 
 ### Other work
 
@@ -1595,3 +1596,45 @@ Written and tested with stand-ins only:
   sends a first flight whole, has the connection ended by libwebsockets
   from 48 streams at once (its 50 queued window updates); browsers and
   curl pace theirs and 100 pass.
+
+## FreeBSD GRE endpoint changes
+
+- Add an in-place `interface NAME tunnel LOCAL REMOTE` form using the
+  existing interface-set job. For example, preview a timed change with
+  `arcanactl -n -s -p interface gre0 tunnel 2001:db8::1 2001:db8::2`.
+  Validate both outer addresses in the target VNET and give native
+  `ifconfig` an explicit address family. Preview shows the old and new
+  pair, its inverse, and the named boot assignment that would change.
+- Snapshot the clone's index and tunables before changing the pair.
+  Read back the native effect and preserve the inner addresses,
+  UDP encapsulation, fixed source port, MTU, both FIBs and description.
+  On cancellation, expiry or a reported command failure, restore the
+  original pair only when readback identifies the same clone and the
+  requested change. Report an uncertain or competing change explicitly.
+- Publish boot intent on confirmation by replacing only the endpoints
+  and their family in the existing FreeBSD interface setting. Preserve
+  the other words and unrelated rc.conf assignments. Refuse ambiguous
+  boot ownership or concurrent edits.
+- Test IPv4 and IPv6 in isolated FreeBSD fixtures, including a UDPENCAP
+  tunnel with source port 55000 and MTU 1392. Compare interface index,
+  settings and all inner addresses before and after. Exercise a native
+  command failure, timer expiry, configuration-write failure and boot
+  readback. Verify host and sibling VNET isolation.
+
+## Deferred work
+
+- Keep DNCP integration deferred.
+- Prepare a separate rollout for the headless Raft witness. The FreeBSD
+  lab exercised two full Consoles and a witness, failover in both
+  directions after witness restart, replay of an interrupted snapshot
+  installation and write refusal on the minority side of a partition.
+  A lagging survivor recovered 144 MiB from a restarted witness through
+  a throttled mutual-TLS connection before it took over.
+  Existing voters need an approved migration to the fixed membership.
+  Confirm one ordered seed and role mapping, an atomic or stopped backup
+  of each member, and a private witness directory with a pre-issued
+  cluster certificate. Verify recovery capacity on the intended links.
+  See the [cluster notes](notes/console-cluster.md) for lab measurements.
+- Add a FreeBSD BIND DNS server plugin for Arcana.
+- Add jail migration support to Arcana.
+- Add a NetBox API integration plugin after jail migration.
