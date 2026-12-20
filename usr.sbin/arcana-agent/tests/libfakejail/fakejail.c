@@ -2614,6 +2614,31 @@ fsync(int fd)
 		errno = EIO;
 		return (-1);
 	}
+	if (getenv("FAKE_IPSEC_CLONE_SYNC") != NULL &&
+	    fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
+		bool plan, receipt;
+
+		plan = faccessat(fd, "arcana.route.77.vici", F_OK, 0) == 0;
+		receipt = faccessat(fd, ".arcana.clone.77", F_OK, 0) == 0;
+		if ((receipt && unlinkat(fd, plan ? "fail-clone-boot-sync" :
+		    "fail-clone-create-sync", 0) == 0) ||
+		    (!plan && !receipt &&
+		    unlinkat(fd, "fail-clone-remove-sync", 0) == 0)) {
+			errno = EIO;
+			return (-1);
+		}
+		if (!plan && !receipt &&
+		    unlinkat(fd, "replace-clone-during-sync", 0) == 0) {
+			marker = openat(fd, ".arcana.clone.77",
+			    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+			if (marker == -1)
+				return (-1);
+			(void)write(marker, "# external\n", 11);
+			close(marker);
+			errno = EIO;
+			return (-1);
+		}
+	}
 	if (getenv("FAKE_IPSEC_WATCH_SYNC") != NULL &&
 	    fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) &&
 	    faccessat(fd, "ipsec-watch.conf", F_OK, 0) == 0 &&

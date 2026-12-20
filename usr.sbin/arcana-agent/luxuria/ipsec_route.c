@@ -19,8 +19,11 @@
 
 #include <openssl/evp.h>
 
+#include <err.h>
+
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <stdlib.h>
@@ -86,10 +89,11 @@ struct ipsec_route_change {
 	struct ipsec_address_change	*addresses;
 	enum operation			 op;
 	bool				 numbering;
-	struct ipsec_overlay	*overlay;
+	struct ipsec_overlay	*overlay, *clone, *fence, *retirement;
 	struct ipsec_sources	*sources;
 	struct ipsec_watch_db	*registry;
 	struct ipsec_watch_item	*entry;
+	int			 watch_lock, plan_lock;
 	const char		*binding;
 	bool			 watch;
 	bool			 unwatch;
@@ -97,6 +101,12 @@ struct ipsec_route_change {
 	const char		*local_id, *remote_id;
 	const char		*local_addr, *remote_addr;
 	bool			 new_parent;
+	bool			 managed_clone, clone_changed, clone_retire;
+	const char		*clone_before, *fence_check;
+	const char		*retirement_before, *retirement_clone;
+	bool			 retirement_published;
+	bool			 fenced, fence_created;
+	struct link_state	 clone_proof;
 	unsigned		 boot_mtu, boot_fib, boot_tunnelfib;
 	const char		*path;
 	const char		*before;
@@ -428,6 +438,8 @@ fragment(struct work *w, const struct arc_job_spec *sp, const char *marker,
 	if (r->boot_mtu != 0)
 		marker = wfmt(w, "%s# arcana boot mtu %u fib %u tunnelfib %u\n",
 		    marker, r->boot_mtu, r->boot_fib, r->boot_tunnelfib);
+	if (r->managed_clone)
+		marker = wfmt(w, "%s%s", marker, IPSEC_CLONE_MARKER);
 	head = tail = pad = "";
 	if (r->overlay != NULL) {
 		head = r->new_parent ?
@@ -498,7 +510,10 @@ managed(struct work *w, const struct arc_job_spec *sp, const char *marker,
 		    r->boot_tunnelfib > 65535)
 			return (false);
 	}
-	return (strcmp(r->before, fragment(w, sp, marker, r)) == 0);
+	r->managed_clone = strstr(text, IPSEC_CLONE_MARKER) != NULL;
+	return ((!r->managed_clone || (r->new_parent &&
+	    ipsec_overlay_private(r->overlay))) &&
+	    strcmp(r->before, fragment(w, sp, marker, r)) == 0);
 }
 
 static bool
@@ -1123,6 +1138,16 @@ static const char *sync_owner(struct work *, const struct arc_job_spec *,
     const struct ipsec_route_change *);
 static const char *slot_read(struct work *, const char *, struct stat *);
 
+/* Keep the stable plan lock with an ifconfig that outlives its Agent. */
+static int
+run_ifconfig(struct work *w, int lock, char *const argv[], struct execres *res)
+{
+
+	exec_set_fds(lock, -1);
+	exec_set_limit(JAIL_READ_SEC);
+	return (run_exec(w, argv, res));
+}
+
 static const char *
 set_ends(struct work *w, const struct arc_job_spec *sp,
     const struct ipsec_route_change *r, const struct link_state *target)
@@ -1164,8 +1189,7 @@ set_ends(struct work *w, const struct arc_job_spec *sp,
 	}
 	if (target == &r->want && (e = sync_owner(w, sp, r)) != NULL)
 		return (e);
-	exec_set_limit(JAIL_READ_SEC);
-	if (run_exec(w, argv, &res) != 0)
+	if (run_ifconfig(w, r->plan_lock, argv, &res) != 0)
 		return ("ifconfig could not change the tunnel");
 	if (w->dry)
 		return (NULL);
@@ -1324,18 +1348,23 @@ registration(struct work *w, const struct arc_job_spec *sp,
 		    strcmp(sp->conn, a->conn) != 0)
 			return ("another IPsec watch uses this binding");
 		/*
-		 * Only the job that suspended this binding can finish it.
-		 * An interrupted job leaves the row for explicit revocation.
+		 * Only a numbering job may inspect a prepared row for retry.
+		 * Every later read must still see that exact transaction and
+		 * phase. An in-flight write always needs explicit inspection.
 		 */
 		if (r->numbering && r->entry != NULL &&
 		    r->entry->pending != NULL) {
 			if (a->pending == NULL ||
 			    strcmp(a->pending, r->entry->pending) != 0 ||
+			    (a->prepared == NULL) != (r->entry->prepared == NULL) ||
+			    (a->prepared != NULL &&
+			    strcmp(a->prepared, r->entry->prepared) != 0) ||
 			    strcmp(a->digest, r->entry->digest) != 0 ||
 			    db->device != r->registry->device ||
 			    db->directory != r->registry->directory)
 				return ("pending IPsec address change was replaced");
-		} else if (a->pending != NULL && !r->unwatch)
+		} else if (a->pending != NULL && !r->unwatch &&
+		    !(r->numbering && r->entry == NULL && a->prepared != NULL))
 			return ("IPsec address change needs inspection before "
 			    "revoking and renewing the watch");
 		if (follow != NULL) {
@@ -1476,13 +1505,62 @@ sync_owner(struct work *w, const struct arc_job_spec *sp,
 		if (!absent(w, wfmt(w, "%s/conf.d/" IPSEC_OVERLAY_NAME,
 		    opts.swanctl_dir, sp->reqid)) ||
 		    !absent(w, wfmt(w, "%s/conf.d/" IPSEC_TRANSIT_NAME,
+		    opts.swanctl_dir, sp->reqid)) ||
+		    !absent(w, wfmt(w, "%s/conf.d/" IPSEC_CLONE_NAME,
+		    opts.swanctl_dir, sp->reqid)) ||
+		    !absent(w, wfmt(w, "%s/conf.d/" IPSEC_ADDRESS_FENCE,
+		    opts.swanctl_dir, sp->reqid)) ||
+		    !absent(w, wfmt(w, "%s/conf.d/" IPSEC_RETIREMENT_NAME,
 		    opts.swanctl_dir, sp->reqid)))
-			return ("a conflicting IPsec overlay appeared");
+			return ("a conflicting IPsec overlay or clone receipt appeared");
 		return (NULL);
 	}
 	if (!absent(w, include_path(w, sp)))
 		return ("a reserved child include appeared during sync");
 	return (ipsec_sources_check(w, r->overlay, r->sources));
+}
+
+#define	RETIREMENT_MARKER	"# arcana retire 1 "
+
+static int
+plan_lock(struct work *w, const struct ipsec_overlay *overlay, uint32_t reqid)
+{
+	const char *name;
+
+	name = wfmt(w, ".arcana-address.%u.lock", reqid);
+	return (w->oom ? -1 :
+	    ipsec_binding_lock(ipsec_overlay_parent(w, overlay), name));
+}
+
+/* The private record holds the clone receipt and the unchanged plan.
+ * Only recovery reads it as a plan, and then only to prove absence. */
+static const char *
+retirement_read(struct work *w, const struct arc_job_spec *sp,
+    struct ipsec_route_change *r)
+{
+	const char	*e, *proof, *end;
+
+	if ((e = ipsec_overlay_retirement_read(w, r->overlay, sp->reqid,
+	    &r->retirement, &r->retirement_before)) != NULL ||
+	    r->retirement_before == NULL)
+		return (e);
+	if (r->op != OP_RETIRE)
+		return ("IPsec retirement pending, inspect before proceeding");
+	proof = strchr(r->retirement_before, '\n');
+	if (strncmp(r->retirement_before, RETIREMENT_MARKER,
+	    sizeof(RETIREMENT_MARKER) - 1) != 0 ||
+	    proof == NULL || proof - r->retirement_before !=
+	    sizeof(RETIREMENT_MARKER) - 1 + 32 ||
+	    strncmp(++proof, "# arcana clone 1 ", 17) != 0 ||
+	    (end = strchr(proof, '\n')) == NULL ||
+	    strncmp(end + 1, "# arcana route ", 15) != 0)
+		return ("invalid IPsec retirement record");
+	r->retirement_published = r->before != NULL;
+	if (r->retirement_published && strcmp(r->before, end + 1) != 0)
+		return ("IPsec retirement record differs from the staged plan");
+	r->before = end + 1;
+	r->retirement_clone = wstrndup(w, proof, end + 1 - proof);
+	return (w->oom ? "cannot allocate IPsec retirement record" : NULL);
 }
 
 /* route-add never migrates an operator's reserved include. All other
@@ -1503,6 +1581,12 @@ load_child(struct work *w, const struct arc_job_spec *sp,
 	if (!absent(w, path)) {
 		if (stage || !absent(w, overlay) ||
 		    !absent(w, wfmt(w, "%s/conf.d/" IPSEC_TRANSIT_NAME,
+		    opts.swanctl_dir, sp->reqid)) ||
+		    !absent(w, wfmt(w, "%s/conf.d/" IPSEC_CLONE_NAME,
+		    opts.swanctl_dir, sp->reqid)) ||
+		    !absent(w, wfmt(w, "%s/conf.d/" IPSEC_ADDRESS_FENCE,
+		    opts.swanctl_dir, sp->reqid)) ||
+		    !absent(w, wfmt(w, "%s/conf.d/" IPSEC_RETIREMENT_NAME,
 		    opts.swanctl_dir, sp->reqid)))
 			return ("conflicting reserved child include or overlay");
 		r->path = path;
@@ -1513,8 +1597,11 @@ load_child(struct work *w, const struct arc_job_spec *sp,
 	} else {
 		if (strcmp(sp->verb, "route-add") == 0)
 			return ("missing, unsafe or changed reserved child include");
-		if ((e = ipsec_overlay_read(w, sp->reqid, transit(sp),
-		    &r->overlay, &r->before)) != NULL)
+		if ((e = ipsec_overlay_read(w, sp->reqid,
+		    transit(sp) || r->op == OP_RETIRE, &r->overlay, &r->before)) !=
+		    NULL)
+			return (e);
+		if (r->overlay != NULL && (e = retirement_read(w, sp, r)) != NULL)
 			return (e);
 		if (r->overlay == NULL || (stage ? r->before != NULL :
 		    r->before == NULL || !managed(w, sp, marker, r)))
@@ -1530,6 +1617,7 @@ load_child(struct work *w, const struct arc_job_spec *sp,
 		r->remote = sp->remote_ts;
 		if (transit(sp)) {
 			r->new_parent = true;
+			r->managed_clone = preparing(sp);
 			r->local_addr = sp->tunnel_local;
 			r->remote_addr = sp->tunnel_remote;
 			r->local_id = sp->local_id;
@@ -1607,6 +1695,158 @@ clone_available(struct work *w, const struct arc_job_spec *sp)
 	return (link_scan(w, sp, &now, NULL, LINK_MISSING));
 }
 
+static bool delegated(struct work *, const struct ipsec_route_change *);
+
+static const char *
+clone_key(struct work *w, const struct ipsec_route_change *r, const char *plan)
+{
+	struct stat	dir, root;
+	const char	*scope;
+	int		dfd, fd;
+	bool		ok;
+
+	if (plan == NULL || (dfd = ipsec_overlay_dir(w, r->overlay)) == -1)
+		return (NULL);
+	fd = scope_dirfd(w, "/");
+	ok = fd != -1 && fstat(fd, &root) == 0 && fstat(dfd, &dir) == 0;
+	if (fd != -1)
+		close(fd);
+	close(dfd);
+	if (!ok)
+		return (NULL);
+	/* The rc helper and a managing agent see the same scoped directories
+	 * even when only the latter resolves an external jail name. */
+	scope = wfmt(w, "%ju:%ju:%jd:%ld:%ju:%ju:%jd:%ld",
+	    (uintmax_t)root.st_dev, (uintmax_t)root.st_ino,
+	    (intmax_t)root.st_birthtim.tv_sec, root.st_birthtim.tv_nsec,
+	    (uintmax_t)dir.st_dev, (uintmax_t)dir.st_ino,
+	    (intmax_t)dir.st_birthtim.tv_sec, dir.st_birthtim.tv_nsec);
+	return (w->oom ? NULL : fingerprint(w, scope, plan));
+}
+
+static const char *
+clone_record(struct work *w, const char *key, const struct link_state *link,
+    bool retire)
+{
+
+	return (wfmt(w, "# arcana clone 1 %s %u %u %u %u %u %u %s\n",
+	    key, (unsigned)retire, link->index, link->reqid, link->mtu,
+	    link->fib, link->tunnelfib, link->description));
+}
+
+static const char *
+clone_receipt(struct work *w, const struct arc_job_spec *sp,
+    struct ipsec_route_change *r, bool stage)
+{
+	struct link_state	*proof = &r->clone_proof;
+	char			 digest[33], tag[40];
+	const char		*e, *key, *record, *stored;
+	uintmax_t		 index;
+	unsigned		 retire;
+
+	if ((e = ipsec_overlay_clone_read(w, r->overlay, sp->reqid, &r->clone,
+	    &r->clone_before)) != NULL)
+		return (e);
+	if (stage || !r->managed_clone) {
+		if (r->clone_before != NULL)
+			return ("unexpected IPsec clone receipt");
+		return (r->retirement_before == NULL ? NULL :
+		    "unexpected IPsec retirement record");
+	}
+	if (r->retirement_published && r->clone_before == NULL)
+		return ("IPsec retirement plan reappeared without its clone receipt");
+	stored = r->retirement_clone != NULL ? r->retirement_clone : r->clone_before;
+	if (r->clone_before != NULL && strcmp(r->clone_before, stored) != 0)
+		return ("IPsec clone receipt differs from the retirement record");
+	if (stored == NULL)
+		return (strcmp(sp->verb, "route-remove") == 0 ? NULL :
+		    "missing IPsec clone receipt");
+	key = clone_key(w, r, r->before);
+	if (key == NULL || sscanf(stored, "# arcana clone 1 %32s "
+	    "%1u %10ju %5u %4u %5u %5u %39s", digest, &retire, &index,
+	    &proof->reqid, &proof->mtu, &proof->fib, &proof->tunnelfib, tag) != 8 ||
+	    strcmp(key, digest) != 0 || retire > 1 || index == 0 ||
+	    index > UINT_MAX ||
+	    proof->reqid != sp->reqid || proof->mtu < IPSEC_MTU_MIN ||
+	    proof->mtu > IPSEC_MTU_MAX || proof->fib > 65535 ||
+	    proof->tunnelfib > 65535 || strncmp(tag, "arcana-", 7) != 0 ||
+	    strlen(tag) != 39 || strspn(tag + 7, "0123456789abcdef") != 32 ||
+	    (r->boot_mtu != 0 && (proof->mtu != r->boot_mtu ||
+	    proof->fib != r->boot_fib || proof->tunnelfib != r->boot_tunnelfib)))
+		return ("changed or incomplete IPsec clone receipt");
+	proof->index = (unsigned)index;
+	proof->description = wstrdup(w, tag);
+	r->clone_retire = retire != 0;
+	record = clone_record(w, key, proof, r->clone_retire);
+	return (!w->oom && strcmp(record, stored) == 0 ? NULL :
+	    "invalid IPsec clone receipt");
+}
+
+static bool
+clone_link_matches(const struct link_state *proof, const struct link_state *link)
+{
+
+	return (proof->index != 0 && proof->index == link->index &&
+	    proof->reqid == link->reqid && proof->mtu == link->mtu &&
+	    proof->fib == link->fib && proof->tunnelfib == link->tunnelfib &&
+	    proof->description != NULL && link->description != NULL &&
+	    strcmp(proof->description, link->description) == 0);
+}
+
+static const char *
+clone_observed(struct work *w, const struct ipsec_route_change *r,
+    const struct link_state *link)
+{
+
+	if (!r->managed_clone)
+		return (NULL);
+	if (!clone_link_matches(&r->clone_proof, link))
+		return ("transit clone differs from its receipt");
+	return (ipsec_overlay_finish(w, r->clone, true));
+}
+
+static const char *
+clone_intent(struct work *w, const struct arc_job_spec *sp,
+    struct ipsec_route_change *r, const char *tag)
+{
+	const struct ipsec_route_change proposed = {
+		.overlay = r->overlay, .before = r->after,
+	};
+	const char	*e, *key, *record;
+
+	key = clone_key(w, r, r->before == NULL ? r->after : r->before);
+	if (key == NULL || w->oom)
+		return ("cannot scope IPsec clone receipt");
+	if (r->before == NULL)
+		r->clone_retire = delegated(w, &proposed);
+	r->clone_proof = (struct link_state){
+		.description = tag, .reqid = sp->reqid, .mtu = sp->mtu,
+		.fib = sp->fib, .tunnelfib = sp->tunnelfib,
+	};
+	record = clone_record(w, key, &r->clone_proof, r->clone_retire);
+	if (w->oom)
+		return ("cannot allocate IPsec clone intent");
+	e = ipsec_overlay_receipt_write(w, r->clone, record);
+	if (e == NULL && !w->dry)
+		r->clone_changed = true;
+	return (e);
+}
+
+/* Undo the unverified transition first, then the last verified intent. */
+static const char *
+undo_clone_receipt(struct work *w, const struct ipsec_route_change *r)
+{
+	const char	*e;
+
+	if (r->clone == NULL)
+		return (NULL);
+	e = ipsec_overlay_finish(w, r->clone, false);
+	if (e == NULL && r->clone_changed)
+		e = ipsec_overlay_receipt_write(w, r->clone, r->clone_before);
+	return (e == NULL ? NULL :
+	    wfmt(w, "IPsec clone receipt rollback incomplete: %s", e));
+}
+
 /* With extra arguments ifconfig can silently drop 'create' when a
  * competing creator wins the name. Issue a bare, exclusive create.
  * Refuse an unverifiable partial clone instead of destroying by name. */
@@ -1616,7 +1856,7 @@ prepare_clone(struct work *w, const struct arc_job_spec *sp,
 {
 	struct execres		 res;
 	struct link_state	 now;
-	const char		*e;
+	const char		*e, *key, *record;
 	char			*name, *tag;
 	char			*create[] = { (char *)(uintptr_t)opts.ifconfig_bin,
 	    (char *)(uintptr_t)sp->interface, (char *)(uintptr_t)"create", NULL };
@@ -1635,8 +1875,11 @@ prepare_clone(struct work *w, const struct arc_job_spec *sp,
 		return (e);
 	if (w->oom || !same_vnet(w))
 		return ("cannot prepare IPsec interface in this VNET");
-	exec_set_limit(JAIL_READ_SEC);
-	if (run_exec(w, create, &res) != 0) {
+	if (r->managed_clone && (e = clone_intent(w, sp, r, tag)) != NULL)
+		return (e);
+	if (!same_vnet(w))
+		return ("IPsec target VNET changed");
+	if (run_ifconfig(w, r->plan_lock, create, &res) != 0) {
 		/* The tool can fail after creation. An uncertain result never
 		 * authorizes deletion or a claim that rollback succeeded. */
 		if (!w->dry &&
@@ -1668,8 +1911,7 @@ prepare_clone(struct work *w, const struct arc_job_spec *sp,
 	}
 	if (!same_vnet(w))
 		return ("IPsec target VNET changed");
-	exec_set_limit(JAIL_READ_SEC);
-	if (run_exec(w, configure, &res) != 0)
+	if (run_ifconfig(w, r->plan_lock, configure, &res) != 0)
 		return ("could not configure the new IPsec interface");
 	if (w->dry)
 		return (NULL);
@@ -1679,7 +1921,15 @@ prepare_clone(struct work *w, const struct arc_job_spec *sp,
 	    now.description == NULL || strcmp(now.description, tag) != 0)
 		return ("IPsec configuration did not take effect");
 	r->configured = true;
-	return (NULL);
+	if (!r->managed_clone)
+		return (NULL);
+	key = clone_key(w, r, r->before == NULL ? r->after : r->before);
+	if (key == NULL)
+		return ("cannot scope IPsec clone receipt");
+	r->clone_proof.index = now.index;
+	record = clone_record(w, key, &r->clone_proof, r->clone_retire);
+	return (w->oom ? "cannot allocate IPsec clone receipt" :
+	    ipsec_overlay_receipt_write(w, r->clone, record));
 }
 
 static const char *
@@ -1698,13 +1948,14 @@ destroy_clone(struct work *w, const struct arc_job_spec *sp,
 	if (!absent(w, include_path(w, sp)))
 		return ("reserved child include appeared, leaving interface alone");
 	if ((e = owned_clone(w, sp, r)) != NULL ||
+	    (r->clone_changed &&
+	    (e = ipsec_overlay_finish(w, r->clone, true)) != NULL) ||
 	    (e = ipsec_overlay_finish(w, r->overlay, true)) != NULL ||
 	    (e = sync_owner(w, sp, r)) != NULL)
 		return (e);
 	if (!same_vnet(w))
 		return ("IPsec target VNET changed");
-	exec_set_limit(JAIL_READ_SEC);
-	if (run_exec(w, argv, &res) != 0)
+	if (run_ifconfig(w, r->plan_lock, argv, &res) != 0)
 		return ("could not undo the new IPsec interface");
 	if (w->dry)
 		return (NULL);
@@ -1774,6 +2025,16 @@ boot_plan(struct work *w, uint32_t id, struct boot_item *item)
 		return ("IPsec boot file disappeared");
 	if (strstr(r->before, "# arcana boot") == NULL)
 		return (NULL);
+	if ((r->plan_lock = plan_lock(w, r->overlay, id)) == -1)
+		return ("IPsec boot plan is busy or its lock is unsafe");
+	if ((e = ipsec_overlay_finish(w, r->overlay, true)) != NULL ||
+	    (e = ipsec_overlay_retirement_read(w, r->overlay, id,
+	    &r->retirement, &r->retirement_before)) != NULL)
+		return (e);
+	if (r->retirement_before != NULL) {
+		warnx("IPsec boot skipped reqid %u with a pending retirement", id);
+		return (NULL);
+	}
 	if (sscanf(r->before, "# arcana route %32s %32s %15s %5u", conn,
 	    child, name, &reqid) != 4 || reqid != id)
 		return ("invalid IPsec boot marker");
@@ -1798,6 +2059,7 @@ boot_plan(struct work *w, uint32_t id, struct boot_item *item)
 	sp->fib = r->boot_fib;
 	sp->tunnelfib = r->boot_tunnelfib;
 	if ((e = ipsec_check(sp)) != NULL ||
+	    (e = clone_receipt(w, sp, r, false)) != NULL ||
 	    (e = ipsec_sources_read(w, sp, r->overlay, r->local_id,
 	    r->remote_id, true, &r->sources)) != NULL ||
 	    (e = sync_owner(w, sp, r)) != NULL)
@@ -1821,32 +2083,41 @@ restore_clones(struct work *w)
 	if ((e = ipsec_overlay_ids(w, ids, &n)) != NULL || n == 0)
 		return (e);
 	items = wcalloc(w, n, sizeof(*items));
+	for (i = 0; i < n; i++)
+		items[i].route.plan_lock = -1;
 	for (i = 0; i < n; i++) {
 		if ((e = boot_plan(w, ids[i], &items[i])) != NULL)
-			return (e);
+			goto done;
 		if (items[i].route.boot_mtu == 0)
 			continue;
 		sp = &items[i].spec;
 		for (j = 0; j < i; j++)
 			if (items[j].route.boot_mtu != 0 &&
-			    strcmp(items[j].spec.interface, sp->interface) == 0)
-				return ("two IPsec boot files claim one interface");
+			    strcmp(items[j].spec.interface, sp->interface) == 0) {
+				e = "two IPsec boot files claim one interface";
+				goto done;
+			}
 		if ((e = clone_available(w, sp)) != NULL)
-			return (e);
+			goto done;
 	}
-	if (w->oom || work_oom_seen())
-		return ("out of memory preparing IPsec boot");
+	if (w->oom || work_oom_seen()) {
+		e = "out of memory preparing IPsec boot";
+		goto done;
+	}
 	for (i = 0; i < n; i++) {
 		r = &items[i].route;
 		if (r->boot_mtu == 0)
 			continue;
 		sp = &items[i].spec;
 		if ((e = ipsec_overlay_finish(w, r->overlay, true)) != NULL ||
+		    (e = ipsec_overlay_finish(w, r->retirement, true)) != NULL ||
 		    (e = sync_owner(w, sp, r)) != NULL ||
 		    (e = prepare_clone(w, sp, r)) != NULL ||
 		    (e = owned_clone(w, sp, r)) != NULL ||
 		    (e = ipsec_overlay_finish(w, r->overlay, true)) != NULL ||
-		    (e = sync_owner(w, sp, r)) != NULL)
+		    (e = sync_owner(w, sp, r)) != NULL ||
+		    (r->clone != NULL &&
+		    (e = ipsec_overlay_finish(w, r->clone, true)) != NULL))
 			break;
 	}
 	if (w->oom || work_oom_seen()) {
@@ -1855,18 +2126,30 @@ restore_clones(struct work *w)
 		e = "out of memory restoring IPsec interfaces";
 		if (i == n)
 			i--;
-	} else if (i == n)
-		return (NULL);
+	} else if (i == n) {
+		e = NULL;
+		goto done;
+	}
 	/* Only this invocation's down, unused and exactly tagged clones.
 	 * Never consult a not-yet-started daemon or undo prior boot state. */
 	left = false;
 	for (j = i + 1; j != 0; j--) {
 		r = &items[j - 1].route;
 		if (r->attempted &&
-		    destroy_clone(w, &items[j - 1].spec, r) != NULL)
+		    destroy_clone(w, &items[j - 1].spec, r) != NULL) {
+			left = true;
+			continue;
+		}
+		if (undo_clone_receipt(w, r) != NULL)
 			left = true;
 	}
-	return (left ? "IPsec boot incomplete, inspect retained interfaces" : e);
+	if (left)
+		e = "IPsec boot incomplete, inspect retained interfaces and clone receipts";
+done:
+	for (i = 0; i < n; i++)
+		if (items[i].route.plan_lock >= 0)
+			close(items[i].route.plan_lock);
+	return (e);
 }
 
 int
@@ -1883,8 +2166,6 @@ ipsec_route_boot(void)
 	return (error != NULL);
 }
 
-static void remember_clone(struct work *, const struct ipsec_route_change *);
-
 /* A pending job is invisible to any operator reload. Recheck each input
  * at confirmation and undo a partial publication only if still ours. */
 static const char *
@@ -1899,9 +2180,26 @@ publish_child(struct work *w, const struct arc_job_spec *sp,
 		if (w->dry)
 			(void)work_dry(w, step_begin(w, STEP_FILE, "cancel",
 			    "discard pending IPsec overlay change"));
+		/*
+		 * Withdrawal removes the plan first. Restore the receipt
+		 * first so a failed inverse cannot publish a plan without it.
+		 */
+		if (r->after == NULL && r->clone_before != NULL &&
+		    ipsec_overlay_changed(r->overlay)) {
+			e = undo_clone_receipt(w, r);
+			if (e != NULL)
+				return (e);
+			e = ipsec_overlay_finish(w, r->clone, true);
+			if (e != NULL)
+				return (wfmt(w, "IPsec clone receipt rollback "
+				    "incomplete: %s", e));
+			return (ipsec_overlay_finish(w, r->overlay, false));
+		}
 		if ((e = ipsec_overlay_finish(w, r->overlay, false)) != NULL)
 			return (e);
-		return (r->tag == NULL ? NULL : undo_clone(w, sp, r));
+		if (r->tag != NULL && (e = undo_clone(w, sp, r)) != NULL)
+			return (e);
+		return (undo_clone_receipt(w, r));
 	}
 	current = *r;
 	if ((e = external(w, sp)) != NULL ||
@@ -1911,12 +2209,16 @@ publish_child(struct work *w, const struct arc_job_spec *sp,
 	    (e = link_scan(w, sp, &got, NULL, r->boot_mtu != 0 &&
 	    r->old.index == 0 ? LINK_MISSING : LINK_BOUND)) != NULL)
 		return (e);
-	if (r->tag != NULL && (e = owned_clone(w, sp, r)) != NULL)
+	if (r->tag != NULL && ((e = owned_clone(w, sp, r)) != NULL ||
+	    (e = clone_observed(w, r, &got)) != NULL))
+		return (e);
+	if (r->clone != NULL &&
+	    (e = ipsec_overlay_finish(w, r->clone, true)) != NULL)
 		return (e);
 	if (!unchanged(&got, &r->old) || !absent(w, include_path(w, sp)))
 		return ("interface or reserved include changed before confirmation");
-	if ((e = ipsec_sources_check(w, r->overlay,
-	    r->sources)) != NULL ||
+	if ((e = ipsec_overlay_finish(w, r->retirement, true)) != NULL ||
+	    (e = ipsec_sources_check(w, r->overlay, r->sources)) != NULL ||
 	    (e = ipsec_overlay_apply(w, r->overlay, r->after)) != NULL ||
 	    (e = ipsec_sources_check(w, r->overlay,
 	    r->sources)) != NULL || (e = external(w, sp)) != NULL)
@@ -1928,9 +2230,12 @@ publish_child(struct work *w, const struct arc_job_spec *sp,
 	if (r->boot_mtu != 0 && r->old.index == 0 &&
 	    (e = link_scan(w, sp, &got, NULL, LINK_MISSING)) != NULL)
 		return (e);
-	if ((e = ipsec_overlay_finish(w, r->overlay, true)) == NULL)
-		remember_clone(w, r);
-	return (e);
+	if ((e = ipsec_overlay_finish(w, r->overlay, true)) != NULL ||
+	    (r->clone != NULL &&
+	    (e = ipsec_overlay_finish(w, r->clone, true)) != NULL))
+		return (e);
+	return (r->after == NULL && r->clone_before != NULL ?
+	    ipsec_overlay_receipt_write(w, r->clone, NULL) : NULL);
 }
 
 /* Number only a watched, installed pair. A stale watch is not authority
@@ -1939,10 +2244,18 @@ static const char *
 address_owner(struct work *w, const struct arc_job_spec *sp,
     const struct ipsec_route_change *r)
 {
-	struct ipsec_route_change current;
-	const char *e, *root, *pin;
+	struct ipsec_route_change	current;
+	struct link_state		got;
+	const char			*e, *root, *pin;
 
 	current = *r;
+	if (r->managed_clone &&
+	    ((e = link_read(w, sp, &got, NULL)) != NULL ||
+	    (e = clone_observed(w, r, &got)) != NULL))
+		return (e);
+	if (r->fence != NULL &&
+	    (e = ipsec_overlay_finish(w, r->fence, true)) != NULL)
+		return (e);
 	if (!r->old.running || !same(&r->old.ends, &r->want.ends))
 		return ("watch has not reconciled the installed endpoints");
 	if ((e = registration(w, sp, &current, NULL)) != NULL ||
@@ -1962,34 +2275,125 @@ address_owner(struct work *w, const struct arc_job_spec *sp,
 	return (NULL);
 }
 
+static const char *
+address_proof(struct work *w, const struct ipsec_route_change *r)
+{
+	const struct ipsec_watch_item	*a = r->entry;
+	const char			*scope;
+
+	if (!r->managed_clone || r->clone_before == NULL)
+		return (NULL);
+	scope = wfmt(w, "%zu:%s %ju %ju %d %s %s %s %s %s\n%s",
+	    strlen(r->registry->path), r->registry->path,
+	    (uintmax_t)r->registry->device, (uintmax_t)r->registry->directory,
+	    w->jid, a->jail == NULL ? "-" : a->jail, a->conn, a->child,
+	    a->digest, a->pending, r->clone_before);
+	return (ipsec_address_proof(w, r->addresses, scope));
+}
+
 /*
- * The watch outlives a worker crash, but the inverse does not. Suspend
- * this row before the first ioctl, including the ones that set IFF_UP.
- * A new job must never finish a previous job's incomplete transaction.
+ * The host watch path is configurable. Anchor the live transition in the
+ * scoped plan too, so it remains visible to an Agent with another watch file.
+ * Do not record the addresses, peer identity, or raw registry path here.
  */
 static const char *
-address_suspend(struct work *w, struct ipsec_route_change *r)
+address_fence(struct work *w, const struct arc_job_spec *sp,
+    struct ipsec_route_change *r)
 {
+	const char	*current, *key, *scope, *e;
 
+	if ((e = ipsec_overlay_fence_read(w, r->overlay, sp->reqid, &r->fence,
+	    &current)) != NULL)
+		return (e);
+	r->fenced = current != NULL;
+	if (r->managed_clone && (r->watch || r->numbering) && r->registry != NULL) {
+		key = clone_key(w, r, r->before);
+		scope = wfmt(w, "%ju %ju %zu:%s", (uintmax_t)r->registry->device,
+		    (uintmax_t)r->registry->directory, strlen(r->registry->path),
+		    r->registry->path);
+		if (key == NULL || w->oom ||
+		    (key = fingerprint(w, key, scope)) == NULL)
+			return ("cannot scope the IPsec address fence");
+		r->fence_check = wfmt(w, "# arcana address 1 %s\n", key);
+		if (w->oom)
+			return ("cannot allocate the IPsec address fence");
+	}
+	if (!r->fenced)
+		return (NULL);
+	if (r->fence_check == NULL)
+		return ("IPsec address change needs inspection before proceeding");
+	if (strcmp(current, r->fence_check) != 0)
+		return ("IPsec address fence belongs to another watch registry");
+	return (NULL);
+}
+
+/*
+ * A prepared suspension proves no mutating helper was started. A matching
+ * safe retry replaces it directly with a fresh suspension, never opening
+ * a window for the endpoint worker. Before starting even the first helper,
+ * durably revoke that proof. A helper can outlive a killed agent, so an
+ * unchanged interface alone cannot establish that it is safe to retry.
+ */
+static const char *
+address_suspend(struct work *w, const struct arc_job_spec *sp,
+    struct ipsec_route_change *r)
+{
+	const char	*e, *proof;
+	int		 step;
+
+	if (r->entry->prepared != NULL) {
+		proof = address_proof(w, r);
+		if (proof == NULL || strcmp(r->entry->prepared, proof) != 0)
+			return ("prepared IPsec address change or original "
+			    "state differs");
+		step = step_begin(w, STEP_FILE, "retry",
+		    "verified interrupted IPsec address preparation");
+		step_end(w, step, true, NULL);
+	}
 	r->entry->pending = wfmt(w, "%08x%08x%08x%08x", arc4random(),
 	    arc4random(), arc4random(), arc4random());
 	if (r->entry->pending == NULL || w->oom)
 		return ("cannot suspend IPsec watch for address change");
-	return (save_watch(w, r));
+	if (r->managed_clone) {
+		r->entry->prepared = address_proof(w, r);
+		if (r->entry->prepared == NULL)
+			return ("cannot record prepared IPsec address change");
+	}
+	if ((e = save_watch(w, r)) != NULL || w->dry || !r->managed_clone)
+		return (e);
+	if ((e = address_owner(w, sp, r)) != NULL ||
+	    (e = ipsec_address_unchanged(w, r->addresses, false)) != NULL ||
+	    (e = registration(w, sp, r, NULL)) != NULL)
+		return (e);
+	r->entry->prepared = NULL;
+	if ((e = save_watch(w, r)) != NULL)
+		return (e);
+	/* An existing record could be left by a failed directory sync. */
+	e = ipsec_overlay_receipt_write(w, r->fence, r->fence_check);
+	if (e == NULL) {
+		r->fence_created = !r->fenced;
+		r->fenced = true;
+	}
+	return (e);
 }
 
 /* Re-read under the change lock to retain any unrelated registrations. */
 static const char *
 address_resume(struct work *w, const struct arc_job_spec *sp,
-    const struct ipsec_route_change *r)
+    const struct ipsec_route_change *r, bool verified)
 {
 	struct ipsec_route_change current = *r;
 	const char *e;
 
-	if ((e = registration(w, sp, &current, NULL)) != NULL)
+	if ((r->fence != NULL &&
+	    (e = ipsec_overlay_finish(w, r->fence, true)) != NULL) ||
+	    (e = registration(w, sp, &current, NULL)) != NULL)
 		return (e);
 	current.entry->pending = NULL;
 	e = save_watch(w, &current);
+	/* A job that never ran a helper cannot resolve an older interruption. */
+	if (e == NULL && !w->dry && r->fenced && (verified || r->fence_created))
+		e = ipsec_overlay_receipt_write(w, r->fence, NULL);
 	if (e == NULL && !w->dry)
 		ipsec_watch_wake();
 	return (e);
@@ -2044,10 +2448,9 @@ delegated(struct work *w, const struct ipsec_route_change *r)
 }
 
 /*
- * Keep creation evidence separate from the daemon load receipt. A tag
- * found in ifconfig without a matching, local creation proves nothing.
- * One exclusive delegation covers at most one clone. Forget this proof
- * on agent restart, on reuse, and before a destructive ioctl.
+ * Keep verified unload evidence separate from clone creation evidence.
+ * A fresh load can carry the verified clone into this agent's control
+ * sequence. Only that sequence can acquire the unload proof.
  */
 struct clone_receipt {
 	struct ipsec_daemon	daemon;
@@ -2061,30 +2464,6 @@ struct clone_receipt {
 
 static struct clone_receipt created;
 
-static void
-remember_clone(struct work *w, const struct ipsec_route_change *r)
-{
-	struct ipsec_route_change current = *r;
-	const char *scope;
-
-	current.before = r->after;
-	if (w->dry || !r->new_parent || !r->configured || r->tag == NULL ||
-	    r->after == NULL || !delegated(w, &current) ||
-	    (scope = binding(w, r, r->after)) == NULL)
-		return;
-	pthread_mutex_lock(&receipt_lock);
-	memset(&created, 0, sizeof(created));
-	strlcpy(created.scope, scope, sizeof(created.scope));
-	strlcpy(created.tag, r->tag, sizeof(created.tag));
-	created.index = r->old.index;
-	created.reqid = r->old.reqid;
-	created.mtu = r->old.mtu;
-	created.fib = r->old.fib;
-	created.tunnelfib = r->old.tunnelfib;
-	created.jid = w->jid;
-	pthread_mutex_unlock(&receipt_lock);
-}
-
 static bool
 clone_match(const struct clone_receipt *proof,
     const struct ipsec_route_change *r, int jid)
@@ -2097,16 +2476,6 @@ clone_match(const struct clone_receipt *proof,
 	    !r->old.addressed && r->old.description != NULL &&
 	    strcmp(r->old.description, proof->tag) == 0 &&
 	    strcmp(proof->scope, r->control->scope) == 0);
-}
-
-/* Existing, explicitly selected interfaces have no creation receipt.
- * Once we created a clone, do not silently load on its replacement. */
-static bool
-load_match(const struct clone_receipt *proof,
-    const struct ipsec_route_change *r, int jid)
-{
-
-	return (proof->index == 0 || clone_match(proof, r, jid));
 }
 
 static bool
@@ -2311,12 +2680,15 @@ control_check(struct work *w, const struct arc_job_spec *sp,
 		return ("invalid transit endpoints");
 	if ((e = registration(w, sp, &current, NULL)) != NULL ||
 	    (e = ipsec_overlay_finish(w, r->overlay, true)) != NULL ||
+	    (r->fence != NULL &&
+	    (e = ipsec_overlay_finish(w, r->fence, true)) != NULL) ||
 	    (e = sync_owner(w, sp, r)) != NULL ||
 	    (e = connections(w, sp, &current, !loaded)) != NULL ||
 	    (e = installed(w, sp, r, active ? &pair : NULL)) != NULL ||
 	    (e = link_scan(w, sp, &got, active ? &pair :
 	    (r->op == OP_INITIATE || r->op == OP_LOAD) ? &expected : NULL,
-	    LINK_CONTROL)) != NULL)
+	    LINK_CONTROL)) != NULL ||
+	    (e = clone_observed(w, r, &got)) != NULL)
 		return (e);
 	if (active && ((expected.local[0] != '\0' &&
 	    strcmp(expected.local, pair.local) != 0) ||
@@ -2411,12 +2783,85 @@ control_toggle(struct work *w, const struct arc_job_spec *sp,
 	return (NULL);
 }
 
-/*
- * Delete the checked file first so a crash cannot recreate a retired
- * clone on boot. Until the destroy attempt, we can restore that file.
- * After the attempt, never create another interface or republish an
- * unchecked restore request to compensate for an uncertain result.
- */
+/* The inert record binds the exact plan and clone proof to the scoped
+ * network stack, including the VNET ID visible to the VICI peer check. */
+static const char *
+retirement_record(struct work *w, const struct ipsec_route_change *r,
+    const char *clone)
+{
+	const char	*scope, *digest;
+	int		 jid;
+
+	if (clone == NULL || (jid = ipsec_control_jid(w)) < 0 ||
+	    (scope = binding(w, r, r->before)) == NULL)
+		return (NULL);
+	scope = wfmt(w, "%d:%s", jid, scope);
+	digest = fingerprint(w, scope, clone);
+	return (digest == NULL || w->oom ? NULL :
+	    wfmt(w, RETIREMENT_MARKER "%s\n%s%s", digest, clone, r->before));
+}
+
+/* Recheck absence and unrelated state before touching the durable files. */
+static const char *
+retirement_check(struct work *w, const struct arc_job_spec *sp,
+    const struct ipsec_route_change *r)
+{
+	struct ipsec_route_change current = *r;
+	struct daemon_change	*dc = r->control;
+	struct ipsec_guard	*guard;
+	struct link_state	 got;
+	const char		*e;
+	uint32_t		 ike;
+
+	if (!delegated(w, r) || !same_daemon(w, dc))
+		return ("exclusive IPsec control scope or daemon changed");
+	if ((e = registration(w, sp, &current, NULL)) != NULL ||
+	    (e = ipsec_overlay_finish(w, r->overlay, true)) != NULL ||
+	    (e = ipsec_overlay_finish(w, r->retirement, true)) != NULL ||
+	    (e = ipsec_overlay_finish(w, r->clone, true)) != NULL ||
+	    (e = ipsec_overlay_finish(w, r->fence, true)) != NULL ||
+	    (e = sync_owner(w, sp, r)) != NULL ||
+	    (e = link_scan(w, sp, &got, NULL, LINK_MISSING)) != NULL ||
+	    (e = connections(w, sp, &current, true)) != NULL ||
+	    (e = installed(w, sp, r, NULL)) != NULL ||
+	    (e = ipsec_guard_read(w, sp->reqid, NULL, NULL, &guard)) != NULL)
+		return (e);
+	if (!ipsec_guard_idle(guard, r->clone_proof.index, false) ||
+	    (dc->guard != NULL && !ipsec_guard_same(dc->guard, guard)) ||
+	    !control_inventory(w, sp, r, guard, NULL, &ike) ||
+	    !if_removal_absent(w, sp->interface, r->clone_proof.index) ||
+	    !same_daemon(w, dc) || !same_vnet(w))
+		return ("cannot verify retired IPsec clone, daemon and kernel state");
+	dc->guard = guard;
+	return (NULL);
+}
+
+/* Finish file cleanup without an interface mutation or a VICI command. */
+static const char *
+retirement_clear(struct work *w, const struct arc_job_spec *sp,
+    const struct ipsec_route_change *r)
+{
+	const char *e;
+
+	if ((e = retirement_check(w, sp, r)) != NULL)
+		return (e);
+	r->control->uncertain = true;
+	if (r->retirement_published &&
+	    ((e = ipsec_overlay_apply(w, r->overlay, NULL)) != NULL ||
+	    (e = retirement_check(w, sp, r)) != NULL))
+		return (e);
+	if (r->clone_before != NULL &&
+	    ((e = ipsec_overlay_receipt_write(w, r->clone, NULL)) != NULL ||
+	    (e = retirement_check(w, sp, r)) != NULL))
+		return (e);
+	if ((e = ipsec_overlay_receipt_write(w, r->retirement, NULL)) != NULL)
+		return (e);
+	r->control->uncertain = false;
+	return (NULL);
+}
+
+/* Preserve the durable retirement record before withdrawing boot intent.
+ * A failed confirmation after this point leaves the evidence for recovery. */
 static const char *
 retire_clone(struct work *w, const struct arc_job_spec *sp,
     const struct ipsec_route_change *r)
@@ -2427,7 +2872,7 @@ retire_clone(struct work *w, const struct arc_job_spec *sp,
 	struct execres		 res;
 	struct link_state	 got;
 	uint32_t		 ike;
-	const char		*e;
+	const char		*e, *record;
 	bool			 bound;
 	int			 rc;
 	char			*argv[] = { (char *)(uintptr_t)opts.ifconfig_bin,
@@ -2435,10 +2880,19 @@ retire_clone(struct work *w, const struct arc_job_spec *sp,
 	    (char *)(uintptr_t)"destroy", NULL };
 
 	bound = r->old.ends.af != AF_UNSPEC;
-	if (!retirable(w, r) || !ipsec_guard_idle(dc->guard, r->old.index, bound))
+	if (r->plan_lock < 0 || !r->clone_retire || r->clone_before == NULL ||
+	    !retirable(w, r) || !ipsec_guard_idle(dc->guard, r->old.index, bound))
 		return ("missing proof of an idle transit clone");
 	if ((e = control_check(w, sp, r, false, false, &ike)) != NULL ||
+	    (e = ipsec_overlay_finish(w, r->fence, true)) != NULL)
+		return (e);
+	record = retirement_record(w, r, r->clone_before);
+	if (record == NULL || w->oom)
+		return ("cannot record IPsec retirement");
+	dc->uncertain = true;
+	if ((e = ipsec_overlay_receipt_write(w, r->retirement, record)) != NULL ||
 	    (e = ipsec_overlay_apply(w, r->overlay, NULL)) != NULL ||
+	    (e = ipsec_overlay_finish(w, r->retirement, true)) != NULL ||
 	    (e = control_check(w, sp, r, false, false, &ike)) != NULL ||
 	    (e = link_scan(w, sp, &got, NULL, LINK_CONTROL)) != NULL)
 		return (e);
@@ -2450,9 +2904,7 @@ retire_clone(struct work *w, const struct arc_job_spec *sp,
 	pthread_mutex_lock(&receipt_lock);
 	memset(&created, 0, sizeof(created));
 	pthread_mutex_unlock(&receipt_lock);
-	dc->uncertain = true;
-	exec_set_limit(JAIL_READ_SEC);
-	rc = run_exec(w, argv, &res);
+	rc = run_ifconfig(w, r->plan_lock, argv, &res);
 	if ((e = link_scan(w, sp, &got, NULL, LINK_MISSING)) != NULL ||
 	    (e = ipsec_overlay_finish(w, r->overlay, true)) != NULL ||
 	    (e = sync_owner(w, sp, r)) != NULL ||
@@ -2464,8 +2916,8 @@ retire_clone(struct work *w, const struct arc_job_spec *sp,
 	    !control_inventory(w, sp, r, after, NULL, &ike) ||
 	    !same_daemon(w, dc) || !same_vnet(w) || rc != 0)
 		return ("inspect the retired clone, daemon and kernel state");
-	dc->uncertain = false;
-	return (NULL);
+	dc->guard = after;
+	return (retirement_clear(w, sp, r));
 }
 
 static const char *
@@ -2473,7 +2925,7 @@ control_plan(struct work *w, const struct arc_job_spec *sp,
     struct ipsec_route_change *r, struct ipsec_route_change **change)
 {
 	struct daemon_change	*dc;
-	const char		*e;
+	const char		*e, *record;
 	int			 step;
 
 	if (!ipsec_overlay_private(r->overlay))
@@ -2484,25 +2936,38 @@ control_plan(struct work *w, const struct arc_job_spec *sp,
 		    "approved scope and overlay");
 	r->control = dc = wcalloc(w, 1, sizeof(*dc));
 	dc->scope = binding(w, r, r->before);
-	if (dc->scope == NULL || !ipsec_daemon_read(w, &dc->daemon))
+	if (dc->scope == NULL)
+		return ("cannot scope IPsec control");
+	if (r->retirement_before != NULL) {
+		record = retirement_record(w, r, r->retirement_clone);
+		if (!r->clone_retire || record == NULL || w->oom ||
+		    strcmp(record, r->retirement_before) != 0)
+			return ("IPsec retirement record or network stack changed");
+		if ((e = link_scan(w, sp, &r->old, NULL, LINK_MISSING)) != NULL)
+			return (e);
+	}
+	if (!ipsec_daemon_read(w, &dc->daemon))
 		return ("cannot pin the local strongSwan daemon");
-	if ((e = link_read(w, sp, &r->old, NULL)) != NULL)
+	if (r->retirement_before != NULL) {
+		if ((e = retirement_check(w, sp, r)) != NULL)
+			return (e);
+		step = step_begin(w, STEP_FILE, sp->verb, "%s, reqid %u",
+		    sp->interface, sp->reqid);
+		step_end(w, step, true, "on confirmation finish file-only retirement");
+		*change = r;
+		return (NULL);
+	}
+	if ((e = link_read(w, sp, &r->old, NULL)) != NULL ||
+	    (e = clone_observed(w, r, &r->old)) != NULL)
 		return (e);
 	if (r->boot_mtu != 0 && (r->boot_mtu != r->old.mtu ||
 	    r->boot_fib != r->old.fib || r->boot_tunnelfib != r->old.tunnelfib))
 		return ("transit MTU or FIB differs from boot configuration");
 	if (r->op == OP_LOAD) {
-		bool ok;
-
-		pthread_mutex_lock(&receipt_lock);
-		ok = load_match(&created, r, w->jid);
-		pthread_mutex_unlock(&receipt_lock);
-		if (!ok)
-			return ("transit clone changed or was replaced");
 		if (!unbound(&r->old))
 			return ("load requires a down, unbound interface");
 	} else if (r->op == OP_RETIRE) {
-		if (!retirable(w, r))
+		if (!r->clone_retire || r->clone_before == NULL || !retirable(w, r))
 			return ("retirement requires the original clone and "
 			    "a verified unload in this agent");
 	} else if (!claimed(w, r))
@@ -2550,9 +3015,12 @@ control_finish(struct work *w, const struct arc_job_spec *sp,
 	}
 	if (dc->uncertain)
 		return ("IPsec outcome uncertain, inspect before recovery");
-	if (r->op == OP_RETIRE)
-		return (confirm ? retire_clone(w, sp, r) :
-		    ipsec_overlay_finish(w, r->overlay, false));
+	if (r->op == OP_RETIRE) {
+		if (!confirm)
+			return (NULL);
+		return (r->retirement_before != NULL ?
+		    retirement_clear(w, sp, r) : retire_clone(w, sp, r));
+	}
 	if (!confirm) {
 		if (!dc->sent)
 			return (NULL);
@@ -2594,6 +3062,18 @@ control_finish(struct work *w, const struct arc_job_spec *sp,
 		receipt.index = r->old.index;
 		receipt.jid = w->jid;
 		strlcpy(receipt.scope, dc->scope, sizeof(receipt.scope));
+		memset(&created, 0, sizeof(created));
+		if (r->clone_retire) {
+			strlcpy(created.scope, dc->scope, sizeof(created.scope));
+			strlcpy(created.tag, r->clone_proof.description,
+			    sizeof(created.tag));
+			created.index = r->clone_proof.index;
+			created.reqid = r->clone_proof.reqid;
+			created.mtu = r->clone_proof.mtu;
+			created.fib = r->clone_proof.fib;
+			created.tunnelfib = r->clone_proof.tunnelfib;
+			created.jid = w->jid;
+		}
 		pthread_mutex_unlock(&receipt_lock);
 	} else {
 		pthread_mutex_lock(&receipt_lock);
@@ -2609,10 +3089,10 @@ control_finish(struct work *w, const struct arc_job_spec *sp,
 }
 
 static const char *
-route_run(struct work *w, const struct arc_job_spec *sp,
-    struct ipsec_route_change **change, const struct ipsec_watch_item *follow)
+route_execute(struct work *w, const struct arc_job_spec *sp,
+    struct ipsec_route_change **change, const struct ipsec_watch_item *follow,
+    struct ipsec_route_change *r)
 {
-	struct ipsec_route_change	*r;
 	struct stat			 sb;
 	struct link_state		 check;
 	struct arc_job_spec		 spec;
@@ -2622,13 +3102,23 @@ route_run(struct work *w, const struct arc_job_spec *sp,
 
 	if (!w->dry && !sp->safe)
 		return ("ipsec: route changes require safe mode (-s)");
-	r = wcalloc(w, 1, sizeof(*r));
 	r->op = operation(sp);
 	r->numbering = numbering(sp);
 	if (r->op != OP_NONE && opts.ipsec_owner == NULL)
 		return ("exclusive IPsec control is disabled");
 	if ((e = registration(w, sp, r, follow)) != NULL)
 		return (e);
+	/* Revocation operates on the host even for a stopped jail. Scope
+	 * the lock by the registry's jail name and the interface, not JID. */
+	if (!w->dry && r->registry != NULL) {
+		const char *key = fingerprint(w, sp->jail == NULL ? "" :
+		    sp->jail, sp->interface);
+
+		if (key == NULL || w->oom ||
+		    (r->watch_lock = ipsec_watch_lock(w, r->registry,
+		    wfmt(w, ".arcana-watch.%s.lock", key))) == -1)
+			return ("IPsec binding is busy or its watch lock is unsafe");
+	}
 	if (r->unwatch) {
 		*change = r;
 		return (w->dry ? save_watch(w, r) : NULL);
@@ -2669,6 +3159,24 @@ route_run(struct work *w, const struct arc_job_spec *sp,
 		    &r->sources)) != NULL)
 			return (e);
 	}
+	if (r->overlay != NULL && (e = clone_receipt(w, sp, r, add)) != NULL)
+		return (e);
+	/* All overlays for the reqid serialize with boot and retirement
+	 * even when the Agents use different watch registries. */
+	if (!w->dry && r->overlay != NULL &&
+	    (r->plan_lock = plan_lock(w, r->overlay, sp->reqid)) == -1)
+		return ("IPsec binding is busy or its plan lock is unsafe");
+	if (r->retirement != NULL &&
+	    ((e = ipsec_overlay_finish(w, r->overlay, true)) != NULL ||
+	    (e = ipsec_overlay_finish(w, r->retirement, true)) != NULL))
+		return (e);
+	/* Stop and unload must honor pending addressing in any registry.
+	 * Load and initiate retain their down, idle restart path. The
+	 * plan lock keeps both out until an outstanding helper exits. */
+	if (r->overlay != NULL && (r->op == OP_NONE || r->op == OP_STOP ||
+	    r->op == OP_UNLOAD || r->op == OP_RETIRE) &&
+	    (e = address_fence(w, sp, r)) != NULL)
+		return (e);
 	if (r->op != OP_NONE)
 		return (control_plan(w, sp, r, change));
 	if (!r->sync) {
@@ -2707,6 +3215,7 @@ route_run(struct work *w, const struct arc_job_spec *sp,
 	r->after = r->before;
 	if ((e = installed(w, sp, r, &r->want.ends)) != NULL ||
 	    (e = link_read(w, sp, &r->old, &r->want.ends)) != NULL ||
+	    (e = clone_observed(w, r, &r->old)) != NULL ||
 	    (e = still_installed(w, sp, r)) != NULL)
 		return (e);
 	if (r->boot_mtu != 0 && (r->boot_mtu != r->old.mtu ||
@@ -2721,16 +3230,22 @@ route_run(struct work *w, const struct arc_job_spec *sp,
 	text = slot_read(w, r->path, &sb);
 	if (text == NULL || strcmp(text, r->before) != 0)
 		return ("child include changed before sync");
-	if ((e = link_read(w, sp, &check, &r->want.ends)) != NULL)
+	if ((e = link_read(w, sp, &check, &r->want.ends)) != NULL ||
+	    (e = clone_observed(w, r, &check)) != NULL)
 		return (e);
 	if (!unchanged(&check, &r->old))
 		return ("interface changed before sync");
+	if (r->fenced && r->watch && (r->old.up || r->old.addressed ||
+	    check.addressed) && !same(&r->old.ends, &r->want.ends))
+		return ("inspect the interrupted addresses before changing endpoints");
 	if (r->numbering) {
 		struct ipsec_address_link link = {
 			.interface = sp->interface, .index = r->old.index,
+			.tag = r->managed_clone ? r->clone_proof.description : NULL,
 			.local = r->old.ends.local, .remote = r->old.ends.remote,
 			.mtu = r->old.mtu, .reqid = sp->reqid,
 			.fib = r->old.fib, .tunnelfib = r->old.tunnelfib,
+			.plan_lock = r->plan_lock,
 		};
 
 		if ((e = address_owner(w, sp, r)) != NULL ||
@@ -2738,7 +3253,7 @@ route_run(struct work *w, const struct arc_job_spec *sp,
 		    sp->names.v[1], sp->names.v[2],
 		    strcmp(sp->verb, "route-unaddress") == 0,
 		    &r->addresses)) != NULL ||
-		    (e = address_suspend(w, r)) != NULL)
+		    (e = address_suspend(w, sp, r)) != NULL)
 			return (e);
 		*change = r;
 		r->attempted = true;
@@ -2766,6 +3281,35 @@ route_run(struct work *w, const struct arc_job_spec *sp,
 	return (still_installed(w, sp, r));
 }
 
+void
+ipsec_route_release(struct ipsec_route_change *r)
+{
+
+	if (r == NULL)
+		return;
+	if (r->plan_lock != -1)
+		close(r->plan_lock);
+	if (r->watch_lock != -1)
+		close(r->watch_lock);
+	r->plan_lock = r->watch_lock = -1;
+}
+
+static const char *
+route_run(struct work *w, const struct arc_job_spec *sp,
+    struct ipsec_route_change **change, const struct ipsec_watch_item *follow)
+{
+	struct ipsec_route_change	*r;
+	const char			*e;
+
+	*change = NULL;
+	r = wcalloc(w, 1, sizeof(*r));
+	r->watch_lock = r->plan_lock = -1;
+	e = route_execute(w, sp, change, follow, r);
+	if (*change == NULL)
+		ipsec_route_release(r);
+	return (e);
+}
+
 const char *
 ipsec_route_run(struct work *w, const struct arc_job_spec *sp,
     struct ipsec_route_change **change)
@@ -2788,13 +3332,17 @@ ipsec_route_finish(struct work *w, const struct arc_job_spec *sp,
 		return (NULL);
 	if (r->op != OP_NONE)
 		return (control_finish(w, sp, r, confirm));
-	if (!confirm && !r->attempted)
+	if (!confirm && !r->attempted && !r->clone_changed &&
+	    !ipsec_overlay_changed(r->clone))
 		return (NULL);
 	if (r->numbering) {
 		if (w->dry)
 			return (NULL);
+		if (r->fence != NULL &&
+		    (e = ipsec_overlay_finish(w, r->fence, true)) != NULL)
+			return (e);
 		if (!confirm && !ipsec_address_attempted(r->addresses))
-			return (address_resume(w, sp, r));
+			return (address_resume(w, sp, r, false));
 		/*
 		 * Stripping our aliases can be safe after a lost SA, but
 		 * never after the transaction itself has been replaced.
@@ -2802,13 +3350,17 @@ ipsec_route_finish(struct work *w, const struct arc_job_spec *sp,
 		 */
 		if (!confirm && strcmp(sp->verb, "route-address") == 0) {
 			current = *r;
+			if (r->managed_clone &&
+			    ((e = link_read(w, sp, &got, NULL)) != NULL ||
+			    (e = clone_observed(w, r, &got)) != NULL))
+				return (e);
 			e = registration(w, sp, &current, NULL);
 		} else
 			e = address_owner(w, sp, r);
 		if (e != NULL || (e = ipsec_address_finish(w, r->addresses,
 		    confirm)) != NULL)
 			return (e);
-		return (address_resume(w, sp, r));
+		return (address_resume(w, sp, r, true));
 	}
 	if (r->unwatch)
 		return (save_watch(w, r));
@@ -2837,7 +3389,8 @@ ipsec_route_finish(struct work *w, const struct arc_job_spec *sp,
 			return (e);
 		return (installed(w, sp, r, NULL));
 	}
-	if ((e = link_read(w, sp, &got, confirm ? &r->want.ends : NULL)) != NULL)
+	if ((e = link_read(w, sp, &got, confirm ? &r->want.ends : NULL)) != NULL ||
+	    (e = clone_observed(w, r, &got)) != NULL)
 		return (e);
 	if (!confirm && unchanged(&got, &r->old))
 		return (!r->old.running || got.running ? NULL :
@@ -2888,7 +3441,7 @@ ipsec_route_follow(struct work *w, const struct ipsec_watch_item *item,
 		return (e);
 	e = route_run(w, &sp, &r, item);
 	if (r == NULL || !r->attempted)
-		return (e);
+		goto out;
 	*changed = true;
 	if (e == NULL)
 		e = ipsec_route_finish(w, &sp, r, true);
@@ -2904,8 +3457,10 @@ ipsec_route_follow(struct work *w, const struct ipsec_watch_item *item,
 			    "incomplete, verify the interface before retrying",
 			    sp.jail != NULL ? sp.jail : "",
 			    sp.jail != NULL ? "/" : "", sp.interface);
-			return ("IPsec endpoint rollback incomplete");
+			e = "IPsec endpoint rollback incomplete";
 		}
 	}
+out:
+	ipsec_route_release(r);
 	return (e);
 }

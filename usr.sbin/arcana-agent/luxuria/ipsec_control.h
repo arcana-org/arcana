@@ -34,6 +34,7 @@ enum ipsec_control_action {
 	IPSEC_TERMINATE,
 };
 
+int	ipsec_control_jid(struct work *);
 bool	ipsec_daemon_read(struct work *, struct ipsec_daemon *);
 bool	ipsec_daemon_same(const struct ipsec_daemon *,
 	    const struct ipsec_daemon *);

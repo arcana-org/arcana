@@ -9,7 +9,8 @@
  * A row is jail (- for host), connection, child, interface, decimal
  * reqid and two 128-bit SHA-256 prefixes, separated by one tab and
  * terminated by a newline. During a live address change only, an
- * additional field identifies the job that suspended this watch.
+ * additional field identifies the job that suspended this watch. A
+ * prepared job also pins the operation and the original interface state.
  */
 #include <sys/param.h>
 #include <sys/socket.h>
@@ -30,7 +31,8 @@
 
 #define	WATCH_HEADER	"arcana-ipsec-watch 1\n"
 #define	WATCH_PENDING	"addressing-"
-#define	WATCH_SIZE	(sizeof(WATCH_HEADER) + IPSEC_WATCH_MAX * 464)
+#define	WATCH_PREPARED	"prepared-"
+#define	WATCH_SIZE	(sizeof(WATCH_HEADER) + IPSEC_WATCH_MAX * 544)
 #define	NAME_CHARS	"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ" \
 			"abcdefghijklmnopqrstuvwxyz_-"
 
@@ -68,6 +70,10 @@ valid(const struct ipsec_watch_db *db)
 		if (a->pending != NULL && (strlen(a->pending) != 32 ||
 		    strspn(a->pending, "0123456789abcdef") != 32))
 			return (false);
+		if (a->prepared != NULL && (a->pending == NULL ||
+		    strlen(a->prepared) != 64 ||
+		    strspn(a->prepared, "0123456789abcdef") != 64))
+			return (false);
 		for (j = 0; j < i; j++) {
 			b = &db->items[j];
 			if ((a->jail == NULL) != (b->jail == NULL) ||
@@ -103,7 +109,14 @@ parse(struct ipsec_watch_db *db, char *text)
 		a->interface = strsep(&row, "\t");
 		id = strsep(&row, "\t");
 		a->digest = strsep(&row, "\t");
-		if (row != NULL) {
+		if (row != NULL && strncmp(row, WATCH_PREPARED,
+		    sizeof(WATCH_PREPARED) - 1) == 0) {
+			row += sizeof(WATCH_PREPARED) - 1;
+			a->pending = strsep(&row, "-");
+			if (row == NULL)
+				return (false);
+			a->prepared = row;
+		} else if (row != NULL) {
 			if (strncmp(row, WATCH_PENDING,
 			    sizeof(WATCH_PENDING) - 1) != 0)
 				return (false);
@@ -171,6 +184,63 @@ same_version(const struct stat *a, const struct stat *b)
 	    a->st_ino == b->st_ino && a->st_size == b->st_size &&
 	    timespeccmp(&a->st_mtim, &b->st_mtim, ==) &&
 	    timespeccmp(&a->st_ctim, &b->st_ctim, ==));
+}
+
+/*
+ * Registry publication changes its inode, so use a separate stable inode
+ * per binding. Never unlink it, truncate it or inherit it in a helper.
+ * Consume the directory descriptor. The caller retains the lock descriptor
+ * through the last confirmation or inverse, even if a scope check fails.
+ */
+int
+ipsec_binding_lock(int dfd, const char *name)
+{
+	struct stat	 sb, got;
+	int		 fd, flags;
+
+	if (dfd == -1)
+		return (-1);
+	fd = -1;
+	if (fstat(dfd, &sb) != 0 || !S_ISDIR(sb.st_mode) ||
+	    sb.st_uid != geteuid() || (sb.st_mode & (S_IWGRP | S_IWOTH)) != 0)
+		goto out;
+	flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_EXLOCK;
+	if (fstatat(dfd, name, &sb, AT_SYMLINK_NOFOLLOW) == -1) {
+		if (errno != ENOENT)
+			goto out;
+		flags |= O_CREAT | O_EXCL;
+	} else if (!private_file(&sb) || sb.st_size != 0)
+		goto out;
+	fd = openat(dfd, name, flags, 0600);
+	if (fd != -1 && (fstat(fd, &got) != 0 || !private_file(&got) ||
+	    got.st_size != 0 ||
+	    ((flags & O_CREAT) == 0 && !same_version(&sb, &got)) ||
+	    fstatat(dfd, name, &sb, AT_SYMLINK_NOFOLLOW) != 0 ||
+	    !same_version(&got, &sb))) {
+		close(fd);
+		fd = -1;
+	}
+out:
+	close(dfd);
+	return (fd);
+}
+
+int
+ipsec_watch_lock(struct work *w, const struct ipsec_watch_db *db,
+    const char *name)
+{
+	struct stat	 sb;
+	const char	*base;
+	int		 dfd;
+
+	if ((dfd = watch_dir(w, db->path, &base)) == -1)
+		return (-1);
+	if (w->oom || strcmp(base, name) == 0 || fstat(dfd, &sb) != 0 ||
+	    db->device != sb.st_dev || db->directory != sb.st_ino) {
+		close(dfd);
+		return (-1);
+	}
+	return (ipsec_binding_lock(dfd, name));
 }
 
 const char *
@@ -325,11 +395,14 @@ ipsec_watch_save(struct work *w, const char *path,
 	for (i = 0; i < db->n; i++) {
 		a = &db->items[i];
 		n = snprintf(text + len, WATCH_SIZE - len,
-		    "%s\t%s\t%s\t%s\t%u\t%s%s%s\n",
+		    "%s\t%s\t%s\t%s\t%u\t%s%s%s%s%s\n",
 		    a->jail == NULL ? "-" : a->jail, a->conn, a->child,
 		    a->interface, a->reqid, a->digest,
-		    a->pending == NULL ? "" : "\t" WATCH_PENDING,
-		    a->pending == NULL ? "" : a->pending);
+		    a->pending == NULL ? "" : a->prepared != NULL ?
+		    "\t" WATCH_PREPARED : "\t" WATCH_PENDING,
+		    a->pending == NULL ? "" : a->pending,
+		    a->prepared == NULL ? "" : "-",
+		    a->prepared == NULL ? "" : a->prepared);
 		if (n < 0 || (size_t)n >= WATCH_SIZE - len)
 			return ("IPsec watch file too large");
 		len += (size_t)n;

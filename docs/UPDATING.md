@@ -47,6 +47,73 @@ data directory, and check the minority refuses writes. See the
 [witness tutorial](https://arcana-org.github.io/arcana-docs/install/witness.html)
 and [lab measurements](notes/console-cluster.md#isolated-freebsd-checks).
 
+## Agent 0.352.63
+
+### Persistent evidence for new transit clones
+
+A new `route-transit` clone records creation intent in the private
+comment-only `conf.d/.arcana.clone.REQID` file before the bare create.
+Arcana records the observed clone index after verifying the random
+description, reqid, MTU, FIBs and down, unbound state. Keep the plan and
+its receipt in their original private configuration tree. Use a separate
+tree for each VNET. New managed plans require their matching receipt for
+endpoint updates and targeted control.
+
+An interrupted create can leave a raw or configured interface and a
+receipt without a published plan. Wait for any outstanding helper,
+then inspect the receipt, plan, actual interface, all FIBs and installed
+IPsec state. An incomplete receipt cannot authorize adoption or removal.
+Do not edit the receipt or tag to make an interface match.
+
+For a new opt-in boot plan, the one-shot helper requires the previous
+complete receipt and an absent interface name and reqid. It records the
+fresh down clone. A clone originally created with exclusive delegation
+can then qualify for retirement after a fresh confirmed load and a
+verified unload through the same running agent and daemon. Existing
+plans use their previous rules. The receipt confers no authority to
+resume a connection already loaded in strongSwan.
+
+Managed transit clones record a prepared address transaction before
+any address helper can start. If Arcana is interrupted at that point,
+preview and resubmit the same safe `route-address` or `route-unaddress`
+operation with the same canonical addresses. Arcana checks the original
+watch registry, clone receipt, interface state and routes in every FIB
+before retrying. The reissued job uses the usual confirmation timer.
+An `addressing-` marker means a helper may have started and requires the
+inspection described below. For a managed clone the Agent also keeps a
+private `.arcana.address.REQID` record next to the plan. This record
+blocks address changes from another watch registry while the job is
+unresolved. Targeted stop, unload and retirement also refuse the
+outstanding change. Wait for any helper to finish before inspecting the
+interface, then renew the watch through the original registry. A
+verified address change or inverse is required to clear the record.
+Complete or recover pending edits before downgrading.
+
+### Finish an interrupted transit retirement
+
+Before destroying a verified idle clone, `route-retire` writes a private
+`conf.d/.arcana.retire.REQID` record and withdraws its staged plan. While
+the record exists, boot skips that reqid and Arcana refuses to publish
+another plan for it. Keep the record in place if confirmation fails.
+
+After verifying both peers, preview recovery using the original connection,
+child, interface, reqid and VNET. Keep the approved `--ipsec-owner` scope
+and digest of the original plan.
+
+```sh
+arcanactl -n -s ipsec route-retire transit internet ipsec7 reqid 77
+```
+
+If preview reports `finish file-only retirement`, queue the same operation
+with `-q -s -W 90`, inspect `arcanactl job ID` and confirm it separately
+with `arcanactl action jobs/job ID confirm`. Before removing any files,
+Arcana checks that the old clone name and index are absent, no route in any
+FIB refers to that index, and the VNET, watch, daemon and kernel inventories
+still match the recovery checks. Recovery only removes verified metadata.
+A clone that still exists, an occupied index or conflicting state requires
+inspection. Keep boot intent withdrawn and retain the record during that
+inspection.
+
 ## Agent 0.352.62
 
 ### Managed L3 Geneve fallback

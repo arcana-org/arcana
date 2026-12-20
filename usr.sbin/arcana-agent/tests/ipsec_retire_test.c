@@ -124,29 +124,46 @@ ATF_TC_BODY(retire_requires_unchanged_idle_clone, tc)
 	ATF_CHECK(!retire_match(&retire_proof, &route, retire_proof.jid));
 }
 
-ATF_TC_WITHOUT_HEAD(load_refuses_known_replacement);
-ATF_TC_BODY(load_refuses_known_replacement, tc)
+ATF_TC_WITHOUT_HEAD(clone_requires_complete_receipt);
+ATF_TC_BODY(clone_requires_complete_receipt, tc)
 {
 	struct ipsec_route_change	route;
 	struct daemon_change		dc;
-	struct clone_receipt		proof = { 0 };
+	struct link_state		proof, observed;
 
 	retire_fixture(&route, &dc);
-	ATF_CHECK(load_match(&proof, &route, retire_proof.jid));
-	proof = retire_proof;
-	proof.unloaded = false;
-	ATF_CHECK(load_match(&proof, &route, retire_proof.jid));
-	route.old.index++;
-	ATF_CHECK(!load_match(&proof, &route, retire_proof.jid));
-	route.old.index--;
-	route.old.description = "replacement";
-	ATF_CHECK(!load_match(&proof, &route, retire_proof.jid));
+	proof = observed = route.old;
+	ATF_REQUIRE(clone_link_matches(&proof, &observed));
+
+	proof.index = 0;
+	ATF_CHECK(!clone_link_matches(&proof, &observed));
+	proof = route.old;
+	observed.index++;
+	ATF_CHECK(!clone_link_matches(&proof, &observed));
+	observed = route.old;
+	observed.description = NULL;
+	ATF_CHECK(!clone_link_matches(&proof, &observed));
+	observed.description = "replacement";
+	ATF_CHECK(!clone_link_matches(&proof, &observed));
+
+	observed = route.old;
+	observed.fib++;
+	ATF_CHECK(!clone_link_matches(&proof, &observed));
+	observed = route.old;
+	observed.tunnelfib++;
+	ATF_CHECK(!clone_link_matches(&proof, &observed));
+	observed = route.old;
+	observed.mtu++;
+	ATF_CHECK(!clone_link_matches(&proof, &observed));
+	observed = route.old;
+	observed.reqid++;
+	ATF_CHECK(!clone_link_matches(&proof, &observed));
 }
 
 ATF_TP_ADD_TCS(tp)
 {
 
-	ATF_TP_ADD_TC(tp, load_refuses_known_replacement);
+	ATF_TP_ADD_TC(tp, clone_requires_complete_receipt);
 	ATF_TP_ADD_TC(tp, retire_requires_unload_proof);
 	ATF_TP_ADD_TC(tp, retire_requires_unchanged_idle_clone);
 	return (atf_no_error());

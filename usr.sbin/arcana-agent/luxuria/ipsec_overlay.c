@@ -3,9 +3,9 @@
  */
 
 /*
- * One generated swanctl overlay. No directory creation or replacement of
- * an existing name, including during undo. The caller owns the grammar
- * and validates a complete re-rendering before authorizing removal.
+ * Keep generated swanctl overlays and their private records in the
+ * checked configuration directory. Only private records are replaced.
+ * The caller validates a complete re-rendering before authorizing removal.
  */
 #include <sys/param.h>
 #include <sys/stat.h>
@@ -22,6 +22,7 @@
 #include "ipsec_overlay.h"
 
 #define	OVERLAY_MAX	4096
+#define	RETIREMENT_MAX	(OVERLAY_MAX + 256)
 
 struct directories {
 	struct stat	root, swan, conf;
@@ -38,7 +39,8 @@ struct ipsec_overlay {
 	int			 jid;
 	struct directories	 dirs;
 	struct image		 before, after;
-	bool			 changed, vici;
+	size_t			 limit;
+	bool			 changed, vici, receipt;
 };
 
 /*
@@ -83,6 +85,8 @@ ipsec_overlay_decode(char *text)
 			return (false);
 		in++;
 	}
+	if (strncmp(in, IPSEC_CLONE_MARKER, sizeof(IPSEC_CLONE_MARKER) - 1) == 0)
+		in += sizeof(IPSEC_CLONE_MARKER) - 1;
 	out = in;
 	if (strncmp(in, "#| connections {\n", 17) != 0)
 		return (false);
@@ -252,6 +256,14 @@ ipsec_overlay_private(const struct ipsec_overlay *o)
 	return (o != NULL && o->vici);
 }
 
+/* A rename or unlink can take effect before verification reports failure. */
+bool
+ipsec_overlay_changed(const struct ipsec_overlay *o)
+{
+
+	return (o != NULL && o->changed);
+}
+
 static bool
 missing_file(int fd, const char *name)
 {
@@ -291,13 +303,30 @@ ipsec_overlay_dir(struct work *w, const struct ipsec_overlay *o)
 	return (checked_dir(w, o, false));
 }
 
+/* Keep coordination files outside the loader's include directory. */
+int
+ipsec_overlay_parent(struct work *w, const struct ipsec_overlay *o)
+{
+	struct stat	sb;
+	int		fd;
+
+	if (o == NULL || !in_scope(w) || w->jid != o->jid ||
+	    (fd = scope_dirfd(w, opts.swanctl_dir)) == -1)
+		return (-1);
+	if (!directory(fd, &sb, false) || !same_file(&sb, &o->dirs.swan)) {
+		close(fd);
+		return (-1);
+	}
+	return (fd);
+}
+
 static bool
 private_file(const struct stat *sb)
 {
 
 	return (S_ISREG(sb->st_mode) && sb->st_uid == geteuid() &&
 	    (sb->st_mode & 07777) == 0600 && sb->st_nlink == 1 &&
-	    sb->st_size > 0 && sb->st_size <= OVERLAY_MAX);
+	    sb->st_size > 0 && sb->st_size <= RETIREMENT_MAX);
 }
 
 static bool
@@ -313,7 +342,7 @@ same_version(const struct stat *a, const struct stat *b)
 /* An exclusive reader retains its fd through funlinkat(2). */
 static bool
 snapshot(struct work *w, int dfd, const char *name, struct image *img,
-    int *locked)
+    size_t limit, int *locked)
 {
 	struct stat	 sb;
 	char		*text;
@@ -324,7 +353,7 @@ snapshot(struct work *w, int dfd, const char *name, struct image *img,
 	img->text = NULL;
 	if (fstatat(dfd, name, &img->sb, AT_SYMLINK_NOFOLLOW) != 0)
 		return (errno == ENOENT);
-	if (!private_file(&img->sb))
+	if (!private_file(&img->sb) || (size_t)img->sb.st_size > limit)
 		return (false);
 	fd = openat(dfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK |
 	    (locked != NULL ? O_EXLOCK : O_SHLOCK));
@@ -373,6 +402,7 @@ ipsec_overlay_read(struct work *w, uint32_t reqid, bool transit,
 	o = wcalloc(w, 1, sizeof(*o));
 	o->jid = w->jid;
 	o->jail = w->jail;
+	o->limit = OVERLAY_MAX;
 	conf = wfmt(w, IPSEC_OVERLAY_NAME, reqid);
 	vici = wfmt(w, IPSEC_TRANSIT_NAME, reqid);
 	if ((fd = open_dir(w, &o->dirs, &missing)) == -1)
@@ -387,7 +417,7 @@ ipsec_overlay_read(struct work *w, uint32_t reqid, bool transit,
 	o->name = o->vici ? vici : conf;
 	o->other = o->vici ? conf : vici;
 	ok = !w->oom && missing_file(fd, o->other) &&
-	    snapshot(w, fd, o->name, &o->before, NULL);
+	    snapshot(w, fd, o->name, &o->before, o->limit, NULL);
 	close(fd);
 	if (!ok || w->oom)
 		return ("unsafe or unreadable IPsec overlay file");
@@ -396,13 +426,71 @@ ipsec_overlay_read(struct work *w, uint32_t reqid, bool transit,
 	return (NULL);
 }
 
+/* A private record belongs to the plan's checked configuration directory. */
+static const char *
+receipt_read(struct work *w, const struct ipsec_overlay *plan,
+    uint32_t reqid, const char *name, size_t limit, struct ipsec_overlay **out,
+    const char **text)
+{
+	struct ipsec_overlay	*o;
+	int			 fd;
+	bool			 ok;
+
+	if (plan == NULL || reqid == 0 || reqid > 16383)
+		return ("invalid IPsec private record scope");
+	o = wcalloc(w, 1, sizeof(*o));
+	o->name = name;
+	o->other = plan->other;
+	o->jail = plan->jail;
+	o->jid = plan->jid;
+	o->dirs = plan->dirs;
+	o->receipt = true;
+	o->limit = limit;
+	if (w->oom || (fd = checked_dir(w, o, false)) == -1)
+		return ("cannot check IPsec private record directory");
+	ok = snapshot(w, fd, o->name, &o->before, o->limit, NULL);
+	close(fd);
+	if (!ok || w->oom)
+		return ("unsafe or unreadable IPsec private record");
+	*out = o;
+	*text = o->before.text;
+	return (NULL);
+}
+
+const char *
+ipsec_overlay_clone_read(struct work *w, const struct ipsec_overlay *plan,
+    uint32_t reqid, struct ipsec_overlay **out, const char **text)
+{
+
+	return (receipt_read(w, plan, reqid, wfmt(w, IPSEC_CLONE_NAME, reqid),
+	    OVERLAY_MAX, out, text));
+}
+
+const char *
+ipsec_overlay_fence_read(struct work *w, const struct ipsec_overlay *plan,
+    uint32_t reqid, struct ipsec_overlay **out, const char **text)
+{
+
+	return (receipt_read(w, plan, reqid, wfmt(w, IPSEC_ADDRESS_FENCE, reqid),
+	    OVERLAY_MAX, out, text));
+}
+
+const char *
+ipsec_overlay_retirement_read(struct work *w, const struct ipsec_overlay *plan,
+    uint32_t reqid, struct ipsec_overlay **out, const char **text)
+{
+
+	return (receipt_read(w, plan, reqid,
+	    wfmt(w, IPSEC_RETIREMENT_NAME, reqid), RETIREMENT_MAX, out, text));
+}
+
 static bool
 matches(struct work *w, int dfd, const struct ipsec_overlay *o,
     const struct image *want, int *locked)
 {
 	struct image	got;
 
-	if (!snapshot(w, dfd, o->name, &got, locked))
+	if (!snapshot(w, dfd, o->name, &got, o->limit, locked))
 		return (false);
 	if (got.text == NULL || want->text == NULL)
 		return (got.text == want->text);
@@ -440,9 +528,11 @@ still_here(struct work *w, const struct ipsec_overlay *o, bool retract)
  * error, never on EEXIST. Keep the staged inode's identity for readback.
  */
 static const char *
-create_file(struct work *w, struct ipsec_overlay *o, int dfd, bool undo)
+create_file(struct work *w, struct ipsec_overlay *o, int dfd, int locked,
+    bool undo)
 {
-	struct image	*to;
+	const struct image	*from;
+	struct image		*to;
 	struct stat	 sb;
 	char		 tmp[64];
 	const char	*error;
@@ -450,6 +540,7 @@ create_file(struct work *w, struct ipsec_overlay *o, int dfd, bool undo)
 	ssize_t		 n;
 	int		 fd;
 
+	from = undo ? &o->after : &o->before;
 	to = undo ? &o->before : &o->after;
 	len = strlen(to->text);
 	snprintf(tmp, sizeof(tmp), ".arcana.route.%08x%08x", arc4random(),
@@ -476,8 +567,16 @@ create_file(struct work *w, struct ipsec_overlay *o, int dfd, bool undo)
 	error = "IPsec overlay changed or could not be published";
 	if (!still_here(w, o, false) || (!undo && w->oom) ||
 	    fstatat(dfd, tmp, &sb, AT_SYMLINK_NOFOLLOW) != 0 ||
-	    !same_version(&to->sb, &sb) ||
-	    renameat2(dfd, tmp, dfd, o->name, AT_RENAME_NOREPLACE) != 0)
+	    !same_version(&to->sb, &sb))
+		goto fail;
+	if (from->text == NULL) {
+		if (renameat2(dfd, tmp, dfd, o->name, AT_RENAME_NOREPLACE) != 0)
+			goto fail;
+	} else if (!o->receipt || locked == -1 ||
+	    fstat(locked, &sb) != 0 || !same_version(&from->sb, &sb) ||
+	    fstatat(dfd, o->name, &sb, AT_SYMLINK_NOFOLLOW) != 0 ||
+	    !same_version(&from->sb, &sb) ||
+	    renameat(dfd, tmp, dfd, o->name) != 0)
 		goto fail;
 	o->changed = !undo;
 	/* Rename may change ctime. Only take the new timestamp from
@@ -502,7 +601,7 @@ fail:
 static const char *
 change_file(struct work *w, struct ipsec_overlay *o, bool undo)
 {
-	const struct image	*from;
+	const struct image	*from, *to;
 	struct stat		 sb;
 	const char		*error;
 	int			 dfd, fd, step;
@@ -515,6 +614,7 @@ change_file(struct work *w, struct ipsec_overlay *o, bool undo)
 	 */
 	retract = undo && o->vici && o->before.text == NULL;
 	from = undo ? &o->after : &o->before;
+	to = undo ? &o->before : &o->after;
 	if ((dfd = checked_dir(w, o, retract)) == -1)
 		return ("IPsec overlay directory or VNET changed");
 	fd = -1;
@@ -522,15 +622,15 @@ change_file(struct work *w, struct ipsec_overlay *o, bool undo)
 	if (!matches(w, dfd, o, from, w->dry ? NULL : &fd))
 		goto out;
 	step = step_begin(w, STEP_FILE, from->text == NULL ? "create" :
-	    "remove", "conf.d/%s", o->name);
+	    to->text == NULL ? "remove" : "replace", "conf.d/%s", o->name);
 	if (work_dry(w, step)) {
 		error = NULL;
 		goto out;
 	}
 	if (!undo && w->oom)
 		error = "cannot allocate IPsec overlay change";
-	else if (from->text == NULL)
-		error = create_file(w, o, dfd, undo);
+	else if (to->text != NULL)
+		error = create_file(w, o, dfd, fd, undo);
 	else if (still_here(w, o, retract) && (undo || !w->oom) &&
 	    fstat(fd, &sb) == 0 && same_version(&from->sb, &sb) &&
 	    funlinkat(dfd, o->name, fd, 0) == 0) {
@@ -559,6 +659,32 @@ ipsec_overlay_apply(struct work *w, struct ipsec_overlay *o, const char *text)
 		return ("expected a single IPsec overlay creation or removal");
 	o->after.text = text == NULL ? NULL : wstrdup(w, text);
 	return (change_file(w, o, false));
+}
+
+/*
+ * Retain the verified snapshot through the next transition. A rename
+ * or unlink followed by error still has a checked inverse.
+ */
+const char *
+ipsec_overlay_receipt_write(struct work *w, struct ipsec_overlay *o,
+    const char *text)
+{
+	const char	*e;
+
+	if (o == NULL || !o->receipt || o->changed ||
+	    (text == NULL && o->before.text == NULL) ||
+	    (text != NULL && (*text == '\0' || strlen(text) > o->limit)))
+		return ("invalid IPsec private record transition");
+	o->after.text = text == NULL ? NULL : wstrdup(w, text);
+	if (w->oom)
+		return ("cannot allocate IPsec private record");
+	e = change_file(w, o, false);
+	if (e == NULL && !w->dry) {
+		o->before = o->after;
+		memset(&o->after, 0, sizeof(o->after));
+		o->changed = false;
+	}
+	return (e);
 }
 
 const char *

@@ -12,6 +12,8 @@
 #include <netinet6/nd6.h>
 #include <arpa/inet.h>
 
+#include <openssl/evp.h>
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,13 +60,21 @@ static const enum address_op del_ops[] = {
 	DEL_V6, DEL_LL, DEL_V4, DOWN, DISABLE_V6, AUTO_ON
 };
 
+/* One fixed byte sequence per FIB. The two loopback names and link
+ * indices are in family order, independent of the kernel's dump order. */
+struct fib_routes {
+	uint8_t	 seen;
+	char	 loop[2][IFNAMSIZ];
+	uint8_t	 gateway[2][4];		/* network byte order */
+};
+
 struct ipsec_address_change {
 	struct ipsec_address_link	 link;
 	struct addresses		 addrs;
 	struct address_state		 before, current, next;
 	enum address_op			 last;
 	unsigned			 nfibs;
-	uint8_t				*before_routes, *after_routes;
+	struct fib_routes		*before_routes, *after_routes;
 	bool				 attempted;
 	bool				 remove;
 	bool				 verified;
@@ -272,7 +282,7 @@ read_state(struct work *w, const struct ipsec_address_change *r,
 	    (char *)(uintptr_t)"-a", NULL };
 	unsigned	 flags, id, metric, mtu, fib, tfib;
 	int		 af, bit, family, matches, n;
-	bool		 found, cur, reqid, tunnel, nd6, hasfib, hastfib;
+	bool		 found, cur, reqid, tunnel, nd6, hasfib, hastfib, tagged;
 
 	memset(s, 0, sizeof(*s));
 	if (!same_vnet(w) || !read_private(w, argv, &res))
@@ -280,6 +290,7 @@ read_state(struct work *w, const struct ipsec_address_change *r,
 	text = wstrdup(w, res.out);
 	af = strchr(link->local, ':') == NULL ? AF_INET : AF_INET6;
 	found = cur = reqid = tunnel = nd6 = hasfib = hastfib = false;
+	tagged = false;
 	matches = 0;
 	while ((line = strsep(&text, "\n")) != NULL) {
 		if (*line == '\0')
@@ -303,6 +314,14 @@ read_state(struct work *w, const struct ipsec_address_change *r,
 			continue;
 		}
 		line += strspn(line, " \t");
+		if (cur && link->tag != NULL &&
+		    strncmp(line, "description:", 12) == 0) {
+			if (tagged || line[12] != ' ' ||
+			    strcmp(line + 13, link->tag) != 0)
+				return ("IPsec clone tag changed");
+			tagged = true;
+			continue;
+		}
 		if (strncmp(line, "reqid:", 6) == 0) {
 			if (sscanf(line, "reqid: %u %c", &id, &extra) != 1 ||
 			    (cur ? reqid || id != link->reqid : id == link->reqid))
@@ -369,6 +388,8 @@ read_state(struct work *w, const struct ipsec_address_change *r,
 			hastfib = true;
 		}
 	}
+	if (link->tag != NULL && !tagged)
+		return ("missing IPsec clone tag");
 	if (!found || !reqid || !tunnel || !nd6 || matches != 1 ||
 	    (link->fib != 0 && !hasfib) || (link->tunnelfib != 0 && !hastfib) ||
 	    !link_ioctl(w, link))
@@ -384,9 +405,10 @@ read_state(struct work *w, const struct ipsec_address_change *r,
 
 struct route_read {
 	const struct ipsec_address_change	*r;
+	struct fib_routes			 routes;
 	uint64_t				 rows, total;
 	unsigned				 fib, next_path, paths;
-	uint8_t					 allowed, seen;
+	uint8_t					 allowed;
 	int					 af;
 	bool					 done;
 };
@@ -531,7 +553,7 @@ route_row(struct route_read *s, const ucl_object_t *o)
 	bit = route_bit(s, dst, len);
 	if (bit <= 0)
 		return (bit == 0 && !ours);
-	if ((s->allowed & bit) == 0 || (s->seen & bit) != 0 ||
+	if ((s->allowed & bit) == 0 || (s->routes.seen & bit) != 0 ||
 	    ucl_object_lookup(o, "path") != NULL ||
 	    !route_number(o, "metric", &metric) || metric != 1 ||
 	    !route_number(o, "weight", &weight) || weight != 1 ||
@@ -547,7 +569,15 @@ route_row(struct route_read *s, const ucl_object_t *o)
 	    !ours || index != s->r->link.index ||
 	    strcmp(flags, bit == RT_V4_PEER ? "UH" : "U") != 0)
 		return (false);
-	s->seen |= bit;
+	if (local) {
+		unsigned i = bit == RT_V4_LOCAL ? 0 : 1;
+		uint32_t gateway = htonl(index);
+
+		if (strlcpy(s->routes.loop[i], iface, IFNAMSIZ) >= IFNAMSIZ)
+			return (false);
+		memcpy(s->routes.gateway[i], &gateway, sizeof(gateway));
+	}
+	s->routes.seen |= bit;
 	return (true);
 }
 
@@ -609,7 +639,8 @@ route_mask(unsigned addresses)
  */
 static const char *
 read_routes(struct work *w, const struct ipsec_address_change *r,
-    unsigned addresses, bool require, const uint8_t *expect, uint8_t *save)
+    unsigned addresses, bool require, const struct fib_routes *expect,
+    struct fib_routes *save)
 {
 	struct execres		 res;
 	struct route_read	 scan;
@@ -642,11 +673,12 @@ read_routes(struct work *w, const struct ipsec_address_change *r,
 				return ("IPsec routing table has a conflict or incomplete data");
 		}
 		if (w->oom || !scan.done ||
-		    (require && i == r->link.fib && scan.seen != scan.allowed) ||
-		    (expect != NULL && scan.seen != expect[i]))
+		    (require && i == r->link.fib && scan.routes.seen != scan.allowed) ||
+		    (expect != NULL && memcmp(&scan.routes, &expect[i],
+		    sizeof(scan.routes)) != 0))
 			return ("IPsec connected routes are incomplete or changed");
 		if (save != NULL)
-			save[i] = scan.seen;
+			save[i] = scan.routes;
 	}
 	if (now_us() >= deadline || !same_vnet(w) ||
 	    helper_sysctl_int(w->jid, "net.fibs", &count) != 0 ||
@@ -784,6 +816,8 @@ configure(struct work *w, const struct ipsec_address_change *r,
 	argv[n] = NULL;
 	if (w->oom || !same_vnet(w))
 		return (false);
+	/* ifconfig leaves stdin open until the address change completes. */
+	exec_set_fds(r->link.plan_lock, -1);
 	exec_set_limit(JAIL_READ_SEC);
 	if (!undo)
 		exec_set_watch(JAIL_READ_SEC);
@@ -888,6 +922,7 @@ ipsec_address_prepare(struct work *w, const struct ipsec_address_link *link,
 		return ("out of memory");
 	r->link = *link;
 	r->link.interface = wstrdup(w, link->interface);
+	r->link.tag = wstrdup(w, link->tag);
 	r->link.local = wstrdup(w, link->local);
 	r->link.remote = wstrdup(w, link->remote);
 	r->remove = remove;
@@ -917,6 +952,63 @@ ipsec_address_prepare(struct work *w, const struct ipsec_address_link *link,
 	r->current = r->before;
 	*change = r;
 	return (NULL);
+}
+
+/*
+ * Bind the original job to the complete state accepted by prepare.
+ * Only the digest goes into the host registry. Include all route records,
+ * even empty FIBs and local routes outside the link's own FIB.
+ */
+const char *
+ipsec_address_proof(struct work *w, const struct ipsec_address_change *r,
+    const char *scope)
+{
+	const struct ipsec_address_link	*l = &r->link;
+	unsigned char			 md[EVP_MAX_MD_SIZE];
+	unsigned int			 len;
+	const char			*text;
+	char				*data, *hex;
+	size_t				 i, n, routes;
+
+	if (scope == NULL || w->oom)
+		return (NULL);
+	text = wfmt(w, "arcana ipsec address 2\n%s\n%s %u %u %u %u %u %s %s\n"
+	    "%u %s %s %s\n%u %u %u %u\n", scope, l->interface, l->index,
+	    l->reqid, l->mtu, l->fib, l->tunnelfib, l->local, l->remote,
+	    (unsigned)r->remove, r->addrs.v4_text, r->addrs.v6_text,
+	    r->addrs.ll_text, r->before.addresses, (unsigned)r->before.up,
+	    r->before.nd6, r->nfibs);
+	if (w->oom)
+		return (NULL);
+	n = strlen(text);
+	routes = r->nfibs * sizeof(*r->before_routes);
+	data = wmalloc(w, n + routes);
+	if (w->oom)
+		return (NULL);
+	memcpy(data, text, n);
+	memcpy(data + n, r->before_routes, routes);
+	if (EVP_Digest(data, n + routes, md, &len, EVP_sha256(), NULL) != 1 ||
+	    len != 32)
+		return (NULL);
+	hex = wmalloc(w, 2 * len + 1);
+	if (w->oom)
+		return (NULL);
+	for (i = 0; i < len; i++)
+		snprintf(hex + 2 * i, 3, "%02x", md[i]);
+	return (hex);
+}
+
+const char *
+ipsec_address_unchanged(struct work *w, const struct ipsec_address_change *r,
+    bool undo)
+{
+	const char	*e;
+
+	if ((e = settle(w, r, &r->before, undo)) != NULL ||
+	    (e = read_routes(w, r, r->before.addresses, true,
+	    r->before_routes, NULL)) != NULL)
+		return (e);
+	return (settle(w, r, &r->before, undo));
 }
 
 const char *
@@ -977,9 +1069,5 @@ ipsec_address_finish(struct work *w, const struct ipsec_address_change *saved,
 	r.current = got;
 	if ((e = apply(w, &r, !r.remove, true)) != NULL || w->dry)
 		return (e);
-	if ((e = settle(w, &r, &r.before, true)) != NULL ||
-	    (e = read_routes(w, &r, r.before.addresses, true,
-	    r.before_routes, NULL)) != NULL)
-		return (e);
-	return (settle(w, &r, &r.before, true));
+	return (ipsec_address_unchanged(w, &r, true));
 }

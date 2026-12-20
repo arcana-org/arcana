@@ -2133,6 +2133,25 @@ host_index_known(const char *name, unsigned int *index)
 	return (true);
 }
 
+static bool
+host_removal_absent(const char *name, const char *arg)
+{
+	struct if_nameindex	*names, *p;
+	const char		*err;
+	unsigned int		 index;
+	bool			 absent;
+
+	index = (unsigned int)strtonum(arg, 1, UINT_MAX, &err);
+	if (err != NULL || (names = if_nameindex()) == NULL)
+		return (false);
+	for (p = names; p->if_index != 0 && p->if_name != NULL; p++)
+		if (p->if_index == index || strcmp(p->if_name, name) == 0)
+			break;
+	absent = p->if_index == 0 && p->if_name == NULL;
+	if_freenameindex(names);
+	return (absent && rt_if_unused(index) == 0);
+}
+
 /*
  * What the daemon asks of the interfaces in its own process, answered
  * as text: the same question is put to the helper when it is about a
@@ -2177,6 +2196,9 @@ ifq_text(const char *what, const char *ifname, const char *arg)
 		if (host_index_known(ifname, &index) &&
 		    asprintf(&out, "%u", index) == -1)
 			out = NULL;
+	} else if (strcmp(what, "interface-absent") == 0 && arg != NULL) {
+		if (host_removal_absent(ifname, arg))
+			out = strdup("absent");
 	} else if ((strcmp(what, "ipsec-unused") == 0 ||
 	    strcmp(what, "ipsec-idle") == 0 ||
 	    strcmp(what, "interface-idle") == 0) && arg != NULL) {
@@ -2280,6 +2302,15 @@ if_index_read(struct work *w, const char *name, unsigned int *index)
 		return (false);
 	*index = (unsigned int)n;
 	return (true);
+}
+
+bool
+if_removal_absent(struct work *w, const char *name, unsigned int index)
+{
+	const char *s;
+
+	s = ifq(w, "interface-absent", name, wfmt(w, "%u", index));
+	return (s != NULL && strcmp(s, "absent") == 0);
 }
 
 static unsigned int

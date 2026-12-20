@@ -961,6 +961,7 @@ undo_forget(struct qjob *j)
 {
 	int	i;
 
+	ipsec_route_release(j->ipsec_change.route);
 	if (j->l2_change.geneve_locked) {
 		close(j->l2_change.geneve_lock);
 		j->l2_change.geneve_locked = false;

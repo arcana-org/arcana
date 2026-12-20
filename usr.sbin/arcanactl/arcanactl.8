@@ -4048,12 +4048,17 @@ also requires the watch and installed child to verify before restoring
 the addresses.
 The agent suspends the endpoint watch before changing the live interface.
 A verified confirmation or rollback releases the suspension.
-After an interruption or a refused inverse, the interface may still be up
-with only some addresses installed.
-The suspended watch blocks automatic endpoint updates and new address
-jobs for this binding, including after restart.
-Inspect the interface, aliases, routes, IPv6 flags, installed child
-and FIBs, and resolve any partial changes before revoking the watch with
+If a managed clone's job was interrupted before its first address
+helper could start, use
+.Fl n Fl s
+to preview the same operation with the same canonical addresses.
+The agent verifies the original watch registry, clone, addresses and
+routes before allowing a retry.
+If a helper could have started, the suspended watch blocks automatic
+endpoint updates and further address jobs for that binding.
+Wait for any outstanding helper and inspect the interface, aliases,
+routes, IPv6 flags, installed child and FIBs.
+Resolve partial changes before revoking the watch with
 .Cm route-unwatch .
 Confirm a fresh
 .Cm route-watch
@@ -4106,8 +4111,9 @@ first.
 Start the agent with
 .Fl -ipsec-owner
 before staging.
-This agent process must have created the tagged clone and verified a
-successful unload through the same VICI daemon.
+Initial retirement requires a tagged clone with recorded ownership
+and a successful unload verified by this agent through the same VICI
+daemon.
 .Pp
 Use the original VNET selection.
 The interface must be down, idle and without addresses.
@@ -4134,9 +4140,12 @@ Authorization is held in the running agent and tied to the VICI
 daemon process.
 Keep exclusive control of the interface name throughout the job,
 since the kernel checks and destruction are separate operations.
-An ambiguous destroy requires manual recovery.
-Inspect the interface, staged file and kernel state before repairing
-or retrying.
+If retirement is interrupted after the private record is written,
+boot skips this reqid.
+Repeat the preview with the original VNET, tuple and ownership approval.
+When Arcana verifies that the clone, index, related routes and IPsec
+state are absent, confirmation finishes file-only cleanup.
+A clone that is still present or conflicting state requires inspection.
 .It Cm ipsec route-sync Ar conn child interface Cm reqid Ar n
 Set only the live tunnel ends from the established IKE SA with the
 matching installed ESP child.

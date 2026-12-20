@@ -10874,6 +10874,14 @@ if [ "$#" = 1 ] && [ "$1" = -a ]; then
 	[ -e ipsec-current ] || exit 0
 	set -- $(cat ipsec-current)
 	[ "$#" = 5 ] || exit 1
+	if [ -e replace-boot-receipt ] && [ -f ipsec-tag ]; then
+		receipt=swanctl/conf.d/.arcana.clone.77
+		if grep -q " 17 77 1380 0 2 $(cat ipsec-tag)$" "$receipt"; then
+			(umask 077; echo '# replaced' > "$receipt.new")
+			mv "$receipt.new" "$receipt"
+			rm replace-boot-receipt
+		fi
+	fi
 	if [ -e activated ]; then
 		echo "ipsec7: flags=8011<UP,POINTOPOINT,MULTICAST> metric 0 mtu $3"
 	else
@@ -10895,7 +10903,12 @@ case "$*" in
 		printf '84 78 1350 0 0' > ipsec-current
 		exit 1
 	fi
-	printf '17 0 1400 0 0' > ipsec-current ;;
+	printf '17 0 1400 0 0' > ipsec-current
+	if [ -f pause-create ]; then
+		echo ready > creation
+		while [ -f pause-create ]; do sleep 0.05; done
+		echo released > creation
+	fi ;;
 'ipsec7 description arcana-'*' reqid 77 mtu 1380 fib 0 tunnelfib 2 down')
 	[ "$#" = 12 ] && [ "$(cat ipsec-current)" = '17 0 1400 0 0' ] &&
 	    [ ! -e ipsec-tag ] || exit 1
@@ -10909,7 +10922,12 @@ case "$*" in
 'ipsec7 destroy')
 	[ "$#" = 2 ] && [ -f ipsec-current ] || exit 1
 	[ ! -f refuse-destroy ] || exit 0
-	rm -f ipsec-current ipsec-tag ;;
+	if [ -f pause-destroy ]; then
+		echo ready > destroying
+		while [ -f pause-destroy ]; do sleep 0.05; done
+	fi
+	rm -f ipsec-current ipsec-tag
+	echo released > destroying ;;
 *) exit 1 ;;
 esac
 EOF
@@ -11184,6 +11202,7 @@ ipsec_transit_fixture()
 		ipsec_stage_fixture
 	fi
 	stage=swanctl/conf.d/arcana.route.77.vici
+	receipt=swanctl/conf.d/.arcana.clone.77
 	cp conns gre-loaded
 	ipsec_route_sa
 	cp gre-loaded conns
@@ -11252,8 +11271,13 @@ ipsec_transit_overlay()
 /connections/transit/version 2
 EOF
 	atf_check -o file:wanted env LC_ALL=C sort fields
-	atf_check -o inline:'arcana.route.77.vici\nedge.conf\nindependent.conf\n' \
-	    env LC_ALL=C ls -A swanctl/conf.d
+	: > plan-files
+	if grep -qx '# arcana managed clone' "$stage"; then
+		atf_check -o match:'^# arcana clone 1 ' cat "$receipt"
+		printf '%s\n' .arcana.clone.77 >> plan-files
+	fi
+	printf '%s\n' arcana.route.77.vici edge.conf independent.conf >> plan-files
+	atf_check -o file:plan-files env LC_ALL=C ls -A swanctl/conf.d
 }
 
 # Simulate the operator loading a second IKE without touching the GRE
@@ -11488,7 +11512,10 @@ ipsec_route_transit_sync_head()
 }
 ipsec_transit_active()
 {
-	ipsec_transit_fixture existing
+	ipsec_transit_fixture "${1:-existing}"
+	if [ "${1:-}" = prepare ]; then
+		transit_route="$transit_route mtu 1380 fib 0 tunnelfib 2"
+	fi
 	sync="ipsec route-sync transit internet ipsec7 reqid 77"
 	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $transit_route
 	ipsec_transit_loaded
@@ -11847,13 +11874,15 @@ ipsec_boot_save()
 
 ipsec_address_fixture()
 {
-	ipsec_transit_active
+	ipsec_transit_active "${1:-existing}"
 	cfg="transit internet ipsec7 reqid 77"
 	address="ipsec route-address $cfg inet 10.77.0.0/31 inet6 2001:db8:77::/127 linklocal fe80::1/64"
 	unaddress="ipsec route-unaddress $cfg inet 10.77.0.0/31 inet6 2001:db8:77::/127 linklocal fe80::1/64"
-	atf_check -o match:'done' "$JGC" -s -c "$SOCK" ipsec route-watch $cfg
-	cp ipsec-watch.conf enrolled
-	cp tunnel bound
+	if [ "${1:-}" = prepare ]; then
+		printf '\ttunnel inet 100.64.1.2 --> 192.0.2.9\n' > tunnel
+	else
+		atf_check -o match:'done' "$JGC" -s -c "$SOCK" ipsec route-watch $cfg
+	fi
 	printf '17 77 1380 0 2' > ipsec-current
 	mv fake-helper old-helper
 	cat > fake-helper <<'SCRIPT'
@@ -11875,17 +11904,23 @@ row()
 fib=$1
 if [ "$fib" = 0 ]; then
 	[ ! -f addr4 ] || {
-		row 10.77.0.0 1 UHS lo0 32
+		loop=lo0
+		[ ! -f other-loop ] || loop=lo2
+		row 10.77.0.0 1 UHS "$loop" 32
 		row 10.77.0.1 17 UH ipsec7 32
 	}
 fi
 [ "$fib" != 3 ] || [ ! -f conflict-route ] ||
     row 10.77.0.0/31 2 U em0 31
+[ "$fib" != 3 ] || [ ! -f extra-local ] ||
+    row 10.77.0.0 1 UHS lo0 32
 echo '#family 6'
 if [ "$fib" = 0 ]; then
 	[ ! -f addrll ] || row 'fe80::%ipsec7/64' 17 U ipsec7 64
 	[ ! -f addr6 ] || {
-		row 2001:db8:77:: 1 UHS lo0 128
+		index=1
+		[ ! -f other-link ] || index=3
+		row 2001:db8:77:: "$index" UHS lo0 128
 		row 2001:db8:77::/127 17 U ipsec7 127
 	}
 fi
@@ -11894,6 +11929,15 @@ SCRIPT
 	cat > fake-ifconfig <<'SCRIPT'
 #!/bin/sh
 if [ "$*" = -a ]; then
+	if [ -f fail-armed ] && ! cmp -s prior-prepared ipsec-watch.conf &&
+	    grep -q 'prepared-' ipsec-watch.conf; then
+		mv fail-armed fail-watch-directory-sync
+	fi
+	if [ -f pause-prepared ] && grep -q 'prepared-' ipsec-watch.conf; then
+		echo ready > prepared-read
+		while [ -f pause-prepared ]; do sleep 0.05; done
+		echo released > prepared-read
+	fi
 	echo 'wan0: flags=1<UP> metric 0 mtu 1500'
 	if [ -f moved-wan ]; then
 		echo '	inet 100.64.1.62 netmask 0xffffff00'
@@ -11913,10 +11957,12 @@ if [ "$*" = -a ]; then
 		status="$status,RUNNING"
 	fi
 	printf 'ipsec7: flags=%x<%s> metric 0 mtu 1380\n' "$flags" "$status"
+	[ ! -f ipsec-tag ] || printf '\tdescription: %s\n' "$(cat ipsec-tag)"
 	cat tunnel
 	echo '	reqid: 77'
 	echo '	tunnelfib: 2'
 	nd6=2049
+	[ ! -f no-stable ] || nd6=1
 	[ ! -f ifdisabled ] || nd6=$((nd6 + 8))
 	[ ! -f autoll ] || nd6=$((nd6 + 32))
 	[ ! -f bad-nd6 ] || nd6=$((nd6 + 2))
@@ -11929,9 +11975,16 @@ fi
 if [ -f pause-address ] && [ ! -f address-start-watch ]; then
 	cp ipsec-watch.conf address-start-watch || exit 1
 fi
+if [ -f pause-first ]; then
+	echo ready > first-write
+	while [ -f pause-first ]; do sleep 0.05; done
+	echo released > first-write
+fi
 echo "$*" >> writes
 case "$*" in
-'ipsec7 inet6 -auto_linklocal') rm -f autoll ;;
+'ipsec7 inet6 -auto_linklocal')
+	rm -f autoll
+	[ ! -f replace-after-write ] || echo 'different clone' > ipsec-tag ;;
 'ipsec7 inet6 -ifdisabled') rm -f ifdisabled ;;
 'ipsec7 inet6 -auto_linklocal -ifdisabled') rm -f autoll ifdisabled ;;
 'ipsec7 inet 10.77.0.0 10.77.0.1 netmask 255.255.255.254 alias')
@@ -11946,7 +11999,9 @@ case "$*" in
 'ipsec7 inet6 2001:db8:77::/127 alias')
 	printf '	inet6 2001:db8:77:: prefixlen 127\n' > addr6
 	[ ! -f fail-write ] || { rm fail-write; exit 1; } ;;
-'ipsec7 inet6 2001:db8:77:: -alias') rm -f addr6 ;;
+'ipsec7 inet6 2001:db8:77:: -alias')
+	rm -f addr6
+	[ ! -f replace-on-undo ] || echo 'different clone' > ipsec-tag ;;
 'ipsec7 inet6 fe80::1%ipsec7 -alias') rm -f addrll ;;
 'ipsec7 inet 10.77.0.0 -alias') rm -f addr4 ;;
 'ipsec7 up') touch up ;;
@@ -11962,6 +12017,11 @@ esac
 SCRIPT
 	chmod +x fake-helper address-routes fake-ifconfig
 	touch autoll ifdisabled
+	if [ "${1:-}" = prepare ]; then
+		atf_check -o match:'done' "$JGC" -s -c "$SOCK" ipsec route-watch $cfg
+	fi
+	cp ipsec-watch.conf enrolled
+	cp tunnel bound
 	: > writes
 }
 
@@ -11972,6 +12032,286 @@ ipsec_address_pending()
 	tab=$(printf '\t')
 	atf_check -o match:"${tab}addressing-[0-9a-f]{32}$" cat "$1"
 	atf_check -o file:enrolled sed -E "s/${tab}addressing-[0-9a-f]{32}\$//" "$1"
+}
+
+# Interrupt this fixture's foreground agent with a helper still outstanding.
+ipsec_address_interrupt()
+{
+	local pid status
+
+	wait_match '^ready$' cat "$1" || atf_fail "did not reach $1"
+	pid=$(cat daemon.pid)
+	kill -KILL "$pid" || atf_fail "could not interrupt the fixture agent"
+	status=0
+	wait "$pid" 2>/dev/null || status=$?
+	[ "$status" = 137 ] || atf_fail "unexpected fixture agent status $status"
+	rm -f daemon.pid s.sock
+}
+
+atf_test_case ipsec_address_prepared cleanup
+ipsec_address_prepared_head()
+{
+	atf_set descr "Retry only an identical managed IPsec change interrupted before the first helper"
+}
+ipsec_address_prepared_body()
+{
+	local cfg address unaddress op different tab drift fence verb
+
+	DAEMON_ARGS="--ipsec-watch 1 --ipsec-vici off"
+	ipsec_address_fixture prepare
+	fence="${receipt%/*}/.arcana.address.77"
+	cp "$receipt" original-receipt
+	cp "$stage" original-plan
+	printf -- '-\tother\tchild\tipsec8\t78\t%064d\n' 0 >> ipsec-watch.conf
+	cp ipsec-watch.conf enrolled
+	tab=$(printf '\t')
+	for op in "$address" "$unaddress"; do
+		: > writes
+		rm -f prepared-read
+		touch pause-prepared
+		atf_check -o ignore "$JGC" -s -q -W 30 -c "$SOCK" $op
+		ipsec_address_interrupt prepared-read
+		rm pause-prepared
+		wait_match '^released$' cat prepared-read || atf_fail "read still outstanding"
+		atf_check test ! -e "$fence"
+		atf_check -o empty cat writes
+		atf_check -o match:"${tab}prepared-[0-9a-f]{32}-[0-9a-f]{64}$" \
+		    -o not-match:'10\.77\.|2001:db8|fe80:|\.invalid|100\.64\.' cat ipsec-watch.conf
+		cp ipsec-watch.conf prepared
+		start_daemon
+		wait_match 'IPsec ipsec7: automatic tunnel reconciliation failed' cat daemon.out ||
+		    atf_fail "watch did not detect the interruption"
+		if [ "$op" = "$address" ]; then
+			different=$(echo "$address" | sed 's/fe80::1/fe80::2/')
+			atf_check -s exit:1 -o match:'prepared IPsec' "$JGC" -s -c "$SOCK" $different
+			atf_check -s exit:1 -o ignore "$JGC" -s -c "$SOCK" $unaddress
+			touch no-stable
+			atf_check -s exit:1 -o match:'prepared IPsec' "$JGC" -s -c "$SOCK" $op
+			rm no-stable
+			mv "$receipt" missing
+			atf_check -s exit:1 -o match:'clone receipt' "$JGC" -s -c "$SOCK" $op
+			mv missing "$receipt"
+			atf_check cmp prepared ipsec-watch.conf
+			sed -E 's/prepared-[0-9a-f]{32}-/prepared-00000000000000000000000000000000-/' \
+			    prepared > ipsec-watch.conf
+			cp ipsec-watch.conf replaced
+			atf_check -s exit:1 -o match:'prepared IPsec' "$JGC" -s -c "$SOCK" $op
+			atf_check cmp replaced ipsec-watch.conf
+			cp prepared ipsec-watch.conf
+		else
+			# An extra local route is valid on its own, but was not
+			# in the original snapshot of the non-primary FIB.
+			for drift in extra-local other-loop other-link; do
+				touch "$drift"
+				atf_check -s exit:1 -o match:'prepared IPsec' \
+				    "$JGC" -s -c "$SOCK" $op
+				rm "$drift"
+			done
+		fi
+		atf_check -o match:'retry' -o not-match:'would fail' "$JGC" -n -s -c "$SOCK" $op
+		atf_check cmp prepared ipsec-watch.conf
+		atf_check -o empty cat writes
+		# Equivalent IPv6 spelling still names the same operation.
+		atf_check -o match:'done' "$JGC" -s -c "$SOCK" \
+		    $(echo "$op" | sed 's/fe80::1/fe80:0::1/')
+		atf_check cmp enrolled ipsec-watch.conf
+		atf_check test ! -e "$fence"
+		atf_check cmp original-receipt "$receipt"
+		atf_check cmp original-plan "$stage"
+		atf_check cmp bound tunnel
+		atf_check cmp active sas
+		atf_check cmp loaded conns
+		atf_check -o not-match:'load|initiate|terminate' cat reads
+		if [ "$op" = "$address" ]; then
+			atf_check test -f addr4
+			atf_check test -f addrll
+			atf_check test -f addr6
+			atf_check test -f up
+		else
+			atf_check test ! -f addr4
+			atf_check test ! -f addrll
+			atf_check test ! -f addr6
+			atf_check test ! -f up
+		fi
+	done
+
+	# Even if the interface still looks pristine, this helper could
+	# finish writing after restart. Its marker must refuse any retry.
+	: > writes
+	touch pause-first
+	atf_check -o ignore "$JGC" -s -q -W 30 -c "$SOCK" $address
+	ipsec_address_interrupt first-write
+	atf_check -s not-exit:0 -o empty -e ignore \
+	    lockf -kn -t 0 swanctl/.arcana-address.77.lock /usr/bin/true
+	ipsec_address_pending ipsec-watch.conf
+	atf_check -o match:'^# arcana address 1 [0-9a-f]{32}$' cat "$fence"
+	cp ipsec-watch.conf pending-watch
+	# A different Agent can have a valid earlier copy of the watch.
+	# The scoped transit plan still has an unresolved address helper.
+	mkdir separate
+	cp enrolled separate/registry
+	DAEMON_ARGS="--ipsec-watch 1 --ipsec-vici off"
+	DAEMON_ARGS="$DAEMON_ARGS --ipsec-watch-file $(pwd)/separate/registry"
+	DAEMON_ARGS="$DAEMON_ARGS --ipsec-owner host:$(sha256 -q "$stage")"
+	start_daemon
+	atf_check -o save:alternate-preview "$JGC" -n -s -c "$SOCK" $address
+	atf_check cmp enrolled separate/registry
+	# An agent without a watch row must also honor the shared fence.
+	mv separate/registry separate/old-registry
+	for verb in route-stop route-unload; do
+		atf_check -o match:'IPsec address change needs inspection' \
+		    "$JGC" -n -s -c "$SOCK" ipsec "$verb" $cfg
+	done
+	atf_check -o empty cat writes
+	stop_daemon
+	DAEMON_ARGS="--ipsec-watch 1 --ipsec-vici off"
+	start_daemon
+	atf_check -s exit:1 -o match:'needs inspection' "$JGC" -s -c "$SOCK" $address
+	atf_check -o empty cat writes
+	atf_check test -f autoll
+	atf_check cmp pending-watch ipsec-watch.conf
+	rm pause-first
+	wait_match '^released$' cat first-write || atf_fail "write still outstanding"
+	wait_match 'inet6 -auto_linklocal' cat writes || atf_fail "helper did not finish"
+	atf_check cmp pending-watch ipsec-watch.conf
+	stop_daemon
+	atf_check -o match:'IPsec address fence.*another watch registry' cat alternate-preview
+}
+ipsec_address_prepared_cleanup()
+{
+	rm -f pause-prepared pause-first
+	stop_daemon
+}
+
+atf_test_case ipsec_address_barrier cleanup
+ipsec_address_barrier_head()
+{
+	atf_set descr "Both suspension phases must be durable before any live write"
+}
+ipsec_address_barrier_body()
+{
+	local cfg address unaddress
+
+	export FAKE_IPSEC_WATCH_SYNC=yes
+	ipsec_address_fixture prepare
+	touch fail-watch-directory-sync
+	atf_check -s exit:1 -o match:'directory sync failed' "$JGC" -s -c "$SOCK" $address
+	atf_check -o empty cat writes
+	atf_check -o match:'prepared-' cat ipsec-watch.conf
+	cp ipsec-watch.conf alternate
+	stop_daemon
+	DAEMON_ARGS="--ipsec-watch-file $(pwd)/alternate" start_daemon
+	atf_check -s exit:1 -o match:'prepared IPsec' "$JGC" -s -c "$SOCK" $address
+	atf_check cmp ipsec-watch.conf alternate
+	stop_daemon
+	DAEMON_ARGS="" start_daemon
+	cp ipsec-watch.conf prior-prepared
+	touch fail-armed
+	atf_check -s exit:1 -o match:'directory sync failed' "$JGC" -s -c "$SOCK" $address
+	ipsec_address_pending ipsec-watch.conf
+	atf_check -s exit:1 -o match:'needs inspection' "$JGC" -s -c "$SOCK" $address
+	atf_check -o empty cat writes
+	atf_check test -f autoll
+}
+ipsec_address_barrier_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_address_tag cleanup
+ipsec_address_tag_head()
+{
+	atf_set descr "A clone tag change between forward or inverse helpers stops all further writes"
+}
+ipsec_address_tag_body()
+{
+	local cfg address unaddress id
+
+	ipsec_address_fixture prepare
+	cp ipsec-tag ours
+	touch replace-after-write
+	atf_check -s exit:1 -o ignore "$JGC" -s -c "$SOCK" $address
+	atf_check -o inline:'ipsec7 inet6 -auto_linklocal\n' cat writes
+	ipsec_address_pending ipsec-watch.conf
+	atf_check test ! -f addr4
+	atf_check test -f ifdisabled
+
+	rm replace-after-write
+	cp ours ipsec-tag
+	touch autoll
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" ipsec route-unwatch $cfg
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" ipsec route-watch $cfg
+	atf_check -o save:queued "$JGC" -s -q -W 30 -c "$SOCK" $address
+	id=$(queued_id queued)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs || atf_fail "address not active"
+	: > writes
+	touch replace-on-undo
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'clone tag' "$JGC" -c "$SOCK" job -w "$id"
+	atf_check -o inline:'ipsec7 inet6 2001:db8:77:: -alias\n' cat writes
+	atf_check test ! -f addr6
+	atf_check test -f addrll
+	atf_check test -f addr4
+	ipsec_address_pending ipsec-watch.conf
+}
+ipsec_address_tag_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_address_overlap cleanup
+ipsec_address_overlap_head()
+{
+	atf_set descr "Another agent cannot revoke or take over a live IPsec address change"
+}
+ipsec_address_overlap_body()
+{
+	local cfg address unaddress id primary
+
+	DAEMON_ARGS="--ipsec-watch 30 --ipsec-vici off"
+	ipsec_address_fixture prepare
+	atf_check -o inline:'600 1 0\n600 1 0\n' stat -f '%Lp %l %z' \
+	    .arcana-watch.*.lock swanctl/.arcana-address.77.lock
+	ln swanctl/.arcana-address.77.lock sibling
+	atf_check -s exit:1 -o match:'IPsec binding' "$JGC" -s -c "$SOCK" $address
+	atf_check -o empty cat writes
+	atf_check cmp enrolled ipsec-watch.conf
+	rm sibling
+	printf -- '-\tother\tchild\tipsec8\t78\t%064d\n' 0 >> ipsec-watch.conf
+	atf_check -o save:queued "$JGC" -s -q -W 60 -c "$SOCK" $address
+	id=$(queued_id queued)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs || atf_fail "address not active"
+	cp ipsec-watch.conf in-flight
+	mv daemon.pid primary.pid
+	mv s.sock primary.sock
+	primary="unix:$(pwd)/primary.sock"
+	: > writes
+	start_daemon
+	atf_check -s exit:1 -o match:'IPsec binding' "$JGC" -s -c "$SOCK" ipsec route-unwatch $cfg
+	atf_check cmp in-flight ipsec-watch.conf
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" ipsec route-unwatch other child ipsec8 reqid 78
+	ipsec_address_pending ipsec-watch.conf
+	stop_daemon
+	mkdir isolated
+	cp enrolled isolated/alternate
+	DAEMON_ARGS="--ipsec-watch 30 --ipsec-vici off --ipsec-watch-file $(pwd)/isolated/alternate" start_daemon
+	atf_check -s exit:1 -o match:'IPsec binding' "$JGC" -s -c "$SOCK" $unaddress
+	atf_check -o empty cat writes
+	atf_check cmp enrolled isolated/alternate
+	atf_check -o match:'done' "$JGC" -c "$primary" job -w "$id"
+	atf_check cmp enrolled ipsec-watch.conf
+	atf_check -o match:'done' "$JGC" -s -c "$SOCK" $unaddress
+	atf_check test ! -f addr4
+	atf_check test ! -f addr6
+	atf_check test ! -f up
+}
+ipsec_address_overlap_cleanup()
+{
+	stop_daemon
+	if [ -f primary.pid ]; then
+		mv primary.pid daemon.pid
+		stop_daemon
+	fi
 }
 
 atf_test_case ipsec_address_job cleanup
@@ -12387,6 +12727,52 @@ ipsec_transit_storage_cleanup()
 	stop_daemon
 }
 
+atf_test_case ipsec_transit_receipt_sync cleanup
+ipsec_transit_receipt_sync_head()
+{
+	atf_set descr "Roll back committed receipt changes after a directory sync failure"
+}
+ipsec_transit_receipt_sync_body()
+{
+	local create
+
+	export FAKE_IPSEC_CLONE_SYNC=yes
+	ipsec_transit_fixture prepare
+	create="$transit_route mtu 1380 fib 0 tunnelfib 2"
+	touch swanctl/conf.d/fail-clone-create-sync
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -p -s -c "$SOCK" $create
+	atf_check test ! -e swanctl/conf.d/fail-clone-create-sync
+	atf_check test ! -e "$stage"
+	atf_check test ! -e "$receipt"
+	atf_check test ! -e ipsec-current
+	atf_check -o empty cat writes
+
+	atf_check -o match:'done' "$JGC" -p -s -c "$SOCK" $create
+	cp "$stage" original-stage
+	cp "$receipt" original-receipt
+	cp ipsec-tag original-tag
+	: > writes
+	touch swanctl/conf.d/fail-clone-remove-sync
+	atf_check -s exit:1 -o ignore -e ignore "$JGC" -s -c "$SOCK" $transit_remove
+	atf_check test ! -e swanctl/conf.d/fail-clone-remove-sync
+	atf_check cmp original-stage "$stage"
+	atf_check cmp original-receipt "$receipt"
+
+	touch swanctl/conf.d/replace-clone-during-sync
+	atf_check -s exit:1 -o match:'IPsec clone receipt rollback incomplete' \
+	    "$JGC" -s -c "$SOCK" $transit_remove
+	atf_check test ! -e "$stage"
+	atf_check -o inline:'# external\n' cat "$receipt"
+	atf_check cmp original-tag ipsec-tag
+	atf_check -o inline:'17 77 1380 0 2' cat ipsec-current
+	atf_check -o empty cat writes
+	ipsec_transit_kept
+}
+ipsec_transit_receipt_sync_cleanup()
+{
+	stop_daemon
+}
+
 atf_test_case ipsec_transit_gate cleanup
 ipsec_transit_gate_head()
 {
@@ -12551,6 +12937,9 @@ ipsec_transit_interrupted_body()
 	atf_check -o inline:'17 77 1380 0 2' cat ipsec-current
 	atf_check -o match:'^arcana-[0-9a-f]{32}$' cat ipsec-tag
 	cp ipsec-tag original-tag
+	atf_check -o inline:'600\n' stat -f '%Lp' "$receipt"
+	atf_check -o match:" 17 77 1380 0 2 $(cat original-tag)$" cat "$receipt"
+	cp "$receipt" original-receipt
 	# Interrupt only this case's foreground agent. A normal shutdown
 	# would cancel its pending job and roll the clone back.
 	pid=$(cat daemon.pid)
@@ -12565,18 +12954,151 @@ ipsec_transit_interrupted_body()
 	atf_check -o empty cat writes
 	atf_check test ! -e "$stage"
 	start_daemon
-	atf_check -o match:'would fail: IPsec interface already exists' \
+	atf_check -o match:'would fail: .*clone receipt' \
 	    "$JGC" -n -p -s -c "$SOCK" $create
-	atf_check -s exit:1 -o match:'IPsec interface already exists' \
+	atf_check -s exit:1 -o match:'clone receipt' \
 	    "$JGC" -p -s -c "$SOCK" $create
 	atf_check -o empty cat writes
 	atf_check -o inline:'17 77 1380 0 2' cat ipsec-current
 	atf_check cmp original-tag ipsec-tag
+	# Even an absent interface does not settle an unfinished publication.
+	mv ipsec-current retained
+	atf_check -s exit:1 -o match:'clone receipt' \
+	    "$JGC" -p -s -c "$SOCK" $create
+	atf_check -o empty cat writes
+	atf_check cmp original-receipt "$receipt"
 	atf_check test ! -e "$stage"
 	atf_check test ! -e ipsec-watch.conf
 	ipsec_transit_kept
 }
 ipsec_transit_interrupted_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case ipsec_transit_raw_interrupted cleanup
+ipsec_transit_raw_interrupted_head()
+{
+	atf_set descr "A crash during bare clone creation retains intent without claiming the raw interface"
+}
+ipsec_transit_raw_interrupted_body()
+{
+	local create pid status
+
+	ipsec_transit_fixture prepare
+	create="$transit_route mtu 1380 fib 0 tunnelfib 2"
+	touch pause-create
+	atf_check -o ignore "$JGC" -p -s -q -W 30 -c "$SOCK" $create
+	wait_match '^ready$' cat creation ||
+	    atf_fail "the fixture did not create a raw clone"
+	atf_check -o inline:'17 0 1400 0 0' cat ipsec-current
+	atf_check -o match:' 0 77 1380 0 2 arcana-[0-9a-f]{32}$' cat "$receipt"
+	atf_check test ! -e ipsec-tag
+	atf_check test ! -e "$stage"
+
+	pid=$(cat daemon.pid)
+	kill -KILL "$pid" || atf_fail "could not interrupt the fixture agent"
+	status=0
+	wait "$pid" 2>/dev/null || status=$?
+	[ "$status" = 137 ] || atf_fail "unexpected fixture agent status $status"
+	rm -f daemon.pid s.sock pause-create
+	wait_match '^released$' cat creation ||
+	    atf_fail "the fixture helper did not return"
+	atf_check -o inline:'ipsec7 create\n' cat writes
+
+	: > reads
+	ipsec_boot_run exit:0
+	start_daemon
+	atf_check -s exit:1 -o match:'clone receipt' \
+	    "$JGC" -p -s -c "$SOCK" $create
+	atf_check -o inline:'17 0 1400 0 0' cat ipsec-current
+	atf_check test ! -e ipsec-tag
+	atf_check test ! -e "$stage"
+	atf_check -o empty cat writes
+	ipsec_transit_kept
+}
+ipsec_transit_raw_interrupted_cleanup()
+{
+	rm -f pause-create
+	stop_daemon
+}
+
+atf_test_case ipsec_transit_retirement_record cleanup
+ipsec_transit_retirement_record_head()
+{
+	atf_set descr "A recorded IPsec retirement blocks boot recreation and plan reuse"
+}
+ipsec_transit_retirement_record_body()
+{
+	local create record args retire id
+
+	ipsec_transit_fixture prepare
+	create="$transit_route mtu 1380 fib 0 tunnelfib 2"
+	ipsec_boot_save
+	record=swanctl/conf.d/.arcana.retire.77
+	(umask 077; { printf '# arcana retire 1\n'; cat "$receipt" "$stage"; } > "$record")
+	cp "$record" saved-retirement
+	cp "$receipt" saved-receipt
+
+	ipsec_boot_run exit:0
+	atf_check -o match:'reqid 77.*pending retirement' cat boot.err
+	atf_check -o empty cat writes
+	atf_check test ! -e ipsec-current
+	atf_check cmp saved-retirement "$record"
+	atf_check cmp saved-overlay "$stage"
+	atf_check cmp saved-receipt "$receipt"
+
+	# The normal reservation has been withdrawn. Another job cannot
+	# publish it, even after an interrupted cleanup of the clone receipt.
+	mv "$stage" withdrawn
+	mv "$receipt" removed-receipt
+	DAEMON_ARGS="--ipsec-owner host:$(sha256 -q withdrawn) --ipsec-vici off" start_daemon
+	cp boot-before rc.conf
+	args="ipsec route-transit transit internet ipsec7 reqid 77"
+	atf_check -o match:'IPsec retirement pending' "$JGC" -n -s -c "$SOCK" \
+	    $args $transit_ends $transit_ids $transit_ts mtu 1380 fib 0 tunnelfib 2
+	atf_check test ! -e "$stage"
+	atf_check test ! -e "$receipt"
+	atf_check -o empty cat writes
+	atf_check cmp saved-retirement "$record"
+
+	retire="ipsec route-retire transit internet ipsec7 reqid 77"
+	atf_check -o match:'invalid IPsec retirement record' "$JGC" -n -s -c "$SOCK" $retire
+	(umask 077; { printf '# arcana retire 1 %032d\n' 0; cat removed-receipt withdrawn; } > "$record")
+	cp "$record" checked-retirement
+	# The private file carries a complete plan after both originals have
+	# gone. Stop at the disabled daemon guard, before any daemon query.
+	atf_check -o match:'exclusive IPsec control requires the default socket' \
+	    "$JGC" -n -s -c "$SOCK" $retire
+	atf_check cmp checked-retirement "$record"
+	cp -p withdrawn "$stage"
+	atf_check -o match:'retirement plan reappeared without its clone receipt' \
+	    "$JGC" -n -s -c "$SOCK" $retire
+	printf '# different\n' >> "$stage"
+	atf_check -o match:'retirement record differs from the staged plan' \
+	    "$JGC" -n -s -c "$SOCK" $retire
+	atf_check cmp checked-retirement "$record"
+	atf_check -o empty cat writes
+
+	# A separate boot process must honor a timed job's private plan lock.
+	mv "$record" retired-fixture
+	cp -p withdrawn "$stage"
+	cp -p removed-receipt "$receipt"
+	atf_check -o save:queued "$JGC" -q -s -W 30 -c "$SOCK" $transit_remove
+	id=$(queued_id queued)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the IPsec withdrawal did not wait for confirmation"
+	: > reads
+	ipsec_boot_run not-exit:0
+	atf_check -o match:'IPsec boot plan is busy' cat boot.err
+	atf_check -o empty cat writes
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'cancelled.*undone' "$JGC" -c "$SOCK" job -w "$id"
+	atf_check cmp withdrawn "$stage"
+	atf_check cmp removed-receipt "$receipt"
+}
+
+ipsec_transit_retirement_record_cleanup()
 {
 	stop_daemon
 }
@@ -12616,6 +13138,7 @@ ipsec_route_transit_boot_body()
 	atf_check test ! -e "$stage"
 	atf_check test ! -e ipsec-current
 	atf_check test ! -e ipsec-tag
+	atf_check test ! -e "$receipt"
 	atf_check -o inline:'create\ndescription\ndestroy\n' awk '{print $2}' writes
 	ipsec_prepare_unchanged
 	ipsec_boot_save
@@ -12626,7 +13149,20 @@ ipsec_route_transit_boot_body()
 	atf_check test ! -e ipsec-current
 	atf_check -o empty cat writes
 	cp -p saved-overlay "$stage"
+	mv "$receipt" prior-receipt
+	ipsec_boot_run not-exit:0
+	atf_check -o match:'clone receipt' cat boot.err
+	atf_check -o empty cat writes
+	sed 's/ 17 77 1380 0 2 / 0 77 1380 0 2 /' prior-receipt > "$receipt"
+	chmod 600 "$receipt"
+	ipsec_boot_run not-exit:0
+	atf_check -o match:'clone receipt' cat boot.err
+	atf_check -o empty cat writes
+	mv prior-receipt "$receipt"
+	cp "$receipt" previous-receipt
 	ipsec_boot_run exit:0
+	atf_check -s exit:1 cmp -s previous-receipt "$receipt"
+	atf_check -o match:" 17 77 1380 0 2 $(cat ipsec-tag)$" cat "$receipt"
 	atf_check -o inline:'17 77 1380 0 2' cat ipsec-current
 	atf_check -o match:'^0 ipsec-current ipsec7 -$' cat helper.log
 	printf 'ipsec7 create\nipsec7 description %s reqid 77 mtu 1380 fib 0 tunnelfib 2 down\n' \
@@ -12655,7 +13191,8 @@ ipsec_route_transit_boot_legacy_body()
 	create="$transit_route mtu 1380 fib 0 tunnelfib 2"
 	ipsec_boot_save
 	legacy=swanctl/conf.d/arcana.route.77.conf
-	sed 's/^#| //' saved-overlay > original
+	sed -e '/^# arcana managed clone$/d' -e 's/^#| //' saved-overlay > original
+	rm "$receipt"
 	mv "$stage" "$legacy"
 	cat original > "$legacy"
 	ipsec_boot_run exit:0
@@ -12695,8 +13232,9 @@ ipsec_route_transit_boot_refuse_body()
 	# A second otherwise independent request would claim the same
 	# ipsec7. Catch it before either request issues a create.
 	second=swanctl/conf.d/arcana.route.78.conf
-	sed -e 's/transit/second/g' -e 's/internet/backup/g' \
-	    -e 's/77$/78/' -e 's/192\.0\.2\.9/192.0.2.19/' saved-overlay > "$second"
+	sed -e '/^# arcana managed clone$/d' -e 's/^#| //' -e 's/transit/second/g' \
+	    -e 's/internet/backup/g' -e 's/77$/78/' -e 's/reqid = 77/reqid = 78/' \
+	    -e 's/192\.0\.2\.9/192.0.2.19/' saved-overlay > "$second"
 	chmod 600 "$second"
 	cp "$second" duplicate
 	ipsec_boot_run not-exit:0
@@ -12772,25 +13310,72 @@ ipsec_route_transit_boot_undo_head()
 }
 ipsec_route_transit_boot_undo_body()
 {
-	local create
+	local create boot_pid lock
 
+	export FAKE_IPSEC_CLONE_SYNC=yes
 	ipsec_transit_fixture prepare
 	create="$transit_route mtu 1380 fib 0 tunnelfib 2"
 	ipsec_boot_save
+	cp "$receipt" original-receipt
+	touch swanctl/conf.d/fail-clone-boot-sync
+	ipsec_boot_run not-exit:0
+	atf_check test ! -e swanctl/conf.d/fail-clone-boot-sync
+	atf_check cmp original-receipt "$receipt"
+	atf_check test ! -e ipsec-current
+	atf_check -o empty cat writes
 	touch fail-after
 	ipsec_boot_run not-exit:0
 	atf_check -o inline:'create\ndescription\ndestroy\n' awk '{print $2}' writes
 	atf_check test ! -e ipsec-current
 	atf_check cmp saved-overlay "$stage"
+
+	# The rollback helper can survive the one-shot Agent. Another
+	# process cannot acquire the plan lock until the helper exits.
+	touch pause-destroy
+	rm -f destroying
+	env FAKEJAIL="$(pwd)/jails" LD_PRELOAD="$FJL" \
+	    FAKESYSCTL=security.jail.jailed=0 "$JGD" --ipsec-boot \
+	    -5 "$(pwd)/swanctl" -I "$(pwd)/fake-ifconfig" \
+	    -H "$(pwd)/fake-helper" -r "$(pwd)/fake-swanctl" \
+	    -y "$(pwd)/fake-sysrc" -x "$(pwd)/fake-jexec" \
+	    --ipsec-watch-file "$(pwd)/ipsec-watch.conf" \
+	    --ipsec-vici off --pfkey "$(pwd)/pfkey.sock" > paused-boot.out 2>&1 &
+	boot_pid=$!
+	wait_match '^ready$' cat destroying || atf_fail "rollback did not start"
+	kill -KILL "$boot_pid"
+	wait "$boot_pid" || :
+	lock=swanctl/.arcana-address.77.lock
+	atf_check -s not-exit:0 -o empty -e ignore lockf -kn -t 0 "$lock" /usr/bin/true
+	rm pause-destroy
+	wait_match '^released$' cat destroying || atf_fail "rollback did not finish"
+	wait_match '^unlocked$' lockf -kn -t 0 "$lock" echo unlocked ||
+	    atf_fail "rollback did not release the lock"
+	atf_check test ! -e ipsec-current
+
+	cp -p original-receipt "$receipt"
 	touch refuse-destroy
 	ipsec_boot_run not-exit:0
 	atf_check -o match:'inspect retained' cat boot.err
 	atf_check -o inline:'17 77 1380 0 2' cat ipsec-current
 	atf_check cmp saved-overlay "$stage"
 	ipsec_prepare_unchanged
+
+	# A changed receipt during the final readback prevents a successful
+	# boot report and leaves the replacement receipt and clone alone.
+	rm -f refuse-destroy fail-after ipsec-current ipsec-tag
+	cp -p original-receipt "$receipt"
+	touch replace-boot-receipt
+	ipsec_boot_run not-exit:0
+	atf_check test ! -e replace-boot-receipt
+	atf_check -o match:'inspect retained' cat boot.err
+	atf_check -o inline:'# replaced\n' cat "$receipt"
+	atf_check -o inline:'create\ndescription\n' awk '{print $2}' writes
+	atf_check -o inline:'17 77 1380 0 2' cat ipsec-current
+	atf_check cmp saved-overlay "$stage"
 }
 ipsec_route_transit_boot_undo_cleanup()
 {
+	rm -f pause-destroy
 	stop_daemon
 }
 
@@ -12824,6 +13409,7 @@ ipsec_route_transit_boot_recover_body()
 	ipsec_stage_pending $transit_remove
 	atf_check -o match:'done' "$JGC" -c "$SOCK" job -w "$id"
 	atf_check test ! -e "$stage"
+	atf_check test ! -e "$receipt"
 	atf_check -o empty cat writes
 	ipsec_prepare_unchanged
 }
@@ -13947,6 +14533,9 @@ ipsec_watch_store_body()
 	# Never accept a truncated, malformed or extended pending marker.
 	for marker in addressing- addressing-1234 \
 	    addressing-0123456789abcdef0123456789abcdeZ \
+	    prepared-0123456789abcdef0123456789abcdef \
+	    prepared-0123456789abcdef0123456789abcdef-1234 \
+	    prepared-0123456789abcdef0123456789abcdef-$(printf '%064d' 0)-extra \
 	    addressing-0123456789abcdef0123456789abcdef-extra; do
 		awk -v suffix="$marker" 'NR == 2 { $0 = $0 "\t" suffix } 1' \
 		    before > "$file"
@@ -43715,13 +44304,20 @@ atf_init_test_cases()
 	atf_add_test_case ipsec_route_transit_ids
 	atf_add_test_case ipsec_route_transit_registered
 	atf_add_test_case ipsec_address_job
+	atf_add_test_case ipsec_address_prepared
+	atf_add_test_case ipsec_address_barrier
+	atf_add_test_case ipsec_address_tag
+	atf_add_test_case ipsec_address_overlap
 	atf_add_test_case ipsec_address_replaced
 	atf_add_test_case ipsec_address_interrupted
 	atf_add_test_case ipsec_transit_loader
 	atf_add_test_case ipsec_transit_storage
+	atf_add_test_case ipsec_transit_receipt_sync
 	atf_add_test_case ipsec_transit_gate
 	atf_add_test_case ipsec_rc
 	atf_add_test_case ipsec_transit_interrupted
+	atf_add_test_case ipsec_transit_raw_interrupted
+	atf_add_test_case ipsec_transit_retirement_record
 	atf_add_test_case ipsec_route_transit_boot
 	atf_add_test_case ipsec_route_transit_boot_legacy
 	atf_add_test_case ipsec_route_transit_boot_refuse

@@ -54,8 +54,8 @@ struct vici_packet {
 	bool	overflow;
 };
 
-static int
-vici_jid(struct work *w)
+int
+ipsec_control_jid(struct work *w)
 {
 	struct jinfo		 ji;
 	struct kinfo_proc	*kp;
@@ -117,10 +117,10 @@ vici_connect(struct work *w, struct ipsec_daemon *daemon)
 	int fd, jid;
 
 	if (opts.ipsec_vici == NULL || opts.ipsec_vici[0] != '/' ||
-	    (jid = vici_jid(w)) < 0 ||
+	    (jid = ipsec_control_jid(w)) < 0 ||
 	    (fd = ipsec_event_socket(w->jid, opts.ipsec_vici)) == -1)
 		return (-1);
-	if (!vici_peer(fd, jid, daemon) || vici_jid(w) != jid) {
+	if (!vici_peer(fd, jid, daemon) || ipsec_control_jid(w) != jid) {
 		close(fd);
 		return (-1);
 	}

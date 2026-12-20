@@ -1033,6 +1033,7 @@ bool		 if_link(struct work *, const char *, bool *);
 bool		 if_exists(struct work *, const char *);
 bool		 if_index_read(struct work *, const char *, unsigned int *);
 bool		 if_removal_idle(struct work *, const char *, unsigned int);
+bool		 if_removal_absent(struct work *, const char *, unsigned int);
 const char	*if_counters_text(struct work *, const char *);
 const char	*fib_routes_text(struct work *, const char *);
 int		 rt_count(int, int, uint32_t *);

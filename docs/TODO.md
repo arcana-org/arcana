@@ -150,12 +150,29 @@ idle clone during cleanup.
 - Resolve the FreeBSD network epoch wait previously observed during
   interface destruction. Successful teardown in one isolated kernel
   does not establish that the underlying issue is fixed.
-- Verify a full rc boot with a real prior enrollment. Provide a safe
-  retirement path for restored clones without trusting name or tag alone.
-  Cover interruptions during clone creation and publication itself.
-  Establish safe recovery when a process dies during address setup or
-  retirement. Persist validated address intent only after crash recovery
-  is proven.
+- Verify a full rc boot with a real prior enrollment. A durable clone
+  receipt now guards creation and later retirement of new restored clones.
+  Retirement still requires a fresh confirmed load and verified unload.
+  Fixture tests cover interrupted creation, replaced receipts and uncertain
+  receipt publication.
+- A managed address job interrupted before its first helper can retry once
+  Arcana verifies the same watch registry, clone, addresses and FIB routes.
+  An address job now records a durable guard in the scoped plan before
+  running a helper. After interruption, a second Agent with another
+  watch registry cannot continue the change. Recovery of partial edits
+  still requires inspection of the original clone, installed child,
+  address set and all FIB routes before a verified address operation.
+  Start with explicit retries of managed address additions at verified
+  helper boundaries. Bind the checkpoint to the original transaction,
+  exact aliases, clone and all-FIB route state. Invalidate it durably
+  before the next helper. An interrupted helper, removal or inverse
+  needs inspection. Keep boot restoration down-only until this recovery
+  is verified with native interfaces.
+- Arcana records retirement before withdrawing the private boot plan.
+  A repeated confirmed retirement can finish file cleanup after proving
+  that the original clone, its routes and matching IPsec state are absent
+  in that VNET. Verify crash boundaries with native VICI and rc boot in an
+  offline VM. Persisting verified inner address intent remains open.
 - Exercise actual CGNAT, lost subscriptions, peer restarts and routed
   transit beyond the point-to-point peers. Verify OSPFv3 and BFD across
   the complete Arcana procedure. Keep rollout on hold until the path
