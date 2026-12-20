@@ -118,6 +118,8 @@ module: arcana-network
      |        +--ro description?   string
      |        +--ro fib?           uint32
      |        +--ro tunnelfib?     uint32
+     |        +--ro udpencap?      boolean
+     |        +--ro udpport?       uint16
      |        +--ro tunnel
      |        |  +--ro local?    string
      |        |  +--ro remote?   string

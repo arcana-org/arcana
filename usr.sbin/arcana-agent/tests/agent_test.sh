@@ -227,7 +227,10 @@ fi
 # the same service.
 name=\$1; verb=\$2; r=\$name
 echo "\$name \$verb" >> $(pwd)/service.log
-[ "\$name" = arcana_relay ] && r=\$name\${3:+_\$3} && echo "\$verb \$r" >> arcana_relay.verbs
+if [ "\$name" = arcana_relay ]; then
+	[ "\$3" = --plain ] || r=\$name\${3:+_\$3}
+	echo "\$verb \$r" >> arcana_relay.verbs
+fi
 case "\$verb" in
 rcvar)		echo "# \$name"; echo "\${name}_enable=\"NO\""; echo '#   (default: "")' ;;
 # rc.subr's answer: the last of rc.conf and Arcana's file (a case's
@@ -9670,6 +9673,96 @@ native_smtpd_dry_run_body()
 	atf_check -o not-match:'(start|restart)' cat service.log
 }
 native_smtpd_dry_run_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case gre_udp_jobs cleanup
+gre_udp_jobs_head()
+{
+	atf_set descr "GRE UDP creation checks the VNET range, reads back and rolls back"
+}
+gre_udp_jobs_body()
+{
+	local d id
+
+	d=$(pwd)
+	mkdir -p "$d/gre-jail/etc"
+	: > "$d/gre-jail/etc/rc.conf"
+	printf 'gateway 4 new %s\n' "$d/gre-jail" > jails
+	cat > fake-gre-ifconfig <<'EOF'
+#!/bin/sh
+[ "$1" != -j ] || shift 2
+echo "$*" >> gre.log
+case "$2" in
+create) echo 77 > gre.index; echo "$1" ;;
+destroy) rm -f gre.index gre.port ;;
+udpport) [ -e ignore-port ] || echo "$3" > gre.port ;;
+esac
+EOF
+	cat > fake-gre-helper <<'EOF'
+#!/bin/sh
+case "$3" in
+exists) if [ -f gre.index ]; then echo 1; else echo 0; fi ;;
+index) if [ -f gre.index ]; then cat gre.index; else echo 0; fi ;;
+sysctl-int)
+	[ "$2" = 4 ] || exit 1
+	case "$4" in
+	net.inet.ip.portrange.hifirst) echo 49152 ;;
+	net.inet.ip.portrange.hilast) cat high.last ;;
+	*) exit 1 ;;
+	esac ;;
+interfaces)
+	if [ -f gre.index ]; then
+		port=$(cat gre.port 2>/dev/null || echo 0)
+		printf '{"interfaces":[{"name":"gre7","udpencap":true,"udpport":%s,"tunnel":{"local":"fd00::1","remote":"fd00::2"},"addresses":[]}]}\n' "$port"
+	else
+		echo '{"interfaces":[]}'
+	fi ;;
+*) exec ./fake-helper "$@" ;;
+esac
+EOF
+	chmod +x fake-gre-ifconfig fake-gre-helper
+	echo 65535 > high.last
+	DAEMON_ARGS="-I $d/fake-gre-ifconfig -H $d/fake-gre-helper"
+	start_daemon
+	: > gre.log
+	atf_check -s exit:1 -o match:'high ephemeral' \
+	    "$JGC" -j gateway -c "$SOCK" interface gre7 create tunnel \
+	    fd00::1 fd00::2 udpencap udpport 49151
+	atf_check -s exit:1 -o match:'udpport requires udpencap' \
+	    "$JGC" -j gateway -c "$SOCK" interface gre7 create tunnel \
+	    fd00::1 fd00::2 udpport 49152
+	atf_check -o empty cat gre.log
+
+	# An accepted command whose settings did not take is a failure.
+	touch ignore-port
+	atf_check -s exit:1 -o match:'GRE UDP.*read back' \
+	    "$JGC" -j gateway -c "$SOCK" interface gre7 create tunnel \
+	    fd00::1 fd00::2 udpencap udpport 49152
+	atf_check -o match:'gre7 destroy' -o not-match:'gre7 up' cat gre.log
+	atf_check test ! -e gre.index
+	rm ignore-port
+
+	: > gre.log
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -p -j gateway -c "$SOCK" \
+	    interface gre7 create tunnel fd00::1 fd00::2 udpencap udpport 49152 \
+	    fib 1 tunnelfib 1
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "GRE creation did not reach confirmation"
+	atf_check -o inline:'gre7 create\ngre7 fib 1\ngre7 tunnelfib 1\ngre7 inet6 tunnel fd00::1 fd00::2\ngre7 udpencap\ngre7 udpport 49152\ngre7 up\n' \
+	    cat gre.log
+	atf_check -o match:'ifconfig_gre7="inet6 fib 1 tunnelfib 1 tunnel fd00::1 fd00::2 udpencap udpport 49152 up"' \
+	    cat gre-jail/etc/rc.conf
+	atf_check -o not-match:gre7 cat rc.conf
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'undone' "$JGC" -c "$SOCK" job \
+	    "$(safe_settled)"
+	atf_check test ! -e gre.index
+	atf_check -o not-match:gre7 cat gre-jail/etc/rc.conf rc.conf
+}
+gre_udp_jobs_cleanup()
 {
 	stop_daemon
 }
@@ -28187,7 +28280,7 @@ echo "jexec \$*" >> $(pwd)/jexec.log
 r=\$(awk -v j="\$1" '\$2 == j { print \$4 }' $(pwd)/jails)
 shift
 n=\$2
-[ -n "\$4" ] && n=\${2}_\$4
+[ -n "\$4" ] && [ "\$4" != --plain ] && n=\${2}_\$4
 case "\$3" in
 onestatus)	test -f "\$r/running.\$n" ;;
 onestart|onerestart)	touch "\$r/running.\$n" ;;
@@ -28530,6 +28623,68 @@ EOF
 	atf_check test ! -e running.arcana_relay_a
 }
 speeder_safe_profile_cleanup()
+{
+	stop_daemon
+}
+
+atf_test_case relay_profile_fib cleanup
+relay_profile_fib_head()
+{
+	atf_set descr "First profile preserves the unnamed listener and FIB rolls back"
+}
+relay_profile_fib_body()
+{
+	local id relay
+
+	speeder_group_start
+	relay=root/usr/local/etc/rc.conf.d/arcana_relay
+	atf_check -o ignore "$JGC" -c "$SOCK" speeder conf role=server \
+	    'listen=[fd00::1]:55000' 'remote=[fd00::2]:4754'
+	atf_check -o ignore "$JGC" -c "$SOCK" speeder enable
+	cp "$relay" relay.before
+	cp rc.conf rc.before
+	: > arcana_relay.verbs
+
+	# A running unnamed relay must also survive the next boot.
+	atf_check -s exit:1 -o match:'install.*relay rc script' \
+	    "$JGC" -c "$SOCK" speeder conf profile=a role=client \
+	    'listen=[fd00::2]:4754' 'remote=[fd00::3]:55000' fib=0
+	atf_check cmp relay.before "$relay"
+	atf_check cmp rc.before rc.conf
+	cp "$(atf_get_srcdir)/arcana_relay" rc.d/arcana_relay
+
+	# This must also refuse an equivalent spelling or a wildcard bind.
+	for address in '[fd00:0:0:0:0:0:0:1]:55000' '[::]:55000'; do
+		atf_check -s exit:1 -o match:'overlaps the unnamed relay listener' \
+		    "$JGC" -c "$SOCK" speeder conf profile=a role=client \
+		    "listen=$address" 'remote=[fd00::3]:55000' fib=0
+	done
+	atf_check cmp relay.before "$relay"
+	atf_check cmp rc.before rc.conf
+
+	atf_check -s exit:1 -o match:'FIB 65535 is unavailable' \
+	    "$JGC" -c "$SOCK" speeder conf profile=a role=client \
+	    'listen=[fd00::2]:4754' 'remote=[fd00::3]:55000' fib=65535
+	atf_check -o save:q.out "$JGC" -q -s -W 30 -c "$SOCK" speeder conf \
+	    profile=a role=client 'listen=[fd00::2]:4754' \
+	    'remote=[fd00::3]:55000' fib=0
+	id=$(queued_id q.out)
+	wait_match "^ *$id unconfirmed" "$JGC" -c "$SOCK" jobs ||
+	    atf_fail "the first profile did not reach confirmation"
+	atf_check -o match:'^arcana_relay_plain="YES"$' \
+	    -o match:'^arcana_relay_a_fib="0"$' cat rc.conf
+	atf_check -o match:'"fib":0' "$JGC" -c "$SOCK" speeder
+	atf_check test -f running.arcana_relay
+	atf_check -o ignore "$JGC" -c "$SOCK" job-cancel "$id"
+	atf_check -s exit:1 -o match:'undone' "$JGC" -c "$SOCK" job \
+	    "$(safe_settled)"
+	atf_check cmp relay.before "$relay"
+	atf_check -o not-match:'^arcana_relay_(plain|profiles|a_)' cat rc.conf
+	atf_check -o not-match:'^one(restart|stop|start) arcana_relay$' \
+	    cat arcana_relay.verbs
+	atf_check test -f running.arcana_relay
+}
+relay_profile_fib_cleanup()
 {
 	stop_daemon
 }
@@ -41757,6 +41912,7 @@ atf_init_test_cases()
 	atf_add_test_case ikeless_lists
 	atf_add_test_case ikeless_jail
 	atf_add_test_case interfaces
+	atf_add_test_case gre_udp_jobs
 	atf_add_test_case network_more
 	atf_add_test_case sdwan_forms
 	atf_add_test_case netstore
@@ -41769,6 +41925,7 @@ atf_init_test_cases()
 	atf_add_test_case speeder_safe_enable
 	atf_add_test_case speeder_safe_disable_jail
 	atf_add_test_case speeder_safe_profile
+	atf_add_test_case relay_profile_fib
 	atf_add_test_case relay_rc
 	atf_add_test_case sslproxy
 	atf_add_test_case sslproxy_bound

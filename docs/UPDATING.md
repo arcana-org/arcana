@@ -12,6 +12,30 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Agent 0.352.58 and Console 0.495.51
+
+### GRE over UDP and UDPspeeder
+
+Install the agent, CLI and `arcana_relay` rc script from the same
+revision in each participating host or VNET. The agent binary updater
+installs the executable alone. Keep an existing relay running during
+the software upgrade. Adding the first named profile sets
+`arcana_relay_plain=YES` when the unnamed relay is running or enabled
+at boot. The agent refuses the transition with the old rc script or
+an overlapping listener.
+
+Use `udpencap udpport 49152` on GRE creation when the target's high
+ephemeral range includes 49152. The receive port is 4754. With `-p`,
+Arcana keeps the settings in `rc.conf`. Use `net interfaces` to read
+the kernel settings and `speeder conf ... fib=N` to select each
+relay's routing table. Check the local handoff FIB separately from
+the IPv6 relay path. With `net.inet.udp.bind_all_fibs=0`, the
+handoff must reach the FIB of the kernel's GRE receive socket.
+
+Before reinstating an older relay script, remove or move the named
+profiles if the unnamed relay still needs to start at boot. The
+older script starts only the named profiles when their list is set.
+
 ## Agent 0.352.57
 
 ### Inspect interrupted IPsec address changes before resuming the watch

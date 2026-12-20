@@ -102,6 +102,11 @@ module arcana-speeder {
       description
         "client or server.";
     }
+    leaf fib {
+      type uint32;
+      description
+        "This relay's configured FreeBSD routing table, when set.";
+    }
     leaf listen {
       type string;
       description

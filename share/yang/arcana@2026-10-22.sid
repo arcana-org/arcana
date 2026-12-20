@@ -2,7 +2,7 @@
   "ietf-sid-file:sid-file": {
     "module-name": "arcana",
     "module-revision": "2026-10-22",
-    "sid-file-version": 19,
+    "sid-file-version": 20,
     "description": "Arcana's SIDs for arcana (RFC 9595's experimental range; share/yang/SIDS.md).",
     "dependency-revision": [
       {
@@ -11019,6 +11019,16 @@
         "namespace": "data",
         "identifier": "/arcana:job-spec/selection",
         "sid": "74854"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana:job-spec/udpencap",
+        "sid": "74855"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana:job-spec/udpport",
+        "sid": "74856"
       }
     ]
   }

@@ -1647,6 +1647,7 @@ FEC, and the overhead the FEC added, in all and over the last interval
 with its rates; whether it runs in
 .Xr rc.subr 8 Ns 's
 service jail, with its options and addresses; its last lines in the log.
+The configured FIB is shown when it is set.
 Each relay of
 .Va arcana_relay_profiles
 with the same fields, read from its
@@ -1678,6 +1679,9 @@ is moved when the flags are written.
 .Cm listen Ns = Ns Ar address : Ns Ar port ,
 .Cm remote Ns = Ns Ar address : Ns Ar port
 (those three are needed),
+.Cm fib Ns = Ns Ar table
+(the relay and its supervisor run in this routing table, including
+an explicit 0; omitted, the current setting is kept),
 .Cm mode Ns = Ns Cm 0 | 1 ,
 .Cm mtu Ns = ,
 .Cm fec Ns = Ns Ar x : Ns Ar y Ns Op , Ns Ar x : Ns Ar y ... ,
@@ -1748,7 +1752,18 @@ and the like, its jail
 .Li svcj-arcana_relay_ Ns Ar name ,
 its syslog tag
 .Li arcana_relay_ Ns Ar name .
-The rc script runs only the relays it lists while it lists any.
+The rc script also starts an unnamed relay alongside the listed
+profiles when
+.Va arcana_relay_plain
+is enabled.
+Adding the first profile records that setting when an unnamed relay
+is already running or enabled.
+This transition requires the rc script that supports coexistence.
+For an existing mixed configuration, set
+.Va arcana_relay_plain
+to
+.Dq YES
+to include the unnamed relay on subsequent service starts.
 A relay Arcana made under the port's script's name before
 .Pq Va speederv2_ Ns Ar name Ns Va _flags
 is moved at its next
@@ -3375,7 +3390,7 @@ Set the routing table what the interface receives is looked up in,
 or a tunnel's, which its outer packets are sent by; kept, 0 is taken
 out of
 .Va ifconfig_ Ns Ar name .
-.It Cm interface Ar name Cm create Oo Cm tunnel Ar local remote Oc Oo Cm address Ar address Oo Cm peer Ar address Oc Oc Oo Cm mtu Ar number Oc Oo Cm description Ar text Oc Oo Cm id Ar number Oc Oo Cm parent Ar interface Oc Oo Cm reqid Ar number Oc Oo Cm fib Ar number Oc Oo Cm tunnelfib Ar number Oc
+.It Cm interface Ar name Cm create Oo Cm tunnel Ar local remote Oc Oo Cm address Ar address Oo Cm peer Ar address Oc Oc Oo Cm mtu Ar number Oc Oo Cm description Ar text Oc Oo Cm id Ar number Oc Oo Cm parent Ar interface Oc Oo Cm reqid Ar number Oc Oo Cm fib Ar number Oc Oo Cm tunnelfib Ar number Oc Oo Cm udpencap Oo Cm udpport Ar port Oc Oc
 Create a cloned interface and set it up.
 .Ar name
 is a type with its unit, as
@@ -3402,6 +3417,49 @@ and
 are set before its ends and addresses, so that the routes of its
 addresses are made in its table.
 A tunnel's ends are both IPv4 or both IPv6.
+.Pp
+For
+.Xr gre 4 ,
+.Cm udpencap
+encapsulates GRE in UDP.
+The receive port is 4754.
+.Cm udpport
+fixes the source port, which must be in the high ephemeral range
+of the selected host or VNET
+.Pq Va net.inet.ip.portrange.hifirst No through Va net.inet.ip.portrange.hilast .
+For the default range, 49152 is a valid fixed source port.
+The agent checks the tunnel endpoints and UDP settings before bringing
+the interface up.
+.Cm net interfaces
+shows the kernel settings.
+With
+.Fl p ,
+the UDP settings are kept with the tunnel in
+.Pa rc.conf .
+.Pp
+For IPv6 UDPspeeder forwarding, use two directional channels.
+At each end, the client listens on the GRE destination address mirrored
+locally at port 4754.
+The local receiver's plain output goes to that end's GRE source address
+at port 4754 and uses
+.Fl -out-addr
+with the mirrored remote GRE address as its source.
+The relay's
+.Cm fib
+selects the wire path independently of the GRE interface's
+.Cm tunnelfib .
+With
+.Va net.inet.udp.bind_all_fibs
+set to 0, the GRE receive socket must be created in the same FIB
+as the local UDPspeeder handoff.
+The kernel can create the GRE receive socket in the default FIB even when
+the agent runs in another FIB.
+.Cm net sockets
+can be used to inspect the listeners.
+.Cm tunnelfib
+selects the route for outgoing GRE packets.
+Allow space in the loopback handoff for the outer IPv6, UDP and GRE
+headers, and size the wire MTU for the UDPspeeder packets.
 What cannot be finished is destroyed again.
 .It Cm interface Ar name Cm give | take Ar jail
 Give the host's interface to a running jail that has a network of its

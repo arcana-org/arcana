@@ -2,7 +2,7 @@
   "ietf-sid-file:sid-file": {
     "module-name": "arcana-network",
     "module-revision": "2026-10-29",
-    "sid-file-version": 5,
+    "sid-file-version": 6,
     "description": "RFC 9595's experimental range, for now (share/yang/SIDS.md).",
     "dependency-revision": [
       {
@@ -3233,6 +3233,16 @@
         "namespace": "data",
         "identifier": "/arcana-network:network/ipfw/output/firewall/state/table/updated",
         "sid": "84640"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-network:network/interfaces/output/interfaces/udpencap",
+        "sid": "84641"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-network:network/interfaces/output/interfaces/udpport",
+        "sid": "84642"
       }
     ]
   }

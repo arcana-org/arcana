@@ -22,14 +22,14 @@
  *
  * Several relays: each a profile of arcana_relay, run as "service
  * arcana_relay <verb> <name>" under rc.subr's name arcana_relay_<name>,
- * so its variables are that name's (arcana_relay_<name>_flags, _user,
- * _svcj) and so is its syslog tag.  A job names one with profile=<name>;
- * without, it is the relay of arcana_relay_flags, which the rc script
- * runs only while no profile is listed.  The port's own rc script,
- * speederv2, runs the admin's relay (speederv2_flags): read and reported
- * here, never changed.  A relay Arcana made under that script's name
- * before (speederv2_<name>_*) is moved to arcana_relay's at its next
- * conf.
+ * so its variables are that name's (arcana_relay_<name>_flags, _fib,
+ * _user, _svcj) and so is its syslog tag.  A job names one with
+ * profile=<name>; without, it is the relay of arcana_relay_flags.  The
+ * rc script also runs it alongside profiles when arcana_relay_plain is
+ * set.  The port's own rc script, speederv2, runs the admin's relay
+ * (speederv2_flags): read and reported here, never changed.  A relay
+ * Arcana made under that script's name before (speederv2_<name>_*) is
+ * moved to arcana_relay's at its next conf.
  *
  * Each relay may run in a service jail of rc.subr's own (rc.conf(5)'s
  * <name>_svcj, the jail svcj-<name>), held to the addresses of
@@ -49,6 +49,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <jail.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,6 +64,7 @@
 
 #define	SPEEDER		"speederv2"	/* the program; the port's service */
 #define	RELAY		"arcana_relay"	/* Arcana's service: its relays */
+#define	RELAY_PLAIN	RELAY "_plain"	/* run the unnamed one with profiles */
 #define	RELAY_RC_DIR	"/usr/local/etc/rc.conf.d"
 #define	TAIL_BYTES	(256 * 1024)	/* of the log, read from its end */
 #define	LOG_LINES	20		/* its own, said back */
@@ -89,6 +91,11 @@ struct sflags {
 struct sjail {
 	int		 on;		/* 1, 0, or -1: kept as it is */
 	const char	*ipaddrs;	/* by spaces; "" none; NULL kept */
+};
+
+struct relay_listen {
+	struct in6_addr	 addr;
+	int		 family, port;
 };
 
 /* The options passed on as extra words, each taking one value or none. */
@@ -184,6 +191,67 @@ num_in(const char *s, int lo, int hi)
 	if (errno != 0 || *end != '\0' || v < lo || v > hi)
 		return (-1);
 	return ((int)v);
+}
+
+/* Put IPv4 and IPv4-mapped IPv6 in the same address representation. */
+static struct relay_listen
+listen_parse(const char *s)
+{
+	struct relay_listen	 ep = { .family = AF_UNSPEC };
+	struct in_addr		 a4;
+	const char		*sep;
+	char			 host[INET6_ADDRSTRLEN];
+	size_t			 len;
+
+	if (s == NULL)
+		return (ep);
+	sep = strrchr(s, ':');
+	ep.port = num_in(sep != NULL ? sep + 1 : s, 0, 65535);
+	if (sep == NULL)
+		return (ep);
+	len = sep - s;
+	if (len >= 2 && s[0] == '[' && s[len - 1] == ']') {
+		s++;
+		len -= 2;
+	}
+	if (len == 0 || len >= sizeof(host))
+		return (ep);
+	memcpy(host, s, len);
+	host[len] = '\0';
+	if (inet_pton(AF_INET6, host, &ep.addr) == 1) {
+		ep.family = AF_INET6;
+		if (IN6_IS_ADDR_V4MAPPED(&ep.addr)) {
+			memset(ep.addr.s6_addr, 0, 12);
+			ep.family = AF_INET;
+		}
+	} else if (inet_aton(host, &a4) != 0) {
+		memset(ep.addr.s6_addr, 0, 12);
+		memcpy(&ep.addr.s6_addr[12], &a4, sizeof(a4));
+		ep.family = AF_INET;
+	}
+	return (ep);
+}
+
+static bool
+listen_overlap(const char *a, const char *b)
+{
+	struct relay_listen	 ea, eb;
+	bool			 any_a, any_b;
+
+	ea = listen_parse(a);
+	eb = listen_parse(b);
+	if (ea.port <= 0 || ea.port != eb.port)
+		return (false);
+	if (ea.family == AF_UNSPEC || eb.family == AF_UNSPEC)
+		return (true);
+	any_a = IN6_IS_ADDR_UNSPECIFIED(&ea.addr);
+	any_b = IN6_IS_ADDR_UNSPECIFIED(&eb.addr);
+	/* An IPv6 wildcard can also accept IPv4 via a dual-stack socket. */
+	if ((ea.family == AF_INET6 && any_a) ||
+	    (eb.family == AF_INET6 && any_b))
+		return (true);
+	return (ea.family == eb.family && (any_a || any_b ||
+	    memcmp(&ea.addr, &eb.addr, sizeof(ea.addr)) == 0));
 }
 
 /* The flags' words into f; what is not understood kept in extra. */
@@ -397,20 +465,61 @@ flags_value(struct work *w, const struct vc_file *file, const char *path,
 }
 
 static int
-flags_read(struct work *w, const char *name, const char **value,
-    const char **errp)
+relay_value(struct work *w, const char *name, const char *key,
+    const char **value, const char **errp)
 {
 	struct vc_file	 file;
-	const char	*path;
+	const struct vc_assign *a;
+	const char	*path, *var;
 	int		 rc;
 
 	*value = NULL;
 	path = wfmt(w, "%s/" RELAY, flags_dir(w));
 	if (flags_file(w, path, &file, errp) != 0)
 		return (-1);
-	rc = flags_value(w, &file, path, name, value, errp);
+	var = var_of(w, name, key);
+	if (strcmp(key, "flags") == 0)
+		rc = flags_value(w, &file, path, name, value, errp);
+	else if (!vc_settled(&file, var)) {
+		if (errp != NULL)
+			*errp = wfmt(w, "%s: %s is not a literal assignment",
+			    path, var);
+		rc = -1;
+	} else if ((a = vc_get(&file, var)) != NULL) {
+		*value = wstrdup(w, a->value);
+		rc = 0;
+	} else
+		rc = rc_read(w, var, value, errp);
 	vc_free(&file);
 	return (rc);
+}
+
+static int
+flags_read(struct work *w, const char *name, const char **value,
+    const char **errp)
+{
+
+	return (relay_value(w, name, "flags", value, errp));
+}
+
+/* Writes to the ordinary rc.conf stack cannot replace this override. */
+static int
+relay_writable(struct work *w, const char *name, const char *key,
+    const char **errp)
+{
+	struct vc_file file;
+	const char *path, *var;
+	bool ok;
+
+	path = wfmt(w, "%s/" RELAY, flags_dir(w));
+	if (flags_file(w, path, &file, errp) != 0)
+		return (-1);
+	var = var_of(w, name, key);
+	ok = vc_settled(&file, var) && vc_get(&file, var) == NULL;
+	vc_free(&file);
+	if (!ok)
+		*errp = wfmt(w, "%s overrides %s", path, var);
+	return (ok ? 0 : -1);
 }
 
 static int
@@ -707,9 +816,9 @@ port_script(struct work *w, bool *profiles)
 }
 
 /*
- * A service told, of the host or of the jail the work is in: "service
- * <svc> one<verb> [<profile>]", as rc.subr takes a profile.  0, or -1
- * with why when asked for it.
+ * A service told in the scope: "service <svc> one<verb> [<profile>]".
+ * Select the unnamed Arcana relay explicitly because the rc script
+ * can also act on the entire service.  0, or -1 with why when asked.
  */
 static int
 service_told(struct work *w, const char *svc, const char *prof,
@@ -725,6 +834,8 @@ service_told(struct work *w, const char *svc, const char *prof,
 	argv[n++] = wfmt(w, "one%s", verb);
 	if (prof != NULL)
 		argv[n++] = (char *)(uintptr_t)prof;
+	else if (strcmp(svc, RELAY) == 0)
+		argv[n++] = (char *)(uintptr_t)"--plain";
 	argv[n] = NULL;
 	if (running != NULL) {
 		rc = run_read(w, scope_jexec(w, argv), &res);
@@ -765,6 +876,14 @@ enabled_of(struct work *w)
 {
 
 	return (yes(rc_get(w, RELAY "_enable")));
+}
+
+static bool
+plain_alongside(struct work *w)
+{
+	const char *value;
+
+	return (relay_value(w, RELAY, "plain", &value, NULL) == 0 && yes(value));
 }
 
 /* ---- The read --------------------------------------------------- */
@@ -1111,6 +1230,7 @@ relay_json(struct work *w, ucl_object_t *top, const char *name,
     const char *flags)
 {
 	struct sflags	 f;
+	const char	*v;
 
 	if (flags != NULL && *flags != '\0') {
 		flags_parse(w, flags, &f);
@@ -1129,6 +1249,10 @@ relay_json(struct work *w, ucl_object_t *top, const char *name,
 		if (f.extra[0] != '\0')
 			put_str(top, "extra", unkeyed(w, f.extra, f.key));
 	}
+	if (strcmp(name, SPEEDER) != 0 &&
+	    relay_value(w, name, "fib", &v, NULL) == 0 && v != NULL &&
+	    v[strspn(v, "0123456789")] == '\0')
+		put_int(top, "fib", num_in(v, 0, INT_MAX));
 	/* Its service jail, rc.subr's svcj-<name>, and what it is let do. */
 	if (yes(rc_get(w, var_of(w, name, "svcj")))) {
 		ucl_object_insert_key(top, ucl_object_frombool(true), "svcj", 0,
@@ -1165,9 +1289,8 @@ do_speeder(struct work *w, struct json_rsp *rsp)
 	ucl_object_insert_key(top, ucl_object_frombool(true),
 	    "profiles_supported", 0, false);
 	v = profiles_get(w, RELAY, &names, &n);
-	/* The plain relay runs only while no profile is listed. */
-	ucl_object_insert_key(top, ucl_object_frombool(n == 0 &&
-	    relay_running(w, NULL)), "running", 0, false);
+	ucl_object_insert_key(top, ucl_object_frombool(relay_running(w, NULL)),
+	    "running", 0, false);
 	(void)flags_value(w, &file, path, RELAY, &flags, NULL);
 	relay_json(w, top, RELAY, flags);
 	if (n > 0) {
@@ -1585,6 +1708,8 @@ speeder_check(const struct arc_job_spec *sp)
 	if (sp->verb == NULL)
 		return ("a speeder job has a verb: conf, fec, enable, disable, "
 		    "start, stop, restart, remove");
+	if (sp->has_fib && strcmp(sp->verb, "conf") != 0)
+		return ("fib is available with speeder conf");
 	for (i = np = 0; i < sp->names.n; i++)
 		if ((prof = arg_of(sp->names.v[i], "profile")) != NULL) {
 			if (!profile_ok(prof))
@@ -1727,15 +1852,15 @@ migrate(struct work *w, const char *prof)
 
 /*
  * Every relay of the service enabled or disabled: arcana_relay_enable
- * set, then each listed profile started or stopped, or the plain relay
- * without any.
+ * set, then each listed profile and the unnamed relay, when configured
+ * to run, started or stopped.
  */
 static int
 enable_all(struct work *w, bool on, struct speeder_was *was,
     const char **errp)
 {
 	const char	**v, *names, *value, *profile;
-	size_t		  n, i;
+	size_t		  n, nrelays, i;
 	bool		  running;
 
 	value = on ? "YES" : "NO";
@@ -1749,18 +1874,18 @@ enable_all(struct work *w, bool on, struct speeder_was *was,
 			return (-1);
 	}
 	v = NULL;
+	n = 0;
 	if (was == NULL) {
 		v = profiles_get(w, RELAY, &names, &n);
-		if (n == 0)
-			v = NULL;
+		nrelays = n + (n == 0 || plain_alongside(w));
 	} else
-		n = was->nrelays;
-	for (i = 0; i < MAX(n, 1); i++) {
+		nrelays = was->nrelays;
+	for (i = 0; i < nrelays; i++) {
 		if (was != NULL) {
 			profile = was->relays[i].profile;
 			running = was->relays[i].running;
 		} else {
-			profile = v != NULL ? v[i] : NULL;
+			profile = i < n ? v[i] : NULL;
 			running = relay_running(w, profile);
 		}
 		if (running == on)
@@ -1797,21 +1922,143 @@ relay_action(struct work *w, const char *profile, const char *verb,
 	return (relay_told(w, profile, verb, errp));
 }
 
+/* Preserve a live or boot-enabled unnamed relay when adding a profile. */
+static int
+plain_preserve(struct work *w, bool *preserve, const char **errp)
+{
+	const char	*flags, *profiles, *plain, *enabled;
+	char		*dirs, *p, *d, *script;
+	bool		 running;
+
+	*preserve = false;
+	if (rc_read(w, RELAY "_profiles", &profiles, errp) != 0 ||
+	    relay_value(w, RELAY, "plain", &plain, errp) != 0)
+		return (-1);
+	if (profiles != NULL && *profiles != '\0')
+		return (0);
+	if (flags_read(w, RELAY, &flags, errp) != 0)
+		return (-1);
+	if (flags == NULL || *flags == '\0')
+		return (0);
+	if (rc_read(w, RELAY "_enable", &enabled, errp) != 0 ||
+	    service_told(w, RELAY, NULL, "status", &running, errp) != 0)
+		return (-1);
+	if (!yes(enabled) && !running)
+		return (0);
+	/* A first profile would suppress the existing relay on the old rc script. */
+	dirs = wstrdup(w, opts.rc_dirs);
+	for (p = dirs; (d = strsep(&p, ":")) != NULL; ) {
+		if (*d == '\0' || (script = scope_slurp(w, wfmt(w, "%s/" RELAY,
+		    d), NULL)) == NULL)
+			continue;
+		if (strstr(script, "checkyesno " RELAY_PLAIN) != NULL) {
+			*preserve = !yes(plain);
+			return (*preserve ? relay_writable(w, RELAY, "plain",
+			    errp) : 0);
+		}
+		break;
+	}
+	*errp = "install the Arcana relay rc script with unnamed coexistence "
+	    "before adding the first profile";
+	return (-1);
+}
+
+/* Compare a configuration with a listener in the same service. */
+static int
+relay_listen_overlap(struct work *w, const char *name, const char *listen,
+    bool *overlap, const char **errp)
+{
+	struct sflags	 f;
+	const char	*flags;
+
+	if (flags_read(w, name, &flags, errp) != 0)
+		return (-1);
+	flags_parse(w, flags, &f);
+	*overlap = listen_overlap(listen, f.listen);
+	return (0);
+}
+
+static int
+plain_listen_check(struct work *w, const char *prof, const char *listen,
+    bool coexist, const char **errp)
+{
+	const char	**v, *profiles, *name, *enabled, *default_enable, *plain;
+	size_t		  i, n;
+	bool		  overlap, running;
+
+	if (!coexist) {
+		if (relay_value(w, RELAY, "plain", &plain, errp) != 0)
+			return (-1);
+		if (!yes(plain))
+			return (0);
+	}
+	if (prof != NULL) {
+		if (relay_listen_overlap(w, RELAY, listen, &overlap, errp) != 0)
+			return (-1);
+		if (!overlap)
+			return (0);
+		*errp = wfmt(w, "listen %s overlaps the unnamed relay listener",
+		    listen);
+		return (-1);
+	}
+	if (relay_value(w, RELAY, "profiles", &profiles, errp) != 0 ||
+	    relay_value(w, RELAY, "enable", &default_enable, errp) != 0)
+		return (-1);
+	v = profiles_split(w, profiles, &n, false);
+	for (i = 0; i < n; i++) {
+		name = name_of(w, v[i]);
+		if (relay_listen_overlap(w, name, listen, &overlap, errp) != 0)
+			return (-1);
+		if (!overlap)
+			continue;
+		if (relay_value(w, name, "enable", &enabled, errp) != 0)
+			return (-1);
+		if (!yes(enabled != NULL && *enabled != '\0' ? enabled :
+		    default_enable)) {
+			if (service_told(w, RELAY, v[i], "status", &running,
+			    errp) != 0)
+				return (-1);
+			if (!running)
+				continue;
+		}
+		*errp = wfmt(w, "listen %s overlaps relay profile %s", listen,
+		    v[i]);
+		return (-1);
+	}
+	return (0);
+}
+
 int
 do_speeder_job(struct work *w, const struct arc_job_spec *sp,
     struct speeder_was *was, const char **errp)
 {
 	struct sflags	 f;
 	struct sjail	 j;
-	const char	*old, *e, *prof, *name, *word;
-	bool		 running, moves;
+	const char	*old, *e, *prof, *name, *word, *profiles;
+	long		 nfibs;
+	bool		 running, moves, preserve;
 
 	if (strcmp(sp->verb, "enable") == 0 || strcmp(sp->verb, "disable") ==
 	    0)
 		return (enable_all(w, strcmp(sp->verb, "enable") == 0, was,
 		    errp));
+	if (sp->has_fib) {
+		nfibs = sysctl_int_here(w, "net.fibs");
+		if (nfibs < 1) {
+			*errp = "could not read net.fibs for the relay";
+			return (-1);
+		}
+		if (sp->fib >= (unsigned long)nfibs) {
+			*errp = wfmt(w, "FIB %u is unavailable: net.fibs is %ld",
+			    sp->fib, nfibs);
+			return (-1);
+		}
+	}
 	prof = profile_of(sp);
 	name = name_of(w, prof);
+	if ((sp->has_fib || strcmp(sp->verb, "remove") == 0) &&
+	    relay_writable(w, name, "fib", errp) != 0)
+		return (-1);
 	running = was != NULL ? was->running : relay_running(w, prof);
 	if (strcmp(sp->verb, "conf") == 0) {
 		if (flags_read(w, name, &old, errp) != 0)
@@ -1824,6 +2071,12 @@ do_speeder_job(struct work *w, const struct arc_job_spec *sp,
 		 * before they change. */
 		if (svcj_moves(w, name, &j, &moves, errp) != 0)
 			return (-1);
+		preserve = false;
+		if (prof != NULL && plain_preserve(w, &preserve, errp) != 0)
+			return (-1);
+		if (plain_listen_check(w, prof, f.listen, preserve ||
+		    (prof == NULL && running), errp) != 0)
+			return (-1);
 		if (running && moves && relay_action(w, prof, "stop", was,
 		    errp) != 0)
 			return (-1);
@@ -1831,7 +2084,13 @@ do_speeder_job(struct work *w, const struct arc_job_spec *sp,
 			return (-1);
 		if (svcj_set(w, name, &j, was, errp) != 0)
 			return (-1);
+		if (sp->has_fib && relay_setting(w, var_of(w, name, "fib"),
+		    wfmt(w, "%u", sp->fib), was, errp) != 0)
+			return (-1);
 		if (prof != NULL) {
+			if (preserve && relay_setting(w, RELAY_PLAIN, "YES", was,
+			    errp) != 0)
+				return (-1);
 			if (profiles_put(w, RELAY, prof, true, was, errp) != 0)
 				return (-1);
 			if (was != NULL)
@@ -1855,7 +2114,8 @@ do_speeder_job(struct work *w, const struct arc_job_spec *sp,
 		if (relay_flags_put(w, name, NULL, was, errp) != 0 ||
 		    relay_setting(w, var_of(w, name, "user"), NULL, was,
 		    errp) != 0 || relay_setting(w, var_of(w, name, "enable"),
-		    NULL, was, errp) != 0)
+		    NULL, was, errp) != 0 || relay_setting(w, var_of(w, name,
+		    "fib"), NULL, was, errp) != 0)
 			return (-1);
 		j.on = 0;
 		j.ipaddrs = NULL;
@@ -1893,6 +2153,14 @@ do_speeder_job(struct work *w, const struct arc_job_spec *sp,
 			return (fifo_send(w, f.fifo, f.fec, errp));
 		return (relay_told(w, prof, "restart", errp));
 	}
+	if (prof == NULL && !plain_alongside(w)) {
+		if (rc_read(w, RELAY "_profiles", &profiles, errp) != 0)
+			return (-1);
+		if (profiles != NULL && *profiles != '\0') {
+			*errp = "relay service action requires a profile name";
+			return (-1);
+		}
+	}
 	if (strcmp(sp->verb, "stop") == 0 && !running)
 		return (0);
 	return (relay_action(w, prof, strcmp(sp->verb, "start") == 0 &&
@@ -1918,10 +2186,10 @@ speeder_group_snap(struct work *w, struct speeder_was *was,
 		*errp = "could not determine the configured relay profiles";
 		return (-1);
 	}
-	was->nrelays = MAX(n, 1);
+	was->nrelays = n + (n == 0 || plain_alongside(w));
 	was->relays = wcalloc(w, was->nrelays, sizeof(*was->relays));
 	for (i = 0; i < was->nrelays; i++) {
-		if (n != 0)
+		if (i < n)
 			was->relays[i].profile = profiles[i];
 		if (service_told(w, RELAY, was->relays[i].profile, "status",
 		    &was->relays[i].running, errp) != 0)
@@ -1984,8 +2252,7 @@ speeder_group_back(struct work *w, const struct speeder_was *was,
 	}
 	if (!was->live_attempted)
 		return (*errp == NULL ? 0 : -1);
-	/* A profile command can act on the plain relay when the list goes
-	 * away, and a plain command can act on all newly added profiles. */
+	/* The list must still describe the group that was changed. */
 	e = NULL;
 	if (rc_read(w, RELAY "_profiles", &profiles, &e) != 0 ||
 	    !same_setting(profiles, was->profiles)) {
@@ -2028,15 +2295,12 @@ speeder_snap(struct work *w, const struct arc_job_spec *sp,
 	if (rc_read(w, RELAY "_profiles", &was->profiles, errp) != 0)
 		return (-1);
 	has_profiles = was->profiles != NULL && was->profiles[0] != '\0';
-	if (has_profiles && was->profile == NULL) {
-		if (edits_flags)
-			return (0);
+	if (has_profiles && was->profile == NULL && !edits_flags &&
+	    !plain_alongside(w)) {
 		*errp = "safe relay service action requires a profile name";
 		return (-1);
 	}
-	if (!has_profiles && was->profile != NULL) {
-		if (edits_flags)
-			return (0);
+	if (!has_profiles && was->profile != NULL && !edits_flags) {
 		*errp = "safe relay service action requires a configured "
 		    "profile list";
 		return (-1);

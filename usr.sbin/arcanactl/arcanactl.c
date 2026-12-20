@@ -223,6 +223,7 @@ usage(void)
 	    "address [peer address]]\n        [mtu number] [description "
 	    "text] [id number] [parent interface] [reqid number]\n"
 	    "        [fib number] [tunnelfib number]\n"
+	    "        [udpencap [udpport port]] (GRE)\n"
 	    "    route [keep] add destination gateway[@share][,gateway[@share]...] [metric n]\n"
 	    "        [weight n] [source address] [name word]\n"
 	    "    route [keep] delete destination [gateway] [metric n] [name word]\n"
@@ -304,7 +305,7 @@ usage(void)
 	    "    monitor set name=n [interface=if] [address=a] [name=value ...] |\n"
 	    "        monitor remove name=n\n"
 	    "    speeder\n"
-	    "    speeder conf name=value ... | fec x:y[,x:y...] |\n"
+	    "    speeder conf name=value ... [fib=number] | fec x:y[,x:y...] |\n"
 	    "        enable | disable | start | stop | restart [profile=name] |\n"
 	    "        remove profile=name\n"
 	    "    sslproxy\n"
@@ -5067,7 +5068,17 @@ cmd_interface(cbl_conn *conn, int argc, char **argv)
 				sp.description = argv[++i];
 			else if (strcmp(argv[i], "parent") == 0 && i + 1 < argc)
 				sp.parent = argv[++i];
-			else if (strcmp(argv[i], "reqid") == 0 && i + 1 < argc) {
+			else if (strcmp(argv[i], "udpencap") == 0) {
+				sp.has_udpencap = true;
+				sp.udpencap = true;
+			} else if (strcmp(argv[i], "udpport") == 0 && i + 1 < argc) {
+				sp.has_udpport = true;
+				sp.udpport = (uint32_t)strtonum(argv[++i], 1, 65535,
+				    &errstr);
+				if (errstr != NULL)
+					xo_errx(2, "udpport %s: %s", argv[i],
+					    errstr);
+			} else if (strcmp(argv[i], "reqid") == 0 && i + 1 < argc) {
 				sp.has_reqid = true;
 				sp.reqid = (uint32_t)strtonum(argv[++i], 1, 16383,
 				    &errstr);
@@ -6167,8 +6178,9 @@ cmd_speeder(cbl_conn *conn, int argc, char **argv)
 {
 	struct arc_job_spec	 sp;
 	ucl_object_t		*data;
+	const char		*errstr;
 	char			 ebuf[256];
-	int			 error;
+	int			 error, i, n;
 
 	if (argc == 1) {
 		/* arcana-speeder's read. */
@@ -6181,8 +6193,21 @@ cmd_speeder(cbl_conn *conn, int argc, char **argv)
 	sp.kind = ARC_JOB_KIND_SPEEDER;
 	sp.verb = argv[1];
 	/* conf's name=value words, fec's ratios: the agent checks them. */
+	for (i = n = 2; i < argc; i++) {
+		if (strcmp(sp.verb, "conf") == 0 &&
+		    strncmp(argv[i], "fib=", 4) == 0) {
+			if (sp.has_fib)
+				xo_errx(2, "say fib once");
+			sp.has_fib = true;
+			sp.fib = (uint32_t)strtonum(argv[i] + 4, 0, 65535,
+			    &errstr);
+			if (errstr != NULL)
+				xo_errx(2, "%s: %s", argv[i], errstr);
+		} else
+			argv[n++] = argv[i];
+	}
 	sp.names.v = (const char **)(uintptr_t)&argv[2];
-	sp.names.n = (size_t)(argc - 2);
+	sp.names.n = (size_t)(n - 2);
 	sp.jail = netjail;
 	sp.safe = safe;
 	return (submit(conn, &sp));

@@ -715,6 +715,17 @@ module arcana {
       description
         "Netserver control port.";
     }
+    leaf udpencap {
+      type boolean;
+      description
+        "For if-create, enable GRE-in-UDP encapsulation on a GRE tunnel.";
+    }
+    leaf udpport {
+      type uint32;
+      description
+        "For if-create with udpencap, a fixed GRE UDP source port in
+         the target VNET's high ephemeral range.  The receiver uses 4754.";
+    }
   }
 
   grouping set-job {

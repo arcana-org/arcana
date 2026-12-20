@@ -136,6 +136,14 @@ fields:
     type: number
     label: reqid
     range: 1-16383
+  - field: udpencap
+    type: bool
+    label: GRE over UDP
+  - field: udpport
+    type: number
+    label: GRE UDP source port
+    help: Optional fixed port in the selected network's high ephemeral range.
+    range: 1-65535
   - field: up
     type: bool
     label: Up
@@ -327,7 +335,7 @@ kinds:
   - kind: if-create
     title: An interface made
     needs: interface
-    uses: jail tunnel_local tunnel_remote address destination description mtu fib tunnelfib id parent reqid persist safe
+    uses: jail tunnel_local tunnel_remote address destination description mtu fib tunnelfib id parent reqid udpencap udpport persist safe
   - kind: if-destroy
     title: An interface destroyed
     needs: interface
@@ -525,7 +533,7 @@ kinds:
   - kind: speeder
     title: UDPspeeder's FEC relay configured, its ratios changed, started or stopped
     needs: verb
-    uses: jail args safe
+    uses: jail args fib safe
     values: verb=conf|fec|enable|disable|start|stop|restart|remove
   - kind: sslproxy
     title: SSL inspection by SSLproxy configured, its fwd rules loaded, started or stopped

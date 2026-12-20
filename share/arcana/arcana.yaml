@@ -1372,6 +1372,14 @@ attribute-sets:
       - name: port
         type: u32
         doc: Netserver control port.
+      - name: udpencap
+        type: bool
+        doc: For if-create, enable GRE-in-UDP encapsulation on a GRE tunnel.
+      - name: udpport
+        type: u32
+        doc: |
+          For if-create with udpencap, a fixed GRE UDP source port in
+          the target VNET's high ephemeral range.  The receiver uses 4754.
   - name: job
     doc: |
       A job, as the agent's queue keeps it; arcana-jobs has it now:

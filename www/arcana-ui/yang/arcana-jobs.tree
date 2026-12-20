@@ -147,6 +147,8 @@ module: arcana-jobs
     |  |     |  |     +---w id?              uint32
     |  |     |  |     +---w parent?          string
     |  |     |  |     +---w reqid?           uint32
+    |  |     |  |     +---w udpencap?        boolean
+    |  |     |  |     +---w udpport?         uint32
     |  |     |  |     +---w persist?         boolean
     |  |     |  +--:(if-destroy)
     |  |     |  |  +---w if-destroy!
@@ -417,6 +419,7 @@ module: arcana-jobs
     |  |     |  |     +---w verb    enumeration
     |  |     |  |     +---w jail?   string
     |  |     |  |     +---w args*   string
+    |  |     |  |     +---w fib?    uint32
     |  |     |  +--:(sslproxy)
     |  |     |  |  +---w sslproxy!
     |  |     |  |     +---w verb     enumeration
@@ -560,6 +563,8 @@ module: arcana-jobs
        |  |  |  |     +---w id?              uint32
        |  |  |  |     +---w parent?          string
        |  |  |  |     +---w reqid?           uint32
+       |  |  |  |     +---w udpencap?        boolean
+       |  |  |  |     +---w udpport?         uint32
        |  |  |  |     +---w persist?         boolean
        |  |  |  +--:(if-destroy)
        |  |  |  |  +---w if-destroy!
@@ -830,6 +835,7 @@ module: arcana-jobs
        |  |  |  |     +---w verb    enumeration
        |  |  |  |     +---w jail?   string
        |  |  |  |     +---w args*   string
+       |  |  |  |     +---w fib?    uint32
        |  |  |  +--:(sslproxy)
        |  |  |  |  +---w sslproxy!
        |  |  |  |     +---w verb     enumeration

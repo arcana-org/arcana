@@ -1003,6 +1003,8 @@ struct if_create_change {
 		const char		*assigned;
 	} boot[5];
 	size_t			 attempted;
+	unsigned int		 gre_index;
+	bool			 gre_udp;
 };
 int		 do_if_create_tracked(struct work *, const struct arc_job_spec *,
 		    const char **, struct if_create_change *, const char **);
@@ -1718,7 +1720,7 @@ struct speeder_was {
 	const char	*flags_to;
 	struct speeder_setting {
 		const char	*name, *before, *after;
-	}		 settings[6];
+	}		 settings[7];
 	size_t		 nsettings;
 	struct speeder_relay_state {
 		const char	*profile;

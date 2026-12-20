@@ -10,6 +10,7 @@ module: arcana-speeder
            +--ro running?              boolean
            +--ro flags?                string
            +--ro role?                 string
+           +--ro fib?                  uint32
            +--ro listen?               string
            +--ro remote?               string
            +--ro fec?                  string
@@ -59,6 +60,7 @@ module: arcana-speeder
            |  +--ro running?        boolean
            |  +--ro flags?          string
            |  +--ro role?           string
+           |  +--ro fib?            uint32
            |  +--ro listen?         string
            |  +--ro remote?         string
            |  +--ro fec?            string
@@ -108,6 +110,7 @@ module: arcana-speeder
            |  +--ro running?        boolean
            |  +--ro flags?          string
            |  +--ro role?           string
+           |  +--ro fib?            uint32
            |  +--ro listen?         string
            |  +--ro remote?         string
            |  +--ro fec?            string

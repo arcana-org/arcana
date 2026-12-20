@@ -2,7 +2,7 @@
   "ietf-sid-file:sid-file": {
     "module-name": "arcana-speeder",
     "module-revision": "2026-10-29",
-    "sid-file-version": 0,
+    "sid-file-version": 1,
     "description": "RFC 9595's experimental range, for now (share/yang/SIDS.md).",
     "dependency-revision": [
       {
@@ -796,6 +796,21 @@
         "namespace": "data",
         "identifier": "/arcana-speeder:speeder/read/output/timeout",
         "sid": "85955"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-speeder:speeder/read/output/fib",
+        "sid": "85956"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-speeder:speeder/read/output/profile/fib",
+        "sid": "85957"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-speeder:speeder/read/output/speederv2/fib",
+        "sid": "85958"
       }
     ]
   }

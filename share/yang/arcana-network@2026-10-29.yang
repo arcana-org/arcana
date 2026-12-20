@@ -746,6 +746,16 @@ module arcana-network {
             description
               "A tunnel's FIB, when not 0.";
           }
+          leaf udpencap {
+            type boolean;
+            description
+              "The GRE interface uses UDP encapsulation.";
+          }
+          leaf udpport {
+            type uint16;
+            description
+              "The GRE UDP source port, or zero for a flow-selected port.";
+          }
           container tunnel {
             description
               "A tunnel's ends.";

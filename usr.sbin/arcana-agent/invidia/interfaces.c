@@ -19,6 +19,7 @@
 
 #include <net/if.h>
 #include <net/if_dl.h>
+#include <net/if_gre.h>
 #include <net/if_ipsec.h>
 #include <net/if_types.h>
 #include <netinet/in.h>
@@ -47,6 +48,7 @@ static bool		 parse_addr(struct work *, const char *, int *,
 			    const char **, int *);
 static const char	*ifq(struct work *, const char *, const char *,
 			    const char *);
+static unsigned int	 if_index(struct work *, const char *);
 static bool		 host_is_up(const char *, bool *);
 static bool		 host_current(const char *, unsigned int *, int *, int *,
 			    char *, size_t, uint32_t *);
@@ -152,6 +154,22 @@ extras(int s4, int s6, const char *name, ucl_object_t *o)
 		descr[sizeof(descr) - 1] = '\0';
 		put(o, "description", ucl_object_fromstring(text_fit(descr,
 		    true) ? descr : text_vis(vis, descr, true)));
+	}
+
+	/* These ioctls are answered by GRE, including a renamed clone. */
+	if (s4 != -1) {
+		uint32_t options, port;
+
+		memset(&ifr, 0, sizeof(ifr));
+		strlcpy(ifr.ifr_name, name, sizeof(ifr.ifr_name));
+		ifr.ifr_data = (caddr_t)&options;
+		if (ioctl(s4, GREGOPTS, &ifr) == 0) {
+			put(o, "udpencap",
+			    ucl_object_frombool((options & GRE_UDPENCAP) != 0));
+			ifr.ifr_data = (caddr_t)&port;
+			if (ioctl(s4, GREGPORT, &ifr) == 0)
+				put(o, "udpport", ucl_object_fromint(port));
+		}
 	}
 
 	memset(&ifr, 0, sizeof(ifr));
@@ -1468,6 +1486,11 @@ if_create_undo(struct work *w, const char *name,
 	if ((name != NULL || change->attempted != 0) &&
 	    undo_jail_scope(w, "interface creation", errp) != 0)
 		return (-1);
+	if (!w->dry && name != NULL && change->gre_udp &&
+	    (change->gre_index == 0 || if_index(w, name) != change->gre_index)) {
+		*errp = "cannot verify the GRE clone's identity for rollback";
+		return (-1);
+	}
 	rc = name != NULL ? do_if_destroy(w, name, false, errp) : 0;
 	for (i = 0; i < change->attempted; i++) {
 		if (rc_restore_override(w, &change->boot[i].saved,
@@ -1537,6 +1560,45 @@ clone_keep(struct work *w, const struct clone_setting *settings, size_t n,
 }
 
 /*
+ * Read back GRE's numeric endpoints, including compressed IPv6 spellings.
+ */
+static bool
+gre_endpoint(const ucl_object_t *ends, const char *key, const char *want)
+{
+	unsigned char	 actual[16], expected[16];
+	const char	*addr;
+	int		 af;
+
+	addr = ucl_object_tostring(ucl_object_lookup(ends, key));
+	if (want == NULL)
+		return (addr == NULL);
+	af = strchr(want, ':') != NULL ? AF_INET6 : AF_INET;
+	return (addr != NULL && inet_pton(af, want, expected) == 1 &&
+	    inet_pton(af, addr, actual) == 1 &&
+	    memcmp(actual, expected, af == AF_INET ? 4 : 16) == 0);
+}
+
+static bool
+gre_udp_readback(struct work *w, const char *name, const struct arc_job_spec *sp)
+{
+	ucl_object_t		*o;
+	const ucl_object_t	*port, *ends;
+	bool			 ok;
+
+	if (if_snapshot(w, name, &o) != 0 || o == NULL)
+		return (false);
+	port = ucl_object_lookup(o, "udpport");
+	ends = ucl_object_lookup(o, "tunnel");
+	ok = ucl_object_toboolean(ucl_object_lookup(o, "udpencap")) &&
+	    port != NULL && ucl_object_type(port) == UCL_INT &&
+	    ucl_object_toint(port) == (sp->has_udpport ? sp->udpport : 0) &&
+	    gre_endpoint(ends, "local", sp->tunnel_local) &&
+	    gre_endpoint(ends, "remote", sp->tunnel_remote);
+	ucl_object_unref(o);
+	return (ok);
+}
+
+/*
  * Create a cloned interface and set it up, step by step as one would
  * by hand; what cannot be finished is destroyed again.  *namep is the
  * name it got.
@@ -1548,13 +1610,17 @@ if_create(struct work *w, const struct arc_job_spec *sp, bool restoring,
 	struct if_create_change	 local;
 	struct execres		 res;
 	const char		*name, *addr, *rcif, *rcvar, *before, *e, *boot;
+	const char		*gre_boot;
 	char			*argv[12], *create, *alias;
 	int			 how, n, af, plen, rc;
+	long			 first, last;
 	bool			 six, tunnel;
 
 	if (change == NULL)
 		change = &local;
 	change->attempted = 0;
+	change->gre_udp = sp->udpencap;
+	change->gre_index = 0;
 	*namep = NULL;
 	if ((how = cloner_of(sp->interface)) == -1) {
 		*errp = wfmt(w, "%s is not an interface that can be made: "
@@ -1597,6 +1663,28 @@ if_create(struct work *w, const struct arc_job_spec *sp, bool restoring,
 	    '\0' || sp->reqid < 1 || sp->reqid > 16383)) {
 		*errp = "a reqid, from 1 to 16383, is an ipsec interface's";
 		return (-1);
+	}
+	if (sp->has_udpport && !sp->udpencap) {
+		*errp = "udpport requires udpencap";
+		return (-1);
+	}
+	if (sp->udpencap && (how != CL_TUNNEL || strncmp(sp->interface,
+	    "gre", 3) != 0)) {
+		*errp = "udpencap is available only on GRE interfaces";
+		return (-1);
+	}
+	if (sp->has_udpport) {
+		first = sysctl_int_here(w, "net.inet.ip.portrange.hifirst");
+		last = sysctl_int_here(w, "net.inet.ip.portrange.hilast");
+		if (first <= 0 || last < first || last > UINT16_MAX) {
+			*errp = "cannot read the target's GRE high ephemeral port range";
+			return (-1);
+		}
+		if (sp->udpport < (uint32_t)first || sp->udpport > (uint32_t)last) {
+			*errp = wfmt(w, "GRE UDP source port must be in the target's "
+			    "high ephemeral range (%ld to %ld)", first, last);
+			return (-1);
+		}
 	}
 	if (how == CL_VLAN && (!sp->has_id || sp->id < 1 || sp->id > 4094 ||
 	    sp->parent == NULL)) {
@@ -1685,6 +1773,11 @@ if_create(struct work *w, const struct arc_job_spec *sp, bool restoring,
 		name = how == CL_PAIR && sp->interface[strlen(sp->interface) -
 		    1] != 'a' ? wfmt(w, "%sa", sp->interface) : sp->interface;
 	*namep = name;
+	if (sp->udpencap && !w->dry &&
+	    (change->gre_index = if_index(w, name)) == 0) {
+		e = "cannot identify the created GRE interface";
+		goto undo_said;
+	}
 	/* What rc.conf sets up under that name already is not replaced. */
 	rcif = rc_ifname(w, name);
 	rcvar = wfmt(w, "ifconfig_%s", rcif);
@@ -1719,6 +1812,16 @@ if_create(struct work *w, const struct arc_job_spec *sp, bool restoring,
 		argv[n] = NULL;
 		if (run_exec(w, argv, &res) != 0)
 			goto undo;
+	}
+	if (sp->udpencap) {
+		if (ifset_word(w, name, "udpencap", NULL, &e) != 0 ||
+		    (sp->has_udpport && ifset_word(w, name, "udpport",
+		    wfmt(w, "%u", sp->udpport), &e) != 0))
+			goto undo_said;
+		if (!w->dry && !gre_udp_readback(w, name, sp)) {
+			e = "GRE UDP settings or tunnel endpoints did not read back";
+			goto undo_said;
+		}
 	}
 	if (how == CL_BRIDGE && sp->parent != NULL) {
 		argv[2] = (char *)(uintptr_t)"addm";
@@ -1777,15 +1880,20 @@ if_create(struct work *w, const struct arc_job_spec *sp, bool restoring,
 	if (!wg_base() && strncmp(name, "wg", 2) == 0)
 		return (0);
 
-	/* Its tables first, as above: at boot ifconfig(8) takes the words
-	 * in order. */
-	boot = wfmt(w, "%s%s%s%s%s"
-	    "%s%s%sup", wfmt(w, "%s%s", sp->has_fib && sp->fib != 0 ?
-	    wfmt(w, "fib %u ", sp->fib) : "", sp->has_tunnelfib &&
-	    sp->tunnelfib != 0 ? wfmt(w, "tunnelfib %u ", sp->tunnelfib) :
-	    ""), tunnel ? six ? "inet6 tunnel " : "tunnel " : "",
-	    tunnel ? sp->tunnel_local : "", tunnel ? " " : "",
-	    tunnel ? sp->tunnel_remote : "", tunnel ? " " : "",
+	/*
+	 * ifconfig takes the address family before any commands. Set the
+	 * tables next, before configuring the tunnel and its addresses.
+	 */
+	gre_boot = !sp->udpencap ? "" : !sp->has_udpport ? "udpencap " :
+	    wfmt(w, "udpencap udpport %u ", sp->udpport);
+	boot = wfmt(w, "%s%s%s%s%s%s%s%s%s%s%sup",
+	    tunnel && six ? "inet6 " : "",
+	    sp->has_fib && sp->fib != 0 ? wfmt(w, "fib %u ", sp->fib) : "",
+	    sp->has_tunnelfib && sp->tunnelfib != 0 ?
+	    wfmt(w, "tunnelfib %u ", sp->tunnelfib) : "",
+	    tunnel ? "tunnel " : "", tunnel ? sp->tunnel_local : "",
+	    tunnel ? " " : "", tunnel ? sp->tunnel_remote : "",
+	    tunnel ? " " : "", gre_boot,
 	    how == CL_BRIDGE && sp->parent != NULL ? wfmt(w,
 	    "addm %s ", sp->parent) : "", sp->has_mtu && sp->mtu != 0 ?
 	    wfmt(w, "mtu %u ", sp->mtu) : "");
@@ -2040,6 +2148,9 @@ ifq_text(const char *what, const char *ifname, const char *arg)
 		;
 	} else if (strcmp(what, "exists") == 0) {
 		out = strdup(if_nametoindex(ifname) != 0 ? "1" : "0");
+	} else if (strcmp(what, "index") == 0) {
+		if (asprintf(&out, "%u", if_nametoindex(ifname)) == -1)
+			out = NULL;
 	} else if ((strcmp(what, "ipsec-unused") == 0 ||
 	    strcmp(what, "ipsec-idle") == 0) && arg != NULL) {
 		if (ipsec_unused(ifname, arg, strcmp(what, "ipsec-idle") == 0))
@@ -2122,6 +2233,18 @@ if_exists(struct work *w, const char *ifname)
 	const char	*a;
 
 	return ((a = ifq(w, "exists", ifname, NULL)) != NULL && a[0] == '1');
+}
+
+static unsigned int
+if_index(struct work *w, const char *name)
+{
+	const char	*s;
+	unsigned int	 index;
+	char		 extra;
+
+	s = ifq(w, "index", name, NULL);
+	return (s != NULL && sscanf(s, "%u %c", &index, &extra) == 1 ?
+	    index : 0);
 }
 
 /* Has it its link, where w works?  False when it could not be told
@@ -2273,6 +2396,12 @@ if_recreate(struct work *w, const char *name, const ucl_object_t *o, int fib,
 	}
 	if ((v = ucl_object_lookup(o, "description")) != NULL)
 		cs.description = (char *)(uintptr_t)ucl_object_tostring(v);
+	cs.udpencap = ucl_object_toboolean(ucl_object_lookup(o, "udpencap"));
+	v = ucl_object_lookup(o, "udpport");
+	if (cs.udpencap && v != NULL && ucl_object_toint(v) != 0) {
+		cs.has_udpport = true;
+		cs.udpport = (uint32_t)ucl_object_toint(v);
+	}
 	if (fib > 0) {
 		cs.has_fib = true;
 		cs.fib = (uint32_t)fib;

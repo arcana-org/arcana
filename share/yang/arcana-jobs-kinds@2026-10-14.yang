@@ -660,6 +660,16 @@ submodule arcana-jobs-kinds {
             description
               "reqid";
           }
+          leaf udpencap {
+            type boolean;
+            description
+              "GRE over UDP";
+          }
+          leaf udpport {
+            type uint32;
+            description
+              "GRE UDP source port";
+          }
           leaf persist {
             type boolean;
             description
@@ -2187,6 +2197,11 @@ submodule arcana-jobs-kinds {
             ordered-by user;
             description
               "Arguments";
+          }
+          leaf fib {
+            type uint32;
+            description
+              "Routing table";
           }
         }
       }

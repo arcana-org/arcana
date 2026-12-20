@@ -2,7 +2,7 @@
   "ietf-sid-file:sid-file": {
     "module-name": "arcana-jobs",
     "module-revision": "2026-10-14",
-    "sid-file-version": 43,
+    "sid-file-version": 44,
     "description": "RFC 9595's experimental range, for now (share/yang/SIDS.md): 62 400, 1 000.",
     "dependency-revision": [
       {
@@ -3956,6 +3956,36 @@
         "namespace": "data",
         "identifier": "/arcana-jobs:submit/input/change/ipsec/tunnelfib",
         "sid": "63178"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:dry-run/input/change/if-create/udpencap",
+        "sid": "63179"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:dry-run/input/change/if-create/udpport",
+        "sid": "63180"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:dry-run/input/change/speeder/fib",
+        "sid": "63181"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:submit/input/change/if-create/udpencap",
+        "sid": "63182"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:submit/input/change/if-create/udpport",
+        "sid": "63183"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:submit/input/change/speeder/fib",
+        "sid": "63184"
       },
       {
         "namespace": "data",
