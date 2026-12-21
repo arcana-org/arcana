@@ -1,0 +1,836 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+/*
+ * A device asks on this console and an owner approves in a browser.
+ * Pending requests belong to the HTTP loop and do not outlive its process.
+ * Once redeemed, only the normal token or enrolment store retains a grant.
+ */
+
+#include <sys/param.h>
+
+#include <openssl/evp.h>
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "console.h"
+
+#define	PAIR_URI	"/pair"
+#define	PAIR_TTL	300
+#define	PAIR_INTERVAL	5
+#define	PAIR_MAX_POLL	30
+#define	PAIR_MAX	64
+#define	PAIR_PEER_MAX	4
+#define	PAIR_STARTS	8
+#define	PAIR_WINDOW	60
+#define	PAIR_HASH_SIZE	32
+#define	PAIR_SECRET_SIZE	65
+#define	PAIR_CODE_SIZE	10
+
+enum pair_client { PAIR_NONE, PAIR_DECK, PAIR_AGENT };
+enum pair_status { PAIR_PENDING, PAIR_APPROVED, PAIR_DENIED };
+
+struct pairing {
+	enum pair_client	client;
+	enum pair_status	status;
+	time_t			expires;
+	time_t			next_poll;
+	int			interval;
+	uint8_t			device_hash[PAIR_HASH_SIZE];
+	char			code[PAIR_CODE_SIZE];
+	char			peer[80];
+	char			name[65];
+	char			host[254];
+	int64_t			port;
+	uint8_t			review_hash[PAIR_HASH_SIZE];
+	struct sbind		browser;
+	bool			reviewed;
+	char			tenant[USER_NAME_LEN];
+};
+
+struct pair_rate {
+	char	peer[80];
+	time_t	until;
+	size_t	starts;
+};
+
+struct pair_issue {
+	struct task	 task;
+	struct principal owner;
+	char		 tenant[USER_NAME_LEN];
+	time_t		 deadline;
+	ucl_object_t	*output;
+};
+
+static struct pairing	pairings[PAIR_MAX];
+static struct pair_rate	rates[PAIR_MAX];
+static struct pair_rate	starts;
+static const char	alphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+static void
+pair_put(ucl_object_t *o, const char *key, ucl_object_t *v)
+{
+
+	ucl_object_insert_key(o, v, key, 0, false);
+}
+
+static int
+pair_error(struct http_request *req, int status, const char *error)
+{
+	ucl_object_t	*o;
+
+	o = ucl_object_typed_new(UCL_OBJECT);
+	pair_put(o, "error", ucl_object_fromstring(error));
+	return (reply_json(req, status, o));
+}
+
+static time_t
+pair_now(void)
+{
+	struct timespec now;
+
+	return (clock_gettime(CLOCK_MONOTONIC, &now) == 0 ? now.tv_sec : -1);
+}
+
+static void
+pair_sweep(time_t now)
+{
+	struct pairing	*p;
+
+	for (size_t i = 0; i < nitems(pairings); i++) {
+		p = &pairings[i];
+		if (p->client != PAIR_NONE && now >= p->expires)
+			explicit_bzero(p, sizeof(*p));
+	}
+}
+
+static bool
+pair_hash(const char *s, uint8_t *hash)
+{
+
+	return (EVP_Digest(s, PAIR_SECRET_SIZE - 1, hash, NULL,
+	    EVP_sha256(), NULL) == 1);
+}
+
+static bool
+pair_secret(char *secret, uint8_t *hash)
+{
+	static const char digits[] = "0123456789abcdef";
+	uint8_t	raw[PAIR_HASH_SIZE];
+
+	arc4random_buf(raw, sizeof(raw));
+	for (size_t i = 0; i < nitems(raw); i++) {
+		secret[2 * i] = digits[raw[i] >> 4];
+		secret[2 * i + 1] = digits[raw[i] & 15];
+	}
+	explicit_bzero(raw, sizeof(raw));
+	secret[PAIR_SECRET_SIZE - 1] = '\0';
+	return (pair_hash(secret, hash));
+}
+
+static bool
+pair_hex(const char *s)
+{
+
+	return (s != NULL && strlen(s) == PAIR_SECRET_SIZE - 1 &&
+	    strspn(s, "0123456789abcdef") == PAIR_SECRET_SIZE - 1);
+}
+
+static struct pairing *
+pair_by_code(const char *code)
+{
+	struct pairing	*p;
+
+	for (size_t i = 0; i < nitems(pairings); i++) {
+		p = &pairings[i];
+		if (p->client != PAIR_NONE && strcmp(p->code, code) == 0)
+			return (p);
+	}
+	return (NULL);
+}
+
+static struct pairing *
+pair_by_secret(enum pair_client client, const char *s)
+{
+	struct pairing	*p;
+	uint8_t	hash[PAIR_HASH_SIZE];
+
+	if (!pair_hash(s, hash))
+		return (NULL);
+	for (size_t i = 0; i < nitems(pairings); i++) {
+		p = &pairings[i];
+		if (p->client == client && timingsafe_bcmp(p->device_hash,
+		    hash, sizeof(hash)) == 0)
+			return (p);
+	}
+	return (NULL);
+}
+
+static bool
+pair_code(const char *s, char *code)
+{
+	size_t	i, n;
+	char	c;
+
+	if (s == NULL)
+		return (false);
+	n = strlen(s);
+	if (n != PAIR_CODE_SIZE - 1 && n != PAIR_CODE_SIZE - 2)
+		return (false);
+	for (i = 0; i < PAIR_CODE_SIZE - 1; i++) {
+		if (i == 4) {
+			if (n == PAIR_CODE_SIZE - 1 && *s++ != '-')
+				return (false);
+			code[i] = '-';
+			continue;
+		}
+		c = *s++;
+		if (c >= 'a' && c <= 'z')
+			c -= 'a' - 'A';
+		if (c == '\0' || strchr(alphabet, c) == NULL)
+			return (false);
+		code[i] = c;
+	}
+	code[i] = '\0';
+	return (true);
+}
+
+static struct pairing *
+pair_slot(const char *peer, time_t now)
+{
+	struct pairing		*slot = NULL;
+	struct pair_rate	*rate = NULL, *old = NULL;
+	size_t			 active = 0;
+
+	for (size_t i = 0; i < nitems(pairings); i++) {
+		if (pairings[i].client == PAIR_NONE)
+			slot = &pairings[i];
+		else if (strcmp(pairings[i].peer, peer) == 0)
+			active++;
+	}
+	if (slot == NULL || active >= PAIR_PEER_MAX)
+		return (NULL);
+	if (now >= starts.until) {
+		starts.until = now + PAIR_WINDOW;
+		starts.starts = 0;
+	}
+	if (starts.starts >= PAIR_MAX)
+		return (NULL);
+	for (size_t i = 0; i < nitems(rates); i++) {
+		if (now >= rates[i].until)
+			old = &rates[i];
+		else if (strcmp(rates[i].peer, peer) == 0)
+			rate = &rates[i];
+	}
+	if (rate == NULL && (rate = old) != NULL) {
+		strlcpy(rate->peer, peer, sizeof(rate->peer));
+		rate->until = now + PAIR_WINDOW;
+		rate->starts = 0;
+	}
+	if (rate == NULL || rate->starts >= PAIR_STARTS)
+		return (NULL);
+	rate->starts++;
+	starts.starts++;
+	return (slot);
+}
+
+/* This API has small typed objects and rejects extra fields, duplicates,
+ * embedded NUL bytes and implicit casts. */
+static ucl_object_t *
+pair_input(struct http_request *req)
+{
+	struct ucl_parser	*p;
+	ucl_object_t		*o = NULL;
+	char			 buf[DEVICE_PAIR_BODY_MAX];
+	const char		*type;
+	size_t			 len;
+
+	if (req->http_body == NULL || (len = req->http_body->length) == 0 ||
+	    len > sizeof(buf) || !http_request_header(req, "content-type",
+	    &type) || (strcasecmp(type, "application/json") != 0 &&
+	    strncasecmp(type, "application/json;", 17) != 0))
+		return (NULL);
+	if (http_body_read(req, buf, len) != (ssize_t)len)
+		return (NULL);
+	p = ucl_parser_new(UCL_PARSER_NO_IMPLICIT_ARRAYS |
+	    UCL_PARSER_DISABLE_MACRO | UCL_PARSER_NO_TIME);
+	if (p != NULL && memchr(buf, '\0', len) == NULL &&
+	    ucl_parser_add_chunk_full(p, (const uint8_t *)buf, len, 0,
+	    UCL_DUPLICATE_ERROR, UCL_PARSE_UCL))
+		o = ucl_parser_get_object(p);
+	if (p != NULL)
+		ucl_parser_free(p);
+	explicit_bzero(buf, len);
+	explicit_bzero(req->http_body->data, len);
+	if (o != NULL && ucl_object_type(o) != UCL_OBJECT) {
+		ucl_object_unref(o);
+		o = NULL;
+	}
+	return (o);
+}
+
+static const char *
+pair_string(const ucl_object_t *o, const char *key)
+{
+	const ucl_object_t	*v;
+	const char		*s;
+	size_t			 len;
+
+	v = ucl_object_lookup(o, key);
+	if (v == NULL || ucl_object_type(v) != UCL_STRING)
+		return (NULL);
+	s = ucl_object_tolstring(v, &len);
+	if (s == NULL || memchr(s, '\0', len) != NULL)
+		return (NULL);
+	return (s);
+}
+
+static enum pair_client
+pair_client(const ucl_object_t *o)
+{
+	const char	*s;
+
+	s = pair_string(o, "client");
+	if (s != NULL && strcmp(s, "deck") == 0)
+		return (PAIR_DECK);
+	if (s != NULL && strcmp(s, "agent") == 0)
+		return (PAIR_AGENT);
+	return (PAIR_NONE);
+}
+
+int
+api_device_start(struct http_request *req)
+{
+	struct pairing		*p, pending = { 0 };
+	const ucl_object_t	*port;
+	const char		*name, *host;
+	ucl_object_t		*in, *out;
+	char			 secret[PAIR_SECRET_SIZE], uri[40];
+	time_t			 now;
+
+	if (cluster_on())
+		return (pair_error(req, 404, "unsupported"));
+	if ((in = pair_input(req)) == NULL)
+		return (pair_error(req, 400, "invalid_request"));
+	pending.client = pair_client(in);
+	if (pending.client == PAIR_AGENT) {
+		port = ucl_object_lookup(in, "port");
+		name = pair_string(in, "name");
+		host = pair_string(in, "host");
+		if (in->len != 4 || port == NULL ||
+		    ucl_object_type(port) != UCL_INT ||
+		    !enrol_target_valid(name, host, ucl_object_toint(port))) {
+			ucl_object_unref(in);
+			return (pair_error(req, 400, "invalid_request"));
+		}
+		for (const unsigned char *c = (const unsigned char *)name;
+		    *c != '\0'; c++) {
+			if (*c < 0x20 || *c >= 0x7f) {
+				ucl_object_unref(in);
+				return (pair_error(req, 400, "invalid_request"));
+			}
+		}
+		strlcpy(pending.name, name, sizeof(pending.name));
+		strlcpy(pending.host, host, sizeof(pending.host));
+		pending.port = ucl_object_toint(port);
+	} else if (pending.client != PAIR_DECK || in->len != 1) {
+		ucl_object_unref(in);
+		return (pair_error(req, 400, "invalid_request"));
+	}
+	ucl_object_unref(in);
+	if ((now = pair_now()) == -1)
+		return (pair_error(req, 503, "temporarily_unavailable"));
+	pair_sweep(now);
+	(void)web_peer(req, pending.peer, sizeof(pending.peer));
+	if ((p = pair_slot(pending.peer, now)) == NULL) {
+		http_response_header(req, "retry-after", "60");
+		return (pair_error(req, 429, "temporarily_unavailable"));
+	}
+	if (!pair_secret(secret, pending.device_hash)) {
+		explicit_bzero(secret, sizeof(secret));
+		return (pair_error(req, 503, "temporarily_unavailable"));
+	}
+	for (unsigned int attempt = 0; ; attempt++) {
+		if (attempt == PAIR_MAX) {
+			explicit_bzero(secret, sizeof(secret));
+			return (pair_error(req, 503, "temporarily_unavailable"));
+		}
+		for (size_t i = 0; i < PAIR_CODE_SIZE - 1; i++)
+			pending.code[i] = i == 4 ? '-' :
+			    alphabet[arc4random_uniform(sizeof(alphabet) - 1)];
+		if (pair_by_code(pending.code) == NULL)
+			break;
+	}
+	pending.interval = PAIR_INTERVAL;
+	pending.expires = now + PAIR_TTL;
+	pending.next_poll = now + PAIR_INTERVAL;
+	*p = pending;
+	out = ucl_object_typed_new(UCL_OBJECT);
+	pair_put(out, "device_code", ucl_object_fromstring(secret));
+	explicit_bzero(secret, sizeof(secret));
+	pair_put(out, "user_code", ucl_object_fromstring(p->code));
+	pair_put(out, "verification_uri", ucl_object_fromstring(PAIR_URI));
+	snprintf(uri, sizeof(uri), PAIR_URI "?code=%s", p->code);
+	pair_put(out, "verification_uri_complete", ucl_object_fromstring(uri));
+	pair_put(out, "expires_in", ucl_object_fromint(PAIR_TTL));
+	pair_put(out, "interval", ucl_object_fromint(PAIR_INTERVAL));
+	return (reply_json(req, 200, out));
+}
+
+/* An enrolled host is handed an ordinary short-lived, single-use CA
+ * enrolment token. It is never issued an API token. */
+static int
+pair_agent(struct http_request *req, const struct pairing *p)
+{
+	ucl_object_t	*grant, *out;
+	char		 why[256];
+	int		 status;
+
+	if (principal_console_current_tenant(&p->browser.who, NULL,
+	    p->tenant) != CROLE_OWNER)
+		return (pair_error(req, 400, "access_denied"));
+	status = enrol_token_pair(p->name, p->host, p->port, &grant, why,
+	    sizeof(why));
+	if (status != 0)
+		return (pair_error(req, status < 500 ? 400 : 503,
+		    status < 500 ? "access_denied" : "temporarily_unavailable"));
+	out = ucl_object_typed_new(UCL_OBJECT);
+	pair_put(out, "client", ucl_object_fromstring("agent"));
+	pair_put(out, "enrol_token", ucl_object_fromstring(ucl_str(grant, "token")));
+	ucl_object_unref(grant);
+	return (reply_json(req, 200, out));
+}
+
+static int
+pair_issue_run(struct task *task)
+{
+	struct pair_issue	*issue = (struct pair_issue *)task;
+	char			 why[256];
+
+	return (tokens_pair_create(&issue->owner, issue->tenant,
+	    issue->deadline, &issue->output, why, sizeof(why)));
+}
+
+void
+api_device_poll_free(struct http_request *req)
+{
+	struct pair_issue *issue = req->hdlr_extra;
+
+	if (issue != NULL && task_finished(&issue->task)) {
+		task_destroy(&issue->task);
+		ucl_object_unref(issue->output);
+		free(issue);
+		req->hdlr_extra = NULL;
+	}
+}
+
+static int
+pair_issue_result(struct http_request *req, struct pair_issue *issue)
+{
+	ucl_object_t	*out;
+	int		 status;
+
+	if (!task_finished(&issue->task))
+		return (WEB_RETRY);
+	status = issue->task.result;
+	if (status != 0)
+		return (pair_error(req, status < 500 ? 400 : 503,
+		    status == 410 ? "expired_token" :
+		    status < 500 ? "access_denied" : "temporarily_unavailable"));
+	tokens_saved();
+	out = ucl_object_typed_new(UCL_OBJECT);
+	pair_put(out, "client", ucl_object_fromstring("deck"));
+	pair_put(out, "access_token", ucl_object_fromstring(ucl_str(issue->output,
+	    "token")));
+	pair_put(out, "token_type", ucl_object_fromstring("Bearer"));
+	pair_put(out, "scope", ucl_object_fromstring("read"));
+	return (reply_json(req, 200, out));
+}
+
+static const char *
+pair_request(const ucl_object_t *in, enum pair_client *client)
+{
+	const char	*secret;
+
+	if (in == NULL || in->len != 2 ||
+	    (*client = pair_client(in)) == PAIR_NONE)
+		return (NULL);
+	secret = pair_string(in, "device_code");
+	return (pair_hex(secret) ? secret : NULL);
+}
+
+int
+api_device_poll(struct http_request *req)
+{
+	struct pairing		*p, approved;
+	struct pair_issue	*issue;
+	ucl_object_t		*in;
+	enum pair_client	 client;
+	const char		*secret;
+	time_t			 now;
+
+	if (cluster_on())
+		return (pair_error(req, 404, "unsupported"));
+	if ((issue = req->hdlr_extra) != NULL)
+		return (pair_issue_result(req, issue));
+	in = pair_input(req);
+	if ((secret = pair_request(in, &client)) == NULL) {
+		ucl_object_unref(in);
+		return (pair_error(req, 400, "invalid_request"));
+	}
+	if ((now = pair_now()) == -1) {
+		ucl_object_unref(in);
+		return (pair_error(req, 503, "temporarily_unavailable"));
+	}
+	pair_sweep(now);
+	p = pair_by_secret(client, secret);
+	ucl_object_unref(in);
+	if (p == NULL)
+		return (pair_error(req, 400, "expired_token"));
+	if (p->status == PAIR_DENIED)
+		return (pair_error(req, 400, "access_denied"));
+	if (now < p->next_poll) {
+		p->interval = MIN(PAIR_MAX_POLL, p->interval + PAIR_INTERVAL);
+		p->next_poll = now + p->interval;
+		return (pair_error(req, 400, "slow_down"));
+	}
+	p->next_poll = now + p->interval;
+	if (p->status == PAIR_PENDING)
+		return (pair_error(req, 400, "authorization_pending"));
+
+	/* Consume before minting. Even if a reply is lost, its original
+	 * device code cannot issue another credential. */
+	approved = *p;
+	explicit_bzero(p, sizeof(*p));
+	config_refresh();
+	if (!sbind_ok(&approved.browser) ||
+	    user_console(approved.browser.who.name) != CROLE_OWNER ||
+	    strcmp(user_tenant(approved.browser.who.name), approved.tenant) != 0)
+		return (pair_error(req, 400, "access_denied"));
+	if (approved.client == PAIR_AGENT)
+		return (pair_agent(req, &approved));
+
+	issue = xcalloc(1, sizeof(*issue));
+	issue->owner = approved.browser.who;
+	strlcpy(issue->tenant, approved.tenant, sizeof(issue->tenant));
+	issue->deadline = approved.expires;
+	req->hdlr_extra = issue;
+	task_create(&issue->task, pair_issue_run);
+	task_bind_request(&issue->task, req);
+	task_bind_principal(&issue->task, &issue->owner);
+	http_request_sleep(req);
+	task_run(&issue->task);
+	return (WEB_RETRY);
+}
+
+int
+api_device_cancel(struct http_request *req)
+{
+	struct pairing	*p;
+	ucl_object_t	*in, *out;
+	enum pair_client client;
+	const char	*secret;
+	time_t		 now;
+
+	if (cluster_on())
+		return (pair_error(req, 404, "unsupported"));
+	in = pair_input(req);
+	if ((secret = pair_request(in, &client)) == NULL) {
+		ucl_object_unref(in);
+		return (pair_error(req, 400, "invalid_request"));
+	}
+	if ((now = pair_now()) != -1) {
+		pair_sweep(now);
+		if ((p = pair_by_secret(client, secret)) != NULL)
+			explicit_bzero(p, sizeof(*p));
+	}
+	ucl_object_unref(in);
+	out = ucl_object_typed_new(UCL_OBJECT);
+	pair_put(out, "ok", ucl_object_frombool(true));
+	return (reply_json(req, 200, out));
+}
+
+static void
+pair_escape(FILE *f, const char *s)
+{
+
+	for (; *s != '\0'; s++) {
+		switch (*s) {
+		case '&': fputs("&amp;", f); break;
+		case '<': fputs("&lt;", f); break;
+		case '>': fputs("&gt;", f); break;
+		case '"': fputs("&quot;", f); break;
+		case '\'': fputs("&#39;", f); break;
+		default: fputc(*s, f); break;
+		}
+	}
+}
+
+static int
+pair_page(struct http_request *req, int status, const char *message,
+    const char *prefill, const struct pairing *p, const char *nonce)
+{
+	FILE		*f;
+	char		*body = NULL;
+	size_t		 len;
+
+	if ((f = open_memstream(&body, &len)) == NULL) {
+		http_response(req, 503, NULL, 0);
+		return (WEB_OK);
+	}
+	fputs("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+	    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+	    "<meta name=\"theme-color\" content=\"#0f1216\">"
+	    "<title>Pair a device · Arcana</title>", f);
+	/* A no-referrer form POST carries Origin: null in browsers. Send
+	 * only the origin on the review page, never its path or query. */
+	if (p != NULL)
+		fputs("<meta name=\"referrer\" content=\"strict-origin\">", f);
+	fputs("<link rel=\"stylesheet\" href=\"/pair.css\">"
+	    "</head><body><main><a class=\"brand\" href=\"/\" "
+	    "aria-label=\"Arcana console\"><svg viewBox=\"0 0 24 24\" "
+	    "aria-hidden=\"true\"><path d=\"M3 3h7v7H3zM14 3h7v7h-7z"
+	    "M3 14h7v7H3zM14 14h7v7h-7z\"/></svg>ARCANA</a>"
+	    "<section aria-labelledby=\"title\">", f);
+	if (status == 200 && message != NULL) {
+		bool approved = strcmp(message, "Pairing approved") == 0;
+
+		fprintf(f, "<div class=\"outcome %s\"><svg viewBox=\"0 0 24 24\""
+		    " aria-hidden=\"true\"><path d=\"%s\"/></svg></div>",
+		    approved ? "success" : "denied", approved ?
+		    "M5 12l4 4L19 6" : "M6 6l12 12M18 6L6 18");
+		fputs("<h1 id=\"title\" role=\"status\">", f);
+		pair_escape(f, message);
+		fputs("</h1><p>", f);
+		fputs(approved ? "Return to your device to finish connecting." :
+		    "No access was granted. You can close this tab.", f);
+		fputs("</p><a class=\"primary\" href=\"/\">Back to console</a>"
+		    "<a class=\"secondary\" href=\"/pair\">Pair another device</a>", f);
+	} else if (p != NULL) {
+		fputs("<h1 id=\"title\">", f);
+		fputs(p->client == PAIR_DECK ? "Pair Arcana Deck?" :
+		    "Enroll this FreeBSD host?", f);
+		fputs("</h1><p>Check that the console and code match your device. "
+		    "Deny this request if you didn’t start it.</p>"
+		    "<dl class=\"compare\"><dt>Console origin</dt><dd>", f);
+		pair_escape(f, cfg.origin);
+		fputs("</dd><dt>Short code to compare</dt><dd><strong>", f);
+		pair_escape(f, p->code);
+		fputs("</strong></dd></dl><dl class=\"details\">"
+		    "<dt>Requested access</dt><dd>", f);
+		if (p->client == PAIR_DECK) {
+			fputs("Read-only access to your hosts for 8 hours</dd>"
+			    "<dt>Tenant</dt><dd>", f);
+			pair_escape(f, p->tenant[0] != '\0' ? p->tenant :
+			    "Console fleet");
+			fputs("</dd><dt>Signed-in owner</dt><dd>", f);
+			pair_escape(f, p->browser.who.name);
+			fputs("</dd></dl><p class=\"note\">Revoke access in "
+			    "Settings → API tokens → Paired Arcana Deck.</p>", f);
+		} else {
+			fputs("One-time CA enrollment</dd><dt>Host name</dt><dd>", f);
+			pair_escape(f, p->name);
+			fputs("</dd><dt>Address</dt><dd>", f);
+			pair_escape(f, p->host);
+			fprintf(f, "</dd><dt>Port</dt><dd>%jd</dd></dl>",
+			    (intmax_t)p->port);
+		}
+		fprintf(f, "<form class=\"decision\" action=\"" PAIR_URI "\" method=\"post\">"
+		    "<input type=\"hidden\" name=\"code\" value=\"%s\">"
+		    "<input type=\"hidden\" name=\"review\" value=\"%s\">"
+		    "<button class=\"deny\" name=\"decision\" value=\"deny\">"
+		    "Deny pairing</button><button class=\"primary\" name=\"decision\" "
+		    "value=\"approve\">Approve pairing</button></form>"
+		    "<a class=\"secondary\" href=\"" PAIR_URI "\">Enter another code</a>",
+		    p->code, nonce);
+	} else {
+		fputs("<svg class=\"devices\" viewBox=\"0 0 184 64\" aria-hidden=\"true\">"
+		    "<rect x=\"7\" y=\"11\" width=\"61\" height=\"38\" rx=\"6\"/>"
+		    "<path d=\"M8 40h59M37 49v7m-13 0h27M31 25l5 5 9-10\"/>"
+		    "<rect x=\"122\" y=\"16\" width=\"57\" height=\"33\" rx=\"12\"/>"
+		    "<rect x=\"136\" y=\"21\" width=\"29\" height=\"23\" rx=\"3\"/>"
+		    "<path d=\"M126 32h6m-3-3v6m42-5h.2m2.8 5h.2\"/>"
+		    "<path class=\"signal\" d=\"M81 31h.1m9 0h.1m9 0h.1m9 0h.1\"/>"
+		    "</svg><h1 id=\"title\">Pair a device</h1>", f);
+		if (message != NULL) {
+			fputs("<p class=\"alert\" role=\"alert\">", f);
+			pair_escape(f, message);
+			fputs("</p>", f);
+		}
+		if (status == 401) {
+			fputs("<p>Sign in as a console owner in the new tab. "
+			    "Then return here to compare the code on your device.</p>"
+			    "<a class=\"primary\" href=\"/\" target=\"_blank\" "
+			    "rel=\"noopener noreferrer\">Sign in to Arcana"
+			    "<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\">"
+			    "<path d=\"M6 18L18 6M7 6h11v11\"/></svg></a>"
+			    "<a class=\"secondary\" href=\"" PAIR_URI, f);
+			if (prefill != NULL) {
+				fputs("?code=", f);
+				pair_escape(f, prefill);
+			}
+			fputs("\">Continue after signing in</a>", f);
+		} else if (status == 200 || status == 400) {
+			fputs("<p>Enter the code shown on Arcana Deck or in "
+			    "<code>arcana-enrol</code> to review the request.</p>"
+			    "<form action=\"" PAIR_URI "\" method=\"get\">"
+			    "<label for=\"code\">Device code</label>"
+			    "<input id=\"code\" name=\"compare\" placeholder=\"ABCD-EFGH\""
+			    " maxlength=\"9\" autocapitalize=\"characters\" autocomplete=\"off\""
+			    " spellcheck=\"false\" required aria-describedby=\"hint\" value=\"", f);
+			if (prefill != NULL)
+				pair_escape(f, prefill);
+			fputs("\"><small id=\"hint\">Codes expire after 5 minutes. "
+			    "The hyphen is optional.</small>"
+			    "<button class=\"primary\">Compare code</button></form>", f);
+		} else
+			fputs("<a class=\"primary\" href=\"/\">Back to console</a>", f);
+	}
+	fputs("</section><footer><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\">"
+	    "<rect x=\"5\" y=\"10\" width=\"14\" height=\"11\" rx=\"2\"/>"
+	    "<path d=\"M8 10V7a4 4 0 0 1 8 0v3\"/></svg>", f);
+	pair_escape(f, cfg.origin);
+	fputs("</footer></main></body></html>", f);
+	if (fclose(f) != 0) {
+		free(body);
+		http_response(req, 503, NULL, 0);
+		return (WEB_OK);
+	}
+	http_response_header(req, "content-type", "text/html; charset=utf-8");
+	http_response_header(req, "cache-control", "no-store");
+	http_response(req, status, body, len);
+	free(body);
+	return (WEB_OK);
+}
+
+/* Only the exact three unreserved fields emitted by pair_page are used. */
+static bool
+pair_form(struct http_request *req, char *code, uint8_t *hash, bool *approve)
+{
+	char		 buf[128], *fields, *field;
+	const char	*type;
+	bool		 have_code = false, have_nonce = false, have_decision = false;
+	size_t		 len;
+
+	if (req->http_body == NULL || (len = req->http_body->length) == 0 ||
+	    len >= sizeof(buf) || !http_request_header(req, "content-type",
+	    &type) || strcmp(type, "application/x-www-form-urlencoded") != 0 ||
+	    http_body_read(req, buf, len) != (ssize_t)len)
+		return (false);
+	buf[len] = '\0';
+	if (strlen(buf) != len)
+		return (false);
+	fields = buf;
+	while ((field = strsep(&fields, "&")) != NULL) {
+		if (!have_code && strncmp(field, "code=", 5) == 0) {
+			if (!pair_code(field + 5, code))
+				return (false);
+			have_code = true;
+		} else if (!have_nonce && strncmp(field, "review=", 7) == 0) {
+			if (!pair_hex(field + 7) || !pair_hash(field + 7, hash))
+				return (false);
+			have_nonce = true;
+		} else if (!have_decision &&
+		    strncmp(field, "decision=", 9) == 0) {
+			*approve = strcmp(field + 9, "approve") == 0;
+			if (!*approve && strcmp(field + 9, "deny") != 0)
+				return (false);
+			have_decision = true;
+		} else
+			return (false);
+	}
+	return (have_code && have_nonce && have_decision);
+}
+
+int
+api_pair(struct http_request *req)
+{
+	struct pairing	*p;
+	struct sbind	 browser;
+	const char	*input, *tenant;
+	char		 code[PAIR_CODE_SIZE], secret[PAIR_SECRET_SIZE];
+	uint8_t		 hash[PAIR_HASH_SIZE];
+	time_t		 now;
+	bool		 approve, mutate;
+
+	if (cluster_on())
+		return (pair_page(req, 404,
+		    "Device pairing is unavailable on a clustered console.",
+		    NULL, NULL, NULL));
+	config_refresh();
+	mutate = req->method == HTTP_METHOD_POST;
+	if (!session_valid(req)) {
+		input = NULL;
+		if (!mutate && !http_argument_get_string(req, "code", &input))
+			(void)http_argument_get_string(req, "compare", &input);
+		return (pair_page(req, 401, NULL, pair_code(input, code) ?
+		    code : NULL, NULL, NULL));
+	}
+	if (req_console(req) != CROLE_OWNER || session_by_token(req))
+		return (pair_page(req, 403,
+		    "Sign in as an owner with access to console settings.",
+		    NULL, NULL, NULL));
+	if (!guard_current(req, mutate))
+		return (WEB_OK);
+	sbind_make(req, &browser);
+	if (browser.who.kind != P_USER || browser.who.uid[0] == '\0')
+		return (pair_page(req, 403, "A console owner must sign in.",
+		    NULL, NULL, NULL));
+	if ((now = pair_now()) == -1)
+		return (pair_page(req, 503, "Pairing is temporarily unavailable.",
+		    NULL, NULL, NULL));
+	pair_sweep(now);
+	tenant = req_tenant(req);
+	if (!mutate) {
+		if (!http_argument_get_string(req, "compare", &input)) {
+			input = NULL;
+			(void)http_argument_get_string(req, "code", &input);
+			return (pair_page(req, 200, NULL, pair_code(input, code) ?
+			    code : NULL, NULL, NULL));
+		}
+		if (!pair_code(input, code) || (p = pair_by_code(code)) == NULL ||
+		    p->status != PAIR_PENDING)
+			return (pair_page(req, 400, "Check the code on your device."
+			    " If the console restarted, start a new pairing there.",
+			    NULL, NULL, NULL));
+		if (p->client == PAIR_AGENT && !enrol_pair_enabled())
+			return (pair_page(req, 409, "CA enrollment is unavailable.",
+			    NULL, NULL, NULL));
+		if (!pair_secret(secret, p->review_hash))
+			return (pair_page(req, 503,
+			    "Pairing is temporarily unavailable.", NULL, NULL, NULL));
+		strlcpy(p->tenant, tenant, sizeof(p->tenant));
+		p->browser = browser;
+		p->reviewed = true;
+		pair_page(req, 200, NULL, NULL, p, secret);
+		explicit_bzero(secret, sizeof(secret));
+		return (WEB_OK);
+	}
+	if (!pair_form(req, code, hash, &approve) ||
+	    (p = pair_by_code(code)) == NULL || p->status != PAIR_PENDING ||
+	    !p->reviewed || timingsafe_bcmp(p->review_hash, hash, sizeof(hash)) !=
+	    0 || timingsafe_bcmp(p->browser.hash, browser.hash,
+	    sizeof(browser.hash)) != 0 || strcmp(p->browser.who.uid,
+	    browser.who.uid) != 0 || strcmp(p->tenant, tenant) != 0)
+		return (pair_page(req, 400, "Compare the code again before deciding.",
+		    NULL, NULL, NULL));
+	p->reviewed = false;
+	explicit_bzero(p->review_hash, sizeof(p->review_hash));
+	p->status = approve ? PAIR_APPROVED : PAIR_DENIED;
+	if (p->client == PAIR_DECK)
+		audit_add("device-pairing", approve ? "approve" : "deny",
+		    "deck-read", "browser", PAIR_URI, browser.who.name,
+		    "Tenant: %s", p->tenant[0] != '\0' ? p->tenant : "console fleet");
+	else
+		audit_add("device-pairing", approve ? "approve" : "deny",
+		    "agent-enrollment", "browser", PAIR_URI, browser.who.name,
+		    "Host: %s, address: %s, port: %jd", p->name, p->host,
+		    (intmax_t)p->port);
+	return (pair_page(req, 200, approve ? "Pairing approved" :
+	    "Pairing denied", NULL, NULL, NULL));
+}

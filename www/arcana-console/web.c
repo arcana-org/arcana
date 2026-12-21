@@ -1369,7 +1369,7 @@ static const struct {
 	{ "pdf", "application/pdf" },
 };
 
-static int	sec_add(struct lws *, const char *, unsigned char **,
+static int	sec_add(struct lws *, const char *, bool, unsigned char **,
 		    unsigned char *);
 static int	hsts_max_age = 365 * 86400;
 
@@ -1413,7 +1413,7 @@ serve_file(struct lws *wsi, const char *path)
 		(void)lws_hdr_copy(wsi, ua, sizeof(ua),
 		    WSI_TOKEN_HTTP_USER_AGENT);
 	p = hdrs;
-	if (sec_add(wsi, ua, &p, hdrs + sizeof(hdrs) - 1) != 0)
+	if (sec_add(wsi, ua, false, &p, hdrs + sizeof(hdrs) - 1) != 0)
 		return (-2);
 	/* lws_serve_http_file also inspects the extra headers as a string. */
 	*p = '\0';
@@ -1584,13 +1584,20 @@ ua_wasm_eval(const char *ua)
  * HTTP/2 libwebsockets has the request's headers no more.
  */
 static int
-csp_add(struct lws *wsi, const char *ua, unsigned char **pp,
-    unsigned char *end)
+csp_add(struct lws *wsi, const char *ua, bool pairing,
+    unsigned char **pp, unsigned char *end)
 {
 	const char *v;
 
-	v = ua != NULL && ua_wasm_eval(ua) ? CSP_HEAD "'wasm-unsafe-eval'"
-	    CSP_TAIL : CSP_HEAD "'unsafe-eval'" CSP_TAIL;
+	/* Policies intersect. The standalone form must not also receive
+	 * the application's form-action 'none'. It runs no scripts. */
+	if (pairing)
+		v = "default-src 'none'; style-src 'self'; font-src 'self'; "
+		    "form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+	else
+		v = ua != NULL && ua_wasm_eval(ua) ?
+		    CSP_HEAD "'wasm-unsafe-eval'" CSP_TAIL :
+		    CSP_HEAD "'unsafe-eval'" CSP_TAIL;
 	return (lws_add_http_header_by_name(wsi, (const unsigned char *)
 	    "content-security-policy:", (const unsigned char *)v,
 	    (int)strlen(v), pp, end));
@@ -1599,14 +1606,14 @@ csp_add(struct lws *wsi, const char *ua, unsigned char **pp,
 /* The policy, sec_headers, and over TLS the browser's keeping to it
  * for the days the settings say (none for 0), at *pp. */
 static int
-sec_add(struct lws *wsi, const char *ua, unsigned char **pp,
-    unsigned char *end)
+sec_add(struct lws *wsi, const char *ua, bool pairing,
+    unsigned char **pp, unsigned char *end)
 {
 	const char	*w;
 	size_t		 i;
 	int		 rc;
 
-	rc = csp_add(wsi, ua, pp, end);
+	rc = csp_add(wsi, ua, pairing, pp, end);
 	for (i = 0; rc == 0 && i < nitems(sec_headers); i++)
 		rc = lws_add_http_header_by_name(wsi, sec_headers[i].name,
 		    sec_headers[i].value,
@@ -1677,7 +1684,8 @@ req_write(struct lws *wsi, struct pss *pss)
 			const char	*ua = NULL;
 
 			(void)http_request_header(req, "user-agent", &ua);
-			rc = sec_add(wsi, ua, &p, end);
+			rc = sec_add(wsi, ua, req->rt != NULL &&
+			    req->rt->handler == api_pair, &p, end);
 		}
 		/*
 		 * A stream's length is not known: it goes until it ends,
@@ -1939,6 +1947,19 @@ ws_filter(struct lws *wsi, struct pss *pss)
 /* ---------------------------------------------------------------- */
 /* libwebsockets' callback, for HTTP and the WebSocket both. */
 
+/* Pairing has small fixed inputs before any session is established. */
+static size_t
+req_body_limit(const struct http_request *req)
+{
+	http_handler	*h;
+
+	h = req->rt->handler;
+	if (h == api_device_start || h == api_device_poll ||
+	    h == api_device_cancel || h == api_pair)
+		return (MIN(srv.body_max, DEVICE_PAIR_BODY_MAX));
+	return (srv.body_max);
+}
+
 static int
 callback(struct lws *wsi, enum lws_callback_reasons reason, void *user,
     void *in, size_t len)
@@ -1948,7 +1969,7 @@ callback(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 	struct http_body	*b;
 	struct conn		*c;
 	struct wsmsg		*m;
-	size_t			 n;
+	size_t			 n, body_max;
 	char			 cl[32];
 	bool			 known;
 	int			 rc;
@@ -2009,7 +2030,8 @@ callback(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 		if (lws_hdr_copy(wsi, cl, sizeof(cl),
 		    WSI_TOKEN_HTTP_CONTENT_LENGTH) > 0 && strtoull(cl, NULL, 10) >
 		    0) {
-			if (strtoull(cl, NULL, 10) > srv.body_max) {
+			body_max = req_body_limit(req);
+			if (strtoull(cl, NULL, 10) > body_max) {
 				http_response(req, 413, NULL, 0);
 				return (0);
 			}
@@ -2022,12 +2044,13 @@ callback(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 		if ((req = pss->req) == NULL || (b = req->http_body) == NULL ||
 		    req->status != 0)
 			return (0);
-		if (b->length > srv.body_max || len > srv.body_max - b->length) {
+		body_max = req_body_limit(req);
+		if (b->length > body_max || len > body_max - b->length) {
 			http_response(req, 413, NULL, 0);
 			return (0);
 		}
 		if (b->length + len > b->cap) {
-			b->cap = b->cap == 0 ? 16384 : b->cap;
+			b->cap = b->cap == 0 ? MIN(16384, body_max) : b->cap;
 			while (b->cap < b->length + len)
 				b->cap *= 2;
 			b->data = xrealloc(b->data, b->cap);

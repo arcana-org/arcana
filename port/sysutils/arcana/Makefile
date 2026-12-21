@@ -42,12 +42,15 @@ MAKE_ARGS=	LOCALBASE=${LOCALBASE} \
 MAKE_ENV=	WITHOUT_DEBUG_FILES=yes \
 		WITHOUT_TESTS=yes
 
-OPTIONS_DEFINE=		CLUSTER CONSOLE WEBGPU
+OPTIONS_DEFINE=		CLUSTER CONSOLE DEVICE_PAIRING WEBGPU
 OPTIONS_DEFAULT=	CONSOLE
 OPTIONS_SUB=		yes
 
 CLUSTER_DESC=	Console cluster replicated by Raft (no effect without CONSOLE)
 CONSOLE_DESC=	Web console: its server and the PWA (else only the jail host's programs)
+DEVICE_PAIRING_DESC=	Enable HTTPS device authorization in arcana-enrol
+DEVICE_PAIRING_LIB_DEPENDS=	libcurl.so:ftp/curl
+DEVICE_PAIRING_MAKE_ARGS=	DEVICE_PAIRING=yes
 WEBGPU_DESC=	Network map drawn with WebGPU where the browser has it (else WebGL 2)
 WEBGPU_IMPLIES=	CONSOLE
 # The console's HTTP server is on libwebsockets; the PWA compiles libucl

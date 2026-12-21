@@ -17457,6 +17457,70 @@ ATF_TC_CLEANUP(pwa_flows_sdwan, tc)
 	browser_stop();
 }
 
+ATF_TC_WITH_CLEANUP(pwa_pair_device);
+ATF_TC_HEAD(pwa_pair_device, tc)
+{
+	atf_tc_set_md_var(tc, "descr", "Device pairing from the account menu "
+	    "and API tokens, including a narrow review and a final decision");
+	atf_tc_set_md_var(tc, "timeout", "120");
+}
+ATF_TC_BODY(pwa_pair_device, tc)
+{
+	struct resp	r;
+	char		path[64];
+
+	prologue(tc, 0);
+	click_when("button[data-act=acct-toggle]", 10);
+	wait_js("document.querySelector('.acct-menu.open a.pair-link')", 5);
+	shot("pair-menu");
+	click_when(".acct-menu.open a.pair-link", 5);
+	wait_js("location.pathname === '/pair' && document.querySelector('#code')", 10);
+	ATF_CHECK(js_true("document.querySelector('button.primary').offsetHeight >= 44"));
+	shot("pair-entry");
+	go("/#/settings/aaa/tokens");
+	wait_js("document.querySelector('.pair-entry a.pair-link')", 15);
+	shot("pair-settings");
+	click_when(".pair-entry a.pair-link", 5);
+	wait_js("document.querySelector('#code')", 10);
+	phone(true);
+	shot("pair-phone");
+	http("POST", "/api/auth/device/start", "{\"client\":\"deck\"}", &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE(jstr(&r, "user_code") != NULL);
+	snprintf(path, sizeof(path), "/pair?code=%s", jstr(&r, "user_code"));
+	resp_free(&r);
+	go(path);
+	ATF_CHECK(js_true("document.querySelector('#code').value.length === 9 && "
+	    "!document.querySelector('[name=review]')"));
+	click_when("button.primary", 5);
+	wait_js("document.querySelector('form.decision')", 10);
+	ATF_CHECK(js_true("document.querySelector('.compare dd').innerText === "
+	    "location.origin && document.documentElement.scrollWidth <= innerWidth "
+	    "&& document.querySelector('.decision .primary').offsetHeight >= 44"));
+	shot("pair-review");
+	click_when("button.deny", 5);
+	wait_js("document.querySelector('h1').textContent === 'Pairing denied' "
+	    "&& !document.querySelector('form')", 10);
+	shot("pair-denied");
+	phone(false);
+
+	http("POST", "/api/auth/device/start", "{\"client\":\"deck\"}", &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE(jstr(&r, "user_code") != NULL);
+	snprintf(path, sizeof(path), "/pair?code=%s", jstr(&r, "user_code"));
+	resp_free(&r);
+	go(path);
+	click_when("button.primary", 5);
+	click_when("button[value=approve]", 5);
+	wait_js("document.querySelector('h1').textContent === 'Pairing approved' "
+	    "&& !document.querySelector('form')", 10);
+	shot("pair-approved");
+}
+ATF_TC_CLEANUP(pwa_pair_device, tc)
+{
+	browser_stop();
+}
+
 ATF_TC_WITH_CLEANUP(pwa_flows_trouble);
 ATF_TC_HEAD(pwa_flows_trouble, tc)
 {
@@ -21125,6 +21189,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pwa_storage_mail);
 	ATF_TP_ADD_TC(tp, pwa_flows_netstore);
 	ATF_TP_ADD_TC(tp, pwa_map_draw);
+	ATF_TP_ADD_TC(tp, pwa_pair_device);
 	ATF_TP_ADD_TC(tp, pwa_flows_trouble);
 	ATF_TP_ADD_TC(tp, pwa_pad);
 	ATF_TP_ADD_TC(tp, pwa_rail_keys);

@@ -309,6 +309,12 @@ bool		 signin_throttled(const char *, const char *);
 void		 signin_failed(const char *, const char *);
 bool		 setup_throttled(const char *);
 void		 setup_failed(const char *);
+#define	DEVICE_PAIR_BODY_MAX	2048
+int		 api_device_start(struct http_request *);
+int		 api_device_poll(struct http_request *);
+void		 api_device_poll_free(struct http_request *);
+int		 api_device_cancel(struct http_request *);
+int		 api_pair(struct http_request *);
 int		 api_login_token(struct http_request *);
 int		 api_login_password(struct http_request *);
 void		 api_login_password_free(struct http_request *);
@@ -450,6 +456,8 @@ const char	*req_who(struct http_request *, char *, size_t);
 enum crole	 user_console(const char *);
 enum crole	 principal_console_current(const struct principal *,
 		    struct store_lock *);
+enum crole	 principal_console_current_tenant(const struct principal *,
+		    struct store_lock *, const char *);
 enum crole	 principal_console_writer(const struct principal *,
 		    struct store_lock *);
 enum crole	 principal_fleet_current(const struct principal *,
@@ -844,6 +852,8 @@ int		 tokens_yang_changes(struct http_request *, const ucl_object_t *,
 		    const ucl_object_t *, ucl_object_t **, char *, size_t);
 ucl_object_t	*tokens_yang_create(struct http_request *, const ucl_object_t *);
 int		 tokens_create(const ucl_object_t *, ucl_object_t **, char *, size_t);
+int		 tokens_pair_create(const struct principal *, const char *,
+		    time_t, ucl_object_t **, char *, size_t);
 int		 tokens_save(const ucl_object_t *, char *, size_t);
 void		 tokens_refresh(void);
 void		 tokens_saved(void);
@@ -868,9 +878,13 @@ struct users_turn {
 };
 bool		 users_enter(struct users_turn *, struct http_request *);
 void		 users_leave(struct users_turn *);
+bool		 enrol_target_valid(const char *, const char *, int64_t);
+int		 enrol_token_pair(const char *, const char *, int64_t,
+		    ucl_object_t **, char *, size_t);
 int		 enrol_token_new(const char *, const char *, int64_t,
 		    ucl_object_t **, char *, size_t);
 bool		 enrol_enabled(void);
+bool		 enrol_pair_enabled(void);
 ucl_object_t	*workflows_yang(struct http_request *);
 int		 workflows_yang_changes(struct http_request *,
 		    const ucl_object_t *, const ucl_object_t *, ucl_object_t **,

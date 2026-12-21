@@ -60,6 +60,7 @@ static const struct cnode	cnodes[] = {
 	{ CD "users/user=*/invite", false, W, W, T_ANY, TK_READ },
 	{ CD "roles", false, W, W, T_ANY, TK_READ },
 	{ CD "groups", false, W, W, T_ANY, TK_READ },
+	{ "/pair", true, W, W, T_ANY, TK_NO },
 	{ CD "enrolment", false, W, W, T_ANY, TK_NO },
 	{ CD "enrolment/create-token", false, W, W, T_ANY, TK_NO },
 	{ CD "workflows", false, O, O, T_ANY, TK_WRITE },

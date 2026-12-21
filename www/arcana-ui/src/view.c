@@ -35,6 +35,8 @@ static const char *icon_refresh =
  * face may lack. */
 #define	TREE_ICON(d)	"<svg class=\"ti\" viewBox=\"0 0 24 24\" " \
     "aria-hidden=\"true\"><path d=\"" d "\"/></svg>"
+static const char *icon_pair = TREE_ICON("M3 4h12v11H3zM9 15v4m-4 0h8"
+    "M18 8h4v12h-6v-2M7 9l2 2 3-4");
 static const char *icon_hosts = TREE_ICON("M4 5h16v5H4zM4 14h16v5H4zM7 "
     "7.5h.01M7 16.5h.01");
 static const char *icon_network = TREE_ICON("M12 4v6M12 10l-6 7M12 10l6 "
@@ -310,6 +312,11 @@ topbar(struct html *h)
 			h_raw(h, "</span>");
 		}
 		h_raw(h, "</div>");
+		if (!app.by_token && strcmp(app.console_role, "owner") == 0) {
+			h_raw(h, "<a class=\"pair-link\" role=\"menuitem\" href=\"/pair\">");
+			h_raw(h, icon_pair);
+			h_raw(h, "Pair a device</a>");
+		}
 		/* One's own password: set from a session a key opened. */
 		if (!app.by_token)
 			h_raw(h, "<button class=\"ghost\" data-act=\"password\" "
@@ -1933,6 +1940,14 @@ set_tokens(struct html *h)
 	ucl_object_iter_t	 it;
 	int			 n;
 
+	if (!app.by_token && strcmp(app.console_role, "owner") == 0) {
+		h_raw(h, "<div class=\"pair-entry\"><div><b>Device pairing</b>"
+		    "<p>Connect Arcana Deck or enroll a FreeBSD host using "
+		    "the code on its screen.</p></div>"
+		    "<a class=\"pair-link\" href=\"/pair\">");
+		h_raw(h, icon_pair);
+		h_raw(h, "Pair a device</a></div>");
+	}
 	h_raw(h, "<p class=\"dim\">For a program to use the console, with "
 	    "<code>Authorization: Bearer</code>. A <b>read</b> token reads "
 	    "what the console says: the hosts, their jails, network, storage "

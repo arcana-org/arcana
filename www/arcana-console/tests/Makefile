@@ -2,6 +2,7 @@
 
 TESTSDIR=	${TESTSBASE}/arcana/console
 ATF_TESTS_C=	pwa_test \
+		pairing_test \
 		dashboard_test \
 		console_test \
 		profile_test \
@@ -31,6 +32,7 @@ CFLAGS.console_test.c+=	${CONSOLE_TEST_OPT:U}
 # them (nacmallow.h).
 CFLAGS.console_test.c+=	-I${.OBJDIR}/..
 SRCS.profile_test=	profile_test.c harness.c
+SRCS.pairing_test=	pairing_test.c harness.c
 SRCS.pwa_test=		pwa_test.c harness.c
 # The cluster's Raft (craft.c), built WITH_CLUSTER alone: without it the
 # cluster's cases skip, and arcana-console:cluster says the build has
@@ -39,6 +41,7 @@ SRCS.pwa_test=		pwa_test.c harness.c
 ATF_TESTS_C+=		raft_test
 SRCS.raft_test=		raft_test.c craft.c
 CFLAGS.console_test.c+=	-DARCANA_CLUSTER
+CFLAGS.pairing_test.c+=	-DARCANA_CLUSTER
 CFLAGS.pwa_test.c+=	-DARCANA_CLUSTER
 .endif
 # Alternate marking's loss and RFC 9342's clusters (amclust.c), alone.

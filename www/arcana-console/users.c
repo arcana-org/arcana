@@ -738,8 +738,8 @@ user_host(const char *name, const char *sid)
 static int
 token_now(const char *id, const char **makerp, const char **midp)
 {
-	const ucl_object_t	*e;
-	const char		*k;
+	const ucl_object_t	*e, *expires;
+	const char		*k, *tenant;
 
 	*makerp = *midp = "";
 	if (acl_in == NULL)
@@ -751,6 +751,17 @@ token_now(const char *id, const char **makerp, const char **midp)
 		*makerp = ucl_str(e, "maker");
 	if (ucl_str(e, "maker_id") != NULL)
 		*midp = ucl_str(e, "maker_id");
+	if ((expires = ucl_object_lookup(e, "expires")) != NULL) {
+		tenant = ucl_str(e, "paired-tenant");
+		if (cluster_on() || ucl_object_toint(expires) <= time(NULL) ||
+		    tenant == NULL ||
+		    (*makerp)[0] == '\0' || (*midp)[0] == '\0' ||
+		    user_console(*makerp) != CROLE_OWNER ||
+		    strcmp(user_id(*makerp), *midp) != 0 ||
+		    strcmp(user_tenant(*makerp), tenant) != 0)
+			return (TOKEN_NONE);
+		return (TOKEN_READ);
+	}
 	return (strcmp(k, "write") == 0 ? TOKEN_WRITE : TOKEN_READ);
 }
 
@@ -1192,7 +1203,8 @@ accounts_digest(const ucl_object_t *doc, uint8_t *digest)
  * In a cluster the caller holds the document lock, which has caught up
  * with the writes that preceded it. */
 enum crole
-principal_console_current(const struct principal *p, struct store_lock *lock)
+principal_console_current_tenant(const struct principal *p,
+    struct store_lock *lock, const char *tenant)
 {
 	const ucl_object_t	*snap;
 	enum crole		 role;
@@ -1201,10 +1213,19 @@ principal_console_current(const struct principal *p, struct store_lock *lock)
 	    (snap = acl_current_accounts(lock)) == NULL)
 		return (CROLE_NONE);
 	acl_in = snap;
-	role = principal_user_alive(p) ? user_console(p->name) : CROLE_NONE;
+	role = principal_user_alive(p) && (tenant == NULL ||
+	    strcmp(tenant, user_tenant(p->name)) == 0) ? user_console(p->name) :
+	    CROLE_NONE;
 	acl_in = NULL;
 	acl_put(snap);
 	return (role);
+}
+
+enum crole
+principal_console_current(const struct principal *p, struct store_lock *lock)
+{
+
+	return (principal_console_current_tenant(p, lock, NULL));
 }
 
 /* A user or write token by the ACL snapshot and its kept identity. */

@@ -6129,3 +6129,41 @@ section.termpage p.termnote { margin: .4rem 0 .6rem; font-size: .8rem; }
 .termwrap[data-state=ended] .termstat, .termwrap[data-state=dropped] .termstat { color: var(--amber); }
 .termwrap[data-state=open] .termstat { color: var(--green); }
 .termwrap .termbox { height: max(18rem, calc(100vh - 19rem)); min-width: 0; overflow: hidden; }
+
+/* Device authorization opens a standalone page, including from the menu. */
+a.pair-link {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: .55rem;
+	padding: .55rem .85rem;
+	min-height: 2.5rem;
+	color: var(--fg);
+	background: rgba(var(--accent-rgb), .12);
+	border: 1px solid rgba(var(--accent-rgb), .45);
+	border-radius: .45rem;
+	font: 600 .875rem/1.35 var(--sans);
+	text-decoration: none;
+	white-space: nowrap;
+}
+a.pair-link svg.ti { color: var(--cyan); width: 1.15rem; height: 1.15rem; }
+.acct-menu a.pair-link { justify-content: flex-start; }
+a.pair-link:hover { background: rgba(var(--accent-rgb), .22); border-color: var(--cyan); }
+a.pair-link:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+.pair-entry {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: .9rem;
+	margin-bottom: 1.2rem;
+	padding: 1rem;
+	border: 1px solid var(--line-2);
+	border-radius: .7rem;
+	background: var(--panel);
+}
+.pair-entry > div { flex: 1 1 17rem; }
+.pair-entry p { margin: .3rem 0 0; color: var(--fg-2); font-size: .85rem; }
+@media (max-width: 540px) {
+	.pair-entry .pair-link { width: 100%; min-height: 44px; }
+}

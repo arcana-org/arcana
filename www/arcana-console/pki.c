@@ -1060,6 +1060,14 @@ valid_host(const char *s)
 	return (true);
 }
 
+bool
+enrol_target_valid(const char *name, const char *host, int64_t port)
+{
+
+	return (name != NULL && name[0] != '\0' && strlen(name) <= 64 &&
+	    host != NULL && valid_host(host) && port >= 1 && port <= 65535);
+}
+
 /* The SHA-256 of the secret of value (ETOKEN_PREFIX's, its pins whatever
  * they say) into h; false when it is no token. */
 static bool
@@ -1115,9 +1123,9 @@ token_find(const char *value)
  * name, port, expires, command}); 0, or the HTTP status and why (409: no CA
  * key).
  */
-int
-enrol_token_new(const char *name, const char *host, int64_t port,
-    ucl_object_t **out, char *why, size_t len)
+static int
+enrol_token_issue(const char *name, const char *host, int64_t port,
+    bool pairing, ucl_object_t **out, char *why, size_t len)
 {
 	struct etoken	 nt, *t, *s;
 	ucl_object_t	*o;
@@ -1131,8 +1139,7 @@ enrol_token_new(const char *name, const char *host, int64_t port,
 		    "web.conf); enrolment is off");
 		return (409);
 	}
-	if (name == NULL || *name == '\0' || strlen(name) > 64 ||
-	    host == NULL || !valid_host(host) || port < 1 || port > 65535) {
+	if (!enrol_target_valid(name, host, port)) {
 		snprintf(why, len, "a name, the host's name or address, and a "
 		    "port (default %d) are needed", DEFAULT_PORT);
 		return (400);
@@ -1188,6 +1195,12 @@ enrol_token_new(const char *name, const char *host, int64_t port,
 			if (tokens[i].expires < s->expires)
 				s = &tokens[i];
 		}
+		if (pairing && s->used && s->expires >= time(NULL)) {
+			explicit_bzero(value, strlen(value));
+			free(value);
+			snprintf(why, len, "all enrolment slots are in use");
+			return (409);
+		}
 		*s = nt;
 	}
 	snprintf(portstr, sizeof(portstr), "%d", t->port);
@@ -1218,12 +1231,39 @@ enrol_token_new(const char *name, const char *host, int64_t port,
 	return (0);
 }
 
+int
+enrol_token_new(const char *name, const char *host, int64_t port,
+    ucl_object_t **out, char *why, size_t len)
+{
+
+	return (enrol_token_issue(name, host, port, false, out, why, len));
+}
+
+int
+enrol_token_pair(const char *name, const char *host, int64_t port,
+    ucl_object_t **out, char *why, size_t len)
+{
+
+	if (!enrol_pair_enabled()) {
+		snprintf(why, len, "host pairing is unavailable on this console");
+		return (409);
+	}
+	return (enrol_token_issue(name, host, port, true, out, why, len));
+}
+
 /* Whether a host may be enrolled: the console has a CA key. */
 bool
 enrol_enabled(void)
 {
 
 	return (cfg.tls_ca_key != NULL);
+}
+
+bool
+enrol_pair_enabled(void)
+{
+
+	return (enrol_enabled() && !cluster_on());
 }
 
 static int

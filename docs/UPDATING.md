@@ -12,6 +12,30 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Console 0.495.59
+
+### Pair Arcana Deck or enroll a FreeBSD host
+
+Update the Console and its web assets together. On a standalone Console,
+sign in as an owner and choose **Pair a device** or open `/pair`. Compare
+the HTTPS origin and short code on both displays. Check the requested
+access and, for a host, its name, advertised address and port before
+approving. Deny any request you did not start.
+
+Requests expire after five minutes or a Console restart. A Deck gets
+read-only access for up to eight hours. Revoke it under **Settings →
+API tokens**. Host enrollment instead uses a single-use CA enrollment
+credential. Configured clusters do not support either flow.
+
+Build `arcana-enrol` with `DEVICE_PAIRING=yes` or enable the FreeBSD
+port's `DEVICE_PAIRING` option. This requires libcurl 7.85 or later with
+TLS and asynchronous DNS. Existing token enrollment remains available.
+For example, to enroll a host without starting its service, run
+
+```sh
+arcana-enrol -P -n lab -H host.example -p 4310 https://console.example
+```
+
 ## Console 0.495.57
 
 ### Manage bhyve guests from a device

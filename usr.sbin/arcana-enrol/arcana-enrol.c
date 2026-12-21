@@ -42,6 +42,10 @@
 #include <ucl.h>
 #include <unistd.h>
 
+#ifdef ARCANA_ENROL_DEVICE
+#include "device.h"
+#endif
+
 #ifndef PREFIX
 #define	PREFIX		"/usr/local"
 #endif
@@ -58,13 +62,14 @@ static void	 usage(void) __dead2;
 static const char *ssl_err(void);
 static char	*csr_pem(EVP_PKEY *, const char *);
 static char	*request(const char *, const char *, const char *, bool);
+static char	*enrol_exchange(const char *, const char *, const char *, bool);
 static bool	 pin_parse(const char *, unsigned char *);
 static void	 token_pins(const char *, unsigned char (*)[32], size_t *,
 		    size_t);
 static void	 pins_check(const char *, unsigned char (*)[32], size_t,
 		    const char *);
-static void	 ca_precheck(const char *, unsigned char (*)[32], size_t,
-		    bool);
+static void	 ca_precheck(const char *, const char *, unsigned char (*)[32],
+		    size_t, bool, char *);
 static void	 write_file(int, const char *, const char *, mode_t);
 static void	 write_key(int, const char *, EVP_PKEY *);
 static bool	 run(char *const []);
@@ -77,6 +82,11 @@ usage(void)
 	    "[-f sha256 ...] [-p port]\n"
 	    "                     [-d directory] [-n name] console-url "
 	    "token\n");
+#ifdef ARCANA_ENROL_DEVICE
+	fprintf(stderr, "       arcana-enrol -P -n name -H advertised-host -p port\n"
+	    "                     [-s] [-a address ...] [-f sha256 ...]\n"
+	    "                     [-d directory] https-console-origin\n");
+#endif
 	exit(2);
 }
 
@@ -160,6 +170,18 @@ request(const char *method, const char *url, const char *body,
 	return (buf);
 }
 
+static char *
+enrol_exchange(const char *api, const char *origin, const char *body, bool insecure)
+{
+#ifdef ARCANA_ENROL_DEVICE
+	if (origin != NULL)
+		return (device_enrol_request(origin, body));
+#else
+	(void)origin;
+#endif
+	return (request(body == NULL ? "GET" : "POST", api, body, insecure));
+}
+
 /* A SHA-256 fingerprint as openssl(1) or the console shows it, colons
  * or none, either case, into its 32 bytes. */
 static bool
@@ -218,6 +240,7 @@ token_pins(const char *token, unsigned char (*pins)[32], size_t *np,
 	b = BIO_push(b64, b);
 	r = BIO_read(b, raw, sizeof(raw));
 	BIO_free_all(b);
+	explicit_bzero(s, n);
 	free(s);
 	if (r < 32 || (r - 32) % 32 != 0 || r > 32 * (1 + TOKEN_PINS))
 		errx(1, "not a token of the console's");
@@ -272,8 +295,8 @@ pins_check(const char *ca, unsigned char (*pins)[32], size_t npins,
  * child in capability mode, as the one that brings the certificate is.
  */
 static void
-ca_precheck(const char *api, unsigned char (*pins)[32], size_t npins,
-    bool insecure)
+ca_precheck(const char *api, const char *origin, unsigned char (*pins)[32], size_t npins,
+    bool insecure, char *pair_token)
 {
 	struct ucl_parser	*p;
 	ucl_object_t		*o;
@@ -284,10 +307,14 @@ ca_precheck(const char *api, unsigned char (*pins)[32], size_t npins,
 
 	if (npins == 0)
 		return;
-	reply = request("GET", api, NULL, insecure);
+	reply = enrol_exchange(api, origin, NULL, insecure);
+	if (reply == NULL)
+		errx(1, "could not verify the console's CA response; the token was not sent");
 	if ((pid = fork()) == -1)
 		err(1, "fork");
 	if (pid == 0) {
+		if (pair_token != NULL)
+			explicit_bzero(pair_token, strlen(pair_token));
 		caph_cache_catpages();
 		if (caph_enter() == -1)
 			err(1, "cap_enter");
@@ -297,6 +324,10 @@ ca_precheck(const char *api, unsigned char (*pins)[32], size_t npins,
 		if (ucl_parser_add_string(p, reply, 0))
 			o = ucl_parser_get_object(p);
 		ucl_parser_free(p);
+		if (origin != NULL && (o == NULL ||
+		    ucl_object_lookup_path(o, "error.message") != NULL ||
+		    (v = ucl_object_lookup(o, "ca")) == NULL || ucl_object_type(v) != UCL_STRING))
+			errx(1, "the console did not return a verified CA; the token was not sent");
 		if (o == NULL)
 			errx(1, "the console did not answer with JSON: %.200s; "
 			    "the token was not sent", reply);
@@ -394,7 +425,7 @@ run(char *const argv[])
  */
 static pid_t
 runner_fork(char *const sysrc[], char *const service[], const char *flags,
-    int *gofd)
+    int *gofd, char *pair_token)
 {
 	pid_t	pid;
 	char	c;
@@ -405,6 +436,8 @@ runner_fork(char *const sysrc[], char *const service[], const char *flags,
 	if ((pid = fork()) == -1)
 		err(1, "fork");
 	if (pid == 0) {
+		if (pair_token != NULL)
+			explicit_bzero(pair_token, strlen(pair_token));
 		close(p[1]);
 		if (read(p[0], &c, 1) != 1 || c != 'g')
 			_exit(1);
@@ -430,8 +463,11 @@ main(int argc, char *argv[])
 	const char		*dir, *name, *url, *token, *cert, *ca;
 	const char		*addrs[8];
 	size_t			 naddrs, i;
-	const char		*host;
-	char			*e;
+	const char		*host, *advertised, *origin;
+	char			*e, *pair_token;
+#ifdef ARCANA_ENROL_DEVICE
+	char			 verified_origin[DEVICE_ORIGIN_SIZE];
+#endif
 	char			 hostname[MAXHOSTNAMELEN], api[1024], *csr;
 	char			 capath[MAXPATHLEN], certpath[MAXPATHLEN];
 	char			 keypath[MAXPATHLEN], flags[1024], *reply;
@@ -445,15 +481,16 @@ main(int argc, char *argv[])
 	const char		*fargs[MAX_PINS];
 	size_t			 npins, nf, j;
 	long			 port;
-	bool			 start, insecure;
+	bool			 start, insecure, paired;
 	int			 ch;
 
 	dir = PATH_ETC;
 	naddrs = npins = 0;
-	name = NULL;
-	port = DEFAULT_PORT;
-	start = insecure = false;
-	while ((ch = getopt(argc, argv, "a:d:f:in:p:s")) != -1) {
+	name = advertised = origin = NULL;
+	pair_token = NULL;
+	port = 0;
+	start = insecure = paired = false;
+	while ((ch = getopt(argc, argv, "a:d:f:H:in:p:Ps")) != -1) {
 		switch (ch) {
 		case 'a':
 			if (naddrs == nitems(addrs))
@@ -469,6 +506,12 @@ main(int argc, char *argv[])
 			fargs[npins] = optarg;
 			if (!pin_parse(optarg, pins[npins++]))
 				errx(1, "%s: not a SHA-256 fingerprint", optarg);
+			break;
+		case 'H':
+			advertised = optarg;
+			break;
+		case 'P':
+			paired = true;
 			break;
 		case 'i':
 			insecure = true;
@@ -491,12 +534,32 @@ main(int argc, char *argv[])
 	}
 	argc -= optind;
 	argv += optind;
-	if (argc != 2)
+	if (argc != (paired ? 1 : 2) ||
+	    (paired && (insecure || name == NULL || *name == '\0' ||
+	    advertised == NULL || *advertised == '\0' || port == 0)) ||
+	    (!paired && advertised != NULL))
 		usage();
 	url = argv[0];
-	token = argv[1];
+	if (port == 0)
+		port = DEFAULT_PORT;
+	if (paired) {
+#ifdef ARCANA_ENROL_DEVICE
+		if (!device_init())
+			errx(1, "could not initialize verified HTTPS");
+		if (!device_origin(url, verified_origin))
+			errx(1, "device authorization requires an HTTPS console authority");
+		origin = verified_origin;
+		pair_token = device_pair(origin, name, advertised, port);
+		token = pair_token;
+#else
+		errx(1, "device authorization is unavailable in this build");
+#endif
+	} else
+		token = argv[1];
 	nf = npins;
 	token_pins(token, pins, &npins, MAX_PINS);
+	if (paired && npins == nf)
+		errx(1, "device authorization returned no console CA fingerprints");
 	/* An -f the token says otherwise of: one of the two is not this
 	 * console's, and neither is trusted. */
 	for (i = 0; i < nf && npins > nf; i++) {
@@ -523,7 +586,7 @@ main(int argc, char *argv[])
 	snprintf(capath, sizeof(capath), "%s/ca.pem", dir);
 	snprintf(certpath, sizeof(certpath), "%s/host.pem", dir);
 	snprintf(keypath, sizeof(keypath), "%s/host.key", dir);
-	ca_precheck(api, pins, npins, insecure);
+	ca_precheck(api, origin, pins, npins, insecure, pair_token);
 	if (mkdir(dir, 0755) == -1 && errno != EEXIST)
 		err(1, "mkdir %s", dir);
 	if ((dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) == -1)
@@ -561,7 +624,7 @@ main(int argc, char *argv[])
 	runner = -1;
 	gofd = -1;
 	if (start)
-		runner = runner_fork(sysrc, service, flags, &gofd);
+		runner = runner_fork(sysrc, service, flags, &gofd, pair_token);
 
 	if ((key = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256")) == NULL)
 		errx(1, "key: %s", ssl_err());
@@ -573,11 +636,23 @@ main(int argc, char *argv[])
 	    false);
 	if ((json = ucl_object_emit(body, UCL_EMIT_JSON_COMPACT)) == NULL)
 		errx(1, "cannot build the request");
+	if (pair_token != NULL) {
+		v = ucl_object_lookup(body, "token");
+		if (v != NULL) {
+			char *copy = __DECONST(char *, ucl_object_tostring(v));
+			explicit_bzero(copy, strlen(copy));
+		}
+		explicit_bzero(pair_token, strlen(pair_token));
+		free(pair_token);
+	}
 	ucl_object_unref(body);
 	free(csr);
 
-	reply = request("POST", api, (const char *)json, insecure);
+	reply = enrol_exchange(api, origin, (const char *)json, insecure);
+	explicit_bzero(json, strlen((const char *)json));
 	free(json);
+	if (reply == NULL)
+		errx(1, "could not verify the console's enrolment response");
 	/*
 	 * Capability mode from here (capsicum(4)): the console has
 	 * answered; its answer is parsed and the files written through
@@ -592,6 +667,8 @@ main(int argc, char *argv[])
 	if (ucl_parser_add_string(p, reply, 0))
 		o = ucl_parser_get_object(p);
 	ucl_parser_free(p);
+	if (paired && (o == NULL || ucl_object_lookup_path(o, "error.message") != NULL))
+		errx(1, "the console did not return an enrolment certificate");
 	if (o == NULL)
 		errx(1, "the console did not answer with JSON: %.200s", reply);
 	if ((v = ucl_object_lookup_path(o, "error.message")) != NULL)
@@ -602,6 +679,27 @@ main(int argc, char *argv[])
 	    ucl_object_tostring(v) : NULL;
 	host = (v = ucl_object_lookup(o, "host")) != NULL ?
 	    ucl_object_tostring(v) : name;
+	if (paired) {
+		const ucl_object_t *reviewed_name = ucl_object_lookup(o, "name");
+		const ucl_object_t *reviewed_host = ucl_object_lookup(o, "host");
+		BIO *cert_bio;
+		X509 *issued;
+		size_t name_length, host_length;
+		const char *reported_name, *reported_host;
+
+		reported_name = reviewed_name == NULL ? NULL : ucl_object_tolstring(reviewed_name, &name_length);
+		reported_host = reviewed_host == NULL ? NULL : ucl_object_tolstring(reviewed_host, &host_length);
+		if (cert == NULL || ca == NULL || reported_name == NULL || reported_host == NULL ||
+		    name_length != strlen(name) || host_length != strlen(advertised) ||
+		    strcmp(reported_name, name) != 0 || strcmp(reported_host, advertised) != 0)
+			errx(1, "the console's certificate reply did not match the authorized host");
+		cert_bio = BIO_new_mem_buf(cert, -1);
+		issued = cert_bio == NULL ? NULL : PEM_read_bio_X509(cert_bio, NULL, NULL, NULL);
+		if (issued == NULL || X509_check_private_key(issued, key) != 1)
+			errx(1, "the console's certificate does not match the generated key");
+		X509_free(issued);
+		BIO_free(cert_bio);
+	}
 	if (cert == NULL || ca == NULL)
 		errx(1, "the console's answer has no certificate: %.200s",
 		    reply);

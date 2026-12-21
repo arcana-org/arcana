@@ -17,6 +17,16 @@
 .Op Fl d Ar directory
 .Op Fl n Ar name
 .Ar console-url token
+.Nm
+.Fl P
+.Fl n Ar name
+.Fl H Ar advertised-host
+.Fl p Ar port
+.Op Fl s
+.Op Fl a Ar address ...
+.Op Fl f Ar sha256 ...
+.Op Fl d Ar directory
+.Ar https-console-origin
 .Sh DESCRIPTION
 .Nm
 gets this host a certificate from the arcana console's certificate
@@ -77,6 +87,11 @@ The default is every address, over IPv4 and IPv6 both:
 .Li 0.0.0.0
 and
 .Li \&:: .
+.It Fl H Ar advertised-host
+Supply the DNS name or IP address the console uses to reach the agent.
+Required with
+.Fl P .
+The administrator sees this address, the port and the host name before approval.
 .It Fl d Ar directory
 Write the files there instead of
 .Pa /usr/local/etc/arcana .
@@ -113,13 +128,34 @@ enrol only with
 .Fl i ,
 the CA taken as it comes.
 .It Fl n Ar name
-The name in the certificate request.
+The host name shown for approval with
+.Fl P .
+This option is required for device authorization.
+For token enrollment, this is the name in the certificate request.
 The console ignores it and names the certificate after the token's host;
 the default is this host's name.
+.It Fl P
+Start device authorization at a verified HTTPS console origin.
+Open the printed verification page, enter the displayed code, and review the
+host name, address, and port with an administrator account.
+After approval,
+.Nm
+uses the returned enrollment credential in memory to run its usual CA pin
+check and submit the locally generated certificate request.
+The
+.Fl i
+option cannot be used with
+.Fl P .
+Device authorization is available in builds made with
+.Li DEVICE_PAIRING=yes
+and libcurl 7.85 or later with TLS and asynchronous DNS support.
 .It Fl p Ar port
-The port in the flags.
-The default is 4310, the port the console will connect to unless the
-token was made with another.
+The agent's listen port.
+With
+.Fl P ,
+this option is required and also sets the advertised port shown for approval.
+For token enrollment, the default is 4310 and the console uses the port
+specified by the token.
 .It Fl s
 Enable and start
 .Xr arcana-agent 8
@@ -158,6 +194,14 @@ Options go before the URL, as
 .Xr getopt 3
 stops at the first argument.
 The token works once and for an hour.
+.Pp
+For device authorization, use an advertised address the console can reach.
+.Bd -literal -offset indent
+arcana-enrol -P -n lab -H host.example -p 4310 https://console.example
+.Ed
+.Pp
+The console approves the displayed host only for enrollment.
+Review the resulting service flags before enabling the agent.
 .Sh SEE ALSO
 .Xr arcana-agent 8 ,
 .Xr arcana-console 8 ,
@@ -179,6 +223,14 @@ the one the token pins all the same, unless it pins none.
 Asking for the CA before the token is sent keeps the token from a
 console that is not the token's, but not from one who relays the
 connection to the right console unseen: that is what HTTPS is for.
+.Pp
+With
+.Fl P ,
+all HTTPS exchanges verify the console certificate and use its configured
+origin directly.
+The enrollment credential pins the agent's CA separately.
+The returned certificate must match the generated key and the host from the
+administrator review before the key or certificates are written.
 .Pp
 Once the console has answered,
 .Nm
