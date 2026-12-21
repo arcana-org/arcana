@@ -72,14 +72,17 @@ module: arcana-console
   |  |  +--rw name         string
   |  |  +--rw kind?        enumeration
   |  |  +--ro created?     yang:date-and-time
+  |  |  +--ro expires?     yang:date-and-time
   |  |  +--ro last-used?   yang:date-and-time
   |  +---x create
   |     +---w input
-  |     |  +---w name    string
-  |     |  +---w kind?   enumeration
+  |     |  +---w name        string
+  |     |  +---w lifetime?   uint32
+  |     |  +---w kind?       enumeration
   |     +--ro output
-  |        +--ro id?      string
-  |        +--ro token?   string
+  |        +--ro id?        string
+  |        +--ro expires?   yang:date-and-time
+  |        +--ro token?     string
   +--rw users
   |  +--ro organization* [name]
   |  |  +--ro name    name

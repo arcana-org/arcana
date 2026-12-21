@@ -416,7 +416,11 @@ rail_item(struct html *h, const char *style, const char *action,
     bool selected, const char *icon, const char *name)
 {
 
-	h_fmt(h, "<li><button type=\"button\" class=\"titem fleet%s%s\""
+	/* A plugin can prepend a launcher to the footer. Give Settings
+	 * its own DOM identity so it never inherits the launcher's onclick. */
+	h_raw(h, strcmp(action, "settings") == 0 ?
+	    "<li id=\"rail-settings\">" : "<li>");
+	h_fmt(h, "<button type=\"button\" class=\"titem fleet%s%s\""
 	    " data-act=\"%s\"", style, selected ? " selected" : "", action);
 	if (selected)
 		h_raw(h, " aria-current=\"page\"");
@@ -1936,6 +1940,14 @@ set_notify(struct html *h)
 void
 set_tokens(struct html *h)
 {
+	static const struct {
+		unsigned seconds;
+		const char *label;
+	} lifetimes[] = {
+		{ 0, "Never" }, { 3600, "1 hour" }, { 86400, "1 day" },
+		{ 604800, "7 days" }, { 2592000, "30 days" },
+		{ 7776000, "90 days" }, { 31536000, "365 days" }
+	};
 	const ucl_object_t	*k;
 	ucl_object_iter_t	 it;
 	int			 n;
@@ -1991,6 +2003,20 @@ set_tokens(struct html *h)
 			h_txt(h, used);
 		} else
 			h_raw(h, "never used");
+		if (jstr(k, "expires") != NULL) {
+			const char *expires = jstr(k, "expires");
+			int64_t left = rc_time(expires) - time(NULL);
+
+			h_raw(h, " · Expires ");
+			h_txt(h, expires);
+			if (left <= 0)
+				h_raw(h, " (expired)");
+			else if (left < 3600)
+				h_fmt(h, " (%lld min left)", (long long)((left + 59) / 60));
+			else
+				h_fmt(h, " (%.1f h left)", (double)left / 3600);
+		} else
+			h_raw(h, " · No expiration");
 		h_raw(h, "</span><button type=\"button\" class=\"icon\" "
 		    "data-act=\"token-del\" title=\"Delete it\"");
 		h_attr(h, "data-arg", jstr(k, "id"));
@@ -2007,8 +2033,13 @@ set_tokens(struct html *h)
 	    "write\"%s>Reads and writes</option></select>",
 	    app.token_write ? "" : " selected", app.token_write ? " selected" :
 	    "");
-	h_raw(h, "<button type=\"button\" class=\"small\" data-act=\""
-	    "token-new\">Make a token</button></div>");
+	h_raw(h, "<label>Expires <select data-input=\"token-lifetime\">");
+	for (size_t i = 0; i < sizeof(lifetimes) / sizeof(lifetimes[0]); i++)
+		h_fmt(h, "<option value=\"%u\"%s>%s</option>",
+		    lifetimes[i].seconds, lifetimes[i].seconds ==
+		    app.token_lifetime ? " selected" : "", lifetimes[i].label);
+	h_raw(h, "</select></label><button type=\"button\" class=\"small\" "
+	    "data-act=\"token-new\">Make a token</button></div>");
 }
 
 void

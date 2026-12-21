@@ -2,7 +2,7 @@
   "ietf-sid-file:sid-file": {
     "module-name": "arcana-console",
     "module-revision": "2026-11-05",
-    "sid-file-version": 17,
+    "sid-file-version": 18,
     "description": "RFC 9595's experimental range, for now (share/yang/SIDS.md).",
     "dependency-revision": [
       {
@@ -12,6 +12,10 @@
       {
         "module-name": "ietf-inet-types",
         "module-revision": "2025-12-22"
+      },
+      {
+        "module-name": "ietf-netconf-acm",
+        "module-revision": "2018-02-14"
       }
     ],
     "assignment-range": [
@@ -3373,6 +3377,21 @@
       },
       {
         "namespace": "data",
+        "identifier": "/arcana-console:tokens/create/input/lifetime",
+        "sid": "92466"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-console:tokens/create/output/expires",
+        "sid": "92467"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-console:tokens/token/expires",
+        "sid": "92468"
+      },
+      {
+        "namespace": "data",
         "identifier": "/arcana-console:hosts/host/inspection-ca",
         "sid": "95920"
       },
@@ -3433,56 +3452,6 @@
       },
       {
         "namespace": "data",
-        "identifier": "/arcana-console:hosts/host/inspection-ca/input/jail",
-        "sid": "97420"
-      },
-      {
-        "namespace": "data",
-        "identifier": "/arcana-console:sdwan/apply/input/edges",
-        "sid": "97421"
-      },
-      {
-        "namespace": "data",
-        "identifier": "/arcana-console:hosts/host/keep-commit",
-        "sid": "97422"
-      },
-      {
-        "namespace": "data",
-        "identifier": "/arcana-console:hosts/host/keep-commit/input",
-        "sid": "97423"
-      },
-      {
-        "namespace": "data",
-        "identifier": "/arcana-console:hosts/host/keep-commit/output",
-        "sid": "97424"
-      },
-      {
-        "namespace": "data",
-        "identifier": "/arcana-console:hosts/host/keep-commit/output/result",
-        "sid": "97425"
-      },
-      {
-        "namespace": "data",
-        "identifier": "/arcana-console:hosts/host/pending-commit",
-        "sid": "97426"
-      },
-      {
-        "namespace": "data",
-        "identifier": "/arcana-console:hosts/host/undo-commit",
-        "sid": "97427"
-      },
-      {
-        "namespace": "data",
-        "identifier": "/arcana-console:hosts/host/undo-commit/input",
-        "sid": "97428"
-      },
-      {
-        "namespace": "data",
-        "identifier": "/arcana-console:hosts/host/undo-commit/output",
-        "sid": "97429"
-      },
-      {
-        "namespace": "data",
         "identifier": "/arcana-console:users/create-organization",
         "sid": "96007"
       },
@@ -3530,6 +3499,56 @@
         "namespace": "data",
         "identifier": "/arcana-console:users/user/tenant-admin",
         "sid": "96016"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-console:hosts/host/inspection-ca/input/jail",
+        "sid": "97420"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-console:sdwan/apply/input/edges",
+        "sid": "97421"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-console:hosts/host/keep-commit",
+        "sid": "97422"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-console:hosts/host/keep-commit/input",
+        "sid": "97423"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-console:hosts/host/keep-commit/output",
+        "sid": "97424"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-console:hosts/host/keep-commit/output/result",
+        "sid": "97425"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-console:hosts/host/pending-commit",
+        "sid": "97426"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-console:hosts/host/undo-commit",
+        "sid": "97427"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-console:hosts/host/undo-commit/input",
+        "sid": "97428"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-console:hosts/host/undo-commit/output",
+        "sid": "97429"
       }
     ]
   }

@@ -552,6 +552,12 @@ module arcana-console {
         description
           "When it was made.";
       }
+      leaf expires {
+        type yang:date-and-time;
+        config false;
+        description
+          "Expiration time. Absent for tokens without a time limit.";
+      }
       leaf last-used {
         type yang:date-and-time;
         config false;
@@ -571,6 +577,14 @@ module arcana-console {
           description
             "What it is for.";
         }
+        leaf lifetime {
+          type uint32 {
+            range "1..31536000";
+          }
+          units "seconds";
+          description
+            "Time from issuance to expiration. Omit for no time limit.";
+        }
         leaf kind {
           type enumeration {
             enum read;
@@ -586,6 +600,11 @@ module arcana-console {
           type string;
           description
             "Its id.";
+        }
+        leaf expires {
+          type yang:date-and-time;
+          description
+            "Expiration time, if a lifetime was requested.";
         }
         leaf token {
           type string;

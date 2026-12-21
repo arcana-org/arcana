@@ -831,25 +831,25 @@ part_shell(void)
 	 * the form is sent, and is what the console keeps.
 	 */
 	run("document.querySelector('button[data-act=set-tab][data-arg="
-	    "console]').click()");
-	wait_js("document.querySelector('form[data-form=settings] "
+	    "update]').click()");
+	wait_js("document.querySelector('form[data-form=settings-update] "
 	    "input[name=agent_source]')", 10);
-	ATF_CHECK(js_true("!document.querySelector('form[data-form=settings] "
+	ATF_CHECK(js_true("!document.querySelector('form[data-form=settings-update] "
 	    "input[name=mail_to]')"));
-	run("const f = document.querySelector('form[data-form=settings]'); "
+	run("const f = document.querySelector('form[data-form=settings-update]'); "
 	    "f.agent_ssh_key.value = '/usr/local/etc/arcana/id_ed25519'; "
 	    "f.update_check.checked = !f.update_check.checked; "
 	    "window.wasChecked = f.update_check.checked; "
 	    "window.dispatchEvent(new Event('resize'));");
 	usleep(300000);
 	ATF_CHECK_MSG(js_true("document.querySelector('form[data-form="
-	    "settings]').agent_ssh_key.value === "
+	    "settings-update]').agent_ssh_key.value === "
 	    "'/usr/local/etc/arcana/id_ed25519'"), "what was typed was lost "
 	    "when the page was drawn again");
-	ATF_CHECK(js_true("document.querySelector('form[data-form=settings]')"
+	ATF_CHECK(js_true("document.querySelector('form[data-form=settings-update]')"
 	    ".update_check.checked === window.wasChecked"));
 	shot("0a-settings");
-	run("const f = document.querySelector('form[data-form=settings]'); "
+	run("const f = document.querySelector('form[data-form=settings-update]'); "
 	    "f.update_check.checked = !f.update_check.checked; "
 	    "f.agent_source.value = 'git@git.example.org:me/arcana.git'; "
 	    "f.requestSubmit();");
@@ -859,6 +859,9 @@ part_shell(void)
 		usleep(100000);
 	ATF_CHECK(system("grep -q '/usr/local/etc/arcana/id_ed25519' "
 	    "data/settings.json") == 0);
+	run("document.querySelector('button[data-act=set-tab][data-arg="
+	    "console]').click()");
+	wait_js("document.querySelector('form[data-form=settings]')", 10);
 	/* The rollback timer for every host: none to show yet. */
 	ATF_CHECK(js_true("document.querySelector('form[data-form=settings]')"
 	    ".safe_wait && document.querySelector('.safehosts-none')"));
@@ -1221,6 +1224,8 @@ part_shell(void)
 	 * back into view, takes it and loads itself again, still logged
 	 * in, and what it shows is the new files, not copies it kept.
 	 */
+	/* Installed assets are 0444. Only edit the disposable copy. */
+	ATF_REQUIRE(chmod("www-copy/style.css", 0644) == 0);
 	ATF_REQUIRE((fp = fopen("www-copy/style.css", "a")) != NULL);
 	fprintf(fp, "\n/* v2 */\n");
 	fclose(fp);
@@ -9443,6 +9448,64 @@ ATF_TC_BODY(pwa_routes, tc)
 	part_routes();
 }
 ATF_TC_CLEANUP(pwa_routes, tc)
+{
+
+	browser_stop();
+}
+
+ATF_TC_WITH_CLEANUP(pwa_settings_launcher);
+ATF_TC_HEAD(pwa_settings_launcher, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "Settings keeps its own handler "
+	    "when a plugin prepends a launcher");
+}
+ATF_TC_BODY(pwa_settings_launcher, tc)
+{
+
+	prologue_at(tc, 0, true);
+	/* A plugin prepends an unkeyed launcher with a direct handler.
+	 * A rail redraw must never recycle it as Settings. */
+	run("const li = document.createElement('li'), "
+	    "btn = document.createElement('button'); li.append(btn); "
+	    "btn.onclick = () => window.launchCount++; window.launchCount = 0; "
+	    "document.querySelector('.rail-foot').prepend(li); "
+	    "document.querySelector('.rail-foot button[data-act=settings]').click()");
+	wait_js("document.querySelector('.setsect')", 10);
+	run("document.querySelector('.rail-foot button[data-act=settings]').click()");
+	ATF_CHECK(js_true("window.launchCount === 0"));
+	ATF_CHECK(js_true("document.querySelector('.crumb.place').textContent "
+	    "=== 'Settings'"));
+}
+ATF_TC_CLEANUP(pwa_settings_launcher, tc)
+{
+
+	browser_stop();
+}
+
+ATF_TC_WITH_CLEANUP(pwa_token_expiry);
+ATF_TC_HEAD(pwa_token_expiry, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "Issue a read token with a lifetime");
+}
+ATF_TC_BODY(pwa_token_expiry, tc)
+{
+
+	prologue_at(tc, 0, true);
+	click_when(".rail-foot button[data-act=settings]", 10);
+	click_when("button[data-act=set-tab][data-arg=aaa]", 10);
+	click_when("button[data-act=aaa-tab][data-arg=tokens]", 10);
+	wait_js("document.querySelector('[data-input=token-lifetime]')", 10);
+	run("const l = document.querySelector('[data-input=token-lifetime]'); "
+	    "l.value = '3600'; l.dispatchEvent(new Event('input',{bubbles:true})); "
+	    "const n = document.querySelector('[data-input=token-name]'); "
+	    "n.value = 'hourly'; n.dispatchEvent(new Event('input',{bubbles:true})); "
+	    "document.querySelector('[data-act=token-new]').click()");
+	wait_js("document.querySelector('ul.tokens').textContent.includes('Expires ') "
+	    "&& document.querySelector('ul.tokens').textContent.includes('left)')", 10);
+}
+ATF_TC_CLEANUP(pwa_token_expiry, tc)
 {
 
 	browser_stop();
@@ -21313,6 +21376,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pwa_firewall_rules);
 	ATF_TP_ADD_TC(tp, pwa_plugins_bird);
 	ATF_TP_ADD_TC(tp, pwa_storage_kernel);
+	ATF_TP_ADD_TC(tp, pwa_settings_launcher);
+	ATF_TP_ADD_TC(tp, pwa_token_expiry);
 	ATF_TP_ADD_TC(tp, pwa_shell);
 	ATF_TP_ADD_TC(tp, pwa_nettab_phone);
 	ATF_TP_ADD_TC(tp, pwa_storage_certs);

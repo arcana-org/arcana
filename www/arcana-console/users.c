@@ -751,10 +751,11 @@ token_now(const char *id, const char **makerp, const char **midp)
 		*makerp = ucl_str(e, "maker");
 	if (ucl_str(e, "maker_id") != NULL)
 		*midp = ucl_str(e, "maker_id");
-	if ((expires = ucl_object_lookup(e, "expires")) != NULL) {
-		tenant = ucl_str(e, "paired-tenant");
-		if (cluster_on() || ucl_object_toint(expires) <= time(NULL) ||
-		    tenant == NULL ||
+	expires = ucl_object_lookup(e, "expires");
+	if (expires != NULL && ucl_object_toint(expires) <= time(NULL))
+		return (TOKEN_NONE);
+	if ((tenant = ucl_str(e, "paired-tenant")) != NULL) {
+		if (cluster_on() || expires == NULL ||
 		    (*makerp)[0] == '\0' || (*midp)[0] == '\0' ||
 		    user_console(*makerp) != CROLE_OWNER ||
 		    strcmp(user_id(*makerp), *midp) != 0 ||

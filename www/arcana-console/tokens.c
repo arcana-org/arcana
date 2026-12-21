@@ -74,6 +74,26 @@ static struct timespec	tokens_mtime;
 static time_t		usage_queued;
 static bool		usage_pending;
 
+/* Both the loop cache and background writers must reject malformed
+ * or expired grants. Only legacy unlimited tokens lack all three keys. */
+static bool
+valid_deadline(const ucl_object_t *e)
+{
+	const ucl_object_t *expiry = ucl_object_lookup(e, "expires");
+	const ucl_object_t *api = ucl_object_lookup(e, "api-expiring");
+	bool paired = ucl_object_lookup(e, "paired-tenant") != NULL;
+
+	if (expiry == NULL)
+		return (!paired && api == NULL);
+	if (ucl_object_type(expiry) != UCL_INT ||
+	    ucl_object_toint(expiry) <= time(NULL))
+		return (false);
+	if (paired)
+		return (api == NULL);
+	return (api != NULL && ucl_object_type(api) == UCL_BOOLEAN &&
+	    ucl_object_toboolean(api));
+}
+
 static void
 put(ucl_object_t *o, const char *key, ucl_object_t *v)
 {
@@ -166,15 +186,20 @@ tokens_refresh(void)
 				break;
 			}
 		expires = ucl_object_lookup(e, "expires");
-		tokens[ntokens].paired = expires != NULL;
+		/* Existing paired grants have expires and paired-tenant.
+		 * An unmarked deadline must never become an ordinary token. */
+		tokens[ntokens].paired = ucl_object_lookup(e,
+		    "paired-tenant") != NULL;
+		if (!valid_deadline(e))
+			continue;
 		tokens[ntokens].expires = ucl_object_toint(expires);
 		tokens[ntokens].tenant[0] = '\0';
-		if (expires != NULL && (ucl_object_type(expires) != UCL_INT ||
-		    (n = ucl_str(e, "paired-tenant")) == NULL ||
+		if (tokens[ntokens].paired &&
+		    ((n = ucl_str(e, "paired-tenant")) == NULL ||
 		    !name_copy(tokens[ntokens].tenant,
 		    sizeof(tokens[ntokens].tenant), n)))
 			continue;
-		tokens[ntokens].write = expires == NULL &&
+		tokens[ntokens].write = !tokens[ntokens].paired &&
 		    ucl_flag(e, "write");
 		/* A maker whose name or id would not fit is no one: the
 		 * token then reaches nothing (users.c). */
@@ -241,7 +266,9 @@ static bool
 token_live(const struct token *t)
 {
 
-	return (!t->paired || (!cluster_on() && t->expires > time(NULL) &&
+	if (t->expires != 0 && t->expires <= time(NULL))
+		return (false);
+	return (!t->paired || (!cluster_on() &&
 	    t->maker[0] != '\0' && t->maker_id[0] != '\0' &&
 	    user_console(t->maker) == CROLE_OWNER &&
 	    strcmp(user_id(t->maker), t->maker_id) == 0 &&
@@ -304,8 +331,8 @@ token_login(const char *v, char *id, size_t idlen)
 	tokens_refresh();
 	digest(v, h);
 	for (i = 0; i < ntokens; i++)
-		if (tokens[i].write && memcmp(tokens[i].hash, h, sizeof(h)) ==
-		    0) {
+		if (tokens[i].write && token_live(&tokens[i]) &&
+		    timingsafe_bcmp(tokens[i].hash, h, sizeof(h)) == 0) {
 			snprintf(id, idlen, "%s", tokens[i].id);
 			token_used(&tokens[i], true);
 			return (tokens[i].name);
@@ -345,7 +372,7 @@ token_maker_of(const char *id, const char **makerp, const char **midp)
 }
 
 /* The tokens as the threads judge by them (users.c). The periodic ACL
- * snapshot also advances the generation when a paired grant expires. */
+ * snapshot also advances the generation when a token expires. */
 ucl_object_t *
 tokens_acl(void)
 {
@@ -355,18 +382,18 @@ tokens_acl(void)
 	tokens_refresh();
 	o = ucl_object_typed_new(UCL_OBJECT);
 	for (i = 0; i < ntokens; i++) {
-		if (tokens[i].paired && tokens[i].expires <= time(NULL))
+		if (tokens[i].expires != 0 && tokens[i].expires <= time(NULL))
 			continue;
 		e = ucl_object_typed_new(UCL_OBJECT);
 		put(e, "kind", ucl_object_fromstring(tokens[i].write ?
 		    "write" : "read"));
 		put(e, "maker", ucl_object_fromstring(tokens[i].maker));
 		put(e, "maker_id", ucl_object_fromstring(tokens[i].maker_id));
-		if (tokens[i].paired) {
+		if (tokens[i].expires != 0)
 			put(e, "expires", ucl_object_fromint(tokens[i].expires));
+		if (tokens[i].paired)
 			put(e, "paired-tenant",
 			    ucl_object_fromstring(tokens[i].tenant));
-		}
 		put(o, tokens[i].id, e);
 	}
 	return (o);
@@ -396,10 +423,13 @@ bool
 token_write_kept(const char *id)
 {
 	ucl_object_t	*doc;
+	const ucl_object_t *e;
 	bool		 found;
 
 	doc = store_load(TOKENS_FILE);
-	found = ucl_flag(stored_token(doc, id), "write");
+	e = stored_token(doc, id);
+	found = ucl_flag(e, "write") && valid_deadline(e) &&
+	    ucl_object_lookup(e, "paired-tenant") == NULL;
 	ucl_object_unref(doc);
 	return (found);
 }
@@ -429,7 +459,8 @@ token_alive(const char *id)
 
 	tokens_refresh();
 	for (i = 0; i < ntokens; i++)
-		if (tokens[i].write && strcmp(tokens[i].id, id) == 0)
+		if (tokens[i].write && strcmp(tokens[i].id, id) == 0 &&
+		    token_live(&tokens[i]))
 			return (true);
 	return (false);
 }
@@ -496,6 +527,9 @@ tokens_yang_create(struct http_request *req, const ucl_object_t *in)
 		put(change, "name", ucl_object_fromstring(value));
 	if ((value = ucl_str(in, "kind")) != NULL)
 		put(change, "kind", ucl_object_fromstring(value));
+	if (ucl_object_lookup(in, "lifetime") != NULL)
+		put(change, "lifetime", ucl_object_copy(ucl_object_lookup(in,
+		    "lifetime")));
 	return (change);
 }
 
@@ -534,7 +568,15 @@ tokens_issue(const ucl_object_t *change, const char *tenant,
 	uint8_t			 raw[32];
 	bool			 write;
 	int			 rc;
+	const ucl_object_t	*ttl;
+	int64_t			 created, expires = 0;
 
+	ttl = ucl_object_lookup(change, "lifetime");
+	if (ttl != NULL && (ucl_object_type(ttl) != UCL_INT ||
+	    ucl_object_toint(ttl) < 1 || ucl_object_toint(ttl) > 31536000)) {
+		snprintf(why, len, "lifetime must be 1 to 31536000 seconds");
+		return (400);
+	}
 	name = ucl_str(change, "name");
 	kind = ucl_str(change, "kind");
 	if (name == NULL || name[0] == '\0' || strlen(name) > 64) {
@@ -577,15 +619,20 @@ tokens_issue(const ucl_object_t *change, const char *tenant,
 		e = ucl_object_typed_new(UCL_OBJECT);
 		put(e, "hash", ucl_object_fromstring(hash));
 		put(e, "name", ucl_object_fromstring(name));
-		put(e, "created", ucl_object_fromint(time(NULL)));
+		created = time(NULL);
+		put(e, "created", ucl_object_fromint(created));
 		put(e, "last", ucl_object_fromint(0));
 		put(e, "write", ucl_object_frombool(write));
 		put(e, "maker", ucl_object_fromstring(maker.name));
 		put(e, "maker_id", ucl_object_fromstring(maker.uid));
 		if (tenant != NULL) {
-			put(e, "expires", ucl_object_fromint(time(NULL) +
+			put(e, "expires", ucl_object_fromint(created +
 			    TOKEN_PAIR_TTL));
 			put(e, "paired-tenant", ucl_object_fromstring(tenant));
+		} else if (ttl != NULL) {
+			expires = created + ucl_object_toint(ttl);
+			put(e, "expires", ucl_object_fromint(expires));
+			put(e, "api-expiring", ucl_object_frombool(true));
 		}
 		ucl_array_append(list, e);
 		if (store_lock_save(&lock, TOKENS_FILE, doc) != 0) {
@@ -595,6 +642,8 @@ tokens_issue(const ucl_object_t *change, const char *tenant,
 			*out = ucl_object_typed_new(UCL_OBJECT);
 			put(*out, "id", ucl_object_fromlstring(hash, 16));
 			put(*out, "token", ucl_object_fromstring(value));
+			if (expires != 0)
+				put(*out, "expires", yang_time(expires));
 		}
 		explicit_bzero(value, sizeof(value));
 	}
@@ -738,7 +787,7 @@ tokens_yang(void)
 	tokens_refresh();
 	a = ucl_object_typed_new(UCL_ARRAY);
 	for (i = 0; i < ntokens; i++) {
-		if (tokens[i].paired && tokens[i].expires <= time(NULL))
+		if (tokens[i].expires != 0 && tokens[i].expires <= time(NULL))
 			continue;
 		e = ucl_object_typed_new(UCL_OBJECT);
 		put(e, "id", ucl_object_fromstring(tokens[i].id));
@@ -746,6 +795,8 @@ tokens_yang(void)
 		put(e, "kind", ucl_object_fromstring(tokens[i].write ?
 		    "write" : "read"));
 		put(e, "created", yang_time(tokens[i].created));
+		if (tokens[i].expires != 0)
+			put(e, "expires", yang_time(tokens[i].expires));
 		if (tokens[i].last != 0)
 			put(e, "last-used", yang_time(tokens[i].last));
 		ucl_array_append(a, e);

@@ -12,6 +12,24 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Console 0.495.64
+
+### API token expiration and Settings navigation
+
+In Settings under AAA, choose an expiration when creating a read or
+write API token. The default **Never** preserves the previous behavior.
+The RESTCONF action `tokens/create` accepts an optional integer `lifetime`
+from 1 through 31536000 seconds. Its response and the token list include
+`expires` for time-limited tokens. Use the new action only after all
+console nodes are upgraded. Older versions can ignore unknown inputs.
+
+Expiration also ends access through a write token's sign-in session.
+Existing tokens retain their original lifetimes. Paired Deck grants
+remain read-only with their separate eight-hour limit.
+
+Settings keeps its own button when a plugin inserts a launcher in the
+sidebar and the console redraws it.
+
 ## Console 0.495.63 and Agent 0.352.67
 
 ### Troubleshoot packet size and IPFW NAT64

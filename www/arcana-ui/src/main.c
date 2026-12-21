@@ -2527,6 +2527,8 @@ dispatch(const char *act, const char *arg, const char *value)
 		app.token_value[0] = '\0';
 	} else if (strcmp(act, "input:token-kind") == 0) {
 		app.token_write = strcmp(value, "write") == 0;
+	} else if (strcmp(act, "input:token-lifetime") == 0) {
+		app.token_lifetime = (unsigned)strtoul(value, NULL, 10);
 	} else if (strcmp(act, "input:token-name") == 0) {
 		snprintf(app.token_name, sizeof(app.token_name), "%s", value);
 	} else if (strcmp(act, "token-new") == 0) {

@@ -32131,6 +32131,81 @@ ATF_TC_BODY(token_store_order, tc)
 	explicit_bzero(token, sizeof(token));
 }
 
+CONSOLE_TC(token_expiry, "Time-limited API tokens survive a restart "
+    "and expire for bearer requests, sign-in and existing sessions")
+ATF_TC_BODY(token_expiry, tc)
+{
+	struct authn	 a;
+	struct resp	 r;
+	char		 read[80], write[80], body[160], saved[sizeof(cookie)];
+	const char	*invalid[] = { "0", "-1", "31536001", "1.5",
+	    "\"300\"", "true", "null" };
+	int		 i;
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	for (i = 0; i < (int)nitems(invalid); i++) {
+		snprintf(body, sizeof(body), "{\"arcana-console:input\":{"
+		    "\"name\":\"invalid\",\"lifetime\":%s}}", invalid[i]);
+		http("POST", CC "tokens/create", body, &r);
+		ATF_CHECK_MSG(r.status == 400, "%s returned %d", invalid[i],
+		    r.status);
+		resp_free(&r);
+	}
+	http("POST", CC "tokens/create", "{\"arcana-console:input\":{"
+	    "\"name\":\"reader\",\"lifetime\":5}}", &r);
+	ATF_REQUIRE_EQ(r.status, 200);
+	ATF_REQUIRE(jstr(&r, "arcana-console:output.expires") != NULL);
+	strlcpy(read, jstr(&r, "arcana-console:output.token"), sizeof(read));
+	resp_free(&r);
+	http("POST", CC "tokens/create", "{\"arcana-console:input\":{"
+	    "\"name\":\"writer\",\"kind\":\"write\",\"lifetime\":5}}", &r);
+	ATF_REQUIRE_EQ(r.status, 200);
+	ATF_REQUIRE(jstr(&r, "arcana-console:output.expires") != NULL);
+	strlcpy(write, jstr(&r, "arcana-console:output.token"), sizeof(write));
+	resp_free(&r);
+	restart_console();
+	http("GET", CC "tokens", NULL, &r);
+	ATF_CHECK(jstr(&r, "arcana-console:tokens.token.1.expires") != NULL);
+	resp_free(&r);
+	strlcpy(saved, cookie, sizeof(saved));
+	cookie[0] = '\0';
+	http_bearer("GET", CC "hosts", read, NULL, &r);
+	ATF_REQUIRE_EQ(r.status, 200);
+	resp_free(&r);
+	snprintf(body, sizeof(body), "{\"token\":\"%s\"}", write);
+	http("POST", "/api/auth/login/token", body, &r);
+	ATF_REQUIRE_EQ(r.status, 200);
+	resp_free(&r);
+	http("GET", CC "hosts", NULL, &r);
+	ATF_REQUIRE_EQ(r.status, 200);
+	resp_free(&r);
+	for (i = 0; i < 80; i++) {
+		http("GET", CC "hosts", NULL, &r);
+		if (r.status == 401)
+			break;
+		resp_free(&r);
+		usleep(100000);
+	}
+	ATF_REQUIRE(i < 80);
+	resp_free(&r);
+	cookie[0] = '\0';
+	http("POST", "/api/auth/login/token", body, &r);
+	ATF_CHECK_EQ(r.status, 401);
+	resp_free(&r);
+	http_bearer("GET", CC "hosts", read, NULL, &r);
+	ATF_CHECK_EQ(r.status, 401);
+	resp_free(&r);
+	http_bearer("GET", CC "hosts", write, NULL, &r);
+	ATF_CHECK_EQ(r.status, 401);
+	resp_free(&r);
+	strlcpy(cookie, saved, sizeof(cookie));
+	http("GET", CC "tokens", NULL, &r);
+	ATF_CHECK_EQ(r.status, 200);
+	ATF_CHECK(jstr(&r, "arcana-console:tokens.token.0.id") == NULL);
+	resp_free(&r);
+}
+
 CONSOLE_TC(cyang_tokens, "arcana-console's tokens: made by an action, "
     "the value said once and in no GET, removed by DELETE, a token's own "
     "reach held")
@@ -40011,6 +40086,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, l3nm_vn_compute_asks);
 	ATF_TP_ADD_TC(tp, cyang_settings);
 	ATF_TP_ADD_TC(tp, config_store_unreadable);
+	ATF_TP_ADD_TC(tp, token_expiry);
 	ATF_TP_ADD_TC(tp, cyang_tokens);
 	ATF_TP_ADD_TC(tp, token_store_order);
 	ATF_TP_ADD_TC(tp, cyang_users);

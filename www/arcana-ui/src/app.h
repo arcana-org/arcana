@@ -712,6 +712,7 @@ struct app {
 	ucl_object_t	*push;		/* push: the devices that are told */
 	ucl_object_t	*tokens;	/* tokens: the API tokens */
 	char		 token_name[65];	/* the name typed for a new one */
+	unsigned	 token_lifetime;
 	bool		 token_write;	/* and whether it is to write too */
 	char		 token_value[80];	/* a new one's value, shown once */
 	ucl_object_t	*build_reply;	/* a build that needs the user: host keys */

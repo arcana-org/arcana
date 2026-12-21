@@ -6061,7 +6061,7 @@ push_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 
 /*
  * The API tokens, for the settings to show: arcana-console's, each
- * {id, name, kind, created, last} with its times in seconds.
+ * {id, name, kind, created, last, expires} with its times in seconds.
  */
 static void
 tokens_cb(int status, const ucl_object_t *o, const char *err, void *arg)
@@ -6085,6 +6085,8 @@ tokens_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 		    "created"))));
 		kput(t, "last", ucl_object_fromint(rc_time(jstr(e,
 		    "last-used"))));
+		if (jstr(e, "expires") != NULL)
+			kput(t, "expires", ucl_object_fromstring(jstr(e, "expires")));
 		ucl_array_append(a, t);
 	}
 	m = ucl_object_typed_new(UCL_OBJECT);
@@ -6122,15 +6124,18 @@ token_made_cb(int status, const ucl_object_t *o, const char *err, void *arg)
 void
 token_new(void)
 {
-	char	*q, *body, url[200];
+	char	*q, *body, url[200], limit[48] = "";
 
 	if (app.token_name[0] == '\0') {
 		toast(true, "A token is made with a name: what will use it");
 		return;
 	}
 	q = json_quote(app.token_name);
-	if (asprintf(&body, "{\"name\":%s,\"kind\":\"%s\"}", q,
-	    app.token_write ? "write" : "read") == -1)
+	if (app.token_lifetime != 0)
+		snprintf(limit, sizeof(limit), ",\"lifetime\":%u",
+		    app.token_lifetime);
+	if (asprintf(&body, "{\"name\":%s,\"kind\":\"%s\"%s}", q,
+	    app.token_write ? "write" : "read", limit) == -1)
 		abort();
 	free(q);
 	rc_action(rc_c(url, sizeof(url), "tokens/create"), body, NULL,
