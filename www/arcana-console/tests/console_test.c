@@ -10708,6 +10708,68 @@ ATF_TC_BODY(troubleshoot, tc)
 	resp_free(&r);
 }
 
+CONSOLE_TC(troubleshoot_vnet, "Discover VNET routers and follow IPv6 "
+    "link-local gateways over differently named tunnel ends")
+ATF_TC_BODY(troubleshoot_vnet, tc)
+{
+	struct authn	a;
+	struct resp	r;
+	char		sid[16];
+	const char	*body = "\"src\":\"2001:db8:1::1\","
+	    "\"dst\":\"2001:db8:ff::1\"";
+
+	ts_start(tc, &a, sid, sizeof(sid), "", "65535 allow ip from any to any\n");
+	/* Host -> r1 -> r2 -> r3.  r3 uses the same link-local address
+	 * on two tunnels. Only gre2 shares gre3's numbered link. */
+#define	IP6(a, i)	"{\"address\":\"" a "\",\"prefixlen\":127," \
+	"\"interface\":\"" i "\",\"fib\":0,\"up\":true}\n"
+	put("addrs-0", IP6("2001:db8:1::1", "em0"));
+	put("addrs-11", IP6("2001:db8:1::", "em1")
+	    IP6("2001:db8:2::", "epair1a"));
+	put("addrs-12", IP6("fe80::2", "epair1b")
+	    IP6("2001:db8:2::1", "epair1b") IP6("2001:db8:3::a", "gre3"));
+	put("addrs-13", IP6("fe80::3", "gre0") IP6("2001:db8:4::b", "gre0")
+	    IP6("fe80::3", "gre2") IP6("2001:db8:3::b", "gre2"));
+#undef IP6
+	put("fake-helper", "#!/bin/sh\ncase \"$3\" in\n"
+	    "route-addrs) cat addrs-$2 2>/dev/null; echo '{\"sysctl\":true,"
+	    "\"forwarding6\":1,\"fw6\":0}' ;;\n"
+	    "route-get) case \"$2:$4\" in\n"
+	    "*:2001:db8:1::1) g=link#1; i=em1 ;;\n"
+	    "0:*) g=2001:db8:1::; i=em0 ;;\n"
+	    "11:*) g=fe80::2%epair1a; i=epair1a ;;\n"
+	    "12:*) g=fe80::3%gre3; i=gre3 ;;\n"
+	    "13:*) g=link#3; i=lo0; flags=UR ;;\n"
+	    "*) exit 0 ;; esac\n"
+	    "printf '{\"gateway\":\"%s\",\"interface\":\"%s\","
+	    "\"flags\":\"%s\"}\\n' \"$g\" \"$i\" \"${flags:-UG}\" ;;\n"
+	    "esac\nexit 0\n");
+	ATF_REQUIRE(chmod("fake-helper", 0755) == 0);
+	rc_act(TP, body, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE_MSG(jstr(&r, "hops.3.place") != NULL, "%.5000s", r.body);
+	ATF_CHECK_STREQ("here", jstr(&r, "hops.0.place"));
+	ATF_CHECK_STREQ("r1", jstr(&r, "hops.1.jail"));
+	ATF_CHECK_STREQ("r2", jstr(&r, "hops.2.jail"));
+	ATF_CHECK_STREQ("epair1b", jstr(&r, "hops.2.ingress"));
+	ATF_CHECK_STREQ("r3", jstr(&r, "hops.3.jail"));
+	ATF_CHECK_STREQ("gre2", jstr(&r, "hops.3.ingress"));
+	ATF_CHECK_STREQ("point-to-point", jstr(&r, "hops.2.next_hop_basis"));
+	ATF_CHECK_STREQ("blocked", jstr(&r, "end.how"));
+	resp_free(&r);
+
+	/* Without the numbered addresses neither tunnel can be chosen. */
+	put("addrs-13", "{\"address\":\"fe80::3\",\"interface\":\"gre0\"}\n"
+	    "{\"address\":\"fe80::3\",\"interface\":\"gre2\"}\n");
+	rc_act(TP, body, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("unknown", jstr(&r, "end.how"));
+	ATF_CHECK_STREQ("r2", jstr(&r, "hops.2.jail"));
+	ATF_CHECK(jstr(&r, "hops.3.place") == NULL);
+	ATF_CHECK(strstr(r.body, "Ambiguous next hop") != NULL);
+	resp_free(&r);
+}
+
 CONSOLE_TC(troubleshoot_hang, "A packet followed across the hosts' jails "
     "while one jail's agent call hangs: waited for no longer than its "
     "deadline, the way still followed by the others")
@@ -39714,6 +39776,7 @@ ATF_TP_ADD_TCS(tp)
 	/* The longest first: kyua starts them in this order. */
 	ATF_TP_ADD_TC(tp, sdwan_apply_rollback);
 	ATF_TP_ADD_TC(tp, sdwan_apply_fresh);
+	ATF_TP_ADD_TC(tp, troubleshoot_vnet);
 	ATF_TP_ADD_TC(tp, troubleshoot_hang);
 	ATF_TP_ADD_TC(tp, sdwan_apply_identities);
 	ATF_TP_ADD_TC(tp, sdwan_fixture_logs);

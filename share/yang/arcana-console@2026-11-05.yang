@@ -3813,8 +3813,9 @@ module arcana-console {
       }
       list places {
         description
-          "The hosts asked, a jail of one where named; none, every
-           host.";
+          "Limit the trace to the listed hosts or named jails. Omit
+           this list to discover readable hosts and their running VNET
+           jails automatically. The survey includes up to 64 places.";
         leaf server {
           type host-id;
           description

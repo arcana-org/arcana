@@ -28,7 +28,7 @@
 static struct {
 	char		 src[64], dst[64], proto[8], port[8];
 	char		 places[64][80];	/* "sid" or "sid/jail" */
-	int		 nplaces;		/* 0: every host */
+	int		 nplaces;		/* 0: hosts and running VNETs */
 	bool		 busy;
 	unsigned	 asked;		/* the latest ask's number */
 	char		 error[400];
@@ -220,8 +220,14 @@ way(struct html *h, const char *title, const ucl_object_t *hops,
 			h_raw(h, "<span class=\"chip bad\">no route</span>");
 		verdict(h, "out", jget(c, "firewall.out"));
 		if (jstr(hop, "next_hop") != NULL) {
+			const char *basis = jstr(hop, "next_hop_basis");
+
 			h_raw(h, "<span class=\"dim\">→ ");
 			h_txt(h, jstr(hop, "next_hop"));
+			if (basis != NULL && strcmp(basis, "point-to-point") == 0)
+				h_raw(h, " (matched by point-to-point subnet)");
+			else if (basis != NULL && strcmp(basis, "link-local") == 0)
+				h_raw(h, " (inferred from link-local address)");
 			h_raw(h, "</span>");
 		}
 		/* What it found, the place's own words and its check. */
@@ -472,7 +478,7 @@ result(struct html *h)
 		h_raw(h, "<b>Could not follow it.</b> ");
 		h_txt(h, jstr(r, "end.what"));
 	} else if (strcmp(sev, "warn") == 0) {
-		h_raw(h, "<b>It gets through, with a doubt:</b> ");
+		h_raw(h, "<b>Incomplete or uncertain path:</b> ");
 		h_txt(h, jstr(f, "what"));
 	} else if (jstr(r, "end.how") != NULL && strcmp(jstr(r, "end.how"),
 	    "leaves") == 0) {
@@ -585,12 +591,11 @@ view_trouble(struct html *h)
 	    "Troubleshoot</h2></div><nav class=\"tabs\"><button class=\"tab "
 	    "on\" data-act=\"ts-tab\" data-arg=\"path\">Packet path</button>"
 	    "</nav>");
-	h_raw(h, "<p class=\"dim\">A packet from one address to another, "
-	    "followed across the hosts and their vnet jails: where it comes "
-	    "in, what each firewall (ipfw) does with it, the route each sends "
-	    "it by, and the reply's way back. Nothing is sent: each place says "
-	    "what it would do, from its routes, its ARP and NDP entries, its "
-	    "sysctls and its ruleset as the kernel has them.</p>");
+	h_raw(h, "<p class=\"dim\">Enter two IP addresses to discover the "
+	    "path across accessible hosts and running VNET jails. Each hop "
+	    "uses the agent's routing and firewall checks. This is a route "
+	    "prediction. No probes are sent. Equal-cost routes may vary "
+	    "by flow.</p>");
 	topo_addr_list(h, "ts-addrs");
 	h_fmt(h, "<form class=\"tsform\" data-form=\"ts-path\" id=\"ts-path\">"
 	    "<div class=\"two\"><label>From<input name=\"src\" required "
@@ -622,10 +627,10 @@ view_trouble(struct html *h)
 	    "placeholder=\"22\"");
 	h_attr(h, "value", ts.port);
 	h_fmt(h, "></label></div><details class=\"tsplaces\"%s><summary>"
-	    "Where to look: %s</summary><p class=\"dim\">The hosts asked, and "
-	    "the vnet jails that route as routers do. None ticked: every "
-	    "host.</p>", ts.nplaces > 0 ? " open" : "", ts.nplaces > 0 ?
-	    "those ticked" : "every host");
+	    "Where to look: %s</summary><p class=\"dim\">Select places "
+	    "only to limit the trace. Clear all selections for automatic "
+	    "discovery.</p>", ts.nplaces > 0 ? " open" : "", ts.nplaces > 0 ?
+	    "selected places only" : "automatic (hosts and running VNETs)");
 	for (i = 0; i < app.nservers; i++) {
 		struct server	*s = &app.servers[i];
 
@@ -778,6 +783,7 @@ trouble_open(const char *query)
 
 	if (query == NULL || *query == '\0')
 		return;
+	ts.nplaces = 0;
 	snprintf(buf, sizeof(buf), "%s", query);
 	for (p = buf; p != NULL && *p != '\0'; p = q) {
 		if ((q = strchr(p, '&')) != NULL)

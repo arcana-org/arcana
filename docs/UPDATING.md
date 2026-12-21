@@ -12,6 +12,24 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Console 0.495.60
+
+### Discover forwarding jails in Troubleshoot
+
+Enter the source and destination in **Troubleshoot → Packet path**.
+Leave **Where to look** empty to include readable hosts and their running
+VNET jails. Selecting places restricts the survey to those entries.
+The Console reports incomplete discovery at its 64-place limit.
+
+A link-local gateway's zone names the outgoing interface. The Console
+looks for the address on the receiving side and uses a matching IPv6
+/127 or IPv4 /31 to distinguish parallel links. Equally likely interfaces
+stop the trace with an ambiguity warning. The path predicts forwarding
+using the agents' current route and firewall checks. No probes are sent.
+
+Update the Console and web assets together. Existing agents support this
+change.
+
 ## Console 0.495.59
 
 ### Pair Arcana Deck or enroll a FreeBSD host

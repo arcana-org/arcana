@@ -16132,8 +16132,9 @@ part_trouble(void)
 	    "querySelector('ol.tsway li.tshop').textContent.includes('in on "
 	    "em0') && document.querySelector('ol.tsway li.tshop').textContent"
 	    ".includes('via 10.12.0.2 on em1') && document.querySelector("
-	    "'ol.tsway li.tsend.leaves') && document.querySelector('ol.tsway "
-	    "li.tsend.leaves').textContent.includes('to 10.12.0.2')", 20);
+	    "'ol.tsway li.tsend.blocked') && document.querySelectorAll("
+	    "'ol.tsway li.tshop').length === 2 && document.querySelectorAll("
+	    "'ol.tsway li.tshop')[1].textContent.includes('jail r2')", 20);
 	/* The way drawn: the source, the place, the destination, and the
 	 * address names the packet, to share. */
 	{
@@ -16147,8 +16148,8 @@ part_trouble(void)
 		    "li.tshop').length && document.querySelector('svg.tsgraph "
 		    "g.tsnode .name').textContent === document.querySelector("
 		    "'ol.tsway li.tshop b').textContent && document."
-		    "querySelector('svg.tsgraph .way.leaves') && document."
-		    "querySelector('svg.tsgraph + ul.glegend li.ts-leaves') && "
+		    "querySelector('svg.tsgraph .way.bad') && document."
+		    "querySelector('svg.tsgraph + ul.glegend li.ts-bad') && "
 		    "location.hash "
 		    "=== '#/troubleshoot?src=10.1.0.2&dst=10.3.0.2&proto=tcp&"
 		    "port=22'"), "%s", g != NULL ? ucl_object_tostring_forced(g)
@@ -16185,7 +16186,7 @@ part_trouble(void)
 	run("document.querySelector('button[data-act=ts-swap]').click()");
 	wait_js("document.querySelector('form[data-form=ts-path]').src.value "
 	    "=== '10.1.0.2' && document.querySelector('svg.tsgraph .way."
-	    "leaves')", 20);
+	    "bad')", 20);
 	/* As YAML, what was found. */
 	run("window.arcSaved = null; document.querySelector('.tsverdict "
 	    "button[data-arg=yaml]').click()");
@@ -17531,7 +17532,8 @@ ATF_TC_HEAD(pwa_flows_trouble, tc)
 ATF_TC_BODY(pwa_flows_trouble, tc)
 {
 
-	prologue(tc, 2);
+	/* A second alias of this same agent would duplicate every gateway. */
+	prologue(tc, 1);
 	part_trouble();
 }
 ATF_TC_CLEANUP(pwa_flows_trouble, tc)

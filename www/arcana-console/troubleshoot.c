@@ -11,8 +11,8 @@
  *	POST /restconf/operations/arcana-console:trace-path {"src",
  *	    "dst", "proto", "port", "places": [{"server", "jail"}]}
  *
- * Each place (a host, or a vnet jail of one; every host when none are
- * named) is asked what it would do with the packet (path-check, the
+ * Each place (by default, every readable host and running VNET jail)
+ * is asked what it would do with the packet (path-check, the
  * agent's: nothing is sent).  Where the packet comes in is the place
  * whose address the source is, or that is on the source's network;
  * from there each place's send route names its next hop, and the place
@@ -61,6 +61,7 @@ struct tsh {
 	uint32_t	 port;
 	struct place	 p[TS_PLACES];
 	int		 n;
+	bool		 automatic, limited;
 	char		*json;
 };
 
@@ -169,7 +170,7 @@ struct ask {
 	char		 src[64], dst[64], proto[8];
 	uint32_t	 port;
 	char		*json;
-	bool		 done, abandoned;
+	bool		 done, abandoned, inventory;
 };
 
 static void
@@ -196,10 +197,15 @@ ask_run(void *arg)
 	int		 status;
 	bool		 abandoned;
 
-	json = hosts_path_check(a->p.uri, a->p.peer[0] != '\0' ? a->p.peer :
-	    NULL, a->p.name, a->p.jail[0] != '\0' ? a->p.jail : NULL, a->src,
-	    a->dst, a->proto[0] != '\0' ? a->proto : NULL, a->port, NULL,
-	    false, &status);
+	if (a->inventory)
+		json = hosts_read(a->p.uri, a->p.peer, a->p.name, "jails",
+		    &status);
+	else
+		json = hosts_path_check(a->p.uri,
+		    a->p.peer[0] != '\0' ? a->p.peer : NULL, a->p.name,
+		    a->p.jail[0] != '\0' ? a->p.jail : NULL, a->src,
+		    a->dst, a->proto[0] != '\0' ? a->proto : NULL, a->port,
+		    NULL, false, &status);
 	pthread_mutex_lock(&r->m);
 	abandoned = a->abandoned;
 	a->json = json;
@@ -216,23 +222,72 @@ ask_run(void *arg)
 }
 
 static void
-survey(struct tsh *t)
+finding(ucl_object_t *, const char *, const struct place *,
+    const char *, ...) __printflike(4, 5);
+
+/* Only expand hosts already authorized on the request thread. Shared-IP
+ * jails use their host's routing table. Never truncate a jail name. */
+static void
+discover(struct tsh *t, int i, char *json, ucl_object_t *findings)
+{
+	struct ucl_parser	*ps;
+	ucl_object_t		*o;
+	const ucl_object_t	*j, *list;
+	ucl_object_iter_t	 it;
+	const char		*name, *state;
+	struct place		*p;
+
+	ps = ucl_parser_new(UCL_PARSER_NO_IMPLICIT_ARRAYS);
+	o = json != NULL && ucl_parser_add_string(ps, json, 0) ?
+	    ucl_parser_get_object(ps) : NULL;
+	ucl_parser_free(ps);
+	free(json);
+	list = o != NULL ? ucl_object_lookup(o, "jails") : NULL;
+	if (list == NULL || ucl_object_type(list) != UCL_ARRAY)
+		finding(findings, "warn", &t->p[i],
+		    "VNET inventory unavailable. Only the host was checked.");
+	else {
+		it = NULL;
+		while ((j = ucl_object_iterate(list, &it, true)) != NULL) {
+			name = str(j, "name");
+			state = str(j, "state");
+			if (!flag(j, "vnet") || state == NULL ||
+			    strcmp(state, "running") != 0 || name == NULL ||
+			    name[0] == '\0')
+				continue;
+			if (t->n == TS_PLACES || strlen(name) >=
+			    sizeof(t->p[0].jail)) {
+				t->limited = true;
+				continue;
+			}
+			p = &t->p[t->n++];
+			*p = t->p[i];
+			strlcpy(p->jail, name, sizeof(p->jail));
+		}
+	}
+	if (o != NULL)
+		ucl_object_unref(o);
+}
+
+static void
+survey(struct tsh *t, bool inventory, ucl_object_t *findings)
 {
 	struct round	*r;
 	struct ask	*a[TS_PLACES];
 	struct timespec	 until;
 	pthread_t	 th;
-	int		 i;
+	int		 i, n = t->n;
 
 	if ((r = calloc(1, sizeof(*r))) == NULL)
 		abort();
 	pthread_mutex_init(&r->m, NULL);
 	pthread_cond_init(&r->c, NULL);
 	r->refs = 1;
-	for (i = 0; i < t->n; i++) {
+	for (i = 0; i < n; i++) {
 		if ((a[i] = calloc(1, sizeof(*a[i]))) == NULL)
 			abort();
 		a[i]->r = r;
+		a[i]->inventory = inventory;
 		a[i]->p = t->p[i];
 		snprintf(a[i]->src, sizeof(a[i]->src), "%s", t->src);
 		snprintf(a[i]->dst, sizeof(a[i]->dst), "%s", t->dst);
@@ -248,8 +303,11 @@ survey(struct tsh *t)
 			r->refs--;
 			r->pending--;
 			pthread_mutex_unlock(&r->m);
-			t->p[i].survey = check(&t->p[i], t, t->src, t->dst,
-			    NULL, false);
+			if (inventory)
+				discover(t, i, NULL, findings);
+			else
+				t->p[i].survey = check(&t->p[i], t, t->src,
+				    t->dst, NULL, false);
 			free(a[i]);
 			a[i] = NULL;
 			continue;
@@ -262,14 +320,21 @@ survey(struct tsh *t)
 	while (r->pending > 0 && pthread_cond_timedwait(&r->c, &r->m,
 	    &until) != ETIMEDOUT)
 		;
-	for (i = 0; i < t->n; i++) {
+	for (i = 0; i < n; i++) {
 		if (a[i] == NULL)
 			continue;
 		if (a[i]->done) {
-			t->p[i].survey = answer(&t->p[i], a[i]->json);
+			if (inventory)
+				discover(t, i, a[i]->json, findings);
+			else
+				t->p[i].survey = answer(&t->p[i], a[i]->json);
 			free(a[i]);
 		} else {
 			a[i]->abandoned = true;
+			if (inventory) {
+				discover(t, i, NULL, findings);
+				continue;
+			}
 			snprintf(t->p[i].error, sizeof(t->p[0].error), "no "
 			    "answer in %d seconds", TS_WAIT_S);
 			t->p[i].survey = NULL;
@@ -279,30 +344,102 @@ survey(struct tsh *t)
 	round_drop(r);
 }
 
-/* The place that has address a, and the interface it is on. */
+/* Scope names belong to the sender. Match the remote interface by the
+ * two ends of a numbered point-to-point link, never by the local name. */
+static bool
+peer_link(const struct place *p, const char *out, const struct place *q,
+    const char *in)
+{
+	const ucl_object_t	*a, *b;
+	ucl_object_iter_t	 ai, bi;
+	const char		*s;
+	uint8_t			 x[16], y[16];
+	int			 af, n, bits;
+
+	if (out == NULL)
+		return (false);
+	ai = NULL;
+	while ((a = ucl_object_iterate(ucl_object_lookup(p->survey,
+	    "addresses"), &ai, true)) != NULL) {
+		if (str(a, "interface") == NULL ||
+		    strcmp(str(a, "interface"), out) != 0 ||
+		    (s = str(a, "address")) == NULL)
+			continue;
+		bits = ucl_object_toint(ucl_object_lookup(a, "prefixlen"));
+		if (bits != 127 && bits != 31)
+			continue;
+		af = bits == 127 ? AF_INET6 : AF_INET;
+		n = bits == 127 ? 16 : 4;
+		if (inet_pton(af, s, x) != 1)
+			continue;
+		x[n - 1] ^= 1;
+		bi = NULL;
+		while ((b = ucl_object_iterate(ucl_object_lookup(q->survey,
+		    "addresses"), &bi, true)) != NULL)
+			if (str(b, "interface") != NULL &&
+			    strcmp(str(b, "interface"), in) == 0 &&
+			    ucl_object_toint(ucl_object_lookup(b, "prefixlen")) ==
+			    bits && (s = str(b, "address")) != NULL &&
+			    inet_pton(af, s, y) == 1 && memcmp(x, y, n) == 0)
+				return (true);
+	}
+	return (false);
+}
+
+/* Never pick the first of several equally plausible ingress interfaces. */
 static int
-owner(const struct tsh *t, const char *a, const char **ifn)
+owner(const struct tsh *t, int from, const char *out, const char *a,
+    const char **ifn, ucl_object_t *hop)
 {
 	const ucl_object_t	*e;
 	ucl_object_iter_t	 it;
-	int			 i;
+	struct in6_addr		 ip, addr;
+	char			 buf[INET6_ADDRSTRLEN];
+	const char		*s, *in, *zone;
+	size_t			 len;
+	int			 i, best, score, match;
+	bool			 v6, local;
 
+	len = strcspn(a, "%");
+	if (len >= sizeof(buf))
+		return (-1);
+	memcpy(buf, a, len);
+	buf[len] = '\0';
+	v6 = inet_pton(AF_INET6, buf, &ip) == 1;
+	local = v6 && IN6_IS_ADDR_LINKLOCAL(&ip);
+	zone = a + len;
+	if (*zone != '\0' && (!local || out == NULL ||
+	    strcmp(zone + 1, out) != 0))
+		return (-1);
+	best = 0;
+	match = -1;
+	*ifn = NULL;
 	for (i = 0; i < t->n; i++) {
 		it = NULL;
 		while ((e = ucl_object_iterate(ucl_object_lookup(t->p[i].survey,
-		    "addresses"), &it, true)) != NULL)
-			if (str(e, "address") != NULL && strcmp(str(e,
-			    "address"), a) == 0) {
-				*ifn = str(e, "interface");
-				return (i);
-			}
+		    "addresses"), &it, true)) != NULL) {
+			in = str(e, "interface");
+			s = str(e, "address");
+			if (s == NULL || in == NULL ||
+			    (v6 ? inet_pton(AF_INET6, s, &addr) != 1 ||
+			    !IN6_ARE_ADDR_EQUAL(&ip, &addr) : strcmp(s, a) != 0))
+				continue;
+			score = local && peer_link(&t->p[from], out,
+			    &t->p[i], in) ? 2 : 1;
+			if (score > best) {
+				best = score;
+				match = i;
+				*ifn = in;
+			} else if (score == best && (match != i ||
+			    strcmp(*ifn, in) != 0))
+				match = -2;
+		}
 	}
-	return (-1);
+	if (match >= 0 && hop != NULL)
+		put_s(hop, "next_hop_basis", best == 2 ? "point-to-point" :
+		    local ? "link-local" : "address");
+	return (match);
 }
-
-static void
-finding(ucl_object_t *arr, const char *sev, const struct place *p,
-    const char *fmt, ...) __printflike(4, 5);
 
 static void
 finding(ucl_object_t *arr, const char *sev, const struct place *p,
@@ -348,7 +485,7 @@ follow(struct tsh *t, const char *from, const char *to, bool reply,
 	ucl_object_iter_t	 it;
 	const char		*ifn, *gw, *nh, *sev, *what;
 	char			 key[2][300];
-	int			 i, k;
+	int			 i, k, next;
 	bool			 blocked;
 
 	end = ucl_object_typed_new(UCL_OBJECT);
@@ -381,7 +518,8 @@ follow(struct tsh *t, const char *from, const char *to, bool reply,
 			ifn = str(t->p[i].survey, reply ? "route.interface" :
 			    "return.interface");
 			if (via != NULL && ifn != NULL && strncmp(via, "link#",
-			    5) != 0 && owner(t, via, &dummy) < 0)
+			    5) != 0 && owner(t, i, ifn, via, &dummy,
+			    NULL) == -1)
 				break;
 		}
 		if (i < t->n)
@@ -488,8 +626,6 @@ follow(struct tsh *t, const char *from, const char *to, bool reply,
 		gw = str(c, "route.gateway");
 		nh = gw != NULL && strncmp(gw, "link#", 5) != 0 ? gw : (reply ?
 		    from : to);
-		if (gw != NULL && strncmp(gw, "link#", 5) == 0)
-			nh = reply ? from : to;
 		/* The firewall's fwd: where it really goes. */
 		if (str(c, "firewall.out.fwd") != NULL && strcmp(str(c,
 		    "firewall.out.fwd"), "tablearg") != 0)
@@ -498,8 +634,16 @@ follow(struct tsh *t, const char *from, const char *to, bool reply,
 		    "firewall.in.fwd"), "tablearg") != 0)
 			nh = str(c, "firewall.in.fwd");
 		put_s(hop, "next_hop", nh);
-		k = owner(t, nh, &ifn);
-		if (k < 0) {
+		next = owner(t, i, str(c, "route.interface"), nh, &ifn, hop);
+		if (next == -2) {
+			put_s(end, "how", "unknown");
+			put_s(end, "what", "Multiple interfaces match the next "
+			    "hop. The receiving interface is uncertain.");
+			finding(findings, "warn", &t->p[i],
+			    "Ambiguous next hop %s", nh);
+			return;
+		}
+		if (next < 0) {
 			put_s(end, "how", strcmp(nh, reply ? from : to) == 0 ?
 			    "delivered" : "leaves");
 			put_s(end, "place", place_name(&t->p[i]));
@@ -518,10 +662,10 @@ follow(struct tsh *t, const char *from, const char *to, bool reply,
 			}
 			return;
 		}
-		i = k;
+		i = next;
 	}
-	put_s(end, "how", "loop");
-	put_s(end, "what", "More than 16 places: the routes go round");
+	put_s(end, "how", "unknown");
+	put_s(end, "what", "Stopped at the 16-hop survey limit.");
 }
 
 static int
@@ -545,11 +689,18 @@ ts_run(struct task *task)
 	findings = ucl_object_typed_new(UCL_ARRAY);
 	places = ucl_object_typed_new(UCL_ARRAY);
 	/* Every place asked once: where the ends are. */
-	survey(t);
+	if (t->automatic)
+		survey(t, true, findings);
+	if (t->limited)
+		finding(findings, "warn", NULL, "Some hosts or VNETs could "
+		    "not be included. Narrow the selection to check them.");
+	survey(t, false, findings);
 	for (i = 0; i < t->n; i++) {
 		o = ucl_object_typed_new(UCL_OBJECT);
 		put_s(o, "server", t->p[i].sid);
 		put_s(o, "place", place_name(&t->p[i]));
+		if (t->p[i].jail[0] != '\0')
+			put_s(o, "jail", t->p[i].jail);
 		if (t->p[i].survey == NULL) {
 			put_s(o, "error", t->p[i].error);
 			finding(findings, "info", &t->p[i], "Not "
@@ -709,7 +860,8 @@ api_troubleshoot_path(struct http_request *req)
 	snprintf(t->dst, sizeof(t->dst), "%s", ucl_str(body, "dst"));
 	snprintf(t->proto, sizeof(t->proto), "%s", proto != NULL ? proto : "");
 	t->port = (uint32_t)ucl_object_toint(ucl_object_lookup(body, "port"));
-	if (ucl_object_lookup(body, "places") != NULL) {
+	t->automatic = ucl_object_lookup(body, "places") == NULL;
+	if (!t->automatic) {
 		it = NULL;
 		while ((e = ucl_object_iterate(ucl_object_lookup(body,
 		    "places"), &it, true)) != NULL && t->n < TS_PLACES) {
@@ -733,10 +885,13 @@ api_troubleshoot_path(struct http_request *req)
 	} else
 		/* Every host the user may read, as the places named are: of
 		 * one they may not, nothing is said, its id and name none. */
-		for (i = 0; (s = server_at(i)) != NULL && t->n < TS_PLACES;
-		    i++) {
+		for (i = 0; (s = server_at(i)) != NULL; i++) {
 			if (!host_role_ok(req, s->id, false, false))
 				continue;
+			if (t->n == TS_PLACES) {
+				t->limited = true;
+				break;
+			}
 			snprintf(t->p[t->n].sid, sizeof(t->p[0].sid), "%s",
 			    s->id);
 			snprintf(t->p[t->n].name, sizeof(t->p[0].name), "%s",
