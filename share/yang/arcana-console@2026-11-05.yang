@@ -3784,16 +3784,16 @@ module arcana-console {
        Operators' and owners'.";
     input {
       leaf src {
-        type inet:ip-address-no-zone;
+        type inet:host;
         mandatory true;
         description
-          "Its source.";
+          "Source IP address or hostname resolved by the console.";
       }
       leaf dst {
-        type inet:ip-address-no-zone;
+        type inet:host;
         mandatory true;
         description
-          "Its destination, of the source's family.";
+          "Destination IP address or hostname of a compatible family.";
       }
       leaf proto {
         type enumeration {

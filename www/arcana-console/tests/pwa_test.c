@@ -16193,6 +16193,28 @@ part_trouble(void)
 	wait_js("window.arcSaved && window.arcSaved.name === "
 	    "'path-10.1.0.2-to-10.3.0.2.yaml' && window.arcSaved.text."
 	    "includes('\\nhops:\\n')", 10);
+
+	/* The name stays shareable, the result identifies the actual IP. */
+	run("const f = document.querySelector('#ts-path'); "
+	    "f.src.value = '10.1.0.2'; f.dst.value = 'localhost'; "
+	    "f.requestSubmit()");
+	wait_js("document.querySelector('.tsresolved code')?.textContent "
+	    "=== '127.0.0.1' && location.hash.includes('dst=localhost')", 15);
+	shot("trouble-dns");
+	run("const f = document.querySelector('#ts-path'); "
+	    "f.src.value = 'localhost'; f.dst.value = 'localhost'; "
+	    "f.requestSubmit()");
+	wait_js("document.querySelectorAll('.tsresolved').length === 2 && "
+	    "document.querySelector('button[data-act=ts-dst]')", 15);
+	run("const b = document.querySelector('button[data-act=ts-dst]'); "
+	    "window.chosen = b.dataset.arg; b.click()");
+	wait_js("document.querySelector('#ts-path').dst.value === chosen && "
+	    "document.querySelectorAll('.tsresolved').length === 1 && "
+	    "document.querySelector('.tsresolved code').textContent === chosen", 15);
+	run("const f = document.querySelector('#ts-path'); "
+	    "f.dst.value = 'bad..name'; f.requestSubmit()");
+	wait_js("document.querySelector('.trouble .notice.bad') && "
+	    "!document.querySelector('.tsverdict, .tsresolved')", 10);
 }
 
 /*

@@ -26,7 +26,7 @@
 #include "app.h"
 
 static struct {
-	char		 src[64], dst[64], proto[8], port[8];
+	char		 src[255], dst[255], proto[8], port[8];
 	char		 places[64][80];	/* "sid" or "sid/jail" */
 	int		 nplaces;		/* 0: hosts and running VNETs */
 	bool		 busy;
@@ -76,14 +76,18 @@ ask(void)
 	char		*json, *slash, sid[16];
 	int		 i, fs, fd;
 
-	/* What is not an address is said here, not asked of every host. */
+	/* Invalidate older responses even if this request fails locally. */
+	ts.asked++;
+	ts.busy = false;
+	if (ts.result != NULL) {
+		ucl_object_unref(ts.result);
+		ts.result = NULL;
+	}
 	fs = family(ts.src);
 	fd = family(ts.dst);
-	if (fs == 0 || fd == 0 || fs != fd) {
-		snprintf(ts.error, sizeof(ts.error), "%s", fs == 0 ? "From is "
-		    "not an IPv4 or IPv6 address" : fd == 0 ? "To is not an "
-		    "IPv4 or IPv6 address" : "From and To are of two families: "
-		    "a packet is IPv4 or IPv6 end to end");
+	if (fs != 0 && fd != 0 && fs != fd) {
+		snprintf(ts.error, sizeof(ts.error),
+		    "From and To must both use IPv4 or both use IPv6.");
 		return;
 	}
 
@@ -121,7 +125,7 @@ ask(void)
 	/* It only reads: asked again at once (swapped, say), not busy. */
 	api_reads();
 	rc_verb("/restconf/operations/arcana-console:trace-path", json, NULL,
-	    path_cb, (void *)(uintptr_t)++ts.asked);
+	    path_cb, (void *)(uintptr_t)ts.asked);
 	free(json);
 }
 
@@ -390,12 +394,12 @@ path_graph(struct html *h, const ucl_object_t *r)
 	h_fmt(h, "<g class=\"tsend src\" transform=\"translate(8,%.0f)\"><rect "
 	    "width=\"94\" height=\"%d\" rx=\"%d\"/><text x=\"47\" y=\"%d\" "
 	    "text-anchor=\"middle\">", ym, TS_BH, TS_BH / 2, TS_BH / 2 + 4);
-	h_txt(h, ts.src);
+	h_txt(h, jstr(r, "src"));
 	h_raw(h, "</text></g>");
 	h_fmt(h, "<g class=\"tsend dst\" transform=\"translate(%.0f,%.0f)\">"
 	    "<rect width=\"94\" height=\"%d\" rx=\"%d\"/><text x=\"47\" y=\"%d\" "
 	    "text-anchor=\"middle\">", xdst, ym, TS_BH, TS_BH / 2, TS_BH / 2 + 4);
-	h_txt(h, ts.dst);
+	h_txt(h, jstr(r, "dst"));
 	h_raw(h, "</text></g>");
 	/* The request: left to right. */
 	how = jstr(end, "how") != NULL ? jstr(end, "how") : "";
@@ -449,6 +453,40 @@ path_graph(struct html *h, const ucl_object_t *r)
 	h_raw(h, "</div>");
 }
 
+/* Keep names in the form and link until an address is pinned. */
+static void
+resolved(struct html *h, const ucl_object_t *r, bool source)
+{
+	const char		*name, *chosen, *ip;
+	const ucl_object_t	*e, *answers;
+	ucl_object_iter_t	 it = NULL;
+
+	name = jstr(r, source ? "src_name" : "dst_name");
+	chosen = jstr(r, source ? "src" : "dst");
+	if (name == NULL || chosen == NULL)
+		return;
+	h_raw(h, "<div class=\"tsresolved\"><b>");
+	h_txt(h, source ? "From" : "To");
+	h_raw(h, "</b><span>");
+	h_txt(h, name);
+	h_raw(h, "</span> &rarr; <code>");
+	h_txt(h, chosen);
+	h_raw(h, "</code>");
+	answers = jget(r, source ? "src_answers" : "dst_answers");
+	while ((e = ucl_object_iterate(answers, &it, true)) != NULL) {
+		ip = ucl_object_tostring(e);
+		if (ip == NULL || strcmp(ip, chosen) == 0)
+			continue;
+		h_raw(h, "<button class=\"ghost small\"");
+		h_attr(h, "data-act", source ? "ts-src" : "ts-dst");
+		h_attr(h, "data-arg", ip);
+		h_raw(h, ">Trace ");
+		h_txt(h, ip);
+		h_raw(h, "</button>");
+	}
+	h_raw(h, "</div>");
+}
+
 static void
 result(struct html *h)
 {
@@ -458,6 +496,8 @@ result(struct html *h)
 
 	if (r == NULL)
 		return;
+	resolved(h, r, true);
+	resolved(h, r, false);
 	f = ucl_array_find_index(jget(r, "findings"), 0);
 	sev = jstr(f, "severity") != NULL ? jstr(f, "severity") : "ok";
 	if (strcmp(sev, "bad") != 0 && jstr(r, "end.how") != NULL &&
@@ -591,15 +631,15 @@ view_trouble(struct html *h)
 	    "Troubleshoot</h2></div><nav class=\"tabs\"><button class=\"tab "
 	    "on\" data-act=\"ts-tab\" data-arg=\"path\">Packet path</button>"
 	    "</nav>");
-	h_raw(h, "<p class=\"dim\">Enter two IP addresses to discover the "
+	h_raw(h, "<p class=\"dim\">Enter IP addresses or hostnames to discover the "
 	    "path across accessible hosts and running VNET jails. Each hop "
 	    "uses the agent's routing and firewall checks. This is a route "
-	    "prediction. No probes are sent. Equal-cost routes may vary "
+	    "prediction. The console resolves names locally. No probes are sent. Equal-cost routes may vary "
 	    "by flow.</p>");
 	topo_addr_list(h, "ts-addrs");
 	h_fmt(h, "<form class=\"tsform\" data-form=\"ts-path\" id=\"ts-path\">"
 	    "<div class=\"two\"><label>From<input name=\"src\" required "
-	    "placeholder=\"10.1.0.2\" maxlength=\"63\" list=\"ts-addrs\" "
+	    "placeholder=\"Host or IP address\" maxlength=\"254\" list=\"ts-addrs\" "
 	    "spellcheck=\"false\" autocomplete=\"off\"");
 	h_attr(h, "value", ts.src);
 	h_raw(h, "></label><label><span class=\"lblrow\">To<button type=\""
@@ -607,7 +647,7 @@ view_trouble(struct html *h)
 	    "\"The other way round: from the destination to the source\"><svg "
 	    "class=\"ti\" viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d="
 	    "\"M7 7h12l-3-3M17 17H5l3 3\"/></svg> swap</button></span><input "
-	    "name=\"dst\" required placeholder=\"10.3.0.2\" maxlength=\"63\" "
+	    "name=\"dst\" required placeholder=\"example.org or IP address\" maxlength=\"254\" "
 	    "list=\"ts-addrs\" spellcheck=\"false\" autocomplete=\"off\"");
 	h_attr(h, "value", ts.dst);
 	h_raw(h, "></label></div><div class=\"two\"><label>Protocol<select "
@@ -713,6 +753,14 @@ trouble_action(const char *act, const char *arg, const char *value)
 	}
 	if (strcmp(act, "ts-tab") == 0)
 		return (true);
+	if (strcmp(act, "ts-src") == 0 || strcmp(act, "ts-dst") == 0) {
+		if (family(arg) != 0) {
+			snprintf(strcmp(act, "ts-src") == 0 ? ts.src : ts.dst,
+			    sizeof(ts.src), "%s", arg);
+			ask();
+		}
+		return (true);
+	}
 	if (strcmp(act, "ts-swap") == 0) {
 		char	t[sizeof(ts.src)];
 
@@ -749,7 +797,8 @@ trouble_action(const char *act, const char *arg, const char *value)
 		return (true);
 	}
 	if (strcmp(act, "ts-export") == 0 && ts.result != NULL) {
-		snprintf(base, sizeof(base), "path-%s-to-%s", ts.src, ts.dst);
+		snprintf(base, sizeof(base), "path-%s-to-%s",
+		    jstr(ts.result, "src"), jstr(ts.result, "dst"));
 		for (char *p = base; *p != '\0'; p++)
 			if (*p == ':' || *p == '/')
 				*p = '-';
@@ -763,7 +812,7 @@ trouble_action(const char *act, const char *arg, const char *value)
 void
 trouble_loc(char *buf, size_t len)
 {
-	char	src[200], dst[200];
+	char	src[260], dst[260];
 
 	if (ts.src[0] == '\0' || ts.dst[0] == '\0') {
 		snprintf(buf, len, "#/troubleshoot");
@@ -779,7 +828,7 @@ trouble_loc(char *buf, size_t len)
 void
 trouble_open(const char *query)
 {
-	char	buf[512], *p, *q, *v, val[200];
+	char	buf[600], *p, *q, *v, val[255];
 
 	if (query == NULL || *query == '\0')
 		return;

@@ -10708,6 +10708,47 @@ ATF_TC_BODY(troubleshoot, tc)
 	resp_free(&r);
 }
 
+CONSOLE_TC(troubleshoot_dns, "Resolve either end on the console and "
+    "choose a common address family before asking agents")
+ATF_TC_BODY(troubleshoot_dns, tc)
+{
+	struct authn	a;
+	struct resp	r;
+	char		sid[16];
+
+	ts_start(tc, &a, sid, sizeof(sid), "", "65535 allow ip from any to any\n");
+	/* The FreeBSD hosts file provides both families without public DNS. */
+	rc_act(TP, "\"src\":\"10.1.0.2\",\"dst\":\"localhost\"", &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("localhost", jstr(&r, "dst_name"));
+	ATF_CHECK_STREQ("127.0.0.1", jstr(&r, "dst"));
+	ATF_CHECK_STREQ("10.1.0.2", jstr(&r, "src"));
+	ATF_CHECK(jstr(&r, "src_name") == NULL);
+	resp_free(&r);
+	rc_act(TP, "\"src\":\"localhost\",\"dst\":\"2001:db8::1\"", &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("localhost", jstr(&r, "src_name"));
+	ATF_CHECK_STREQ("::1", jstr(&r, "src"));
+	ATF_CHECK_STREQ("2001:db8::1", jstr(&r, "dst"));
+	resp_free(&r);
+	rc_act(TP, "\"src\":\"localhost\",\"dst\":\"localhost\"", &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE(jstr(&r, "src") != NULL && jstr(&r, "dst") != NULL);
+	ATF_CHECK_STREQ(jstr(&r, "src"), jstr(&r, "dst"));
+	ATF_CHECK(jstr(&r, "src_answers.0") != NULL);
+	ATF_CHECK(jstr(&r, "dst_answers.0") != NULL);
+	resp_free(&r);
+	rc_act(TP, "\"src\":\"127.0.0.1\",\"dst\":\"bad..name\"", &r);
+	EXPECT(&r, 400);
+	resp_free(&r);
+	rc_act(TP, "\"src\":\"127.0.0.1\",\"dst\":\"127.1\"", &r);
+	EXPECT(&r, 400);
+	resp_free(&r);
+	rc_act(TP, "\"src\":\"https://example.test\",\"dst\":\"::1\"", &r);
+	EXPECT(&r, 400);
+	resp_free(&r);
+}
+
 CONSOLE_TC(troubleshoot_vnet, "Discover VNET routers and follow IPv6 "
     "link-local gateways over differently named tunnel ends")
 ATF_TC_BODY(troubleshoot_vnet, tc)
@@ -39776,6 +39817,7 @@ ATF_TP_ADD_TCS(tp)
 	/* The longest first: kyua starts them in this order. */
 	ATF_TP_ADD_TC(tp, sdwan_apply_rollback);
 	ATF_TP_ADD_TC(tp, sdwan_apply_fresh);
+	ATF_TP_ADD_TC(tp, troubleshoot_dns);
 	ATF_TP_ADD_TC(tp, troubleshoot_vnet);
 	ATF_TP_ADD_TC(tp, troubleshoot_hang);
 	ATF_TP_ADD_TC(tp, sdwan_apply_identities);

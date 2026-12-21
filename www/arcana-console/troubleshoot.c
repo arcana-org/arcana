@@ -34,6 +34,7 @@
 #include <arpa/inet.h>
 
 #include <errno.h>
+#include <netdb.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,6 +58,8 @@ struct place {
 
 struct tsh {
 	struct task task;
+	char		 from[255], to[255];	/* original inputs */
+	char		 error[384];
 	char		 src[64], dst[64], proto[8];
 	uint32_t	 port;
 	struct place	 p[TS_PLACES];
@@ -669,6 +672,148 @@ follow(struct tsh *t, const char *from, const char *to, bool reply,
 }
 
 static int
+family(const char *s)
+{
+	unsigned char	buf[16];
+
+	if (inet_pton(AF_INET, s, buf) == 1)
+		return (AF_INET);
+	if (inet_pton(AF_INET6, s, buf) == 1)
+		return (AF_INET6);
+	return (AF_UNSPEC);
+}
+
+/* Host labels, optionally with a final root dot. Avoid interpreting
+ * abbreviated numbers or malformed dotted quads as DNS names. */
+static bool
+endpoint_ok(const char *s)
+{
+	struct in_addr	a;
+	size_t		len, n;
+	bool		letter = false;
+
+	if (s == NULL || (len = strlen(s)) == 0 || len > 254)
+		return (false);
+	if (family(s) != AF_UNSPEC)
+		return (true);
+	if ((len == 254 && s[len - 1] != '.') || inet_aton(s, &a))
+		return (false);
+	while (*s != '\0') {
+		n = strcspn(s, ".");
+		if (n == 0 || n > 63 || *s == '-' || s[n - 1] == '-')
+			return (false);
+		for (; n > 0; n--, s++) {
+			if ((*s >= 'a' && *s <= 'z') ||
+			    (*s >= 'A' && *s <= 'Z'))
+				letter = true;
+			else if ((*s < '0' || *s > '9') && *s != '-')
+				return (false);
+		}
+		if (*s == '.')
+			s++;
+	}
+	return (letter);
+}
+
+/* Keep resolver order and room for each family even on a large RRset. */
+#define	TS_ANSWERS	16
+struct answers {
+	char	addr[2 * TS_ANSWERS][INET6_ADDRSTRLEN];
+	int	af[2 * TS_ANSWERS];
+	int	n;
+};
+
+static bool
+lookup_host(const char *name, int af, struct answers *out)
+{
+	struct addrinfo	hints = { .ai_family = af, .ai_socktype = SOCK_STREAM };
+	struct addrinfo	*list, *ai;
+	char		buf[INET6_ADDRSTRLEN];
+	int		i, count[2] = { 0, 0 };
+
+	out->af[0] = family(name);
+	if (out->af[0] != AF_UNSPEC) {
+		strlcpy(out->addr[0], name, sizeof(out->addr[0]));
+		out->n = 1;
+		return (true);
+	}
+	if (getaddrinfo(name, NULL, &hints, &list) != 0)
+		return (false);
+	for (ai = list; ai != NULL; ai = ai->ai_next) {
+		if ((ai->ai_family != AF_INET && ai->ai_family != AF_INET6) ||
+		    count[ai->ai_family == AF_INET6] == TS_ANSWERS ||
+		    getnameinfo(ai->ai_addr, ai->ai_addrlen, buf, sizeof(buf),
+		    NULL, 0, NI_NUMERICHOST) != 0 || strchr(buf, '%') != NULL)
+			continue;
+		for (i = 0; i < out->n; i++)
+			if (strcmp(buf, out->addr[i]) == 0)
+				break;
+		if (i < out->n)
+			continue;
+		count[ai->ai_family == AF_INET6]++;
+		out->af[i] = ai->ai_family;
+		strlcpy(out->addr[i], buf, sizeof(out->addr[i]));
+		out->n++;
+	}
+	freeaddrinfo(list);
+	return (out->n != 0);
+}
+
+static void
+put_answers(ucl_object_t *top, const char *key, const struct answers *a)
+{
+	ucl_object_t	*list;
+	int		 i;
+
+	list = ucl_object_typed_new(UCL_ARRAY);
+	for (i = 0; i < a->n; i++)
+		ucl_array_append(list, ucl_object_fromstring(a->addr[i]));
+	put(top, key, list);
+}
+
+/* Resolve in the worker before any agent calls. All surveys and both
+ * directions use this same numeric pair, even if the DNS records change. */
+static bool
+endpoints(struct tsh *t, ucl_object_t *top)
+{
+	struct answers	src = { 0 }, dst = { 0 };
+	int		i, j, fs, fd;
+
+	fs = family(t->from);
+	fd = family(t->to);
+	if (!lookup_host(t->from, fd, &src)) {
+		snprintf(t->error, sizeof(t->error),
+		    "No compatible source address for %s", t->from);
+		return (false);
+	}
+	if (strcasecmp(t->from, t->to) == 0)
+		dst = src;
+	else if (!lookup_host(t->to, fs, &dst)) {
+		snprintf(t->error, sizeof(t->error),
+		    "No compatible destination address for %s", t->to);
+		return (false);
+	}
+	for (j = 0; j < dst.n; j++)
+		for (i = 0; i < src.n; i++)
+			if (src.af[i] == dst.af[j]) {
+				strlcpy(t->src, src.addr[i], sizeof(t->src));
+				strlcpy(t->dst, dst.addr[j], sizeof(t->dst));
+				if (fs == AF_UNSPEC) {
+					put_s(top, "src_name", t->from);
+					put_answers(top, "src_answers", &src);
+				}
+				if (fd == AF_UNSPEC) {
+					put_s(top, "dst_name", t->to);
+					put_answers(top, "dst_answers", &dst);
+				}
+				return (true);
+			}
+	strlcpy(t->error, "No common IPv4 or IPv6 address family",
+	    sizeof(t->error));
+	return (false);
+}
+
+static int
 ts_run(struct task *task)
 {
 	struct tsh		*t = (struct tsh *)task;
@@ -681,6 +826,10 @@ ts_run(struct task *task)
 	int			 i, sev;
 
 	top = ucl_object_typed_new(UCL_OBJECT);
+	if (!endpoints(t, top)) {
+		ucl_object_unref(top);
+		return (WEB_OK);
+	}
 	put_s(top, "src", t->src);
 	put_s(top, "dst", t->dst);
 	put_s(top, "proto", t->proto[0] != '\0' ? t->proto : "ip");
@@ -796,15 +945,6 @@ ts_run(struct task *task)
 	return (WEB_OK);
 }
 
-static bool
-address_ok(const char *s)
-{
-	unsigned char	buf[16];
-
-	return (s != NULL && (inet_pton(AF_INET, s, buf) == 1 ||
-	    inet_pton(AF_INET6, s, buf) == 1));
-}
-
 int
 api_troubleshoot_path(struct http_request *req)
 {
@@ -813,7 +953,7 @@ api_troubleshoot_path(struct http_request *req)
 	ucl_object_iter_t	 it;
 	ucl_object_t		*body;
 	struct tsh		*t;
-	const char		*proto, *sid;
+	const char		*proto, *sid, *from, *to;
 	int			 i;
 
 	if (req->hdlr_extra != NULL) {
@@ -822,6 +962,8 @@ api_troubleshoot_path(struct http_request *req)
 			http_request_sleep(req);
 			return (WEB_RETRY);
 		}
+		if (t->error[0] != '\0')
+			return (reply_error(req, 400, "invalid", "%s", t->error));
 		if (cyang_bridged(req->path))
 			return (cyang_bridge_raw(req, t->json != NULL ? 200 :
 			    500, t->json));
@@ -841,9 +983,15 @@ api_troubleshoot_path(struct http_request *req)
 		return (reply_error(req, 400, "invalid", "a JSON object: src, "
 		    "dst, proto, port, places"));
 	proto = ucl_str(body, "proto");
-	if (!address_ok(ucl_str(body, "src")) || !address_ok(ucl_str(body,
-	    "dst")) || (strchr(ucl_str(body, "src"), ':') != NULL) !=
-	    (strchr(ucl_str(body, "dst"), ':') != NULL)) {
+	from = ucl_str(body, "src");
+	to = ucl_str(body, "dst");
+	if (!endpoint_ok(from) || !endpoint_ok(to)) {
+		ucl_object_unref(body);
+		return (reply_error(req, 400, "invalid",
+		    "Enter an IP address or hostname for each endpoint"));
+	}
+	if (family(from) != AF_UNSPEC && family(to) != AF_UNSPEC &&
+	    family(from) != family(to)) {
 		ucl_object_unref(body);
 		return (reply_error(req, 400, "invalid", "src and dst are "
 		    "addresses, both IPv4 or both IPv6"));
@@ -856,8 +1004,8 @@ api_troubleshoot_path(struct http_request *req)
 		    "sctp, icmp or ip"));
 	}
 	t = xcalloc(1, sizeof(*t));
-	snprintf(t->src, sizeof(t->src), "%s", ucl_str(body, "src"));
-	snprintf(t->dst, sizeof(t->dst), "%s", ucl_str(body, "dst"));
+	strlcpy(t->from, from, sizeof(t->from));
+	strlcpy(t->to, to, sizeof(t->to));
 	snprintf(t->proto, sizeof(t->proto), "%s", proto != NULL ? proto : "");
 	t->port = (uint32_t)ucl_object_toint(ucl_object_lookup(body, "port"));
 	t->automatic = ucl_object_lookup(body, "places") == NULL;

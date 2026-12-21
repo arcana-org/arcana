@@ -12,6 +12,28 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Console 0.495.62
+
+### Trace a hostname in Troubleshoot
+
+Enter a hostname or IP address in either **From** or **To**. For example,
+an IPv6 source and a destination name select an AAAA address. An IPv4
+source selects an A address. Short names use the Console's resolver and
+search domains. A Fleet label must also resolve to work as a hostname.
+
+For two names, the Console takes the first destination address with a
+matching source family in resolver order. Each name is resolved once
+per trace. The results show the selected addresses and offer alternatives
+from up to 16 answers per family. Choose **Trace** beside an alternative
+to replace that name with the selected IP and run the trace again.
+
+The RESTCONF `trace-path` operation accepts names in `src` and `dst`.
+The result keeps those fields numeric and adds `src_name`, `src_answers`,
+`dst_name` and `dst_answers` for named endpoints. Shared links resolve
+names again when opened. Agents receive only the selected IP addresses.
+
+Update the Console and web assets together. Existing agents need no update.
+
 ## Console 0.495.61
 
 ### Scan a pairing code in the PWA

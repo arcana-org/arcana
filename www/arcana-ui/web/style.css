@@ -5376,6 +5376,16 @@ pre.diff { max-height: 18rem; overflow: auto; font-size: .75rem; }
 .trouble .tsform { display: flex; flex-direction: column; gap: .6rem; max-width: 46rem; }
 .trouble .tsplaces .tsplace { display: flex; flex-wrap: wrap; gap: .2rem .9rem; margin: .2rem 0; }
 .trouble .tsplaces .tsjail { font-size: .85em; opacity: .85; }
+.tsresolved {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: .45rem;
+	margin: .7rem 0;
+	overflow-wrap: anywhere;
+}
+.tsresolved code { color: var(--cyan); }
+.tsresolved button { white-space: normal; overflow-wrap: anywhere; }
 .tsverdict { margin: .8rem 0 .4rem; padding: .55rem .8rem; border-radius: 8px; border: 1px solid var(--line-2); display: flex; flex-wrap: wrap; gap: .4rem; align-items: baseline; }
 .tsverdict.bad { border-color: var(--red); }
 .tsverdict.warn { border-color: var(--amber); }
