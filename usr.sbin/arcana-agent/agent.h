@@ -903,6 +903,7 @@ int		 do_service_config(struct work *,
 int		 service_read(struct work *, const char *,
 		    struct service_config_rsp *);
 bool		 service_state(struct work *, const char *, bool *, bool *);
+int		 service_review_child(void);
 bool		 service_process_absent(struct work *, const char *);
 int		 service_rollback_state(struct work *, const char *, bool,
 		    bool *, const char **);

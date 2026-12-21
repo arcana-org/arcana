@@ -2,7 +2,7 @@
   "ietf-sid-file:sid-file": {
     "module-name": "arcana-services",
     "module-revision": "2026-10-14",
-    "sid-file-version": 6,
+    "sid-file-version": 7,
     "description": "RFC 9595's experimental range, for now (share/yang/SIDS.md): 62 200, 100.",
     "dependency-revision": [
       {
@@ -673,6 +673,111 @@
         "namespace": "data",
         "identifier": "/arcana-jails:jails/jail/arcana-services:services/service/status",
         "sid": "97131"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-services:reviewed-start",
+        "sid": "97132"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-services:reviewed-start/input",
+        "sid": "97133"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-services:reviewed-start/input/accept",
+        "sid": "97134"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-services:reviewed-start/input/expires",
+        "sid": "97135"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-services:reviewed-start/input/generation",
+        "sid": "97136"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-services:reviewed-start/input/host",
+        "sid": "97137"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-services:reviewed-start/input/jail",
+        "sid": "97138"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-services:reviewed-start/input/jid",
+        "sid": "97139"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-services:reviewed-start/input/operation",
+        "sid": "97140"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-services:reviewed-start/input/owner-id",
+        "sid": "97141"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-services:reviewed-start/input/review",
+        "sid": "97142"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-services:reviewed-start/input/service",
+        "sid": "97143"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-services:reviewed-start/input/submission-id",
+        "sid": "97144"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-services:reviewed-start/input/tenant",
+        "sid": "97145"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-services:reviewed-start/output",
+        "sid": "97146"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-services:reviewed-start/output/expires",
+        "sid": "97147"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-services:reviewed-start/output/generation",
+        "sid": "97148"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-services:reviewed-start/output/jid",
+        "sid": "97149"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-services:reviewed-start/output/outcome",
+        "sid": "97150"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-services:reviewed-start/output/review",
+        "sid": "97151"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-services:reviewed-start/output/warning",
+        "sid": "97152"
       }
     ]
   }

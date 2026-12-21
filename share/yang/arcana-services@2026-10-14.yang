@@ -516,4 +516,34 @@ module arcana-services {
       }
     }
   }
+
+  rpc reviewed-start {
+    nacm:default-deny-all;
+    description
+      "Review, submit or reconcile Start for one enabled jail daemon.
+       Only the submitting owner on the same authenticated console may
+       redeem the one-use review. Lookup never dispatches a command.";
+    input {
+      leaf operation { type string; mandatory true; }
+      leaf owner-id { type string; mandatory true; }
+      leaf tenant { type string; mandatory true; }
+      leaf host { type string; mandatory true; }
+      leaf jail { type string; mandatory true; }
+      leaf service { type string; mandatory true; }
+      leaf submission-id { type string; mandatory true; }
+      leaf review { type string; }
+      leaf generation { type uint64; }
+      leaf jid { type uint32; }
+      leaf accept { type string; }
+      leaf expires { type uint64; units "seconds since the Unix epoch"; }
+    }
+    output {
+      leaf outcome { type string; mandatory true; }
+      leaf review { type string; }
+      leaf generation { type uint64; }
+      leaf jid { type uint32; }
+      leaf warning { type string; }
+      leaf expires { type uint64; units "seconds since the Unix epoch"; }
+    }
+  }
 }

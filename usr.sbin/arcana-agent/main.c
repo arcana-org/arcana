@@ -643,6 +643,8 @@ main(int argc, char *argv[])
 	nl = 0;
 	/* Run again by the daemon, to look at a jail from inside it: a
 	 * word no one gives as an option (-Q is sysctl's). */
+	if (argc == 2 && strcmp(argv[1], "--service-review-child") == 0)
+		return (service_review_child());
 	if (argc == 6 && strcmp(argv[1], "--nat64-guard") == 0) {
 		opts.foreground = strcmp(argv[2], "-F") == 0;
 		opts.ipfw_bin = argv[3];

@@ -4275,6 +4275,35 @@ arcana_steer_steering_edit(cbl_req *req, const struct arcana_steer *before,
 }
 
 int
+arcana_services_reviewed_start_rpc(cbl_req *req,
+    const struct arcana_services_reviewed_start_input *in,
+    struct arcana_services_reviewed_start_output *out, cbl_yarena *a)
+{
+	const cbl_peer *peer = cbl_req_peer(req);
+	const char *origin, *user = cbl_req_user(req);
+	int error;
+
+	if (user == NULL || clearance(req) != CLEAR_ADMIN)
+		return (EACCES);
+	switch (peer_kind(peer, NULL)) {
+	case PEER_CONSOLE:
+		origin = cbl_peer_subject(peer);
+		break;
+	case PEER_ROOT:
+	case PEER_GROUP:
+		origin = "local";
+		break;
+	default:
+		return (EACCES);
+	}
+	if (!change_begin("reviewed jail service start"))
+		return (EBUSY);
+	error = service_review_rpc(origin, user, in, out, a);
+	change_end();
+	return (error);
+}
+
+int
 arcana_services_services_service_reload_action(cbl_req *req,
     const struct cbl_bytes *target,
     const struct arcana_services_services_service_reload_input *in,

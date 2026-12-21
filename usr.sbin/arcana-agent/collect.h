@@ -447,6 +447,9 @@ void	yjobs_read(const struct arc_job *j,
 	    struct arcana_jobs_jobs_job_read_output *out);
 /* A submit's change made a job-spec (yjobs_spec.c, jobs.awk's), and
  * all of them (*bad, the one refused). */
+int	service_review_rpc(const char *, const char *,
+	    const struct arcana_services_reviewed_start_input *,
+	    struct arcana_services_reviewed_start_output *, cbl_yarena *);
 int	yjobs_spec(const struct arcana_jobs_submit_input_change *in,
 	    cbl_yarena *a, struct arc_job_spec *sp);
 int	yjobs_specs(const struct arcana_jobs_submit_input *in, cbl_yarena *a,

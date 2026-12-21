@@ -12,6 +12,18 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Agent 0.352.72
+
+The reviewed-start RPC requires a named administrator. A preview lasts
+at most 60 seconds and holds a non-owning jail descriptor in a helper.
+An agent restart invalidates previews. Submission requires the same
+identity, target, generation, JID, expiry and warning. Keep the private
+/var/db/arcana-service-start directory across upgrades. After an
+interrupted request, look up the original ID and check the service
+independently. A missing receipt is inconclusive while a submission
+may be in flight. Never automatically resubmit. Alternate-root agents
+refuse the RPC. This release alone does not enable Deck dispatch.
+
 ## Agent 0.352.71
 
 The service review child closes inherited host descriptors before
