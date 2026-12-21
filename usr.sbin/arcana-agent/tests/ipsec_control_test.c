@@ -159,6 +159,60 @@ ATF_TC_BODY(response_frame, tc)
 	close(pair[1]);
 }
 
+/* Even a prefix containing a complete success field is not a reply.
+ * Half-close the daemon's end so we can still count the commands sent. */
+static void
+cut_reply(enum ipsec_control_action action, const uint8_t *body, size_t len,
+    enum ipsec_control_result complete)
+{
+	struct vici_packet packet;
+	struct timespec deadline;
+	uint8_t frame[128], request[sizeof(packet.data)];
+	int pair[2];
+
+	ATF_REQUIRE(len <= sizeof(frame) - 4);
+	be32enc(frame, len);
+	memcpy(frame + 4, body, len);
+	ATF_REQUIRE(vici_request(&packet, &spec, action,
+	    action == IPSEC_TERMINATE ? 42 : 0));
+	for (size_t n = 0; n <= len + 4; n++) {
+		ATF_REQUIRE_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+		if (n != 0)
+			ATF_REQUIRE_EQ((ssize_t)n, write(pair[1], frame, n));
+		ATF_REQUIRE_EQ(0, shutdown(pair[1], SHUT_WR));
+		ATF_REQUIRE_EQ(0, clock_gettime(CLOCK_MONOTONIC, &deadline));
+		deadline.tv_sec++;
+		ATF_CHECK_MSG(vici_exchange(pair[0], &packet, action,
+		    &deadline) == (n == len + 4 ? complete : IPSEC_CONTROL_UNKNOWN),
+		    "action %d, received %zu of %zu bytes", action, n, len + 4);
+		close(pair[0]);
+		ATF_REQUIRE_EQ((ssize_t)packet.len, recv(pair[1], request,
+		    packet.len, MSG_WAITALL));
+		ATF_CHECK_EQ(0, memcmp(packet.data, request, packet.len));
+		ATF_CHECK_EQ(0, recv(pair[1], request, 1, MSG_DONTWAIT));
+		close(pair[1]);
+	}
+}
+
+ATF_TC_WITHOUT_HEAD(interrupted_replies);
+ATF_TC_BODY(interrupted_replies, tc)
+{
+	static const enum ipsec_control_action actions[] = {
+		IPSEC_LOAD, IPSEC_INITIATE, IPSEC_TERMINATE, IPSEC_UNLOAD
+	};
+
+	for (size_t i = 0; i < nitems(actions); i++) {
+		if (actions[i] == IPSEC_TERMINATE)
+			cut_reply(actions[i], REPLY("\001" SUCCESS_YES
+			    TERMINATE_ONE), IPSEC_CONTROL_OK);
+		else
+			cut_reply(actions[i], REPLY("\001" SUCCESS_YES),
+			    IPSEC_CONTROL_OK);
+		cut_reply(actions[i], REPLY("\001" SUCCESS_NO
+		    "\003\006errmsg\000\006opaque"), IPSEC_CONTROL_REJECTED);
+	}
+}
+
 ATF_TC(command_deadline);
 ATF_TC_HEAD(command_deadline, tc)
 {
@@ -307,6 +361,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, named_requests);
 	ATF_TP_ADD_TC(tp, complete_responses);
 	ATF_TP_ADD_TC(tp, response_frame);
+	ATF_TP_ADD_TC(tp, interrupted_replies);
 	ATF_TP_ADD_TC(tp, command_deadline);
 	ATF_TP_ADD_TC(tp, inventory_stream);
 	ATF_TP_ADD_TC(tp, inventory_refuses_partial);
