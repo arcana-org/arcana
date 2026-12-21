@@ -12,6 +12,23 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Console 0.495.57
+
+### Manage bhyve guests from a device
+
+Select the device in the Console and open **Virtualization** next to
+**Jails**. The tab lists the device's Arcana-managed bhyve guests and
+published images. Viewers can inspect both lists. Changes require the
+administrator role on that host. An older agent may be unable to report
+inventory. Check the agent version before treating a missing list as
+an empty one.
+
+This Console update works with Agent 0.352.66. It needs no agent
+restart on devices already at that version. Deploy the Console and its
+web files together, then reload the page. The [walkthrough](USING.md#virtualization)
+covers image selection, creating a guest and verifying boot. The host
+requirements in the next section still apply.
+
 ## Agent 0.352.66 and Console 0.495.56
 
 ### Poudriere images and bhyve guests

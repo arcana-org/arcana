@@ -100,6 +100,7 @@ render(void)
 		return;
 	}
 	draw_owed = false;
+	virtualization_sync(cur_server());
 	if (app.screen != SCREEN_CONSOLE) {
 		h_reset(&h);
 		view(&h);
@@ -148,6 +149,7 @@ render(void)
  */
 static const char *const tabnames[] = {
 	[TAB_SUMMARY] = "summary", [TAB_JAILS] = "jails",
+	[TAB_VIRTUALIZATION] = "virtualization",
 	[TAB_SERVICES] = "services", [TAB_NETWORK] = "network",
 	[TAB_FIREWALL] = "firewall", [TAB_PACKAGES] = "packages",
 	[TAB_STORAGE] = "storage", [TAB_SYSTEM] = "system",
@@ -881,7 +883,8 @@ submit(const char *form, const ucl_object_t *f)
 	    workflows_form(form, f) || sdwan_form(form, f) ||
 	    trouble_form(form, f) || secpage_form(form, f) ||
 	    naspage_form(form, f) || sysview_form(form, f) || cron_form(form, f) || mail_form(form, f) || relay_form(form, f) || monitor_form(form, f) ||
-	    developer_form(form, f) || builder_form(form, f) || dashboard_form(form, f) ||
+	    developer_form(form, f) || builder_form(form, f) ||
+	    virtualization_form(form, f) || dashboard_form(form, f) ||
 	    kernel_form(form, f) || storage_form(form, f) || cfg_form(form, f) ||
 	    sysctl_form(form, f) || term_form(form, f) || nacm_form(form, f) || ra_form(form, f) || procs_form(form, f) || logs_form(form, f) || usage_form(form, f) ||
 	    macdo_form(form, f) || yform_form(form, f) ||
@@ -1392,6 +1395,7 @@ dispatch(const char *act, const char *arg, const char *value)
 	    monitor_action(act, arg, value) ||
 	    secpage_action(act, arg, value) || naspage_action(act, arg, value) ||
 	    developer_action(act, arg, value) || builder_action(act, arg, value) ||
+	    virtualization_action(act, arg, value) ||
 	    cfg_action(act, arg, value) ||
 	    iflabel_action(act, arg) || pfxlists_action(act, arg, value) ||
 	    feeds_action(act, arg, value) ||
@@ -1524,6 +1528,7 @@ dispatch(const char *act, const char *arg, const char *value)
 		    strcmp(arg, "mail") == 0 ? TAB_MAIL :
 		    strcmp(arg, "relay") == 0 ? TAB_RELAY :
 		    strcmp(arg, "jails") == 0 ? TAB_JAILS :
+		    strcmp(arg, "virtualization") == 0 ? TAB_VIRTUALIZATION :
 		    strcmp(arg, "jobs") == 0 ? TAB_JOBS :
 		    strcmp(arg, "terminal") == 0 ? TAB_TERMINAL : TAB_SUMMARY;
 		app.node = NODE_HOST;
@@ -2229,6 +2234,8 @@ dispatch(const char *act, const char *arg, const char *value)
 			refresh_logs(s, true);
 		} else if (app.tab == TAB_FIREWALL) {
 			refresh_firewall(s, true);
+		} else if (app.node == NODE_HOST && app.tab == TAB_VIRTUALIZATION) {
+			refresh_virtualization(s);
 		} else if (app.tab == TAB_STORAGE) {
 			refresh_storage(s, true);
 		} else if (app.tab == TAB_SYSTEM || app.tab == TAB_SECURITY ||

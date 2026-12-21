@@ -3526,6 +3526,12 @@ workflows_action(const char *act, const char *arg, const char *value)
 			wf.sel = -2;
 		}
 	} else if (strcmp(act, "queue-to-wf") == 0) {
+		for (i = 0; i < app.nbatch; i++)
+			if (app.batch[i].what == JOB_VIRTUALIZATION) {
+				toast(true, "Run or remove queued virtualization "
+				    "changes before creating a workflow from the queue.");
+				return (true);
+			}
 		if (app.node != NODE_WORKFLOWS)
 			workflows_open();
 		draft_from_queue();

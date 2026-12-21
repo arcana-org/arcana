@@ -4332,6 +4332,14 @@ api_restconf_host(struct http_request *req)
 	}
 	/* A job's safe-wait the host's timer (OP_JOB_SUBMIT's too). */
 	st = restconf_prepare(c->rc, req->method, ctype, body, &why);
+	if (st == 0 && restconf_job_admin(c->rc)) {
+		if (!host_allowed(req, c->sid, true, true)) {
+			call_release(c);
+			free(c);
+			return (WEB_OK);
+		}
+		c->need = ROLE_ADMIN;
+	}
 	if (st == 0 && req->method != HTTP_METHOD_GET)
 		st = restconf_safe_wait(c->rc, servers_safe_wait(c->uri), &why);
 	if (st == 0 && (st = restconf_media(c->rc, accept, &why)) == 0)

@@ -152,8 +152,15 @@ help_path(void)
 void
 help_button(struct html *h)
 {
+	const char	*base, *path;
 
-	h_fmt(h, "<a class=\"button ghost help\" href=\"" BOOK "%s\" target="
-	    "\"_blank\" rel=\"noopener\" title=\"This page in Arcana's book: "
-	    "what it does, and how\" aria-label=\"Help\">?</a>", help_path());
+	base = BOOK;
+	path = help_path();
+	if (app.node == NODE_HOST && app.tab == TAB_VIRTUALIZATION) {
+		base = "https://github.com/arcana-org/arcana/blob/main/";
+		path = "docs/USING.md#virtualization";
+	}
+	h_fmt(h, "<a class=\"button ghost help\" href=\"%s%s\" target="
+	    "\"_blank\" rel=\"noopener\" title=\"Help for this page\" "
+	    "aria-label=\"Help\">?</a>", base, path);
 }

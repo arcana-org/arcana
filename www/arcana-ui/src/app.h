@@ -280,6 +280,7 @@ enum tab {
 	TAB_TERMINAL,		/* login(1) on the host or a jail (term.c) */
 	TAB_IPSEC,		/* IPsec without IKE, the base system's */
 	TAB_CRASHES,		/* the cores dumped (crashes.c) */
+	TAB_VIRTUALIZATION,	/* the host's bhyve guests and images */
 };
 
 /* The packages tab: pending upgrades of the host or of one jail. */
@@ -494,13 +495,16 @@ enum {
 	JOB_NETPERF,
 	JOB_FREEBSD_BUILD,
 	JOB_NAT64LSN,		/* keep only on explicit confirmation */
+	JOB_VIRTUALIZATION,	/* a bhyve guest or published disk image */
 };
 
 /* A change held back to be sent with others as one batch. */
 struct queued {
 	char		*json;		/* the job, as the API takes it */
 	char		 sid[9];	/* the host it is for */
-	char		 host[64];	/* and its name, for the list */
+	char		 host[65];	/* and its name, for the list */
+	char		 uri[256];	/* the reviewed VM or image endpoint */
+	char		 peer[65];
 	char		 title[160];
 	int		 what;
 	char		 target[256];
@@ -1002,6 +1006,15 @@ bool		 hostconf_action(const char *, const char *, const char *);
 bool		 mcast_form(const ucl_object_t *);
 void		 job_progress(struct html *, long long, long long);
 void		 view_jobs(struct html *, struct server *);
+
+/* virtualization.c: host-owned guests and their published images. */
+void		 virtualization_sync(struct server *);
+void		 refresh_virtualization(struct server *);
+void		 view_virtualization(struct html *, struct server *);
+bool		 virtualization_action(const char *, const char *, const char *);
+bool		 virtualization_form(const char *, const ucl_object_t *);
+bool		 virtualization_queue_valid(const struct server *,
+		    const struct queued *);
 
 /* topo.c: the fleet's network as a map, traffic, routes, netgraph. */
 void		 view_netmap(struct html *);

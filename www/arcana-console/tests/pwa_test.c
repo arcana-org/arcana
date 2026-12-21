@@ -19548,6 +19548,471 @@ ATF_TC_CLEANUP(pwa_archive, tc)
 	browser_stop();
 }
 
+/* Keep navigation and jobs real through the browser's RESTCONF boundary. */
+static void
+vm_fixture(bool read_only)
+{
+
+	run("const s = window.vmFixture = {ids:{}, rows:{}, images:{}, "
+	    "roles:{}, hold:{}, errors:{}, unsupported:{}, pending:[], delivered:0, "
+	    "reads:[], jobs:[], uris:{}, seenURIs:{}}; "
+	    "s.json = (body, status = 200) => new Response(JSON.stringify(body), "
+	    "{status, headers:{'Content-Type':'application/yang-data+json'}}); "
+	    "s.track = (r,seen) => { const text = r.text.bind(r); "
+	    "r.text = async () => { const body = await text(); "
+	    "setTimeout(seen, 0); return body; }; return r; }; "
+	    "s.delay = r => new Promise(resolve => s.pending.push(() => "
+	    "resolve(s.track(r,() => s.delivered++)))); "
+	    "s.error = message => s.json({'ietf-restconf:errors':{error:[{"
+	    "'error-type':'application','error-tag':'operation-failed',"
+	    "'error-message':message}]}}, 503); "
+	    "s.image = name => ({name,jail:'amd64-build',version:'15.0-RELEASE',"
+	    "arch:'amd64',size:4,bytes:'4294967296',sha256:'b'.repeat(64),"
+	    "state:'ready'}); "
+	    "s.vm = (name, state, image) => ({name,state,image,cpus:2,"
+	    "memory:1024,booted:state !== 'unknown','disk-bytes':'4294967296'}); "
+	    "s.rows.lab = [s.vm('parked','stopped','first-image'), "
+	    "s.vm('awake','running','first-image'), "
+	    "{...s.vm('booting','running','first-image'),booted:false}, "
+	    "s.vm('uncertain','unknown','first-image')]; "
+	    "const incomplete = s.vm('incomplete','stopped','first-image'); "
+	    "delete incomplete['disk-bytes']; s.rows.lab.push(incomplete); "
+	    "s.images.lab = [s.image('first-image'), "
+	    "{...s.image('unfinished-image'),state:'building'}]; "
+	    "s.rows.lab2 = []; s.images.lab2 = []; "
+	    "s.text = () => document.querySelector('main')?.textContent || ''; "
+	    "s.vmState = name => [...document.querySelectorAll("
+	    "'table[aria-label=\"Virtual machines\"] tbody tr')].find("
+	    "r => r.cells[0].textContent === name)?.cells; "
+	    "s.control = (act, name) => { const b = document.querySelector("
+	    "`button[data-act=vm-${act}][data-arg=${name}]`); "
+	    "return b && !b.disabled; }; "
+	    "s.review = () => document.querySelector('form[data-form=confirm]'); "
+	    "s.preview = (i,kind,verb,...args) => { const r = s.jobs[i], "
+	    "change = r?.changes?.[0], payload = change?.[kind]; "
+	    "return r?.op === 'dry-run' && r.host === 'lab' && "
+	    "r.method === 'POST' && r.path === '/restconf/data/arcana-fleet:fleet/"
+	    "host=' + s.ids.lab + '/arcana-jobs:dry-run' && "
+	    "r.changes.length === 1 && Object.keys(change).join() === kind && "
+	    "payload.verb === verb && payload.args.length === args.length && "
+	    "args.every(a => payload.args.includes(a)) && !('jail' in payload); }; "
+	    "s.submitted = i => { const a = s.jobs[i], b = s.jobs[i+1]; "
+	    "return b?.op === 'submit' && b.host === 'lab' && b.method === 'POST' "
+	    "&& b.path === a.path.replace(/dry-run$/, 'submit') && "
+	    "JSON.stringify(b.changes) === JSON.stringify(a.changes); }; "
+	    "s.job = (op,path,host,method,input) => { "
+	    "const changes = input?.['arcana-jobs:input']?.change; "
+	    "s.jobs.push({op,path,host,method,changes}); "
+	    "if (op === 'dry-run') { const r = s.json({'arcana-jobs:output':{step:"
+	    "[{id:0,parent:-1,kind:'daemon',label:'Fixture preview',"
+	    "status:s.refuse ? 'failed' : 'ok'}],...(s.refuse ? "
+	    "{note:['would fail: fixture preflight refused']} : {})}}); "
+	    "return s.holdPreview ? s.delay(r) : r; } "
+	    "if (host !== 'lab' || !changes?.[0]) "
+	    "return s.error('Unexpected virtualization job'); "
+	    "const c = changes[0], args = c.bhyve?.args || c.poudriere?.args; "
+	    "const field = key => args?.find(a => a.startsWith(key+'='))"
+	    "?.slice(key.length+1); const name = field('name'); "
+	    "const row = s.rows.lab.find(v => v.name === name); "
+	    "switch (c.bhyve?.verb || c.poudriere?.verb) { "
+	    "case 'create': s.rows.lab.push({...s.vm(name,'stopped',field('image')), "
+	    "cpus:Number(field('cpus')),memory:Number(field('memory')),booted:false}); "
+	    "break; "
+	    "case 'start': if (row) row.state='running'; break; "
+	    "case 'stop': if (row) row.state='stopped'; break; "
+	    "case 'remove': s.rows.lab=s.rows.lab.filter(v=>v.name!==name); break; "
+	    "case 'image': s.images.lab.push({...s.image(name),jail:field('jail'), "
+	    "size:Number(field('size')),bytes:String(Number(field('size'))*2**30)}); "
+	    "break; } "
+	    "return s.json({'arcana-jobs:output':{id:[String(4240+s.jobs.length)]}}); "
+	    "}; "
+	    "s.refreshHosts = () => { const b = document.createElement('button'); "
+	    "b.dataset.act = 'servers-again'; document.body.append(b); "
+	    "b.click(); b.remove(); };");
+	if (read_only)
+		run("vmFixture.roles = {lab:'operator',lab2:'viewer'};");
+	run("const send = window.fetch, s = vmFixture; "
+	    "window.fetch = async (u,o) => { const p = new URL(u.url || u, "
+	    "location.href).pathname; "
+	    "if (p === '/restconf/data/arcana-console:hosts') { "
+	    "const r = await send(u,o); if (!r.ok) return r; "
+	    "const body = await r.json(); "
+	    "const hosts = body['arcana-console:hosts'].host; "
+	    "for (const h of hosts) { s.ids[h.name] = h.id; "
+	    "h.role = s.roles[h.name] || h.role; h.uri = s.uris[h.name] || h.uri; } "
+	    "return s.track(s.json(body),() => { for (const h of hosts) "
+	    "s.seenURIs[h.name] = h.uri; }); } "
+	    "const match = p.match(/\\/arcana-builder:builder\\/(bhyve|images)$/); "
+	    "const op = p.match(/\\/arcana-jobs:(dry-run|submit)$/)?.[1]; "
+	    "const id = p.match(/host=([^/]+)/)?.[1]; "
+	    "const host = Object.keys(s.ids).find(n => s.ids[n] === id); "
+	    "if (!match && !op && !/\\/arcana-jobs:jobs\\/job=42[0-9][0-9]"
+	    "\\/read$/.test(p)) return send(u,o); "
+	    "const input = o?.body ? JSON.parse(o.body) : undefined; "
+	    "if (match) { const type = match[1], key = host + '/' + type; "
+	    "s.reads.push({path:p,host,type,method:o?.method,input}); "
+	    "const rows = (type === 'bhyve' ? s.rows : s.images)[host]; "
+	    "const r = s.unsupported[key] ? s.json({'ietf-restconf:errors':{"
+	    "error:[{'error-type':'application','error-tag':'invalid-value',"
+	    "'error-message':\"the host's modules have no action arcana-builder:\" "
+	    "+ type}]}},404) : s.errors[key] ? s.error(s.errors[key]) : rows?.length ? "
+	    "s.json({'arcana-builder:output':{[type === 'bhyve' ? 'vm' : "
+	    "'image']:rows}}) : new Response(null,{status:204}); "
+	    "return s.hold[key] ? s.delay(r) : r; } "
+	    "if (op) return s.job(op,p,host,o?.method,input); "
+	    "return s.json({'arcana-jobs:output':{state:'done',ok:true}}); "
+	    "}; s.refreshHosts();");
+	wait_js("vmFixture.ids.lab", 10);
+}
+
+ATF_TC_WITH_CLEANUP(pwa_virtualization_inventory);
+ATF_TC_HEAD(pwa_virtualization_inventory, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "Device virtualization reads the "
+	    "selected host, handles empty inventories and read failures, and "
+	    "discards an earlier host's late reply");
+	atf_tc_set_md_var(tc, "timeout", "120");
+}
+ATF_TC_BODY(pwa_virtualization_inventory, tc)
+{
+
+	prologue(tc, 2);
+	vm_fixture(false);
+	wait_js("vmFixture.ids.lab2", 10);
+	run("vmFixture.hold['lab/images'] = true;");
+	host_open("lab");
+	host_tab("virtualization");
+	wait_js("vmFixture.text().includes('parked') && "
+	    "vmFixture.pending.length === 1", 10);
+	ATF_CHECK(js_true("location.hash === '#/hosts/' + vmFixture.ids.lab + "
+	    "'/virtualization'"));
+	host_open("lab2");
+	host_tab("virtualization");
+	wait_js("/no (managed )?(virtual machines|guests)/i.test(vmFixture.text()) "
+	    "&& /no (published )?(disk )?images/i.test(vmFixture.text())", 10);
+	run("vmFixture.pending.shift()();");
+	wait_js("vmFixture.delivered === 1", 10);
+	ATF_CHECK_MSG(js_true("vmFixture.reads.length >= 4 && "
+	    "vmFixture.reads.every(r => r.host && r.method === 'POST' && "
+	    "r.path === '/restconf/data/arcana-fleet:fleet/host=' + "
+	    "vmFixture.ids[r.host] + '/arcana-builder:builder/' + r.type && "
+	    "r.input && Object.keys(r.input).join() === 'arcana-builder:input' && "
+	    "Object.keys(r.input['arcana-builder:input']).length === 0)"),
+	    "virtualization inventory requests must use host-mounted actions");
+	ATF_CHECK_MSG(js_true("!/parked|first-image/.test(vmFixture.text())"),
+	    "switching to an empty host kept another host's inventory");
+
+	run("vmFixture.errors['lab2/bhyve'] = 'Fixture guest read failed';");
+	click_when(".hostbar button[data-act=refresh]", 10);
+	wait_js("vmFixture.text().includes('Fixture guest read failed')", 10);
+	ATF_CHECK_MSG(js_true("!/parked|first-image/.test(vmFixture.text()) && "
+	    "vmFixture.jobs.length === 0"), "a read failure exposed stale data");
+
+	run("vmFixture.unsupported['lab2/bhyve'] = true;");
+	click_when(".hostbar button[data-act=refresh]", 10);
+	wait_js("/update the agent/i.test(vmFixture.text()) && "
+	    "/needs a newer arcana-agent/i.test(vmFixture.text())", 10);
+	ATF_CHECK_MSG(js_true("!/fixture guest read failed/i.test(vmFixture.text()) "
+	    "&& !document.querySelector('form[data-form=vm-create]')"),
+	    "an older agent's unsupported action was treated as a usable inventory");
+}
+ATF_TC_CLEANUP(pwa_virtualization_inventory, tc)
+{
+
+	browser_stop();
+}
+
+ATF_TC_WITH_CLEANUP(pwa_virtualization_roles);
+ATF_TC_HEAD(pwa_virtualization_roles, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "Host operators and viewers can read "
+	    "virtualization inventory with all mutation controls unavailable");
+	atf_tc_set_md_var(tc, "timeout", "120");
+}
+ATF_TC_BODY(pwa_virtualization_roles, tc)
+{
+	unsigned int i;
+
+	prologue(tc, 2);
+	vm_fixture(true);
+	run("const s = vmFixture; "
+	    "s.rows.lab2 = [s.vm('viewer-vm','stopped','second-image')]; "
+	    "s.images.lab2 = [s.image('second-image')];");
+	for (i = 0; i < 2; i++) {
+		host_open(i == 0 ? "lab" : "lab2");
+		host_tab("virtualization");
+		wait_js(i == 0 ? "vmFixture.text().includes('first-image') && "
+		    "vmFixture.text().includes('parked')" :
+		    "vmFixture.text().includes('second-image') && "
+		    "vmFixture.text().includes('viewer-vm')", 10);
+		ATF_CHECK_MSG(js_true("![...document.querySelectorAll("
+		    "'form[data-form=vm-create] button, "
+		    "form[data-form=vm-build] button, button[data-act=vm-start], "
+		    "button[data-act=vm-stop], button[data-act=vm-remove]')]"
+		    ".some(b => !b.disabled)"), "%s could mutate a VM host",
+		    i == 0 ? "operator" : "viewer");
+	}
+}
+ATF_TC_CLEANUP(pwa_virtualization_roles, tc)
+{
+
+	browser_stop();
+}
+
+ATF_TC_WITH_CLEANUP(pwa_virtualization_jobs);
+ATF_TC_HEAD(pwa_virtualization_jobs, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "Virtualization previews typed host jobs "
+	    "and requires review, hard-off consent and typed removal consent");
+	atf_tc_set_md_var(tc, "timeout", "120");
+}
+ATF_TC_BODY(pwa_virtualization_jobs, tc)
+{
+
+	prologue(tc, 1);
+	vm_fixture(false);
+	host_tab("virtualization");
+	wait_js("document.querySelector('#vm-image option[value=first-image]') "
+	    "&& vmFixture.text().includes('incomplete')", 10);
+	shot("virtualization");
+	phone(true);
+	ATF_CHECK_MSG(js_true("innerWidth === 390 && "
+	    "document.documentElement.scrollWidth <= innerWidth + 1 && "
+	    "document.querySelector('.virtualization').scrollWidth <= "
+	    "document.querySelector('.virtualization').clientWidth + 1"),
+	    "virtualization overflows a phone-width viewport");
+	shot("virtualization-phone");
+	phone(false);
+	ATF_CHECK_MSG(js_true("!document.querySelector("
+	    "'#vm-image option[value=unfinished-image]')"),
+	    "a guest could be created from an unpublished image");
+	ATF_CHECK_MSG(js_true("[['awake','Running','Observed'], "
+	    "['booting','Running','Not observed'], "
+	    "['parked','Stopped','Observed previously']].every(([name,state,boot]) "
+	    "=> { const cells = vmFixture.vmState(name); "
+	    "return cells?.[1].textContent === state && cells[2].textContent "
+	    "=== boot; })"), "boot evidence was conflated with runtime state");
+	ATF_REQUIRE_MSG(js_true("vmFixture.control('start','parked') && "
+	    "vmFixture.control('remove','parked') && "
+	    "!vmFixture.control('stop','parked') && "
+	    "vmFixture.control('stop','awake') && "
+	    "!vmFixture.control('start','awake') && "
+	    "!vmFixture.control('remove','awake') && "
+	    "['uncertain','incomplete'].every(n => ['start','stop','remove']"
+	    ".every(a => !vmFixture.control(a,n)))"),
+	    "guest controls did not follow the observed VM states");
+
+	/* A refusal can arrive in an HTTP 200 dry-run reply. */
+	run("vmFixture.refuse = true;");
+	click_when("button[data-act=vm-start][data-arg=parked]", 10);
+	wait_js("document.body.textContent.includes('fixture preflight refused')",
+	    10);
+	ATF_CHECK_MSG(js_true("vmFixture.preview(0,'bhyve','start','name=parked') "
+	    "&& vmFixture.jobs.length === 1 && !vmFixture.review() && "
+	    "!document.querySelector('button[data-act=queue-run]')"),
+	    "a refused start became a pending change");
+
+	/* Review sends the same job through the normal activity queue. */
+	run("vmFixture.refuse = false;");
+	if (!js_true("document.querySelector('button[data-act=queue].on')"))
+		click_when("button[data-act=queue]", 10);
+	run("const f = document.querySelector('form[data-form=vm-create]'); "
+	    "document.querySelector('#vm-name').value = 'new-vm'; "
+	    "document.querySelector('#vm-image').value = 'first-image'; "
+	    "document.querySelector('#vm-cpus').value = '3'; "
+	    "document.querySelector('#vm-memory').value = '1536'; "
+	    "f.requestSubmit();");
+	wait_js("vmFixture.review()?.textContent.includes('new-vm')", 10);
+	ATF_CHECK_MSG(js_true("vmFixture.preview(1,'bhyve','create','name=new-vm',"
+	    "'image=first-image','cpus=3','memory=1536') && "
+	    "vmFixture.jobs.length === 2 && "
+	    "!document.querySelector('button[data-act=queue-run]')"),
+	    "creating a VM skipped review or sent the wrong job arguments");
+	click_when("form[data-form=confirm] button.primary", 10);
+	wait_js("document.querySelector('button[data-act=queue-run]')", 10);
+	ATF_CHECK_EQ(2, js_num("vmFixture.jobs.length"));
+	queued_run();
+	wait_js("vmFixture.control('start','new-vm')", 10);
+	ATF_CHECK(js_true("vmFixture.submitted(1)"));
+	if (js_true("document.querySelector('button[data-act=queue].on')"))
+		click_when("button[data-act=queue]", 10);
+
+	click_when("button[data-act=vm-start][data-arg=parked]", 10);
+	wait_js("vmFixture.review()?.textContent.includes('parked')", 10);
+	ATF_CHECK(js_true("vmFixture.preview(3,'bhyve','start','name=parked')"));
+	click_when("form[data-form=confirm] button.primary", 10);
+	wait_js("vmFixture.control('stop','parked')", 10);
+	ATF_CHECK(js_true("vmFixture.submitted(3)"));
+
+	click_when("button[data-act=vm-stop][data-arg=awake]", 10);
+	wait_js("vmFixture.review()?.textContent.includes('awake')", 10);
+	ATF_CHECK_MSG(js_true("vmFixture.preview(5,'bhyve','stop','name=awake') "
+	    "&& vmFixture.jobs.length === 6 && "
+	    "/immediately powers off|hard power.off/i.test("
+	    "vmFixture.review().textContent) && "
+	    "/unsaved data/i.test(vmFixture.review().textContent)"),
+	    "stopping a running VM needs explicit hard power-off consent");
+	click_when("form[data-form=confirm] button.danger", 10);
+	wait_js("vmFixture.control('remove','awake')", 10);
+	ATF_CHECK(js_true("vmFixture.submitted(5)"));
+
+	click_when("button[data-act=vm-remove][data-arg=awake]", 10);
+	wait_js("vmFixture.review()?.querySelector('input[name=typed]')", 10);
+	ATF_CHECK_MSG(js_true("vmFixture.preview(7,'bhyve','remove','name=awake') "
+	    "&& /delet(e|es|ed|ion).*disk/i.test(vmFixture.review().textContent)"),
+	    "removal review did not identify the guest disk consequence");
+	run("const f = vmFixture.review(); "
+	    "f.typed.value = 'other-vm'; f.requestSubmit();");
+	wait_js("vmFixture.review().textContent.includes('Type awake to confirm')",
+	    10);
+	ATF_CHECK_EQ(8, js_num("vmFixture.jobs.length"));
+	run("const f = vmFixture.review(); f.typed.value = 'awake'; "
+	    "f.requestSubmit();");
+	wait_js("vmFixture.jobs.length === 9 && "
+	    "document.querySelector('table[aria-label=\"Virtual machines\"]') && "
+	    "![...document.querySelectorAll('.virtualization table tr')].some("
+	    "r => r.cells[0]?.textContent.trim() === 'awake')", 10);
+	ATF_CHECK(js_true("vmFixture.submitted(7)"));
+
+	run("const f = document.querySelector('form[data-form=vm-build]'); "
+	    "document.querySelector('#vm-build-jail').value = 'amd64-build'; "
+	    "document.querySelector('#vm-build-name').value = 'another-image'; "
+	    "document.querySelector('#vm-build-size').value = '6'; "
+	    "f.requestSubmit();");
+	wait_js("vmFixture.review()?.textContent.includes('another-image')", 10);
+	ATF_CHECK(js_true("vmFixture.preview(9,'poudriere','image',"
+	    "'jail=amd64-build','name=another-image','size=6') && "
+	    "vmFixture.jobs.length === 10"));
+	click_when("form[data-form=confirm] button.primary", 10);
+	wait_js("document.querySelector('#vm-image option[value=another-image]')",
+	    10);
+	ATF_CHECK(js_true("vmFixture.submitted(9)"));
+}
+ATF_TC_CLEANUP(pwa_virtualization_jobs, tc)
+{
+
+	browser_stop();
+}
+
+ATF_TC_WITH_CLEANUP(pwa_virtualization_review_scope);
+ATF_TC_HEAD(pwa_virtualization_review_scope, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "An in-flight VM preview cannot offer "
+	    "a review or queue a change after refresh or a host switch");
+	atf_tc_set_md_var(tc, "timeout", "120");
+}
+ATF_TC_BODY(pwa_virtualization_review_scope, tc)
+{
+
+	prologue(tc, 2);
+	vm_fixture(false);
+	wait_js("vmFixture.ids.lab2", 10);
+	run("const s = vmFixture; s.holdPreview = true; "
+	    "s.rows.lab2 = [s.vm('parked','stopped','second-image')]; "
+	    "s.images.lab2 = [s.image('second-image')];");
+	host_open("lab");
+	host_tab("virtualization");
+	if (!js_true("document.querySelector('button[data-act=queue].on')"))
+		click_when("button[data-act=queue]", 10);
+	click_when("button[data-act=vm-start][data-arg=parked]", 10);
+	wait_js("vmFixture.pending.length === 1", 10);
+	run("vmFixture.before = vmFixture.reads.length;");
+	click_when(".hostbar button[data-act=refresh]", 10);
+	wait_js("vmFixture.reads.length > vmFixture.before && "
+	    "vmFixture.control('start','parked')", 10);
+	run("vmFixture.pending.shift()();");
+	wait_js("vmFixture.delivered === 1", 10);
+	ATF_CHECK_MSG(js_true("!vmFixture.review() && "
+	    "!document.querySelector('button[data-act=queue-run]') && "
+	    "vmFixture.jobs.length === 1"),
+	    "a preview from before refresh could still queue a VM change");
+
+	click_when("button[data-act=vm-start][data-arg=parked]", 10);
+	wait_js("vmFixture.pending.length === 1", 10);
+	host_open("lab2");
+	host_tab("virtualization");
+	wait_js("document.querySelector('#vm-image option[value=second-image]') "
+	    "&& vmFixture.control('start','parked')", 10);
+	run("vmFixture.pending.shift()();");
+	wait_js("vmFixture.delivered === 2", 10);
+	ATF_CHECK_MSG(js_true("!vmFixture.review() && "
+	    "!document.querySelector('button[data-act=queue-run]') && "
+	    "vmFixture.jobs.length === 2 && vmFixture.jobs.every("
+	    "j => j.host === 'lab' && j.op === 'dry-run')"),
+	    "another host with the same VM name inherited the review");
+}
+ATF_TC_CLEANUP(pwa_virtualization_review_scope, tc)
+{
+
+	browser_stop();
+}
+
+ATF_TC_WITH_CLEANUP(pwa_virtualization_host_identity);
+ATF_TC_HEAD(pwa_virtualization_host_identity, tc)
+{
+
+	atf_tc_set_md_var(tc, "descr", "A changed host URI invalidates VM "
+	    "consent and queued work even while the host ID stays the same");
+	atf_tc_set_md_var(tc, "timeout", "120");
+}
+ATF_TC_BODY(pwa_virtualization_host_identity, tc)
+{
+
+	prologue(tc, 1);
+	vm_fixture(false);
+	host_tab("virtualization");
+	if (!js_true("document.querySelector('button[data-act=queue].on')"))
+		click_when("button[data-act=queue]", 10);
+	click_when("button[data-act=vm-start][data-arg=parked]", 10);
+	wait_js("vmFixture.review()?.textContent.includes('parked')", 10);
+	run("const s = vmFixture; s.originalId = s.ids.lab; "
+	    "s.uris.lab = 'unix:/arcana-fixture-host-one.sock'; s.refreshHosts();");
+	wait_js("vmFixture.seenURIs.lab === vmFixture.uris.lab", 10);
+	ATF_CHECK(js_true("vmFixture.originalId === vmFixture.ids.lab"));
+	if (js_true("!!vmFixture.review()"))
+		run("vmFixture.review().requestSubmit();");
+	ATF_CHECK_MSG(js_true("vmFixture.jobs.length === 1 && "
+	    "!document.querySelector('button[data-act=queue-run]')"),
+	    "a review issued for the old URI still queued a VM change");
+	if (js_true("!!document.querySelector('button[data-act=queue-clear]')"))
+		click_when("button[data-act=queue-clear]", 10);
+
+	/* A fresh review on the changed host is eligible to queue. */
+	click_when("button[data-act=vm-start][data-arg=parked]", 10);
+	wait_js("vmFixture.review()?.textContent.includes('parked')", 10);
+	click_when("form[data-form=confirm] button.primary", 10);
+	wait_js("document.querySelector('button[data-act=queue-run]')", 10);
+	run("vmFixture.uris.lab = 'unix:/arcana-fixture-host-two.sock'; "
+	    "vmFixture.refreshHosts();");
+	wait_js("vmFixture.seenURIs.lab === vmFixture.uris.lab", 10);
+	click_when("button[data-act=queue-run]", 10);
+	wait_js("/host details or administrator access changed/i.test("
+	    "document.body.textContent) || vmFixture.jobs.length > 2", 10);
+	ATF_CHECK_MSG(js_true("vmFixture.originalId === vmFixture.ids.lab && "
+	    "vmFixture.jobs.length === 2 && vmFixture.jobs.every(j => "
+	    "j.op === 'dry-run' && j.host === 'lab')"),
+	    "a queued VM action submitted after the host URI changed");
+	ATF_REQUIRE_MSG(js_true("document.querySelector('button[data-act=queue-run]') "
+	    "&& document.querySelector('.dock').textContent.includes("
+	    "'Start parked')"), "the refused queue entry must remain visible");
+	click_when("button[data-act=queue-to-wf]", 10);
+	wait_js("/before creating a workflow from the queue/i.test("
+	    "document.body.textContent)", 10);
+	ATF_CHECK_MSG(js_true("document.querySelector('button[data-act=queue-run]') "
+	    "&& location.hash.endsWith('/virtualization') && "
+	    "vmFixture.jobs.length === 2"),
+	    "a queued virtualization change escaped its review through a workflow");
+}
+ATF_TC_CLEANUP(pwa_virtualization_host_identity, tc)
+{
+
+	browser_stop();
+}
+
 /*
  * The Builder's make.conf: a new one, a jail's, written in
  * poudriere.d by its form; changed again from its button.
@@ -20711,6 +21176,11 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pwa_forms_ca);
 	ATF_TP_ADD_TC(tp, pwa_forms_sdwan);
 	ATF_TP_ADD_TC(tp, pwa_forms_builder);
+	ATF_TP_ADD_TC(tp, pwa_virtualization_inventory);
+	ATF_TP_ADD_TC(tp, pwa_virtualization_roles);
+	ATF_TP_ADD_TC(tp, pwa_virtualization_jobs);
+	ATF_TP_ADD_TC(tp, pwa_virtualization_review_scope);
+	ATF_TP_ADD_TC(tp, pwa_virtualization_host_identity);
 	ATF_TP_ADD_TC(tp, pwa_builder_jail);
 	ATF_TP_ADD_TC(tp, pwa_forms_jails);
 	ATF_TP_ADD_TC(tp, pwa_forms_lanes);

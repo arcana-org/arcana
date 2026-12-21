@@ -814,6 +814,9 @@ job_finished(struct op *op, bool ok, const char *err)
 	case JOB_BUILDER:
 		builder_refresh();
 		break;
+	case JOB_VIRTUALIZATION:
+		refresh_virtualization(s);
+		break;
 	case JOB_SECURITY:
 		/* The host's plugins, and the page's read of them. */
 		refresh_jails(s, false);
@@ -1346,9 +1349,10 @@ jobs_submit(struct server *s, struct queued *q, int n)
 		snprintf(op->sid, sizeof(op->sid), "%s", s->id);
 		op->what = q[i].what;
 		snprintf(op->target, sizeof(op->target), "%s", q[i].target);
-		/* Kept as it was sent, for when it fails and is tried again:
-		 * but not one with a key in it, which is kept nowhere. */
-		op->again = op->what != JOB_NAT64LSN && q[i].json != NULL &&
+		/* Keep the change for retry, except secrets and changes that
+		 * require a fresh preview. */
+		op->again = op->what != JOB_NAT64LSN &&
+		    op->what != JOB_VIRTUALIZATION && q[i].json != NULL &&
 		    strstr(q[i].json, "PRIVATE KEY") == NULL &&
 		    strstr(q[i].json, "\"preshared_key\"") == NULL ?
 		    strdup(q[i].json) : NULL;
@@ -1367,8 +1371,9 @@ jobs_submit(struct server *s, struct queued *q, int n)
 			op->await = false;
 		}
 	req = rc_action(url, body, NULL, job_submit_cb, sub);
-	for (i = 0; i < sub->nops; i++)
-		op_wait(sub->ops[i], req);
+	if (req != 0)
+		for (i = 0; i < sub->nops; i++)
+			op_wait(sub->ops[i], req);
 	free(body);
 }
 
@@ -1422,6 +1427,10 @@ job_send(struct server *s, char *json, const char *title, int what,
 	snprintf(q.sid, sizeof(q.sid), "%s", s->id);
 	snprintf(q.host, sizeof(q.host), "%s", s->name);
 	if (app.queue_on) {
+		if (what == JOB_VIRTUALIZATION) {
+			strlcpy(q.uri, s->uri, sizeof(q.uri));
+			strlcpy(q.peer, s->peer, sizeof(q.peer));
+		}
 		if (app.nbatch == MAX_BATCH) {
 			toast(true, "The queue holds %d changes at most",
 			    MAX_BATCH);
@@ -1522,36 +1531,60 @@ op_retry(int id)
 void
 queue_run(void)
 {
-	struct queued	 part[MAX_BATCH];
-	struct server	*s;
-	bool		 sent[MAX_BATCH];
-	int		 i, k, n;
+	const struct queued	*q, *invalid;
+	struct queued		*part;
+	struct server		*s;
+	bool			 seen[MAX_BATCH] = { false };
+	bool			 keep[MAX_BATCH] = { false };
+	int			 i, k, n;
 
+	if (app.nbatch == 0)
+		return;
+	if ((part = malloc((size_t)app.nbatch * sizeof(*part))) == NULL)
+		abort();
 	/*
-	 * Each host gets what was queued for it, as one batch, in the
-	 * order it was added: whichever host is selected now.
+	 * Each host gets its changes together in queue order. A stale
+	 * virtualization review keeps that host's whole batch in the queue.
 	 */
-	memset(sent, 0, sizeof(sent));
 	for (i = 0; i < app.nbatch; i++) {
-		if (sent[i])
+		if (seen[i])
 			continue;
+		s = server_by_id(app.batch[i].sid);
+		invalid = NULL;
 		n = 0;
-		for (k = i; k < app.nbatch; k++)
-			if (!sent[k] && strcmp(app.batch[k].sid,
-			    app.batch[i].sid) == 0) {
-				part[n++] = app.batch[k];
-				sent[k] = true;
-			}
-		if ((s = server_by_id(app.batch[i].sid)) != NULL)
+		for (k = i; k < app.nbatch; k++) {
+			q = &app.batch[k];
+			if (seen[k] || strcmp(q->sid, app.batch[i].sid) != 0)
+				continue;
+			part[n++] = *q;
+			seen[k] = true;
+			if (q->what == JOB_VIRTUALIZATION &&
+			    !virtualization_queue_valid(s, q))
+				invalid = q;
+		}
+		if (invalid != NULL) {
+			for (k = i; k < app.nbatch; k++)
+				if (strcmp(app.batch[k].sid, invalid->sid) == 0)
+					keep[k] = true;
+			toast(true, "Host details or administrator access "
+			    "changed for %s. Remove the queued virtualization "
+			    "change and preview it again.", invalid->host);
+		} else if (s != NULL)
 			jobs_submit(s, part, n);
 		else
 			toast(true, "%s is no longer a server: %d queued "
 			    "change%s dropped", app.batch[i].host, n, n == 1 ?
 			    "" : "s");
 	}
-	for (i = 0; i < app.nbatch; i++)
-		free(app.batch[i].json);
-	app.nbatch = 0;
+	free(part);
+	n = 0;
+	for (i = 0; i < app.nbatch; i++) {
+		if (keep[i])
+			app.batch[n++] = app.batch[i];
+		else
+			free(app.batch[i].json);
+	}
+	app.nbatch = n;
 	app.dock_open = true;
 }
 

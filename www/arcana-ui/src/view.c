@@ -1055,6 +1055,8 @@ stage(struct html *h)
 			{ "monitoring", "Monitoring", TAB_MONITORING, TAB_ALERTS,
 			    -1, -1, -1, -1 },
 			{ "jails", "Jails", TAB_JAILS, -1, -1, -1, -1, -1 },
+			{ "virtualization", "Virtualization", TAB_VIRTUALIZATION,
+			    -1, -1, -1, -1, -1 },
 			{ "services", "Services", TAB_SERVICES, TAB_MAIL, -1,
 			    -1, -1, -1 },
 			{ "network", "Network", TAB_NETWORK, TAB_RELAY,
@@ -1126,6 +1128,11 @@ stage(struct html *h)
 	}
 	if (app.tab == TAB_JOBS) {
 		view_jobs(h, s);
+		h_raw(h, "</main>");
+		return;
+	}
+	if (app.tab == TAB_VIRTUALIZATION) {
+		view_virtualization(h, s);
 		h_raw(h, "</main>");
 		return;
 	}

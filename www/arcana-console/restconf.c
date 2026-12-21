@@ -2470,22 +2470,50 @@ job_member(const ucl_object_t *o, const char *name)
 	return (__DECONST(ucl_object_t *, v));
 }
 
+/* The changes given to arcana-jobs' submit or dry-run. */
+static const ucl_object_t *
+job_changes(const struct rcreq *r)
+{
+	if (r == NULL || r->act == NULL || r->act->kind != CBL_YN_RPC ||
+	    strcmp(r->act->module->name, "arcana-jobs") != 0 ||
+	    (strcmp(r->act->name, "submit") != 0 &&
+	    strcmp(r->act->name, "dry-run") != 0))
+		return (NULL);
+	return (job_member(ucl_object_lookup(r->body, "arcana-jobs:input"),
+	    "change"));
+}
+
+/* The batch requires a host administrator if any change does. */
+bool
+restconf_job_admin(const struct rcreq *r)
+{
+	const ucl_object_t	*changes, *ch, *pd;
+	const char		*verb;
+	ucl_object_iter_t	 it = NULL;
+
+	changes = job_changes(r);
+	while ((ch = ucl_object_iterate(changes, &it, true)) != NULL) {
+		if (job_member(ch, "bhyve") != NULL)
+			return (true);
+		pd = job_member(ch, "poudriere");
+		verb = ucl_object_tostring(job_member(pd, "verb"));
+		if (verb != NULL && strcmp(verb, "image") == 0)
+			return (true);
+	}
+	return (false);
+}
+
 int
 restconf_safe_wait(struct rcreq *r, int wait, const char **why)
 {
-	const ucl_object_t	*in, *v;
+	const ucl_object_t	*changes, *v;
 	ucl_object_t		*ch;
 	ucl_object_iter_t	 it = NULL;
 	int64_t			 k;
 
-	if (r == NULL || r->act == NULL || r->act->kind != CBL_YN_RPC ||
-	    strcmp(r->act->module->name, "arcana-jobs") != 0 ||
-	    (strcmp(r->act->name, "submit") != 0 &&
-	    strcmp(r->act->name, "dry-run") != 0) ||
-	    (in = ucl_object_lookup(r->body, "arcana-jobs:input")) == NULL)
-		return (0);
+	changes = job_changes(r);
 	while ((ch = __DECONST(ucl_object_t *, ucl_object_iterate(
-	    job_member(in, "change"), &it, true))) != NULL) {
+	    changes, &it, true))) != NULL) {
 		if ((v = job_member(ch, "safe-wait")) != NULL) {
 			/* Its own, within the registry's bounds (servers.c). */
 			if (ucl_object_type(v) != UCL_INT ||
@@ -2527,6 +2555,7 @@ restconf_act_role(const struct rcreq *r)
 	    "arcana-firewall:from-rc", "arcana-troubleshoot:path-check",
 	    "arcana-troubleshoot:ping", "arcana-troubleshoot:resolvers",
 	    "arcana-troubleshoot:traceroute", "arcana-builder:port-options",
+	    "arcana-builder:images", "arcana-builder:bhyve",
 	    "arcana-packages:refresh", "ietf-routing:active-route" };
 	static const char *const admins[] = { "arcana-agent:update",
 	    "arcana-agent:build", "arcana-agent:console-update",

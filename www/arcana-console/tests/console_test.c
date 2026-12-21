@@ -15466,6 +15466,133 @@ ATF_TC_BODY(restconf_actions, tc)
 	    NULL);
 }
 
+CONSOLE_TC(virtualization_inventory, "Host viewers and read tokens can "
+    "read the image and guest inventories through the fleet mount")
+ATF_TC_BODY(virtualization_inventory, tc)
+{
+	static const char *const actions[] = { "images", "bhyve" };
+	struct authn	 admin, viewer;
+	struct resp	 r;
+	char		 id[16], path[256], owner[160], vic[160], tok[96];
+
+	start(tc, 0, NULL);
+	enrol(&admin);
+	cc_host("lab", "jgd.sock", id, sizeof(id));
+	http("POST", CC "tokens/create", "{\"arcana-console:input\":{"
+	    "\"name\":\"inventory\"}}", &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE(jstr(&r, "arcana-console:output.token") != NULL);
+	snprintf(tok, sizeof(tok), "%s", jstr(&r,
+	    "arcana-console:output.token"));
+	resp_free(&r);
+	snprintf(owner, sizeof(owner), "%s", cookie);
+	cc_user(&viewer, "vic", "\"role\":[\"viewer\"]", -8);
+	snprintf(vic, sizeof(vic), "%s", cookie);
+	snprintf(cookie, sizeof(cookie), "%s", owner);
+	http("PATCH", CC "settings", "{\"arcana-console:settings\":{"
+	    "\"nacm-exec-default\":\"deny\"}}", &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	snprintf(path, sizeof(path), CC "hosts/host=%s/nacm-sync", id);
+	rc_act(path, NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	snprintf(cookie, sizeof(cookie), "%s", vic);
+	for (size_t i = 0; i < nitems(actions); i++) {
+		snprintf(path, sizeof(path), FLEET "%s/arcana-builder:builder/%s",
+		    id, actions[i]);
+		http("POST", path, "{}", &r);
+		ATF_CHECK_MSG(r.status == 200 || r.status == 204, "%s: %d %s",
+		    actions[i], r.status, r.body);
+		resp_free(&r);
+		http_bearer("POST", path, tok, "{}", &r);
+		ATF_CHECK_MSG(r.status == 200 || r.status == 204, "%s: %d %s",
+		    actions[i], r.status, r.body);
+		resp_free(&r);
+		send_xjg = false;
+		origin_hdr = NULL;
+		http("POST", path, "{}", &r);
+		EXPECT(&r, 403);
+		resp_free(&r);
+		send_xjg = true;
+		origin_hdr = harness_origin;
+	}
+}
+
+CONSOLE_TC(virtualization_jobs, "Only a host administrator can preview "
+    "or submit typed image and guest jobs")
+ATF_TC_BODY(virtualization_jobs, tc)
+{
+	static const char *const changes[] = {
+		"{\"bhyve\":{\"verb\":\"create\",\"args\":[\"name=GUEST\","
+		    "\"image=NOT_PUBLISHED\",\"cpus=1\",\"memory=512\"]}}",
+		"{\"poudriere\":{\"verb\":\"image\",\"args\":[\"jail=NOT_BUILT\","
+		    "\"name=IMAGE\",\"size=1\"]}}"
+	};
+	static const char *const refusal[] = { "no verified host image",
+	    "no trusted Poudriere inventory entry" };
+	static const char *const rpc[] = { "/arcana-jobs:dry-run",
+	    "/arcana-jobs:submit" };
+	static const char ordinary[] = "{\"service-action\":{\"service\":\"ntpd\","
+	    "\"action\":\"start\"}}";
+	static const char jailed[] = "\"change\":[{\"poudriere\":{\"jail\":\"gw\","
+	    "\"verb\":\"image\",\"args\":[\"jail=NOT_BUILT\",\"name=IMAGE\","
+	    "\"size=1\"]}}]";
+	struct authn	 admin, operator;
+	struct resp	 r;
+	char		 id[16], owner[160], in[300], jid[24];
+	char		 cwd[MAXPATHLEN], conf[MAXPATHLEN + 32];
+
+	start(tc, 0, NULL);
+	enrol(&admin);
+	cc_host("lab", "jgd.sock", id, sizeof(id));
+	ATF_REQUIRE(getcwd(cwd, sizeof(cwd)) != NULL);
+	ATF_REQUIRE(mkdir("pe/poudriere.d", 0755) == 0 || errno == EEXIST);
+	snprintf(conf, sizeof(conf), "POUDRIERE_DATA=%s/pe\n", cwd);
+	put("pe/poudriere.conf", conf);
+	snprintf(owner, sizeof(owner), "%s", cookie);
+	cc_user(&operator, "ops", "\"role\":[\"operator\"]", -8);
+	for (size_t i = 0; i < nitems(changes); i++) {
+		snprintf(in, sizeof(in), "\"change\":[%s,%s]", ordinary,
+		    changes[i]);
+		for (size_t j = 0; j < nitems(rpc); j++) {
+			r3_act(id, rpc[j], in, &r);
+			EXPECT(&r, 403);
+			ATF_CHECK_MSG(r.body != NULL && strstr(r.body,
+			    "may not administer it") != NULL, "%s", r.body);
+			resp_free(&r);
+		}
+	}
+	ATF_CHECK(access("running.ntpd", F_OK) == -1);
+
+	snprintf(cookie, sizeof(cookie), "%s", owner);
+	for (size_t i = 0; i < nitems(rpc); i++) {
+		r3_act(id, rpc[i], jailed, &r);
+		ATF_CHECK_MSG(r.status >= 400 && r.body != NULL && strstr(r.body,
+		    "publishes to the host registry") != NULL, "%d %s", r.status,
+		    r.body);
+		resp_free(&r);
+	}
+	for (size_t i = 0; i < nitems(changes); i++) {
+		snprintf(in, sizeof(in), "\"change\":[%s]", changes[i]);
+		r3_act(id, rpc[0], in, &r);
+		EXPECT(&r, 200);
+		ATF_CHECK_MSG(r.body != NULL && strstr(r.body, refusal[i]) != NULL,
+		    "%s", r.body);
+		resp_free(&r);
+		r3_submit(id, changes[i], &r);
+		EXPECT(&r, 200);
+		ATF_REQUIRE(jstr(&r, "id.0") != NULL);
+		snprintf(jid, sizeof(jid), "%s", jstr(&r, "id.0"));
+		resp_free(&r);
+		r3_job_wait(id, jid, &r);
+		ATF_CHECK_STREQ("false", jstr(&r, "ok"));
+		ATF_CHECK_MSG(r.body != NULL && strstr(r.body, refusal[i]) != NULL,
+		    "%s", r.body);
+		resp_free(&r);
+	}
+}
+
 /* The socket's answer to request id: its steps counted, the rest. */
 static char *
 ws_answer(int ws, int id, int *steps)
@@ -39876,6 +40003,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, agent_update_bridge);
 	ATF_TP_ADD_TC(tp, restconf_revisions);
 	ATF_TP_ADD_TC(tp, restconf_actions);
+	ATF_TP_ADD_TC(tp, virtualization_inventory);
+	ATF_TP_ADD_TC(tp, virtualization_jobs);
 	ATF_TP_ADD_TC(tp, restconf_actions_old);
 	ATF_TP_ADD_TC(tp, stream_restconf);
 	ATF_TP_ADD_TC(tp, restconf_job_confirm);

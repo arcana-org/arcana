@@ -70,6 +70,7 @@ void		 restconf_seen(const struct rcreq *r, const char *sid,
  */
 int		 restconf_safe_wait(struct rcreq *r, int wait,
 		    const char **why);
+bool		 restconf_job_admin(const struct rcreq *r);
 void		 restconf_run(cbl_conn *conn, struct rcreq *r, const char *id,
 		    const char *name, const char *uri, char **json,
 		    int *status);
