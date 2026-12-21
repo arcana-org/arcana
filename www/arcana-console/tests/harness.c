@@ -3045,7 +3045,7 @@ ts_net(const char *cwd, const char *r2routes, const char *r2fw)
 	    "{ best = l; d = q[1]; g = $2; i = $3 } }\n"
 	    "END { if (i != \"\") printf \"{\\\"to\\\":\\\"%s\\\",\\\"destination\\\":"
 	    "\\\"%s\\\",\\\"prefixlen\\\":%d,\\\"gateway\\\":\\\"%s\\\",\\\"fib\\\":"
-	    "\\\"%s\\\",\\\"interface\\\":\\\"%s\\\",\\\"flags\\\":\\\"UGS\\\"}\\n\", "
+	    "\\\"%s\\\",\\\"interface\\\":\\\"%s\\\",\\\"flags\\\":\\\"UGS\\\",\\\"mtu\\\":1400}\\n\", "
 	    "a, d, best, g, fib, i }' best=-1 rt-$j 2>/dev/null ;;\n"
 	    "*) exit 0 ;;\nesac\nexit 0\n", fp);
 	fclose(fp);

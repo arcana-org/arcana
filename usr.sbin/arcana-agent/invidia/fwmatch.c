@@ -553,7 +553,8 @@ if_match(const struct fwset *s, const char *w, const char *ifname,
 	return (fnmatch(w, ifname, 0) == 0 ? YES : NO);
 }
 
-static bool
+/* Verdict strings must outlive the temporary token buffer. */
+static const char *
 action_word(const char *w)
 {
 	static const char *const acts[] = { "allow", "accept", "pass",
@@ -568,8 +569,8 @@ action_word(const char *w)
 
 	for (i = 0; i < nitems(acts); i++)
 		if (strcmp(w, acts[i]) == 0)
-			return (true);
-	return (false);
+			return (acts[i]);
+	return (NULL);
 }
 
 /* Does the body of a rule (after its action) match the packet. */
@@ -818,7 +819,7 @@ eval(const struct fwset *s, const struct fwpkt *k, struct fwverdict *v,
 	/* A state this walk's packet made, its action deferred. */
 	bool		 made = false;
 	char		 made_flow[32] = "";
-	char		 made_act[24] = "";
+	const char	*made_act = NULL;
 	size_t		 made_ri = 0;
 
 	memset(v, 0, sizeof(*v));
@@ -836,8 +837,8 @@ eval(const struct fwset *s, const struct fwpkt *k, struct fwverdict *v,
 			i += 2;
 		if (i >= nt)
 			continue;
-		act = tok[i++];
-		if (!action_word(act)) {
+		act = action_word(tok[i++]);
+		if (act == NULL) {
 			if (v->nuncertain < FW_UNCERTAIN) {
 				v->uncertain[v->nuncertain] = ri;
 				snprintf(v->uncertain_why[v->nuncertain],
@@ -890,8 +891,13 @@ eval(const struct fwset *s, const struct fwpkt *k, struct fwverdict *v,
 		    "tcp-setmss") == 0 || strcmp(act, "setmark") == 0) &&
 		    i < nt)
 			arg = tok[i++];
-		if (strcmp(act, "eaction") == 0 && i + 1 < nt)
+		if (strcmp(act, "eaction") == 0 && i + 1 < nt) {
+			const char *name = action_word(tok[i]);
+
+			if (name != NULL && strncmp(name, "nat64", 5) == 0)
+				act = name;
 			i += 2;
+		}
 		retnext = false;
 		if (strcmp(act, "return") == 0 && i < nt && (strcmp(tok[i],
 		    "next-rule") == 0 || strcmp(tok[i], "next-rulenum") == 0))
@@ -933,7 +939,7 @@ eval(const struct fwset *s, const struct fwpkt *k, struct fwverdict *v,
 		if (m == YES && st.keep && st.defer) {
 			made = true;
 			strlcpy(made_flow, st.flow, sizeof(made_flow));
-			strlcpy(made_act, act, sizeof(made_act));
+			made_act = act;
 			made_ri = ri;
 			step(v, ri, "makes a state %s, its %s deferred: on",
 			    st.flow, act);
@@ -1046,7 +1052,9 @@ eval(const struct fwset *s, const struct fwpkt *k, struct fwverdict *v,
 		if (strcmp(act, "fwd") == 0 || strcmp(act, "forward") == 0) {
 			v->verdict = "fwd";
 			v->note = "sent on to another next hop than the route's";
-		} else if (strcmp(act, "nat") == 0)
+		} else if (strncmp(act, "nat64", 5) == 0)
+			v->note = "NAT64 translation depends on the instance and its state";
+		else if (strcmp(act, "nat") == 0)
 			v->note = "its addresses rewritten by NAT, and let on";
 		else if (strcmp(act, "pipe") == 0 || strcmp(act, "queue") == 0)
 			v->note = "through dummynet, then on (one_pass)";

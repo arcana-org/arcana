@@ -12,6 +12,24 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Console 0.495.63 and Agent 0.352.67
+
+### Troubleshoot packet size and IPFW NAT64
+
+**Follow it** still uses routing and firewall data without sending test
+packets. Each direction shows the smallest reported egress MTU and where
+it was observed. This estimate can miss smaller links beyond the agents.
+An active IPFW NAT64 match marks the translation boundary. Arcana cannot
+verify the mapping or infer delivery from the original route.
+
+Upgrade the source agent for **Test PMTUD** and each intermediate agent
+whose route MTU you want to see. The source must own the selected address.
+Enter the total IP packet size, including IP and ICMP headers. The test
+sends a small control echo and, if answered, a no-fragment echo of the
+selected size from the same address, jail and FIB. ICMP can follow a
+different route from the selected application traffic. Silence alone is
+inconclusive. A successful echo tests only the requested size.
+
 ## Console 0.495.62
 
 ### Trace a hostname in Troubleshoot

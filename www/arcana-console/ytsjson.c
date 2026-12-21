@@ -210,6 +210,8 @@ yts_path_json(const ypath *p)
 
 	top = ucl_object_typed_new(UCL_OBJECT);
 	put_str(top, "host", p->host);
+	if (p->has_df_ping && p->df_ping)
+		put(top, "df_ping", ucl_object_frombool(true));
 	PUT_EACH(top, "addresses", p->address, address_of);
 	if (p->source != NULL)
 		put(top, "src", end_of(p->source->has_local, p->source->local,
@@ -240,6 +242,7 @@ yts_path_json(const ypath *p)
 		put_str(o, "interface", p->route->interface);
 		put_str(o, "flags", p->route->flags);
 		PUT_NUM(o, "metric", p->route, metric);
+		PUT_NUM(o, "mtu", p->route, mtu);
 		PUT_NUM(o, "weight", p->route, weight);
 		put(top, "route", o);
 	}

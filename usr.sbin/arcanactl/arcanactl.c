@@ -232,7 +232,7 @@ usage(void)
 	    "    route [keep] delete destination [gateway] [metric n] [name word]\n"
 	    "    route get address\n"
 	    "    traceroute address\n"
-	    "    ping [-c count] [-s size] [-S source] [-F fib] address\n"
+	    "    ping [-D] [-c count] [-s size] [-S source] [-F fib] address\n"
 	    "        ping -F overrides global -F, including -F 0\n"
 	    "    resolvers\n"
 	    "    reboot\n"
@@ -4790,7 +4790,7 @@ severity_of(const char *s)
 }
 
 /*
- * ping [-c count] [-s size] [-S source] [-F fib] address: arcana-
+ * ping [-D] [-c count] [-s size] [-S source] [-F fib] address: arcana-
  * troubleshoot's ping, from the host or with -j a jail.
  */
 static int
@@ -4801,13 +4801,17 @@ cmd_ping(cbl_conn *conn, int argc, char **argv)
 	char		 ebuf[256];
 	long		 pfib;
 	int		 ch, pcount, psize, error;
+	bool		 df = false;
 
 	pcount = psize = -1;
 	pfib = fib_given ? (long)fib : -1;
 	source = NULL;
 	optreset = optind = 1;
-	while ((ch = getopt(argc, argv, "c:F:s:S:")) != -1) {
+	while ((ch = getopt(argc, argv, "Dc:F:s:S:")) != -1) {
 		switch (ch) {
+		case 'D':
+			df = true;
+			break;
 		case 'c':
 			pcount = (int)strtonum(optarg, 1, 10, &e);
 			if (e != NULL)
@@ -4836,7 +4840,7 @@ cmd_ping(cbl_conn *conn, int argc, char **argv)
 		usage();
 	ytold_begin(conn);
 	error = yr_ping(conn, netjail, argv[0], pcount, psize, source, pfib,
-	    &data, ebuf, sizeof(ebuf));
+	    df, &data, ebuf, sizeof(ebuf));
 	return (ydata_out("ping", error, data, ebuf));
 }
 

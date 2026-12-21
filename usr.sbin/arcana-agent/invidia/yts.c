@@ -136,6 +136,7 @@ yts_path_from_json(const char *json, cbl_yarena *a, ypath *out)
 	if ((top = yj_parse(json)) == NULL)
 		return (EINVAL);
 	out->host = yj_str(a, top, "host");
+	out->df_ping = yj_yes(top, "df_ping", &out->has_df_ping);
 	if ((ad = cbl_yarena_alloc(a, (yj_count(ucl_object_lookup(top,
 	    "addresses")) + 1) * sizeof(*ad))) == NULL)
 		goto out;
@@ -186,6 +187,7 @@ yts_path_from_json(const char *json, cbl_yarena *a, ypath *out)
 		rt->destination = yj_str(a, o, "destination");
 		rt->to = yj_str(a, o, "to");
 		YJ_NUM(o, "metric", rt, metric);
+		YJ_NUM(o, "mtu", rt, mtu);
 		YJ_NUM(o, "weight", rt, weight);
 		YJ_NUM(o, "prefixlen", rt, prefix_length);
 		rt->gateway = yj_str(a, o, "gateway");

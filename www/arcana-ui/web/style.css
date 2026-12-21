@@ -5376,6 +5376,20 @@ pre.diff { max-height: 18rem; overflow: auto; font-size: .75rem; }
 .trouble .tsform { display: flex; flex-direction: column; gap: .6rem; max-width: 46rem; }
 .trouble .tsplaces .tsplace { display: flex; flex-wrap: wrap; gap: .2rem .9rem; margin: .2rem 0; }
 .trouble .tsplaces .tsjail { font-size: .85em; opacity: .85; }
+.tsmtu {
+	display: flex;
+	flex-wrap: wrap;
+	gap: .5rem 1rem;
+	padding: .85rem;
+	margin: .8rem 0;
+	border: 1px solid var(--line-2);
+	border-radius: 10px;
+	overflow-wrap: anywhere;
+}
+.tsmtu form { display: flex; flex-wrap: wrap; align-items: end; gap: .6rem; }
+.tsmtu input { width: 7rem; }
+.tsmtu small { flex-basis: 100%; color: var(--dim); }
+.tsmtu output:not(:empty) { font-weight: 600; }
 .tsresolved {
 	display: flex;
 	flex-wrap: wrap;

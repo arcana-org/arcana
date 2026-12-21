@@ -472,6 +472,61 @@ finding(ucl_object_t *arr, const char *sev, const struct place *p,
 	ucl_array_append(arr, o);
 }
 
+/* Only the selected action counts. Older agents can lose the action
+ * string but retain the numbered rule. Never infer NAT64 from a prefix
+ * or a comment on an unrelated rule. */
+static bool
+nat64(const ucl_object_t *walk)
+{
+	const char	*v, *p;
+	char		 word[32];
+
+	if (walk == NULL)
+		return (false);
+	v = str(walk, "verdict");
+	if (v != NULL && strcmp(v, "deny") == 0)
+		return (false);
+	if ((p = str(walk, "text")) != NULL) {
+		p += strspn(p, "0123456789");
+		p += strspn(p, " \t");
+		if (strncmp(p, "set ", 4) == 0)
+			p += 4 + strspn(p + 4, "0123456789 \t");
+		if (strncmp(p, "prob ", 5) == 0)
+			p += 5 + strspn(p + 5, "0123456789. \t");
+		if (strncmp(p, "eaction ", 8) == 0)
+			p += 8;
+		if (sscanf(p, "%31s", word) == 1)
+			v = word;
+	}
+	return (v != NULL && (strcmp(v, "nat64lsn") == 0 ||
+	    strcmp(v, "nat64stl") == 0 || strcmp(v, "nat64clat") == 0 ||
+	    strcmp(v, "nat64") == 0));
+}
+
+/* An upper bound from observed egress links, not a PMTU measurement. */
+static void
+link_mtu(const ucl_object_t *hops, ucl_object_t *end)
+{
+	const ucl_object_t	*h, *least = NULL;
+	ucl_object_iter_t	 it = NULL;
+	int64_t			 n, mtu = 0;
+
+	while ((h = ucl_object_iterate(hops, &it, true)) != NULL) {
+		if (str(h, "nat64") != NULL)
+			continue;
+		n = ucl_object_toint(ucl_object_lookup_path(h, "check.route.mtu"));
+		if (n > 0 && (mtu == 0 || n < mtu)) {
+			least = h;
+			mtu = n;
+		}
+	}
+	if (least != NULL) {
+		put(end, "mtu", ucl_object_fromint(mtu));
+		put_s(end, "mtu_place", str(least, "place"));
+		put_s(end, "mtu_if", str(least, "egress"));
+	}
+}
+
 /*
  * One way followed: from `from` to `to`, a reply or not.  The places
  * passed in order into hops; how it ended into *endp; what each place
@@ -489,7 +544,7 @@ follow(struct tsh *t, const char *from, const char *to, bool reply,
 	const char		*ifn, *gw, *nh, *sev, *what;
 	char			 key[2][300];
 	int			 i, k, next;
-	bool			 blocked;
+	bool			 blocked, translated;
 
 	end = ucl_object_typed_new(UCL_OBJECT);
 	*endp = end;
@@ -584,7 +639,10 @@ follow(struct tsh *t, const char *from, const char *to, bool reply,
 			    "not answer: %s", t->p[i].error);
 			return;
 		}
-		put_s(hop, "egress", str(c, "route.interface"));
+		translated = flag(c, "firewall.on") &&
+		    nat64(ucl_object_lookup_path(c, "firewall.in"));
+		if (!translated)
+			put_s(hop, "egress", str(c, "route.interface"));
 		put(hop, "check", c);
 		ucl_array_append(hops, hop);
 		/* Its findings, the place's name with them.  A reply passing
@@ -593,8 +651,10 @@ follow(struct tsh *t, const char *from, const char *to, bool reply,
 		 * cannot know: those of the firewall are the request's. */
 		blocked = false;
 		it = NULL;
-		while ((f = ucl_object_iterate(ucl_object_lookup(c,
-		    "findings"), &it, true)) != NULL) {
+		/* Legacy ingress matches may still include a reject route
+		 * for the original destination. It no longer applies. */
+		while (!translated && (f = ucl_object_iterate(
+		    ucl_object_lookup(c, "findings"), &it, true)) != NULL) {
 			sev = str(f, "severity");
 			what = str(f, "what");
 			if (sev == NULL || what == NULL || strcmp(sev, "ok") == 0)
@@ -617,6 +677,17 @@ follow(struct tsh *t, const char *from, const char *to, bool reply,
 			put_s(end, "place", place_name(&t->p[i]));
 			put_s(end, "what", reply ? "The reply is stopped here" :
 			    "It is stopped here");
+			return;
+		}
+		if (translated || (flag(c, "firewall.on") &&
+		    nat64(ucl_object_lookup_path(c, "firewall.out")))) {
+			what = "IPFW NAT64 matched. The translated path and "
+			    "mapping state are unverified.";
+			put_s(hop, "nat64", translated ? "ingress" : "egress");
+			put_s(end, "how", "nat64");
+			put_s(end, "place", place_name(&t->p[i]));
+			put_s(end, "what", what);
+			finding(findings, "warn", &t->p[i], "%s", what);
 			return;
 		}
 		if (flag(c, "dst.local")) {
@@ -877,6 +948,7 @@ ts_run(struct task *task)
 	memset(none, 0, sizeof(none));
 	hops = ucl_object_typed_new(UCL_ARRAY);
 	follow(t, t->src, t->dst, false, none, inpath, hops, &end, findings);
+	link_mtu(hops, end);
 	put(top, "hops", hops);
 	put(top, "end", end);
 	/* The reply, when the request got there. */
@@ -885,8 +957,15 @@ ts_run(struct task *task)
 		back = ucl_object_typed_new(UCL_ARRAY);
 		follow(t, t->src, t->dst, true, inpath, passed, back, &bend,
 		    findings);
+		link_mtu(back, bend);
 		put(top, "return", back);
 		put(top, "return_end", bend);
+		/* A partial reply ending at a translation or unresolved
+		 * gateway says nothing about the remaining hops. */
+		if (str(bend, "how") == NULL ||
+		    strcmp(str(bend, "how"), "nat64") == 0 ||
+		    strcmp(str(bend, "how"), "unknown") == 0)
+			goto sort;
 		/* Request and reply by other places: asymmetric. */
 		fwd[0] = ret[0] = '\0';
 		it = NULL;
@@ -920,6 +999,7 @@ ts_run(struct task *task)
 				    "The request passes here, the reply does "
 				    "not: a state made here is never used");
 	}
+sort:
 	/* Worst first: bad, warn, info. */
 	sorted = ucl_object_typed_new(UCL_ARRAY);
 	for (sev = 0; sev < 3; sev++) {

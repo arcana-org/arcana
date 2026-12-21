@@ -3537,7 +3537,7 @@ into
 configuration, run by the base system's local-unbound; checked by
 local-unbound-checkconf first, started or started again, those not
 named stopped.
-.It Cm ping Oo Fl c Ar count Oc Oo Fl s Ar size Oc Oo Fl S Ar source Oc Oo Fl F Ar fib Oc Ar address
+.It Cm ping Op Fl D Oo Fl c Ar count Oc Oo Fl s Ar size Oc Oo Fl S Ar source Oc Oo Fl F Ar fib Oc Ar address
 .Xr ping 8
 of an IPv4 or IPv6 address, numeric,
 .Ar count
@@ -3549,6 +3549,15 @@ and in routing table
 .Ar fib
 .Pq Xr setfib 1
 when given.
+With
+.Fl D ,
+request no fragmentation and require confirmation from the agent.
+For a 1500-byte IP packet with no options or extension headers, use
+.Fl s Cm 1472
+for IPv4 or
+.Fl s Cm 1452
+for IPv6.
+A timeout alone does not establish the path MTU.
 The
 .Fl F
 after

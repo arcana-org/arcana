@@ -931,7 +931,7 @@ int		 do_route_lookup(struct work *, const char *, uint32_t,
 		    struct json_rsp *);
 int		 do_traceroute(struct work *, const char *, struct json_rsp *);
 int		 do_ping(struct work *, const char *, unsigned int, unsigned int,
-		    const char *, bool, unsigned int, struct json_rsp *);
+		    const char *, bool, unsigned int, bool, struct json_rsp *);
 int		 do_resolvers(struct work *, struct json_rsp *);
 
 /* invidia/interfaces.c */

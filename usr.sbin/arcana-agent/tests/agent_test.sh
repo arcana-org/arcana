@@ -6031,6 +6031,17 @@ fw_walk_body()
 {
 	local f="$(atf_get_srcdir)/fwmatch" l
 
+	: > tables
+	for l in nat64lsn nat64clat nat64stl; do
+		for action in "$l" "eaction $l"; do
+			echo "00100 $action demo ip6 from any to 64:ff9b::/96 in" > list
+			echo "65535 deny ip from any to any" >> list
+			atf_check -o inline:"$l 100\n" "$f" list tables in \
+			    src=2001:db8::1 dst=64:ff9b::c000:201 proto=tcp
+			atf_check -o inline:'deny 65535\n' "$f" list tables in \
+			    src=2001:db8::1 dst=2001:db8::2 proto=tcp
+		done
+	done
 	cat > list <<'EOF'
 00100 allow ip from any to any via lo0
 00200 deny ip from any to 127.0.0.0/8
@@ -32943,6 +32954,15 @@ troubleshoot_ping_body()
 echo "ping \$*" >> $(pwd)/ping.log
 for a; do last=\$a; done
 case "\$last" in
+192.0.2.99)
+	echo "frag needed and DF set (MTU 1400)"
+	echo "1 packets transmitted, 0 packets received, 100.0% packet loss"
+	exit 2 ;;
+2001:db8::99)
+	echo "96 bytes from 2001:db8::bad: Packet too big mtu = 1320"
+	echo "new path MTU (1420) is notified"
+	echo "1 packets transmitted, 0 packets received, 100.0% packet loss"
+	exit 2 ;;
 192.0.2.1) cat <<EOP
 PING 192.0.2.1 (192.0.2.1): 56 data bytes
 64 bytes from 192.0.2.1: icmp_seq=0 ttl=63 time=1.234 ms
@@ -33011,6 +33031,14 @@ EOS
 	    "$JGC" -c "$SOCK" ping -c 1 -s 100 -S 2001:db8::9 -F 2 2001:db8::
 	atf_check -o match:'^setfib -F 2 .*/tools/ping -6 -n -c 1 -s 100 -W 1000 -S 2001:db8::9 2001:db8::$' \
 	    cat setfib.log
+	# 1500 bytes on the wire, with different IP header sizes.
+	atf_check -o match:'"dont_fragment": ?true' -o match:'MTU 1400' \
+	    "$JGC" -c "$SOCK" ping -D -c 1 -s 1472 192.0.2.99
+	atf_check -o match:'^ping -4 -D -n -c 1 -s 1472 -W 1000 192.0.2.99$' cat ping.log
+	atf_check -o save:df6 "$JGC" -c "$SOCK" ping -D -c 1 -s 1452 2001:db8::99
+	atf_check -o match:'"dont_fragment": ?true' -o match:'new path MTU .1420.' \
+	    -o not-match:'1320|::bad' cat df6
+	atf_check -o match:'^ping -6 -D -u -v -n -c 1 -s 1452 -W 1000 2001:db8::99$' cat ping.log
 	# No reply: said, not failed.
 	atf_check -o match:'"received": ?0' -o match:'No route to host' \
 	    "$JGC" -c "$SOCK" ping 198.51.100.7

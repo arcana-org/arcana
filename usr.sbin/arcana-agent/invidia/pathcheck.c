@@ -588,6 +588,7 @@ path_check(struct work *w, const char *srcs, const char *dsts,
 	}
 	put_b(c.top, "reply", reply);
 	c.top = ucl_object_typed_new(UCL_OBJECT);
+	put_b(c.top, "df_ping", true);
 	c.findings = ucl_object_typed_new(UCL_ARRAY);
 	gethostname(host, sizeof(host));
 	put_s(c.top, "host", host);
@@ -696,6 +697,13 @@ path_check(struct work *w, const char *srcs, const char *dsts,
 			finding(&c, DROP_SEV(&c), "%s it coming in%s%s: %s",
 			    DROPS(&c), ingress != NULL ? " on " : "", ingress !=
 			    NULL ? ingress : "", where(&c, &rin, &set));
+		/* An ingress translation precedes forwarding and lookup of
+		 * the original destination. Do not predict a post-NAT route. */
+		if (c.fw_on && strncmp(rin.verdict, "nat64", 5) == 0) {
+			finding(&c, "warn", "IPFW NAT64 matched on ingress. "
+			    "The translated route and state are not verified.");
+			goto finish;
+		}
 		if (rin.setfib >= 0) {
 			fib = rin.setfib;
 			k.fib = fib;
@@ -770,6 +778,11 @@ path_check(struct work *w, const char *srcs, const char *dsts,
 		k.state = state;
 		ucl_object_insert_key(fw, walk(&c, &set, &k, &rout), "out", 0,
 		    true);
+		if (c.fw_on && strncmp(rout.verdict, "nat64", 5) == 0) {
+			finding(&c, "warn", "IPFW NAT64 matched on egress. "
+			    "The translated route and state are not verified.");
+			goto finish;
+		}
 		state = state || rout.keep;
 		fwd_note(&c, &rout, &set, "it");
 		if (strcmp(rout.verdict, "deny") == 0)
@@ -851,6 +864,7 @@ path_check(struct work *w, const char *srcs, const char *dsts,
 				    &pout, &set));
 		}
 	}
+finish:
 	ucl_object_insert_key(c.top, fw, "firewall", 0, true);
 	put_i(c.top, "fib", fib);
 	if (ucl_array_size(c.findings) == 0)

@@ -31,7 +31,9 @@ static struct {
 	int		 nplaces;		/* 0: hosts and running VNETs */
 	bool		 busy;
 	unsigned	 asked;		/* the latest ask's number */
-	char		 error[400];
+	char		 error[400], probe[320];
+	unsigned	 bytes;
+	bool		 probing, control;
 	ucl_object_t	*result;
 } ts = { .proto = "tcp" };
 
@@ -78,6 +80,8 @@ ask(void)
 
 	/* Invalidate older responses even if this request fails locally. */
 	ts.asked++;
+	ts.probing = false;
+	ts.probe[0] = '\0';
 	ts.busy = false;
 	if (ts.result != NULL) {
 		ucl_object_unref(ts.result);
@@ -207,7 +211,9 @@ way(struct html *h, const char *title, const ucl_object_t *hops,
 		if (jget(c, "firewall.on") != NULL && !jbool(c, "firewall.on"))
 			h_raw(h, "<span class=\"chip\">no firewall</span>");
 		verdict(h, "in", jget(c, "firewall.in"));
-		if (jbool(c, "dst.local"))
+		if (jstr(hop, "nat64") != NULL)
+			h_raw(h, "<span class=\"chip\">IPFW NAT64</span>");
+		else if (jbool(c, "dst.local"))
 			h_raw(h, "<span class=\"chip good\">here: delivered"
 			    "</span>");
 		else if (jget(c, "route") != NULL) {
@@ -222,7 +228,12 @@ way(struct html *h, const char *title, const ucl_object_t *hops,
 			    0));
 		} else
 			h_raw(h, "<span class=\"chip bad\">no route</span>");
-		verdict(h, "out", jget(c, "firewall.out"));
+		if (jstr(hop, "nat64") == NULL) {
+			if (jint(c, "route.mtu", 0) > 0)
+				h_fmt(h, "<span class=\"chip\">MTU %lld</span>",
+				    (long long)jint(c, "route.mtu", 0));
+			verdict(h, "out", jget(c, "firewall.out"));
+		}
 		if (jstr(hop, "next_hop") != NULL) {
 			const char *basis = jstr(hop, "next_hop_basis");
 
@@ -241,7 +252,9 @@ way(struct html *h, const char *title, const ucl_object_t *hops,
 		h_raw(h, "</pre></details></li>");
 		free(text);
 	}
-	h_fmt(h, "<li class=\"tsend %s\">", h_word(jstr(end, "how"), ""));
+	h_fmt(h, "<li class=\"tsend %s\">",
+	    jstr(end, "how") != NULL && strcmp(jstr(end, "how"), "nat64") == 0 ?
+	    "nat64" : h_word(jstr(end, "how"), ""));
 	h_txt(h, jstr(end, "what"));
 	h_raw(h, "</li></ol>");
 	(void)reply;
@@ -286,7 +299,7 @@ ts_legend(struct html *h, bool reply)
 
 	h_rawf(h, "<ul class=\"glegend\"><li class=\"ts-way\">the way there"
 	    "</li>%s<li class=\"ts-bad\">stopped</li><li class=\"ts-leaves\">"
-	    "leaves the places asked</li><li class=\"box dashed\">did not "
+	    "unverified beyond this hop</li><li class=\"box dashed\">did not "
 	    "answer</li><li class=\"ts-fw good\">its firewall lets it by</li>"
 	    "<li class=\"ts-fw warn\">may</li><li class=\"ts-fw bad\">drops "
 	    "it</li></ul>", reply ? "<li class=\"ts-reply\">the reply</li>" :
@@ -317,7 +330,8 @@ place_node(struct html *h, double x, double y, const ucl_object_t *hop,
 		h_txt(h, jstr(hop, "ingress") != NULL ? jstr(hop, "ingress") :
 		    jbool(c, "src.local") ? "made here" : "?");
 		h_raw(h, " → ");
-		h_txt(h, jbool(c, "dst.local") ? "here" : jstr(hop, "egress") !=
+		h_txt(h, jstr(hop, "nat64") != NULL ? "NAT64" :
+		    jbool(c, "dst.local") ? "here" : jstr(hop, "egress") !=
 		    NULL ? jstr(hop, "egress") : "no route");
 	}
 	h_raw(h, "</text>");
@@ -326,7 +340,8 @@ place_node(struct html *h, double x, double y, const ucl_object_t *hop,
 		    "end\">FIB %lld</text>", TS_BW - 8, (long long)jint(c, "fib",
 		    0));
 	dot(h, 8, TS_BH - 6, "firewall in", jget(c, "firewall.in"));
-	dot(h, 20, TS_BH - 6, "firewall out", jget(c, "firewall.out"));
+	if (jstr(hop, "nat64") == NULL)
+		dot(h, 20, TS_BH - 6, "firewall out", jget(c, "firewall.out"));
 	if (jget(c, "return.symmetric") != NULL && !jbool(c, "return.symmetric"))
 		h_fmt(h, "<text class=\"asym\" x=\"%d\" y=\"%d\" text-anchor=\""
 		    "end\"><title>The reply goes back by another interface "
@@ -410,8 +425,7 @@ path_graph(struct html *h, const ucl_object_t *r)
 		arrow(h, xp, x, y1 + TS_BH / 2, false, i == 0 ? jstr(hop,
 		    "ingress") : NULL, "");
 		place_node(h, x, y1, hop, i == nf - 1 && (strcmp(how, "blocked")
-		    == 0 || strcmp(how, "loop") == 0 || strcmp(how, "unknown")
-		    == 0));
+		    == 0 || strcmp(how, "loop") == 0));
 		xp = x + TS_BW;
 	}
 	if (strcmp(how, "delivered") == 0)
@@ -420,6 +434,9 @@ path_graph(struct html *h, const ucl_object_t *r)
 		arrow(h, xp, xdst, y1 + TS_BH / 2, false, jstr(
 		    ucl_array_find_index(hops, (unsigned)nf - 1), "next_hop"),
 		    "leaves");
+	else if (strcmp(how, "nat64") == 0 || strcmp(how, "unknown") == 0)
+		arrow(h, xp, xdst, y1 + TS_BH / 2, false,
+		    strcmp(how, "nat64") == 0 ? "NAT64" : "?", "leaves");
 	else
 		arrow(h, xp, xp + 24, y1 + TS_BH / 2, false, NULL, "bad");
 	if (nr == 0) {
@@ -437,8 +454,8 @@ path_graph(struct html *h, const ucl_object_t *r)
 		x = TS_X0 + (ncol - 1 - i) * TS_COL;
 		arrow(h, xp, x + TS_BW, y2 + TS_BH / 2, true, i == 0 ? jstr(hop,
 		    "ingress") : NULL, "");
-		place_node(h, x, y2, hop, i == nr - 1 && strcmp(how,
-		    "delivered") != 0 && strcmp(how, "leaves") != 0);
+		place_node(h, x, y2, hop, i == nr - 1 && (strcmp(how,
+		    "blocked") == 0 || strcmp(how, "loop") == 0));
 		xp = x;
 	}
 	if (strcmp(how, "delivered") == 0)
@@ -446,6 +463,9 @@ path_graph(struct html *h, const ucl_object_t *r)
 	else if (strcmp(how, "leaves") == 0)
 		arrow(h, xp, xsrc, y2 + TS_BH / 2, true, jstr(ucl_array_find_index(
 		    ret, (unsigned)nr - 1), "next_hop"), "leaves");
+	else if (strcmp(how, "nat64") == 0 || strcmp(how, "unknown") == 0)
+		arrow(h, xp, xsrc, y2 + TS_BH / 2, true,
+		    strcmp(how, "nat64") == 0 ? "NAT64" : "?", "leaves");
 	else
 		arrow(h, xp, xp - 24, y2 + TS_BH / 2, true, NULL, "bad");
 	h_raw(h, "</svg>");
@@ -483,6 +503,174 @@ resolved(struct html *h, const ucl_object_t *r, bool source)
 		h_raw(h, ">Trace ");
 		h_txt(h, ip);
 		h_raw(h, "</button>");
+	}
+	h_raw(h, "</div>");
+}
+
+static const ucl_object_t *
+origin(void)
+{
+
+	return (ucl_array_find_index(jget(ts.result, "hops"), 0));
+}
+
+static const char *
+probe_limit(void)
+{
+	const ucl_object_t	*h = origin();
+	const char		*dst = jstr(ts.result, "dst");
+	unsigned char		 a[16];
+
+	if (!jbool(h, "check.src.local") || jstr(h, "server") == NULL ||
+	    server_by_id(jstr(h, "server")) == NULL)
+		return ("An agent must own the source address to test PMTUD.");
+	if (!jbool(h, "check.df_ping") || jget(h, "check.fib") == NULL)
+		return ("Update the source agent to 0.352.67 or later to test PMTUD.");
+	if (dst == NULL || jstr(ts.result, "src") == NULL ||
+	    (inet_pton(AF_INET, dst, a) == 1 ? a[0] == 0 || a[0] >= 224 :
+	    inet_pton(AF_INET6, dst, a) != 1 || a[0] == 255 ||
+	    memcmp(a, (unsigned char[16]){ 0 }, 16) == 0))
+		return ("Choose a unicast destination to test PMTUD.");
+	return (NULL);
+}
+
+static void probe_send(bool);
+
+static void
+probe_cb(int status, const ucl_object_t *o, const char *err, void *arg)
+{
+	const ucl_object_t	*n;
+	ucl_object_iter_t	 it = NULL;
+	const char		*s, *why;
+	unsigned		 mtu = 0;
+	bool			 control;
+
+	if ((unsigned)(uintptr_t)arg != ts.asked || !ts.probing)
+		return;
+	control = ts.control;
+	ts.probing = false;
+	if (status != 200 || o == NULL || !jbool(o, "dont-fragment")) {
+		why = err != NULL ? err : "No confirmation of no-fragment mode.";
+		snprintf(ts.probe, sizeof(ts.probe), "Inconclusive. %s", why);
+		return;
+	}
+	if (jint(o, "received", 0) > 0) {
+		if (control) {
+			probe_send(false);
+			return;
+		}
+		snprintf(ts.probe, sizeof(ts.probe), "%u bytes succeeded. "
+		    "The maximum size and ICMP feedback remain unverified.",
+		    ts.bytes);
+		return;
+	}
+	if (control) {
+		snprintf(ts.probe, sizeof(ts.probe), "Inconclusive. No reply "
+		    "to the small control ping. Larger probe skipped.");
+		return;
+	}
+	while ((n = ucl_object_iterate(jget(o, "note"), &it, true)) != NULL) {
+		if ((s = ucl_object_tostring(n)) == NULL)
+			continue;
+		if (strstr(s, "Message too long") != NULL) {
+			snprintf(ts.probe, sizeof(ts.probe), "The source rejected "
+			    "%u bytes locally. No network feedback confirmed.", ts.bytes);
+			return;
+		}
+		if (sscanf(s, "new path MTU (%u)", &mtu) == 1)
+			break;
+		if ((s = strstr(s, "frag needed and DF set")) != NULL &&
+		    sscanf(s, "frag needed and DF set (MTU %u)", &mtu) == 1)
+			break;
+	}
+	if (mtu > 0 && mtu < ts.bytes)
+		snprintf(ts.probe, sizeof(ts.probe), "MTU feedback reported "
+		    "%u bytes for the %u-byte probe.", mtu, ts.bytes);
+	else
+		snprintf(ts.probe, sizeof(ts.probe), "Inconclusive. The control "
+		    "passed but %u bytes got no reply or usable MTU feedback.", ts.bytes);
+}
+
+static void
+probe_send(bool control)
+{
+	const ucl_object_t	*h = origin();
+	const char		*why = probe_limit(), *dst;
+	struct html		 b = { 0 };
+	char			*jail;
+	unsigned		 overhead;
+
+	if (why != NULL) {
+		snprintf(ts.probe, sizeof(ts.probe), "%s", why);
+		return;
+	}
+	dst = jstr(ts.result, "dst");
+	overhead = family(dst) == 6 ? 48 : 28;
+	h_strf(&b, "{\"address\":\"%s\",\"source\":\"%s\",\"fib\":%lld,"
+	    "\"count\":1,\"size\":%u,\"dont-fragment\":true", dst,
+	    jstr(ts.result, "src"), (long long)jint(h, "check.fib", 0),
+	    control ? 56 : ts.bytes - overhead);
+	if (jstr(h, "jail") != NULL) {
+		jail = json_quote(jstr(h, "jail"));
+		h_strf(&b, ",\"jail\":%s", jail);
+		free(jail);
+	}
+	h_raw(&b, "}");
+	ts.probing = true;
+	ts.control = control;
+	snprintf(ts.probe, sizeof(ts.probe), "%s", control ?
+	    "Checking reachability…" :
+	    "Control passed. Testing packet size…");
+	host_yread(server_by_id(jstr(h, "server")),
+	    "arcana-troubleshoot:troubleshoot/ping", b.s, NULL, false,
+	    probe_cb, (void *)(uintptr_t)ts.asked);
+	free(b.s);
+}
+
+static void
+mtu_panel(struct html *h)
+{
+	const char		*why = probe_limit();
+	const ucl_object_t	*e;
+	int			 i;
+
+	h_raw(h, "<div class=\"tsmtu\"><b>Path MTU</b>");
+	for (i = 0; i < 2; i++) {
+		e = jget(ts.result, i ? "return_end" : "end");
+		if (e == NULL)
+			continue;
+		h_raw(h, i ? "<span>Return · " : "<span>Forward · ");
+		if (jint(e, "mtu", 0) > 0) {
+			h_fmt(h, "<b>%lld B</b> at ", (long long)jint(e, "mtu", 0));
+			h_txt(h, jstr(e, "mtu_place"));
+			if (jstr(e, "mtu_if") != NULL) {
+				h_raw(h, " / ");
+				h_txt(h, jstr(e, "mtu_if"));
+			}
+		} else
+			h_raw(h, "MTU unknown");
+		h_raw(h, "</span>");
+	}
+	h_raw(h, "<small>Smallest known egress MTU per direction. "
+	    "Unseen links can have a lower limit.</small>");
+	if (why != NULL)
+		h_txt(h, why);
+	else {
+		h_fmt(h, "<form data-form=\"ts-pmtu\"><label>IP packet size "
+		    "(bytes) <input name=\"bytes\" type=\"number\" min=\"%d\" "
+		    "max=\"9000\" required", family(jstr(ts.result, "dst")) == 6 ?
+		    1280 : 85);
+		h_fmt(h, " value=\"%u\"></label><button class=\"primary\"%s>"
+		    "Test PMTUD</button></form><small>Send a small control ping, "
+		    "then one no-fragment ICMP probe from ", ts.bytes ?
+		    ts.bytes : 1500, ts.probing ? " disabled" : "");
+		h_txt(h, jstr(origin(), "place"));
+		h_raw(h, " to ");
+		h_txt(h, jstr(ts.result, "dst"));
+		h_raw(h, ". ICMP may follow a different path.</small>"
+		    "<output aria-live=\"polite\">");
+		h_txt(h, ts.probe);
+		h_raw(h, "</output>");
 	}
 	h_raw(h, "</div>");
 }
@@ -613,6 +801,7 @@ result(struct html *h)
 		h_raw(h, "</ul>");
 	}
 	path_graph(h, r);
+	mtu_panel(h);
 	way(h, "The way there", jget(r, "hops"), jget(r, "end"), false);
 	if (jget(r, "return") != NULL)
 		way(h, "The way back, the reply's", jget(r, "return"), jget(r,
@@ -634,8 +823,8 @@ view_trouble(struct html *h)
 	h_raw(h, "<p class=\"dim\">Enter IP addresses or hostnames to discover the "
 	    "path across accessible hosts and running VNET jails. Each hop "
 	    "uses the agent's routing and firewall checks. This is a route "
-	    "prediction. The console resolves names locally. No probes are sent. Equal-cost routes may vary "
-	    "by flow.</p>");
+	    "prediction. The console resolves names locally. Only Test PMTUD "
+	    "sends probes. Equal-cost routes may vary by flow.</p>");
 	topo_addr_list(h, "ts-addrs");
 	h_fmt(h, "<form class=\"tsform\" data-form=\"ts-path\" id=\"ts-path\">"
 	    "<div class=\"two\"><label>From<input name=\"src\" required "
@@ -709,6 +898,18 @@ trouble_form(const char *form, const ucl_object_t *f)
 	const ucl_object_t	*v;
 	ucl_object_iter_t	 it;
 
+	if (strcmp(form, "ts-pmtu") == 0) {
+		const char *s = jstr(f, "bytes");
+
+		if (!ts.probing && ts.result != NULL && s != NULL &&
+		    strlen(s) <= 4 && strspn(s, "0123456789") == strlen(s) &&
+		    atoi(s) >= (family(jstr(ts.result, "dst")) == 6 ? 1280 : 85) &&
+		    atoi(s) <= 9000) {
+			ts.bytes = (unsigned)atoi(s);
+			probe_send(true);
+		}
+		return (true);
+	}
 	if (strcmp(form, "ts-path") != 0)
 		return (false);
 	snprintf(ts.src, sizeof(ts.src), "%s", jstr(f, "src") != NULL ?

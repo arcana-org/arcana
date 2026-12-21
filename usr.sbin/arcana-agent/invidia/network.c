@@ -828,13 +828,13 @@ ping_word(const char *line, const char *key)
 int
 do_ping(struct work *w, const char *address, unsigned int count,
     unsigned int size, const char *source, bool has_fib, unsigned int fib,
-    struct json_rsp *rsp)
+    bool df, struct json_rsp *rsp)
 {
 	struct execres	 res;
 	ucl_object_t	*top, *replies, *notes, *o;
 	unsigned char	*json;
 	const char	*ping, *setfib, *v, *e;
-	char		*argv[18], *text, *line, *from;
+	char		*argv[22], *text, *line, *from;
 	uint8_t		 raw[16];
 	double		 a, b, c, d;
 	unsigned int	 tx, rx;
@@ -877,6 +877,14 @@ do_ping(struct work *w, const char *address, unsigned int count,
 	}
 	argv[n++] = (char *)(uintptr_t)ping;
 	argv[n++] = (char *)(uintptr_t)(af == AF_INET ? "-4" : "-6");
+	if (df) {
+		argv[n++] = (char *)(uintptr_t)"-D";
+		if (af == AF_INET6) {
+			/* Request path MTU notifications and print them. */
+			argv[n++] = (char *)(uintptr_t)"-u";
+			argv[n++] = (char *)(uintptr_t)"-v";
+		}
+	}
 	argv[n++] = (char *)(uintptr_t)"-n";
 	argv[n++] = (char *)(uintptr_t)"-c";
 	argv[n++] = wfmt(w, "%u", count);
@@ -903,6 +911,9 @@ do_ping(struct work *w, const char *address, unsigned int count,
 	    false);
 	ucl_object_insert_key(top, ucl_object_fromstring(af == AF_INET ?
 	    "ipv4" : "ipv6"), "family", 0, false);
+	if (df)
+		ucl_object_insert_key(top, ucl_object_frombool(true),
+		    "dont_fragment", 0, false);
 	replies = ucl_object_typed_new(UCL_ARRAY);
 	notes = ucl_object_typed_new(UCL_ARRAY);
 	text = wstrndup(w, res.out != NULL ? res.out : "", res.outlen);
@@ -964,6 +975,14 @@ do_ping(struct work *w, const char *address, unsigned int count,
 			ucl_array_append(replies, o);
 			continue;
 		}
+		/*
+		 * Verbose ping6 also prints unrelated ICMPv6 packets.
+		 * Keep only the kernel notification ping checked against
+		 * this destination, never a raw Packet Too Big report.
+		 */
+		if (df && af == AF_INET6 &&
+		    strncmp(line, "new path MTU (", 14) != 0)
+			continue;
 		ucl_array_append(notes, ucl_object_fromstring(line));
 	}
 	/* What it said on its standard error: no route, a bad source. */

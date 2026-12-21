@@ -239,6 +239,12 @@ module arcana-troubleshoot {
       description
         "Its metric.";
     }
+    leaf mtu {
+      type uint32;
+      units "bytes";
+      description
+        "Smallest known route or outgoing interface MTU in this FIB.";
+    }
     leaf weight {
       type uint32;
       description
@@ -331,6 +337,11 @@ module arcana-troubleshoot {
         }
       }
       output {
+        leaf df-ping {
+          type boolean;
+          description
+            "This agent supports no-fragment ICMP echo tests.";
+        }
         leaf host {
           type string;
           description
@@ -613,6 +624,11 @@ module arcana-troubleshoot {
           description
             "How many requests.";
         }
+        leaf dont-fragment {
+          type boolean;
+          description
+            "Request unfragmented echo packets for a path MTU test.";
+        }
         leaf size {
           type uint16 {
             range "0..8972";
@@ -658,6 +674,11 @@ module arcana-troubleshoot {
           }
           description
             "Which.";
+        }
+        leaf dont-fragment {
+          type boolean;
+          description
+            "The agent requested no fragmentation for this test.";
         }
         leaf transmitted {
           type uint32;

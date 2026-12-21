@@ -2,7 +2,7 @@
   "ietf-sid-file:sid-file": {
     "module-name": "arcana-troubleshoot",
     "module-revision": "2026-10-15",
-    "sid-file-version": 4,
+    "sid-file-version": 5,
     "description": "RFC 9595's experimental range, for now (share/yang/SIDS.md).",
     "dependency-revision": [
       {
@@ -993,6 +993,26 @@
         "namespace": "data",
         "identifier": "/arcana-troubleshoot:troubleshoot/resolvers/output/search",
         "sid": "70692"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/path-check/output/df-ping",
+        "sid": "70693"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/path-check/output/route/mtu",
+        "sid": "70694"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/input/dont-fragment",
+        "sid": "70695"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-troubleshoot:troubleshoot/ping/output/dont-fragment",
+        "sid": "70696"
       }
     ]
   }

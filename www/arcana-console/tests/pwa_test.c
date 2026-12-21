@@ -16194,6 +16194,58 @@ part_trouble(void)
 	    "'path-10.1.0.2-to-10.3.0.2.yaml' && window.arcSaved.text."
 	    "includes('\\nhops:\\n')", 10);
 
+	/* No probes on follow. Only a local source can run both pings. */
+	ATF_CHECK(js_true("!document.querySelector('.tsmtu button')"));
+	put("tools/setfib", "#!/bin/sh\nshift 2\nexec \"$@\"\n");
+	put("tools/ping", "#!/bin/sh\necho \"$*\" >> mtu.log\n"
+	    "case \"$*\" in\n"
+	    "*'-s 1472 '*) echo 'frag needed and DF set (MTU 1400)' ;;\n"
+	    "*'-s 1422 '*) : ;;\n"
+	    "*) echo '1 packets transmitted, 1 packets received, 0.0% packet loss'; exit 0 ;;\n"
+	    "esac\necho '1 packets transmitted, 0 packets received, 100.0% packet loss'\nexit 2\n");
+	ATF_REQUIRE(chmod("tools/setfib", 0755) == 0);
+	ATF_REQUIRE(chmod("tools/ping", 0755) == 0);
+	run("const f = document.querySelector('#ts-path'); "
+	    "f.src.value = '10.1.0.1'; f.dst.value = '10.3.0.2'; "
+	    "f.port.value = '80'; f.requestSubmit()");
+	wait_js("document.querySelector('.tsmtu button') && "
+	    "document.querySelector('.tsmtu').textContent.includes('1400 B')", 15);
+	ATF_CHECK(access("mtu.log", F_OK) != 0);
+	click_when(".tsmtu button", 10);
+	wait_js("document.querySelector('.tsmtu output').textContent."
+	    "includes('feedback reported 1400')", 15);
+	ATF_CHECK(js_true("!document.querySelector('.tsfindings').textContent."
+	    "includes('Asymmetric across the places')"));
+	run("document.querySelector('.tsmtu').scrollIntoView({block:'center'})");
+	shot("trouble-pmtu");
+	run("document.querySelector('.tsmtu input').value = '1450'; "
+	    "document.querySelector('.tsmtu button').click()");
+	wait_js("document.querySelector('.tsmtu output').textContent."
+	    "includes('1450 bytes got no reply')", 15);
+	run("document.querySelector('.tsmtu input').value = '1400'; "
+	    "document.querySelector('.tsmtu button').click()");
+	wait_js("document.querySelector('.tsmtu output').textContent."
+	    "includes('1400 bytes succeeded')", 15);
+	put("tools/ping", "#!/bin/sh\necho \"$*\" >> control.log\n"
+	    "echo '1 packets transmitted, 0 packets received, 100.0% packet loss'\nexit 2\n");
+	ATF_REQUIRE(chmod("tools/ping", 0755) == 0);
+	click_when(".tsmtu button", 10);
+	wait_js("document.querySelector('.tsmtu output').textContent."
+	    "includes('Larger probe skipped')", 15);
+	ATF_CHECK(system("test $(wc -l < control.log) -eq 1 && "
+	    "grep -q -- '-4 -D -n -c 1 -s 56 -W 1000 -S 10.1.0.1 10.3.0.2' control.log") == 0);
+	/* A translation is neither a confirmed drop nor delivery. */
+	put("fw-12.list", "00100 nat64clat demo ip4 from any to 10.3.0.0/24 in\n"
+	    "65535 deny ip from any to any\n");
+	run("document.querySelector('#ts-path').requestSubmit()");
+	wait_js("document.querySelector('.tsend.nat64') && "
+	    "document.querySelector('.tsgraph').textContent.includes('NAT64')", 15);
+	ATF_CHECK(js_true("!document.querySelector('.tsgraph .bad, "
+	    ".tsgraph .blocked, .tsway .bad, .tsverdict.bad') && "
+	    "document.querySelectorAll('ol.tsway').length === 1"));
+	run("document.querySelector('.tsgraph').scrollIntoView({block:'center'})");
+	shot("trouble-nat64");
+	put("fw-12.list", "65535 allow ip from any to any\n");
 	/* The name stays shareable, the result identifies the actual IP. */
 	run("const f = document.querySelector('#ts-path'); "
 	    "f.src.value = '10.1.0.2'; f.dst.value = 'localhost'; "

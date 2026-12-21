@@ -108,7 +108,7 @@ on the wire.
 | 69 900 | 100 | `arcana-log` | `share/yang/arcana-log@2026-10-14.sid` (35 used) |
 | 70 000 | 200 | `ietf-syslog@2025-04-30`, RFC 9742 (no IETF range) | `share/yang/ietf-syslog@2025-04-30.sid` (109 used) |
 | 70 200 | 300 | `arcana-firewall` | `share/yang/arcana-firewall@2026-10-15.sid` (223 used; its rest at 84 700 and 88 000) |
-| 70 500 | 200 | `arcana-troubleshoot` | `share/yang/arcana-troubleshoot@2026-10-15.sid` (157 used) |
+| 70 500 | 200 | `arcana-troubleshoot` | `share/yang/arcana-troubleshoot@2026-10-15.sid` (197 used) |
 | 70 700 | 100 | `arcana-history` | `share/yang/arcana-history@2026-10-15.sid` (100 used; its rest at 80 000) |
 | 70 800 | 400 | `arcana-events` | `share/yang/arcana-events@2026-10-15.sid` (400 used; its rest at 80 100) |
 | 71 200 | 200 | `arcana-bird` | `share/yang/arcana-bird@2026-10-15.sid` (200 used, 170 obsolete with the second range's: the jail augment, the actions' jail input and arcana-bird's jail in its place; its rest at 80 400) |

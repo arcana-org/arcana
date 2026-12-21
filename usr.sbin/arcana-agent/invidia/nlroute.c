@@ -34,6 +34,8 @@
 
 #include <sys/param.h>
 #include <sys/event.h>
+#include <sys/ioctl.h>
+#include <sys/sockio.h>
 #include <sys/queue.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
@@ -675,6 +677,23 @@ route_get(struct rl *c, struct snl_state *ss, const char *address,
 		fprintf(c->out, "\"link#%u\"", r.rta_oif);
 	fprintf(c->out, ",\"fib\":\"%u\",\"interface\":", fib);
 	jstring(c, ifn);
+	/* In the helper's VNET, cap the route MTU by the actual link. */
+	if (r.rta_oif != 0 && !(r.rta_rtflags & (RTF_REJECT | RTF_BLACKHOLE))) {
+		struct ifreq ifr = { 0 };
+		uint32_t mtu = r.rtax_mtu;
+		int s;
+
+		s = socket(dst.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+		if (s >= 0) {
+			strlcpy(ifr.ifr_name, ifn, sizeof(ifr.ifr_name));
+			if (ioctl(s, SIOCGIFMTU, &ifr) == 0 && ifr.ifr_mtu > 0 &&
+			    (mtu == 0 || (uint32_t)ifr.ifr_mtu < mtu))
+				mtu = (uint32_t)ifr.ifr_mtu;
+			close(s);
+		}
+		if (mtu != 0)
+			fprintf(c->out, ",\"mtu\":%u", mtu);
+	}
 	fprintf(c->out, ",\"flags\":\"%s\",\"metric\":%u,\"weight\":%u}\n",
 	    flag_letters(r.rta_rtflags | RTF_UP), r.rta_metric, r.rtax_weight);
 	return (0);

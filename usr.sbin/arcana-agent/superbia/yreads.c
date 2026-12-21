@@ -262,7 +262,8 @@ arcana_troubleshoot_troubleshoot_ping_action(cbl_req *req,
 	}
 	memset(&r, 0, sizeof(r));
 	(void)do_ping(w, addr, in->has_count ? in->count : 3, in->has_size ?
-	    in->size : 56, src, in->has_fib, in->has_fib ? in->fib : 0, &r);
+	    in->size : 56, src, in->has_fib, in->has_fib ? in->fib : 0,
+	    in->has_dont_fragment && in->dont_fragment, &r);
 	return (answer(req, w, root, &r, "arcana-troubleshoot",
 	    "troubleshoot/ping/output", out, a, NULL, false));
 }

@@ -10774,16 +10774,16 @@ ATF_TC_BODY(troubleshoot_vnet, tc)
 #undef IP6
 	put("fake-helper", "#!/bin/sh\ncase \"$3\" in\n"
 	    "route-addrs) cat addrs-$2 2>/dev/null; echo '{\"sysctl\":true,"
-	    "\"forwarding6\":1,\"fw6\":0}' ;;\n"
+	    "\"forwarding6\":1,\"fw6\":1}' ;;\n"
 	    "route-get) case \"$2:$4\" in\n"
 	    "*:2001:db8:1::1) g=link#1; i=em1 ;;\n"
 	    "0:*) g=2001:db8:1::; i=em0 ;;\n"
 	    "11:*) g=fe80::2%epair1a; i=epair1a ;;\n"
-	    "12:*) g=fe80::3%gre3; i=gre3 ;;\n"
+	    "12:*) g=fe80::3%gre3; i=gre3; mtu=1400 ;;\n"
 	    "13:*) g=link#3; i=lo0; flags=UR ;;\n"
 	    "*) exit 0 ;; esac\n"
 	    "printf '{\"gateway\":\"%s\",\"interface\":\"%s\","
-	    "\"flags\":\"%s\"}\\n' \"$g\" \"$i\" \"${flags:-UG}\" ;;\n"
+	    "\"flags\":\"%s\",\"mtu\":%s}\\n' \"$g\" \"$i\" \"${flags:-UG}\" \"${mtu:-1500}\" ;;\n"
 	    "esac\nexit 0\n");
 	ATF_REQUIRE(chmod("fake-helper", 0755) == 0);
 	rc_act(TP, body, &r);
@@ -10798,6 +10798,28 @@ ATF_TC_BODY(troubleshoot_vnet, tc)
 	ATF_CHECK_STREQ("point-to-point", jstr(&r, "hops.2.next_hop_basis"));
 	ATF_CHECK_STREQ("blocked", jstr(&r, "end.how"));
 	resp_free(&r);
+
+	put("fw-13.list", "00100 nat64lsn demo ip6 from any to "
+	    "2001:db8:ff::/96 in\n65535 deny ip from any to any\n");
+	rc_act(TP, body, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE_MSG(jstr(&r, "hops.3.nat64") != NULL, "%.8000s", r.body);
+	ATF_CHECK_STREQ("ingress", jstr(&r, "hops.3.nat64"));
+	ATF_CHECK_STREQ("nat64", jstr(&r, "end.how"));
+	ATF_CHECK_STREQ("gre3", jstr(&r, "end.mtu_if"));
+	ATF_CHECK(strstr(r.body, "\"mtu\":1400") != NULL);
+	ATF_CHECK(jstr(&r, "return_end.how") == NULL);
+	ATF_CHECK(jstr(&r, "hops.3.egress") == NULL);
+	ATF_CHECK(strstr(r.body, "\"severity\":\"bad\"") == NULL);
+	resp_free(&r);
+	put("fw-13.list", "00050 deny ip6 from any to any in // nat64lsn\n"
+	    "00100 nat64lsn demo ip6 from any to 2001:db8:ff::/96 in\n");
+	rc_act(TP, body, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("blocked", jstr(&r, "end.how"));
+	ATF_CHECK(jstr(&r, "hops.3.nat64") == NULL);
+	resp_free(&r);
+	put("fw-13.list", "");
 
 	/* Without the numbered addresses neither tunnel can be chosen. */
 	put("addrs-13", "{\"address\":\"fe80::3\",\"interface\":\"gre0\"}\n"

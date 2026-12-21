@@ -76,7 +76,7 @@ int	yr_crashes(cbl_conn *conn, const char *const *words, size_t n,
 int	yr_dumps(cbl_conn *conn, ucl_object_t **data, char *err,
 	    size_t errlen);
 int	yr_ping(cbl_conn *conn, const char *jail, const char *address,
-	    int count, int size, const char *source, long fib,
+	    int count, int size, const char *source, long fib, bool df,
 	    ucl_object_t **data, char *err, size_t errlen);
 int	yr_resolvers(cbl_conn *conn, const char *jail, ucl_object_t **data,
 	    char *err, size_t errlen);

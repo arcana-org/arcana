@@ -695,12 +695,14 @@ yr_dumps(cbl_conn *conn, ucl_object_t **data, char *err, size_t errlen)
 
 int
 yr_ping(cbl_conn *conn, const char *jail, const char *address, int count,
-    int size, const char *source, long fib, ucl_object_t **data, char *err,
-    size_t errlen)
+    int size, const char *source, long fib, bool df, ucl_object_t **data,
+    char *err, size_t errlen)
 {
 	struct arcana_troubleshoot_troubleshoot_ping_input	in;
+	int error;
 
 	memset(&in, 0, sizeof(in));
+	in.has_dont_fragment = in.dont_fragment = df;
 	in.has_address = true;
 	YR_ADDRESS(in.address, address);
 	if ((in.has_count = count > 0))
@@ -712,9 +714,17 @@ yr_ping(cbl_conn *conn, const char *jail, const char *address, int count,
 	if ((in.has_fib = fib >= 0))
 		in.fib = (uint32_t)fib;
 	in.jail = jail != NULL && jail[0] != '\0' ? jail : NULL;
-	return (flat_call(conn, "arcana-troubleshoot", "troubleshoot", "ping",
+	error = flat_call(conn, "arcana-troubleshoot", "troubleshoot", "ping",
 	    &in, sizeof(struct arcana_troubleshoot_troubleshoot_ping_output),
-	    NULL, data, err, errlen));
+	    NULL, data, err, errlen);
+	if (error == 0 && df && !ucl_object_toboolean(ucl_object_lookup(*data,
+	    "dont_fragment"))) {
+		ucl_object_unref(*data);
+		*data = NULL;
+		snprintf(err, errlen, "agent did not confirm no fragmentation");
+		return (EOPNOTSUPP);
+	}
+	return (error);
 }
 
 int
