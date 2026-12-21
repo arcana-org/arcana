@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include "agent.h"
+#include "luxuria/bhyve.h"
 
 #define	STOPPING	"not done: arcana-agent is stopping"
 #define	RESTART_WAIT	10	/* s, for service(8) to stop the daemon */
@@ -598,6 +599,8 @@ check_spec(const struct arc_job_spec *sp, int *error)
 		return (ssh_check(sp));
 	case ARC_JOB_KIND_POUDRIERE:
 		return (poudriere_check(sp));
+	case ARC_JOB_KIND_BHYVE:
+		return (bhyve_check(sp));
 	case ARC_JOB_KIND_CLAMAV:
 		return (clamav_check(sp));
 	case ARC_JOB_KIND_SURICATA:
@@ -844,6 +847,11 @@ static const char *
 developer_refusal(cbl_req *req, const struct arc_job_spec *spec, int *error)
 {
 
+	if ((spec->kind == ARC_JOB_KIND_BHYVE || poudriere_image_job(spec)) &&
+	    clearance(req) < CLEAR_ADMIN) {
+		*error = EACCES;
+		return ("image and bhyve jobs require a host administrator");
+	}
 	if ((spec->kind == ARC_JOB_KIND_FREEBSD_BUILD ||
 	    spec->kind == ARC_JOB_KIND_NETPERF ||
 	    (spec->kind == ARC_JOB_KIND_RUN_TEST_PROFILE &&

@@ -35,6 +35,7 @@
 
 #include "agent.h"
 #include "collect.h"
+#include "../luxuria/bhyve.h"
 #include "../luxuria/ipsec_route.h"
 
 #define	SERVICE_VARS_MAX	40	/* safe service changes in a jail */
@@ -302,6 +303,9 @@ title_words(const struct arc_job_spec *sp)
 		break;
 	case ARC_JOB_KIND_POUDRIERE:
 		rc = (t = poudriere_title(sp)) != NULL ? 0 : -1;
+		break;
+	case ARC_JOB_KIND_BHYVE:
+		rc = (t = bhyve_title(sp)) != NULL ? 0 : -1;
 		break;
 	case ARC_JOB_KIND_CLAMAV:
 		rc = (t = clamav_title(sp)) != NULL ? 0 : -1;
@@ -2369,6 +2373,10 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 		ok = scope_enter_jail(w, sp->jail, &error, false) == 0 &&
 		    do_poudriere_job(w, sp, &error) == 0;
 		break;
+	case ARC_JOB_KIND_BHYVE:
+		error = NULL;
+		ok = do_bhyve_job(w, sp, &error) == 0;
+		break;
 	case ARC_JOB_KIND_CLAMAV:
 		error = NULL;
 		ok = do_clamav_job(w, sp, &error) == 0;
@@ -2667,6 +2675,14 @@ run_kind(struct qjob *j, struct work *w, bool *heldp, const char **errorp)
 	return (ok);
 }
 
+bool
+poudriere_image_job(const struct arc_job_spec *sp)
+{
+
+	return (sp->kind == ARC_JOB_KIND_POUDRIERE && sp->verb != NULL &&
+	    strcmp(sp->verb, "image") == 0);
+}
+
 static bool
 developer_lane(const struct arc_job_spec *sp)
 {
@@ -2800,8 +2816,8 @@ run(struct qjob *j, bool no_change_lock)
 	}
 	/* Cancelled at work: said so, whatever the program said. */
 	if (!ok && j->w.cancel)
-		error = developer_lane(sp) ? "cancelled while at work" :
-		    "cancelled while at work: pkg was stopped";
+		error = pkg_lane(sp) ? "cancelled while at work: pkg was stopped" :
+		    "cancelled while at work";
 	step_end(&j->w, root, ok, NULL);
 	exec_set_job(0, 0, NULL);
 
@@ -3368,6 +3384,20 @@ jobs_live(uint64_t id, int step, const char **whyp)
 	return (l);
 }
 
+/* Once publication starts, a cancellation cannot undo the image. */
+bool
+jobs_image_publish(struct work *w)
+{
+	bool	go;
+
+	pthread_mutex_lock(&jobs_lock);
+	go = !w->cancel;
+	if (go)
+		w->image_publishing = true;
+	pthread_mutex_unlock(&jobs_lock);
+	return (go);
+}
+
 /*
  * Take a queued job out of the queue; a safe change waiting to be
  * confirmed is undone now, as it would be when its timer runs out.
@@ -3375,7 +3405,7 @@ jobs_live(uint64_t id, int step, const char **whyp)
  * a change stopped half way being what would not be safe.
  */
 const struct arc_job *
-jobs_cancel(struct work *w, uint64_t id, const char **errp)
+jobs_cancel(struct work *w, uint64_t id, bool admin, const char **errp)
 {
 	struct arc_job	*o;
 	struct qjob	*j;
@@ -3386,6 +3416,11 @@ jobs_cancel(struct work *w, uint64_t id, const char **errp)
 	TAILQ_FOREACH(j, &jobs, link) {
 		if (j->id != id)
 			continue;
+		if ((j->spec.kind == ARC_JOB_KIND_BHYVE ||
+		    poudriere_image_job(&j->spec)) && !admin) {
+			*errp = "image and bhyve jobs require a host administrator";
+			break;
+		}
 		if (j->state == ARC_JOB_STATE_UNCONFIRMED) {
 			j->rejected = true;
 			pthread_cond_broadcast(&confirm_cv);
@@ -3393,10 +3428,14 @@ jobs_cancel(struct work *w, uint64_t id, const char **errp)
 			fill(w, o, j);
 			break;
 		}
-		/* Watched package, build and benchmark processes support
-		 * cancellation. A build only leaves its object files behind. */
+		/* Watched package, build, benchmark and image jobs support
+		 * cancellation. */
 		if (j->state == ARC_JOB_STATE_RUNNING && (pkg_lane(&j->spec) ||
-		    developer_lane(&j->spec))) {
+		    developer_lane(&j->spec) || poudriere_image_job(&j->spec))) {
+			if (j->w.image_publishing) {
+				*errp = "the image is being published";
+				break;
+			}
 			j->w.cancel = true;
 			o = wcalloc(w, 1, sizeof(*o));
 			fill(w, o, j);
@@ -3569,6 +3608,11 @@ dry_refusal(struct work *w, const struct arc_job_spec *sp, bool undo)
 		/* A vhid set by the helper, an address by ifconfig, rc.conf
 		 * by sysrc: each said; their undo the same. */
 		return (NULL);
+	case ARC_JOB_KIND_POUDRIERE:
+		if (!undo && poudriere_image_job(sp))
+			return (NULL);
+		break;
+	case ARC_JOB_KIND_BHYVE:
 	case ARC_JOB_KIND_BOOT_ENVIRONMENT:
 		if (!undo)
 			return (NULL);

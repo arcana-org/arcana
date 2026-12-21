@@ -5168,6 +5168,7 @@ spec_from_json(const ucl_object_t *o, struct arc_job_spec *sp)
 	case ARC_JOB_KIND_SSH:
 	case ARC_JOB_KIND_CARP:
 	case ARC_JOB_KIND_POUDRIERE:
+	case ARC_JOB_KIND_BHYVE:
 	case ARC_JOB_KIND_CLAMAV:
 	case ARC_JOB_KIND_SURICATA:
 	case ARC_JOB_KIND_NFS:

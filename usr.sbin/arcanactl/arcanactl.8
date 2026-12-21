@@ -3,7 +3,7 @@
 .\"
 .\" Copyright (c) 2026 Pouria Mousavizadeh Tehrani <pouria@FreeBSD.org>
 .\"
-.Dd December 18, 2026
+.Dd December 21, 2026
 .Dt ARCANACTL 8
 .Os
 .Sh NAME
@@ -160,12 +160,18 @@ Only
 .Cm ipsec route-load , ipsec route-initiate , ipsec route-stop ,
 .Cm ipsec route-unload , ipsec route-address , ipsec route-unaddress ,
 .Cm ipsec route-retire ,
-.Cm zfs snapshot , zfs destroy , zpool scrub , zpool scrub-stop
-and
+.Cm zfs snapshot , zfs destroy , zpool scrub , zpool scrub-stop ,
+.Cm poudriere image ,
+the mutating
+.Cm bhyve
+verbs, and
 .Cm job-cancel
 are taken; pkg's repository is then named, not asked.
 The agent refuses a kind of job whose work cannot be said
 without doing it.
+Inspect the
+.Dq would fail
+notes in a successful preview response for preflight refusals.
 .It Fl q
 Queue the change as a job; see the end of the command list.
 .It Fl s
@@ -839,7 +845,7 @@ it is added to
 to be loaded at boot, and with
 .Cm forget
 taken out of it: neither loads nor unloads it now.
-.It Cm poudriere Oo Cm list | Cm show-options Ar key Ns = Ns Ar value ... | Cm make-conf Ar name Ns | Ns Cm - Ar file Ns | Ns Cm - | Ar verb Oo Ar key Ns = Ns Ar value ... Oc Oc
+.It Cm poudriere Oo Cm list | Cm images | Cm show-options Ar key Ns = Ns Ar value ... | Cm make-conf Ar name Ns | Ns Cm - Ar file Ns | Ns Cm - | Ar verb Oo Ar key Ns = Ns Ar value ... Oc Oc
 .Xr poudriere 8 ,
 the package builder of the host or of a jail, a plugin:
 .Cm list
@@ -949,6 +955,55 @@ parameters to set
 .Pq children.max, enforce_statfs below 2, allow.mount and its devfs, nullfs, procfs and fdescfs, tmpfs or zfs where poudriere.conf uses them, allow.chflags, allow.raw_sockets, allow.socket_af, allow.sysvipc ;
 the list says it as
 .Li jail_unfit .
+.Pp
+.Cm poudriere image jail= Ns Ar build-jail Cm name= Ns Ar image Cm size= Ns Ar gib
+queues a build of a FreeBSD amd64 disk with GPT and UEFI boot files.
+.Ar build-jail
+is a registered Poudriere build jail on the agent host.
+.Ar gib
+is an integer from 1 to 16.
+The image job requires host administrator clearance.
+A successful job publishes the named image with its build jail,
+FreeBSD version, logical size and SHA-256 checksum.
+Use
+.Fl q
+to enqueue a build and
+.Cm job -w Ar id
+to wait for the reported job number.
+.Cm poudriere images
+reads the host's published images through arcana-builder's
+.Ic images
+action.
+Both commands operate on the host.
+.It Cm bhyve Oo Cm list | Cm status | Ar verb Ar key Ns = Ns Ar value ... Oc
+Manage FreeBSD guests on the agent host.
+The default,
+.Cm list ,
+and
+.Cm status
+read the managed guests through arcana-builder's
+.Ic bhyve
+action.
+.Cm create name= Ns Ar vm Cm image= Ns Ar image Cm cpus= Ns Ar n Cm memory= Ns Ar mib
+copies a published image to a private disk and keeps the guest stopped.
+Use 1 to 4 vCPUs and 256 to 4096 MiB of memory.
+.Cm start name= Ns Ar vm
+starts the guest with UEFI firmware and a serial console.
+.Cm status
+reports whether the guest is running and separately whether the
+serial console has shown boot completion.
+.Cm stop name= Ns Ar vm
+powers off a verified running guest by stopping its monitor.
+.Cm remove name= Ns Ar vm
+deletes a verified stopped guest and its private disk.
+These changes require host administrator clearance and support
+.Fl n
+and
+.Fl q .
+The guest has no network interface and starts only on request.
+See
+.Xr arcana-agent 8
+for host prerequisites.
 .It Cm crashes Op Cm backtrace Ar core Op Ar program
 The cores the kernel dumped where
 .Va kern.corefile
@@ -3241,6 +3296,9 @@ Take a job that has not started out of the queue, or request rollback of
 a safe change waiting for confirmation, with its
 .Ic cancel
 action.
+An active
+.Cm poudriere image
+job can also be cancelled before publication begins.
 .It Cm job-follow Ar id step
 What a program of a job writes, the job's step
 .Ar step

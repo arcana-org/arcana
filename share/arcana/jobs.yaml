@@ -486,7 +486,7 @@ kinds:
     title: poudriere's build jails, ports trees and builds
     needs: verb
     uses: jail args text
-    values: verb=jail-create|jail-update|jail-delete|ports-create|ports-update|ports-delete|bulk|stop|make-conf|conf|options|repo-edit|repo-remove
+    values: verb=jail-create|jail-update|jail-delete|ports-create|ports-update|ports-delete|bulk|stop|make-conf|conf|options|repo-edit|repo-remove|image
     destroys: verb=jail-delete|ports-delete|repo-edit|repo-remove
   - kind: clamav
     title: freshclam's mirrors of ClamAV's signatures
@@ -589,3 +589,9 @@ kinds:
     title: Build FreeBSD world, kernel and base packages from /usr/src
     needs: kernconf
     uses: parallelism
+  - kind: bhyve
+    title: An Arcana-managed FreeBSD guest
+    needs: verb args
+    host: Managed bhyve guests belong to the host.
+    values: verb=create|start|stop|remove
+    destroys: verb=stop|remove

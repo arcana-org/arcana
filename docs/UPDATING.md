@@ -12,6 +12,82 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Agent 0.352.66 and Console 0.495.56
+
+### Poudriere images and bhyve guests
+
+Update the agent and `arcanactl` together to use the new job and
+inventory operations. On the target amd64 FreeBSD host, provision
+Poudriere with a registered FreeBSD amd64 build jail and the host
+permissions needed by its `image -t usb` command. For guest execution
+the host needs hardware virtualization, a FreeBSD `bhyve` with `-M`
+support, and `vmm` available to the agent. Place trusted bhyve UEFI
+firmware at `/usr/local/share/uefi-firmware/BHYVE_UEFI.fd`. Budget space
+for Poudriere's working files, the published image and each guest disk.
+The build jail needs an amd64 kernel, UEFI loader and GPT boot files.
+Poudriere uses the base image utilities and its configured storage.
+The private `builder-images/host` registry and `vms` directory sit
+beside the agent's history configuration. Image builds and guest
+changes require host administrator clearance. A deliberately jailed
+agent needs `allow.vmm` and a private devfs ruleset exposing
+`vmmctl`, the parent directories and its own `vmm/arcana-bhyve-*`
+and `vmm.io/arcana-bhyve-*` instances. Keep PCI passthrough off.
+The agent's jail configuration is separate from the CLI's `-j`
+request scope.
+
+For a registered build jail named `amd64-build`, preview the image job
+and queue it. Use the job number printed by the queue command in place
+of `JOB_ID`, then confirm the image is listed. A preview can return
+success with a `would fail` note. Resolve that preflight finding
+before queuing the job. Use `arcanactl job-cancel JOB_ID` if you need
+to stop an image job before publication begins.
+
+```sh
+arcanactl -n poudriere image jail=amd64-build name=lab-image size=4
+arcanactl -q poudriere image jail=amd64-build name=lab-image size=4
+arcanactl job -w JOB_ID
+arcanactl poudriere images
+```
+
+The size is in GiB. `jail=` selects a Poudriere build jail. Run the
+commands against the host agent without `-j`. Create the guest with
+512 MiB of memory and one vCPU, start it and check its status. The
+agent supports up to eight guests, with 1–4 vCPUs and 256–4096 MiB of
+memory per guest.
+
+```sh
+arcanactl -n bhyve create name=lab-vm image=lab-image cpus=1 memory=512
+arcanactl bhyve create name=lab-vm image=lab-image cpus=1 memory=512
+arcanactl -n bhyve start name=lab-vm
+arcanactl bhyve start name=lab-vm
+arcanactl bhyve status
+```
+
+The guest uses a private copy of the published disk and has no network
+interface. Running state reflects observation of the monitor and VMM
+instance. Check for `booted: true` to confirm that Arcana saw the
+FreeBSD/amd64 banner and login prompt. Use an image with serial console
+output and a `ttyu0` getty, such as the default `onifconsole` setup
+when the guest uses the serial console. An agent restart can
+rediscover a supervised guest.
+
+The agent refuses changes if it cannot verify the ownership record,
+disk or monitor. Have a host administrator compare the private record
+and disk with the observed monitor and VMM instance before choosing
+a recovery action. Preserve the disk and any running instance while
+ownership is uncertain.
+
+To retire the guest, stop it and remove it. Stop is a hard power-off.
+Remove deletes the guest disk. The image remains available for other
+guests.
+
+```sh
+arcanactl -n bhyve stop name=lab-vm
+arcanactl bhyve stop name=lab-vm
+arcanactl -n bhyve remove name=lab-vm
+arcanactl bhyve remove name=lab-vm
+```
+
 ## Console 0.495.55
 
 Set `event_syslog = true;` in the Console's `web.conf` to send a local

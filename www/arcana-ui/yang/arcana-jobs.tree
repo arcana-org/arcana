@@ -470,9 +470,13 @@ module: arcana-jobs
     |  |     |  |     +---w verb    enumeration
     |  |     |  |     +---w args*   string
     |  |     |  +--:(freebsd-build)
-    |  |     |     +---w freebsd-build!
-    |  |     |        +---w kernconf       string
-    |  |     |        +---w parallelism?   uint32
+    |  |     |  |  +---w freebsd-build!
+    |  |     |  |     +---w kernconf       string
+    |  |     |  |     +---w parallelism?   uint32
+    |  |     |  +--:(bhyve)
+    |  |     |     +---w bhyve!
+    |  |     |        +---w verb    enumeration
+    |  |     |        +---w args*   string
     |  |     +---w safe?        boolean
     |  |     +---w safe-wait?   uint32
     |  +--ro output
@@ -891,9 +895,13 @@ module: arcana-jobs
        |  |  |  |     +---w verb    enumeration
        |  |  |  |     +---w args*   string
        |  |  |  +--:(freebsd-build)
-       |  |  |     +---w freebsd-build!
-       |  |  |        +---w kernconf       string
-       |  |  |        +---w parallelism?   uint32
+       |  |  |  |  +---w freebsd-build!
+       |  |  |  |     +---w kernconf       string
+       |  |  |  |     +---w parallelism?   uint32
+       |  |  |  +--:(bhyve)
+       |  |  |     +---w bhyve!
+       |  |  |        +---w verb    enumeration
+       |  |  |        +---w args*   string
        |  |  +---w safe?        boolean
        |  |  +---w safe-wait?   uint32
        |  +---w undo?     uint64

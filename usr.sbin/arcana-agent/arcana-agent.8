@@ -3,7 +3,7 @@
 .\"
 .\" Copyright (c) 2026 Pouria Mousavizadeh Tehrani <pouria@FreeBSD.org>
 .\"
-.Dd December 18, 2026
+.Dd December 21, 2026
 .Dt ARCANA-AGENT 8
 .Os
 .Sh NAME
@@ -858,6 +858,19 @@ run as
 .Xr make 1 ;
 the poudriere job makes, updates and deletes jails and trees, sets a
 port's options and builds ports.
+Its
+.Cm image
+verb builds a FreeBSD amd64 raw GPT image with Poudriere's
+.Cm usb
+image type from a build jail registered on the host.
+The image job requires host administrator clearance.
+Allow space for Poudriere's workspace and the output image.
+The image is published only after validation and checksumming.
+.Pa builder-images/host/ Ns Ar image
+beside the history configuration holds the disk and its metadata, read
+by arcana-builder's
+.Ic images
+action.
 A jail or tree made or updated, and a build, take longer than a job
 should hold the queue: the job starts poudriere under a waiter of its
 own and ends, the run going on after it
@@ -2298,6 +2311,48 @@ Given a job waiting to be confirmed instead, it says what undoing it
 would do now, the job held while it does and left as it was, neither
 confirmed nor cancelled.
 Its rights are submit's.
+.Sh MANAGED BHYVE GUESTS
+The
+.Cm bhyve
+job manages guests on an amd64 FreeBSD host with virtualization
+support,
+.Xr bhyve 8
+with
+.Fl M ,
+and available
+.Xr vmm 4
+devices.
+The changes require host administrator clearance.
+The agent needs access to those devices and the administrator-owned
+firmware at
+.Pa /usr/local/share/uefi-firmware/BHYVE_UEFI.fd .
+.Pp
+Each guest has its own writable disk, copied from a published image.
+Arcana keeps the disk, ownership record and bounded serial log in
+.Pa vms/ Ns Ar name
+beside the history configuration, and supervises a started guest
+outside the agent process so the guest can outlive an agent restart.
+This facility supports up to eight managed guests, each with 1 to 4
+vCPUs and 256 to 4096 MiB of memory.
+It attaches a serial console and a local disk.
+The
+.Ic bhyve
+action of arcana-builder reads the managed guests and reports observed
+runtime state and serial boot evidence.
+Use an amd64 FreeBSD image configured for a serial console and a
+.Xr getty 8
+on
+.Pa ttyu0
+that prints the FreeBSD/amd64 banner and login prompt.
+The agent refuses operations whose target guest cannot be verified.
+A host administrator should verify the ownership record, disk and
+monitor against the host's VMM state before attempting recovery.
+Stopping a guest is a hard power-off.
+Removing a stopped guest deletes its private disk.
+.Pp
+Use
+.Xr arcanactl 8
+to preview, queue and inspect these jobs.
 .Sh DEVELOPER BUILDS AND BENCHMARKS
 With Developer Mode enabled, a host administrator may submit a
 .Li freebsd-build

@@ -202,6 +202,9 @@ submodule arcana-jobs-kinds {
       enum boot-environment {
         value 59;
       }
+      enum bhyve {
+        value 60;
+      }
     }
     description
       "A kind of job, by its number in arcana.yaml's job-kind.";
@@ -1829,6 +1832,7 @@ submodule arcana-jobs-kinds {
               enum options;
               enum repo-edit;
               enum repo-remove;
+              enum image;
             }
             mandatory true;
             description
@@ -2510,6 +2514,31 @@ submodule arcana-jobs-kinds {
             type uint32;
             description
               "Parallel make jobs";
+          }
+        }
+      }
+      case bhyve {
+        container bhyve {
+          presence
+            "This kind of job.";
+          description
+            "An Arcana-managed FreeBSD guest (destroys: verb=stop|remove)";
+          leaf verb {
+            type enumeration {
+              enum create;
+              enum start;
+              enum stop;
+              enum remove;
+            }
+            mandatory true;
+            description
+              "Verb";
+          }
+          leaf-list args {
+            type string;
+            ordered-by user;
+            description
+              "Arguments";
           }
         }
       }

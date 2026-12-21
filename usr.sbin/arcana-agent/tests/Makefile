@@ -3,7 +3,9 @@
 TESTSDIR=	${TESTSBASE}/arcana/arcana-agent
 ATF_TESTS_SH=	agent_test \
 		agent_tls_test \
-		agent_root_test
+		agent_root_test \
+		pd_image_test \
+		bhyve_test
 
 # Exercise the real snapshot reader with a full history and no probe sockets.
 ATF_TESTS_C=	monitor_test

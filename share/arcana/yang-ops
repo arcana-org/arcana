@@ -103,6 +103,8 @@ steps	arcana-jobs@2026-10-14
 ssh	arcana-sshd@2026-10-15
 builder	arcana-builder@2026-10-17
 builder-options	arcana-builder@2026-10-17
+builder-images	arcana-builder@2026-10-17
+bhyve	arcana-builder@2026-10-17
 notify	arcana-notify@2026-10-17
 # monitors: arcana-probe's read of the admin's monitors; the reads below
 # each an action of a module of their own, its nodes named as the

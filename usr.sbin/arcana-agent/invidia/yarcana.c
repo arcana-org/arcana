@@ -456,7 +456,8 @@ job_action(cbl_req *req, const struct cbl_bytes *target, bool confirm,
 		return (ENOMEM);
 	e = NULL;
 	j = confirm ? jobs_confirm(w, *(const uint64_t *)k[0], &e) :
-	    jobs_cancel(w, *(const uint64_t *)k[0], &e);
+	    jobs_cancel(w, *(const uint64_t *)k[0], clearance(req) >= CLEAR_ADMIN,
+	    &e);
 	if (j == NULL)
 		return (said(req, e));
 	/* job-state's values are the operation's. */

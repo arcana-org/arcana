@@ -62,6 +62,10 @@ int	yr_sshd(cbl_conn *conn, const char *jail, ucl_object_t **data,
 	    char *err, size_t errlen);
 int	yr_builder(cbl_conn *conn, const char *jail, ucl_object_t **data,
 	    char *err, size_t errlen);
+int	yr_builder_images(cbl_conn *conn, ucl_object_t **data, char *err,
+	    size_t errlen);
+int	yr_builder_bhyve(cbl_conn *conn, ucl_object_t **data, char *err,
+	    size_t errlen);
 int	yr_port_options(cbl_conn *conn, const char *jail,
 	    const char *const *words, size_t n, ucl_object_t **data,
 	    char *err, size_t errlen);

@@ -1,5 +1,26 @@
 module: arcana-builder
   +--ro builder
+     +---x images
+     |  +--ro output
+     |     +--ro image* [name]
+     |        +--ro name       string
+     |        +--ro jail?      string
+     |        +--ro version?   string
+     |        +--ro arch?      string
+     |        +--ro size?      uint8
+     |        +--ro bytes?     uint64
+     |        +--ro sha256?    string
+     |        +--ro state?     string
+     +---x bhyve
+     |  +--ro output
+     |     +--ro vm* [name]
+     |        +--ro name          string
+     |        +--ro image?        string
+     |        +--ro cpus?         uint8
+     |        +--ro memory?       uint16
+     |        +--ro state?        enumeration
+     |        +--ro booted?       boolean
+     |        +--ro disk-bytes?   uint64
      +---x read
      |  +---w input
      |  |  +---w host-jail?   string

@@ -2,7 +2,7 @@
   "ietf-sid-file:sid-file": {
     "module-name": "arcana-builder",
     "module-revision": "2026-10-17",
-    "sid-file-version": 1,
+    "sid-file-version": 2,
     "description": "RFC 9595's experimental range, for now (share/yang/SIDS.md).",
     "dependency-revision": [
       {
@@ -15,6 +15,10 @@
       }
     ],
     "assignment-range": [
+      {
+        "entry-point": "97430",
+        "size": "40"
+      },
       {
         "entry-point": "72400",
         "size": "200"
@@ -1007,6 +1011,121 @@
         "namespace": "data",
         "identifier": "/arcana-builder:builder/read/output/run/title",
         "sid": "72581"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-builder:builder/bhyve",
+        "sid": "97430"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-builder:builder/bhyve/input",
+        "sid": "97431"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-builder:builder/bhyve/output",
+        "sid": "97432"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-builder:builder/bhyve/output/vm",
+        "sid": "97433"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-builder:builder/bhyve/output/vm/booted",
+        "sid": "97434"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-builder:builder/bhyve/output/vm/cpus",
+        "sid": "97435"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-builder:builder/bhyve/output/vm/disk-bytes",
+        "sid": "97436"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-builder:builder/bhyve/output/vm/image",
+        "sid": "97437"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-builder:builder/bhyve/output/vm/memory",
+        "sid": "97438"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-builder:builder/bhyve/output/vm/name",
+        "sid": "97439"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-builder:builder/bhyve/output/vm/state",
+        "sid": "97440"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-builder:builder/images",
+        "sid": "97441"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-builder:builder/images/input",
+        "sid": "97442"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-builder:builder/images/output",
+        "sid": "97443"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-builder:builder/images/output/image",
+        "sid": "97444"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-builder:builder/images/output/image/arch",
+        "sid": "97445"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-builder:builder/images/output/image/bytes",
+        "sid": "97446"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-builder:builder/images/output/image/jail",
+        "sid": "97447"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-builder:builder/images/output/image/name",
+        "sid": "97448"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-builder:builder/images/output/image/sha256",
+        "sid": "97449"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-builder:builder/images/output/image/size",
+        "sid": "97450"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-builder:builder/images/output/image/state",
+        "sid": "97451"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-builder:builder/images/output/image/version",
+        "sid": "97452"
       }
     ]
   }

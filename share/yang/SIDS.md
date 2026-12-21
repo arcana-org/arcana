@@ -200,6 +200,7 @@ on the wire.
 | 96 900 | 100 | `arcana-sslproxy`, its second range (listed first in its file, so that new items go there): the read's binding, an SD-WAN service's MBSF and its zones | `share/yang/arcana-sslproxy@2026-11-18.sid` (8 used) |
 | 97 400 | 20 | `arcana-sslproxy`, its third range (listed first in its file): a jail's own SSLproxy, the read's, csr's and install-ca's jail, the read's vnet | `share/yang/arcana-sslproxy@2026-11-18.sid` (5 used) |
 | 97 420 | 10 | `arcana-console`, its sixth range (listed first in its file): inspection-ca's jail | `share/yang/arcana-console@2026-11-05.sid` (1 used) |
+| 97 430 | 40 | `arcana-builder`, its second range: published disk images and managed guests | `share/yang/arcana-builder@2026-10-17.sid` (23 used) |
 | 95 900 | 20 | `arcana-jobs`, its third range: the sslproxy kind of job | `share/yang/arcana-jobs@2026-10-14.sid` (10 used) |
 | 95 920 | 20 | `arcana-console`, its fourth range: a host's inspection-ca | `share/yang/arcana-console@2026-11-05.sid` (5 used) |
 | 95 940 | 10 | `arcana-host`, its next range: the sslproxy plugin's identity | `share/yang/arcana-host@2026-10-15.sid` (1 used) |

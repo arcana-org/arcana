@@ -333,6 +333,7 @@ struct work {
 	 * watched program it runs (exec_set_watch()) is stopped.
 	 */
 	_Atomic bool	 cancel;
+	bool		 image_publishing; /* under jobs_lock */
 	/*
 	 * A dry run's (jobs_dry_run()): every step is taken as a job's
 	 * would be, but what would change something is said and not
@@ -2650,7 +2651,10 @@ int		 jobs_submit_checked(cbl_req *, const struct arc_job_spec *,
 size_t		 jobs_waiting(void);
 const struct arc_job *jobs_get(struct work *, uint64_t,
 		    const struct arcana_jobs_step **, size_t *);
-const struct arc_job *jobs_cancel(struct work *, uint64_t, const char **);
+const struct arc_job *jobs_cancel(struct work *, uint64_t, bool,
+		    const char **);
+bool		poudriere_image_job(const struct arc_job_spec *);
+bool		jobs_image_publish(struct work *);
 const struct arc_job *jobs_confirm(struct work *, uint64_t, const char **);
 int		 jobs_dry_run(const struct arc_job_spec *, size_t,
 		    struct work *, const char ***, size_t *, const char **);

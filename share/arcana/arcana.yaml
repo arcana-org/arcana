@@ -369,7 +369,10 @@ definitions:
           jail and options, as poudriere bulk looks; jail-tree-set's,
           made, when none is), each option checked against the port's
           COMPLETE_OPTIONS_LIST; reset takes the file away, the port's
-          defaults again.  The host's only; never in safe mode.
+          defaults again.  Image (jail, name, size in GiB) builds a
+          bootable raw disk from a registered amd64 build jail on the
+          host and publishes it in Arcana's image registry. Never in
+          safe mode.
       - name: clamav
         doc: |
           ClamAV's freshclam, which fetches the signatures: verb and
@@ -629,6 +632,13 @@ definitions:
           and, for rename, its new name. Renaming and destroying protect
           mounted, running, and selected environments. Activation never
           restarts the host.
+      - name: bhyve
+        doc: |
+          A managed FreeBSD guest on the host. Verb create takes name,
+          image, cpus and memory (MiB) as key=value words and makes a
+          private copy of a published image. Start, stop and remove take
+          a name. Remove destroys a stopped guest's disk. Never in safe
+          mode.
   - name: job-state
     type: enum
     entries:
@@ -1097,7 +1107,7 @@ attribute-sets:
           max-len: 15
       - name: verb
         type: text
-        doc: For netgraph, wireguard, bird, poudriere, clamav and suricata, what to do.
+        doc: For netgraph, wireguard, bird, poudriere, bhyve, clamav and suricata, what to do.
         checks:
           max-len: 16
       - name: peer

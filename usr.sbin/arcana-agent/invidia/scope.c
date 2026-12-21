@@ -64,6 +64,7 @@
 #include <unistd.h>
 
 #include "agent.h"
+#include "../luxuria/bhyve.h"
 #include "../luxuria/ipsec_socket.h"
 
 /*
@@ -1360,6 +1361,8 @@ scope_helper(int argc, char **argv)
 	 * daemon's process. */
 	if (jid == 0 && strcmp(argv[1], "run-wait") == 0)
 		return (run_wait(argc - 1, argv + 1));
+	if (strcmp(argv[0], "0") == 0 && strcmp(argv[1], "bhyve-wait") == 0)
+		return (bhyve_wait(argc - 2, argv + 2));
 	if (jid == 0 && strcmp(argv[1], "service-detach") == 0)
 		return (service_detach(argc - 1, argv + 1));
 	if (jid == 0 && strcmp(argv[1], "service-replace") == 0)

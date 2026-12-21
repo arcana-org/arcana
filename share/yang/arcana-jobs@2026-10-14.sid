@@ -2,7 +2,7 @@
   "ietf-sid-file:sid-file": {
     "module-name": "arcana-jobs",
     "module-revision": "2026-10-14",
-    "sid-file-version": 46,
+    "sid-file-version": 47,
     "description": "RFC 9595's experimental range, for now (share/yang/SIDS.md): 62 400, 1 000.",
     "dependency-revision": [
       {
@@ -4026,6 +4026,36 @@
         "namespace": "data",
         "identifier": "/arcana-jobs:submit/input/change/boot-environment/verb",
         "sid": "63192"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:dry-run/input/change/bhyve",
+        "sid": "63193"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:dry-run/input/change/bhyve/args",
+        "sid": "63194"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:dry-run/input/change/bhyve/verb",
+        "sid": "63195"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:submit/input/change/bhyve",
+        "sid": "63196"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:submit/input/change/bhyve/args",
+        "sid": "63197"
+      },
+      {
+        "namespace": "data",
+        "identifier": "/arcana-jobs:submit/input/change/bhyve/verb",
+        "sid": "63198"
       },
       {
         "namespace": "data",

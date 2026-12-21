@@ -297,8 +297,11 @@ usage(void)
 	    "        remove interface address vhid=n\n"
 	    "    cert [list] | add name file | remove name | trust file |\n"
 	    "        untrust file | rehash\n"
-	    "    poudriere [list] | show-options key=value ... |\n"
-	    "        make-conf name|- file|- | verb [key=value ...]\n"
+	    "    poudriere [list | images] | image jail=BUILD name=IMAGE size=GiB |\n"
+	    "        show-options key=value ... | make-conf name|- file|- |\n"
+	    "        verb [key=value ...]\n"
+	    "    bhyve [list | status] | create name=VM image=IMAGE cpus=N memory=MiB |\n"
+	    "        start name=VM | stop name=VM | remove name=VM\n"
 	    "    crashes [backtrace core [program] | delete core | dumps |\n"
 	    "        dump-delete number]\n"
 	    "    clamav mirrors mirror ... | start\n"
@@ -5920,6 +5923,15 @@ cmd_poudriere(cbl_conn *conn, int argc, char **argv)
 		error = yr_builder(conn, netjail, &data, ebuf, sizeof(ebuf));
 		return (ydata_out("poudriere", error, data, ebuf));
 	}
+	if (strcmp(argv[1], "images") == 0) {
+		if (argc != 2)
+			usage();
+		if (netjail != NULL)
+			xo_errx(1, "poudriere images: images belong to the host");
+		ytold_begin(conn);
+		error = yr_builder_images(conn, &data, ebuf, sizeof(ebuf));
+		return (ydata_out("poudriere images", error, data, ebuf));
+	}
 	if (strcmp(argv[1], "show-options") == 0) {
 		/* arcana-builder's port-options. */
 		ytold_begin(conn);
@@ -5947,6 +5959,34 @@ cmd_poudriere(cbl_conn *conn, int argc, char **argv)
 	}
 	/* -j: the jail it runs in. */
 	sp.jail = netjail;
+	return (submit(conn, &sp));
+}
+
+/* Arcana's own bhyve guests. Their changes use the host job queue. */
+static int
+cmd_bhyve(cbl_conn *conn, int argc, char **argv)
+{
+	struct arc_job_spec	 sp;
+	ucl_object_t		*data;
+	char			 ebuf[256];
+	int			 error;
+
+	if (netjail != NULL)
+		xo_errx(1, "bhyve: guests belong to the host");
+	if (argc == 1 || strcmp(argv[1], "list") == 0 ||
+	    strcmp(argv[1], "status") == 0) {
+		if (argc > 2)
+			usage();
+		ytold_begin(conn);
+		error = yr_builder_bhyve(conn, &data, ebuf, sizeof(ebuf));
+		return (ydata_out("bhyve", error, data, ebuf));
+	}
+	memset(&sp, 0, sizeof(sp));
+	sp.has_kind = true;
+	sp.kind = ARC_JOB_KIND_BHYVE;
+	sp.verb = argv[1];
+	sp.names.v = (const char **)(uintptr_t)&argv[2];
+	sp.names.n = (size_t)argc - 2;
 	return (submit(conn, &sp));
 }
 
@@ -9178,7 +9218,7 @@ main(int argc, char *argv[])
 		static const char *const dryable[] = { "start", "stop",
 		    "restart", "kill", "enable", "disable", "service",
 		    "interface", "route", "neigh", "sysctl", "kmod", "reboot",
-		    "bectl",
+		    "bectl", "poudriere", "bhyve",
 		    "job-cancel", "pkg-upgrade", "pkg-install",
 		    "pkg-audit-fetch", "pkg-bootstrap", "instance-restart",
 		    "sslproxy", "zfs",
@@ -9194,6 +9234,11 @@ main(int argc, char *argv[])
 		 * job. */
 		if (i == (int)nitems(dryable) || (strcmp(argv[0],
 		    "ipsec") == 0 && (argc < 2 || !ipsec_route_verb(argv[1]))) ||
+		    (strcmp(argv[0], "poudriere") == 0 &&
+		    (argc < 2 || strcmp(argv[1], "image") != 0)) ||
+		    (strcmp(argv[0], "bhyve") == 0 && (argc < 2 ||
+		    strcmp(argv[1], "list") == 0 ||
+		    strcmp(argv[1], "status") == 0)) ||
 		    (strcmp(argv[0],
 		    "sysctl") == 0 && (argc != 2 || strchr(argv[1],
 		    '=') == NULL)) || (strcmp(argv[0], "kmod") == 0 &&
@@ -9374,6 +9419,8 @@ main(int argc, char *argv[])
 		rc = cmd_suricata(conn, argc, argv);
 	else if (strcmp(argv[0], "poudriere") == 0)
 		rc = cmd_poudriere(conn, argc, argv);
+	else if (strcmp(argv[0], "bhyve") == 0)
+		rc = cmd_bhyve(conn, argc, argv);
 	else if (strcmp(argv[0], "sshd") == 0)
 		rc = cmd_sshd(conn, argc, argv);
 	else if (strcmp(argv[0], "capture") == 0)

@@ -30,8 +30,9 @@ module arcana-builder {
      the runs the agent started (a jail or tree made or updated, a
      build), which go on after their job.  Read by the builder's read
      action; changes are jobs of kind poudriere (in a jail: the job's
-     jail).  The builder and builder-options operations of arcana.yaml
-     converted (Y-3).";
+     jail). The images and bhyve actions read the host's managed disk
+     images and guests. The builder and builder-options operations of
+     arcana.yaml converted (Y-3).";
 
   revision 2026-10-17 {
     description
@@ -50,7 +51,125 @@ module arcana-builder {
   container builder {
     config false;
     description
-      "poudriere on this host, or in one of its jails.";
+      "poudriere on this host, or in one of its jails, and the host's
+       managed images and bhyve guests.";
+
+    action images {
+      description
+        "Read the host's published disk images.";
+      output {
+        list image {
+          key "name";
+          description
+            "A published image.";
+          leaf name {
+            type string;
+            description
+              "The image name.";
+          }
+          leaf jail {
+            type string;
+            description
+              "The Poudriere build jail the image came from.";
+          }
+          leaf version {
+            type string;
+            description
+              "The build jail's FreeBSD version.";
+          }
+          leaf arch {
+            type string;
+            description
+              "The build jail's architecture.";
+          }
+          leaf size {
+            type uint8;
+            units "GiB";
+            description
+              "The requested disk size.";
+          }
+          leaf bytes {
+            type uint64;
+            units "bytes";
+            description
+              "The published disk's logical size.";
+          }
+          leaf sha256 {
+            type string;
+            description
+              "The published disk's SHA-256 checksum.";
+          }
+          leaf state {
+            type string;
+            description
+              "Publication state.";
+          }
+        }
+      }
+    }
+
+    action bhyve {
+      description
+        "Read the Arcana-managed guests on the host.";
+      output {
+        list vm {
+          key "name";
+          description
+            "A managed guest.";
+          leaf name {
+            type string;
+            description
+              "The guest name.";
+          }
+          leaf image {
+            type string;
+            description
+              "The image used to create the guest disk.";
+          }
+          leaf cpus {
+            type uint8;
+            description
+              "The number of virtual CPUs.";
+          }
+          leaf memory {
+            type uint16;
+            units "MiB";
+            description
+              "The guest's memory.";
+          }
+          leaf state {
+            type enumeration {
+              enum stopped {
+                description
+                  "The guest is stopped.";
+              }
+              enum running {
+                description
+                  "The guest's monitor and VMM instance are live.";
+              }
+              enum unknown {
+                description
+                  "The guest's state could not be established.";
+              }
+            }
+            description
+              "The observed runtime state.";
+          }
+          leaf booted {
+            type boolean;
+            description
+              "The guest reported boot completion on the serial port.";
+          }
+          leaf disk-bytes {
+            type uint64;
+            units "bytes";
+            description
+              "The guest disk's logical size.";
+          }
+        }
+      }
+    }
+
     action read {
       description
         "poudriere as it is where it runs: the host, or a running

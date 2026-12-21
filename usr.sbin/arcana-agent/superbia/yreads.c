@@ -29,6 +29,8 @@
 
 #include "agent.h"
 #include "collect.h"
+#include "../luxuria/bhyve.h"
+#include "../luxuria/pd_image.h"
 #include "yflat.h"
 #include "yflatnames.h"
 #include "yjson.h"
@@ -69,6 +71,58 @@ flat_in(const char *mod, const char *path, const ucl_object_t *top,
 	if ((n = yflat_find(&ymodel_schema, mod, path)) == NULL)
 		return (ENOENT);
 	return (yflat_in(n, top, out, a, names));
+}
+
+/* Read the named inventory without running the builder or hypervisor. */
+static int
+builder_inventory(cbl_req *req, cbl_yarena *a, void *out, const char *path,
+    const char *label, const char *key, ucl_object_t *(*read)(struct work *))
+{
+	struct work	*w;
+	ucl_object_t	*top, *list;
+	int		 root, error;
+
+	if ((w = ywork_told(req, a, label, &root)) == NULL)
+		return (ENOMEM);
+	top = ucl_object_typed_new(UCL_OBJECT);
+	list = read(w);
+	if (top == NULL || list == NULL ||
+	    !ucl_object_insert_key(top, list, key, 0, false)) {
+		ucl_object_unref(list);
+		ucl_object_unref(top);
+		step_end(w, root, false, NULL);
+		return (said(req, "could not read the inventory"));
+	}
+	error = flat_in("arcana-builder", path, top, out, a, NULL);
+	ucl_object_unref(top);
+	step_end(w, root, error == 0, NULL);
+	return (error);
+}
+
+int
+arcana_builder_builder_images_action(cbl_req *req,
+    const struct cbl_bytes *target,
+    const struct arcana_builder_builder_images_input *in,
+    struct arcana_builder_builder_images_output *out, cbl_yarena *a)
+{
+
+	(void)target;
+	(void)in;
+	return (builder_inventory(req, a, out, "builder/images/output",
+	    "poudriere images", "image", pd_images));
+}
+
+int
+arcana_builder_builder_bhyve_action(cbl_req *req,
+    const struct cbl_bytes *target,
+    const struct arcana_builder_builder_bhyve_input *in,
+    struct arcana_builder_builder_bhyve_output *out, cbl_yarena *a)
+{
+
+	(void)target;
+	(void)in;
+	return (builder_inventory(req, a, out, "builder/bhyve/output",
+	    "bhyve status", "vm", bhyve_list));
 }
 
 /* The read r ended as told; its JSON into out, each string's secrets

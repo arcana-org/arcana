@@ -615,6 +615,28 @@ flat_call(cbl_conn *conn, const char *mod, const char *top, const char *name,
 	return (error);
 }
 
+int
+yr_builder_images(cbl_conn *conn, ucl_object_t **data, char *err,
+    size_t errlen)
+{
+	static const char *const names[] = { "image=images", NULL };
+
+	return (flat_call(conn, "arcana-builder", "builder", "images", NULL,
+	    sizeof(struct arcana_builder_builder_images_output), names, data,
+	    err, errlen));
+}
+
+int
+yr_builder_bhyve(cbl_conn *conn, ucl_object_t **data, char *err,
+    size_t errlen)
+{
+	static const char *const names[] = { "vm=vms", NULL };
+
+	return (flat_call(conn, "arcana-builder", "builder", "bhyve", NULL,
+	    sizeof(struct arcana_builder_builder_bhyve_output), names, data,
+	    err, errlen));
+}
+
 /* A JSON text parsed; NULL: it is none. */
 static ucl_object_t *
 parsed(const char *text)

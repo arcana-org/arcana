@@ -78,6 +78,7 @@
 #include <ucl.h>
 
 #include "agent.h"
+#include "pd_image.h"
 
 #define	RUNS_DIR	"builder"
 #define	RUNS_KEPT	20
@@ -244,7 +245,7 @@ jparam_on(struct work *w, const char *name)
 	    strcmp(v, "true") == 0));
 }
 
-static void	pd_conf_read(struct work *, const char *, ucl_object_t *);
+static void	pd_conf_read(struct work *, const char *, ucl_object_t *, bool);
 
 /*
  * Why poudriere cannot build in w's jail, with what to set there: NULL
@@ -268,8 +269,8 @@ jail_unfit(struct work *w)
 		return (NULL);
 	conf = ucl_object_typed_new(UCL_OBJECT);
 	pd_conf_read(w, wfmt(w, "%s/poudriere.conf", opts.poudriere_etc),
-	    conf);
-	pd_conf_read(w, wfmt(w, "%s/poudriere.conf", pd_dir(w)), conf);
+	    conf, false);
+	pd_conf_read(w, wfmt(w, "%s/poudriere.conf", pd_dir(w)), conf, false);
 	tmpfs = (v = ucl_object_lookup(conf, "USE_TMPFS")) != NULL &&
 	    (s = ucl_object_tostring(v))[0] != '\0' && strcmp(s, "no") != 0;
 	zfs = ucl_object_lookup(conf, "ZPOOL") != NULL && ((v =
@@ -450,10 +451,19 @@ poudriere_check(const struct arc_job_spec *sp)
 	if ((verb = sp->verb) == NULL)
 		return ("say what poudriere does: jail-create, jail-update, "
 		    "jail-delete, ports-create, ports-update, ports-delete, "
-		    "bulk, stop, make-conf, conf or options");
+		    "bulk, stop, image, make-conf, conf or options");
 	for (i = 0; i < sp->names.n; i++)
 		if (strchr(sp->names.v[i], '=') == NULL)
 			return ("poudriere's words are key=value");
+	if (strcmp(verb, "image") == 0) {
+		if (sp->jail != NULL && sp->jail[0] != '\0')
+			return ("poudriere image publishes to the host registry; "
+			    "select a Poudriere build jail with jail=");
+		if (sp->names.n != 3 || sp->text != NULL)
+			return ("image accepts only jail=BUILD name=IMAGE size=GiB");
+		return (pd_image_check(arg(sp, "jail", 0), arg(sp, "name", 0),
+		    arg(sp, "size", 0)));
+	}
 	if (strcmp(verb, "jail-create") == 0) {
 		if (!pd_name_ok(arg(sp, "name", 0)))
 			return ("a jail's name is letters, digits and _ : + -, "
@@ -1105,6 +1115,54 @@ pd_now(struct work *w, char *const argv[], const char **errp)
 	return (0);
 }
 
+/*
+ * Poudriere sources the two global files, then the build jail's file.
+ * Later shell assignments replace earlier ones.
+ */
+static int
+pd_make_image(struct work *w, const struct arc_job_spec *sp, const char **errp)
+{
+	ucl_object_t		*conf;
+	const ucl_object_t	*v;
+	const char		*basefs, *data, *jail, *nozfs;
+	char			*tmpfs, *mode;
+
+	jail = arg(sp, "jail", 0);
+	conf = ucl_object_typed_new(UCL_OBJECT);
+	pd_conf_read(w, pd_conf(w), conf, true);
+	pd_conf_read(w, wfmt(w, "%s/poudriere.conf", pd_dir(w)), conf, true);
+	pd_conf_read(w, wfmt(w, "%s/%s-poudriere.conf", pd_dir(w), jail),
+	    conf, true);
+	v = ucl_object_lookup(conf, "USE_TMPFS");
+	tmpfs = wstrdup(w, v != NULL ? ucl_object_tostring(v) : "");
+	/* "yes" sets TMPFS_WRKDIR and TMPFS_DATA, not TMPFS_IMAGE. */
+	while ((mode = strsep(&tmpfs, " \t\n")) != NULL) {
+		if (strcmp(mode, "all") != 0 && strcmp(mode, "image") != 0)
+			continue;
+		*errp = "Poudriere images need disk-backed work space; "
+		    "remove image and all from USE_TMPFS";
+		ucl_object_unref(conf);
+		return (-1);
+	}
+	basefs = ucl_object_tostring(ucl_object_lookup(conf, "BASEFS"));
+	data = ucl_object_tostring(ucl_object_lookup(conf, "POUDRIERE_DATA"));
+	nozfs = ucl_object_tostring(ucl_object_lookup(conf, "NO_ZFS"));
+	if (data != NULL && data[0] != '\0')
+		data = wstrdup(w, data);
+	else if (basefs != NULL && basefs[0] != '\0' && nozfs != NULL &&
+	    nozfs[0] != '\0')
+		data = wfmt(w, "%s/data", basefs);
+	else
+		data = NULL;
+	ucl_object_unref(conf);
+	if (data == NULL) {
+		*errp = "set POUDRIERE_DATA to the local Poudriere data directory";
+		return (-1);
+	}
+	return (pd_image_make(w, jail, arg(sp, "name", 0), arg(sp, "size", 0),
+	    data, errp));
+}
+
 int
 do_poudriere_job(struct work *w, const struct arc_job_spec *sp,
     const char **errp)
@@ -1138,6 +1196,8 @@ do_poudriere_job(struct work *w, const struct arc_job_spec *sp,
 	 * to set, in a jail not made for it. */
 	if ((*errp = jail_unfit(w)) != NULL)
 		return (-1);
+	if (strcmp(verb, "image") == 0)
+		return (pd_make_image(w, sp, errp));
 	n = 0;
 	argv[n++] = (char *)(uintptr_t)pd_bin(w);
 #define	ADD(s)	(argv[n++] = (char *)(uintptr_t)(s))
@@ -1427,10 +1487,12 @@ conf_value(struct work *w, const char *v, const ucl_object_t *conf)
 }
 
 static void
-pd_conf_read(struct work *w, const char *path, ucl_object_t *conf)
+pd_conf_read(struct work *w, const char *path, ucl_object_t *conf,
+    bool replace)
 {
-	char	*text, *line, *p, *eq;
-	size_t	 len;
+	ucl_object_t	*v;
+	char		*text, *line, *p, *eq;
+	size_t		 len;
 
 	if ((text = scope_slurp(w, path, &len)) == NULL)
 		return;
@@ -1443,8 +1505,11 @@ pd_conf_read(struct work *w, const char *path, ucl_object_t *conf)
 		if (p[strspn(p, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")] !=
 		    '\0')
 			continue;
-		ucl_object_insert_key(conf, ucl_object_fromstring(conf_value(w,
-		    eq + 1, conf)), p, 0, true);
+		v = ucl_object_fromstring(conf_value(w, eq + 1, conf));
+		if (replace)
+			ucl_object_replace_key(conf, v, p, 0, true);
+		else
+			ucl_object_insert_key(conf, v, p, 0, true);
 	}
 }
 
@@ -1742,8 +1807,8 @@ do_builder(struct work *w, struct json_rsp *rsp)
 	ucl_object_insert_key(top, ucl_object_fromstring(pd_conf(w)),
 	    "conf_file", 0, false);
 	conf = ucl_object_typed_new(UCL_OBJECT);
-	pd_conf_read(w, pd_conf(w), conf);
-	pd_conf_read(w, wfmt(w, "%s/poudriere.conf", pd_dir(w)), conf);
+	pd_conf_read(w, pd_conf(w), conf, false);
+	pd_conf_read(w, wfmt(w, "%s/poudriere.conf", pd_dir(w)), conf, false);
 	basefs = (v = ucl_object_lookup(conf, "BASEFS")) != NULL ?
 	    ucl_object_tostring(v) : "/usr/local/poudriere";
 	data = (v = ucl_object_lookup(conf, "POUDRIERE_DATA")) != NULL ?
