@@ -1968,7 +1968,7 @@ req_body_limit(const struct http_request *req)
 
 	h = req->rt->handler;
 	if (h == api_device_start || h == api_device_poll ||
-	    h == api_device_cancel || h == api_pair)
+	    h == api_device_cancel || h == api_device_service || h == api_pair)
 		return (MIN(srv.body_max, DEVICE_PAIR_BODY_MAX));
 	return (srv.body_max);
 }

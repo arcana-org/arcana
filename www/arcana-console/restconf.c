@@ -943,7 +943,9 @@ act_named(const struct cbl_ynode *parent, const char *mod, const char *name)
 	const struct cbl_ynode		*c;
 
 	if (parent == NULL) {
-		if (mod == NULL || (m = module_named(mod)) == NULL)
+		if (mod == NULL || (strcmp(mod, "arcana-services") == 0 &&
+		    strcmp(name, "reviewed-start") == 0) ||
+		    (m = module_named(mod)) == NULL)
 			return (NULL);
 		for (uint32_t k = 0; k < m->ntop; k++)
 			if (m->top[k]->kind == CBL_YN_RPC &&

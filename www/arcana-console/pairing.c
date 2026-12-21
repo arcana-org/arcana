@@ -18,7 +18,10 @@
 #include <string.h>
 #include <time.h>
 
+#include <errno.h>
 #include "console.h"
+#include "yqueue.h"
+#include "ymodel.h"
 
 #define	PAIR_URI	"/pair"
 #define	PAIR_TTL	300
@@ -35,7 +38,17 @@
 enum pair_client { PAIR_NONE, PAIR_DECK, PAIR_AGENT, PAIR_MANAGE, PAIR_GRANT };
 enum pair_status { PAIR_PENDING, PAIR_APPROVED, PAIR_DENIED };
 
+struct deck_review {
+	char id[33];
+	char code[33];
+	uint64_t generation;
+	uint32_t jid;
+	int64_t expires;
+};
+
 struct pairing {
+	struct deck_review start;
+	uint8_t endpoint[PAIR_HASH_SIZE];
 	enum pair_client	client;
 	enum pair_status	status;
 	time_t			expires;
@@ -342,15 +355,20 @@ deck_request(struct http_request *req, const ucl_object_t *in, struct pairing *p
 	return (token_deck(req, p->parent, p->owner, &p->until));
 }
 
+static bool deck_endpoint(const char *, const char *, uint8_t *);
+
 static bool
 deck_allowed(const struct pairing *p, const struct principal *who,
     const char *tenant)
 {
 	const struct server *s;
 	const char *maker, *uid;
+	uint8_t endpoint[PAIR_HASH_SIZE];
 
 	s = server_find(p->host);
-	return (s != NULL && strcmp(s->tenant != NULL ? s->tenant : "",
+	return (s != NULL && deck_endpoint(s->uri, s->peer_name, endpoint) &&
+	    memcmp(endpoint, p->endpoint, sizeof(endpoint)) == 0 &&
+	    strcmp(s->tenant != NULL ? s->tenant : "",
 	    tenant) == 0 && strcmp(who->uid, p->owner) == 0 &&
 	    token_maker_of(p->parent, &maker, &uid) == TOKEN_READ &&
 	    strcmp(uid, p->owner) == 0 && strcmp(who->name, maker) == 0 &&
@@ -372,8 +390,10 @@ deck_caps(const struct pairing *p, int64_t until)
 	    "read"));
 	pair_put(out, "expires", ucl_object_fromint(until));
 	pair_put(out, "fleet_read", ucl_object_frombool(p == NULL));
-	pair_put(out, "preview", ucl_object_frombool(false));
-	pair_put(out, "submit", ucl_object_frombool(false));
+	pair_put(out, "preview", ucl_object_frombool(p && !*p->start.id));
+	pair_put(out, "submit", ucl_object_frombool(p && *p->start.code &&
+	    time(NULL) < p->start.expires));
+	pair_put(out, "lookup", ucl_object_frombool(p != NULL));
 	if (p != NULL) {
 		pair_put(out, "tenant", ucl_object_fromstring(p->tenant));
 		pair_put(out, "host", ucl_object_fromstring(p->host));
@@ -384,28 +404,296 @@ deck_caps(const struct pairing *p, int64_t until)
 	return (out);
 }
 
-int
-api_device_capabilities(struct http_request *req)
+static struct pairing *
+deck_auth(struct http_request *req)
 {
 	struct pairing *p;
 	const char *v;
-	char id[17], owner[USER_ID_LEN];
-	int64_t until;
 	time_t now;
 
-	if (cluster_on())
-		return (pair_error(req, 404, "unsupported"));
-	config_refresh();
-	if (token_deck(req, id, owner, &until))
-		return (reply_json(req, 200, deck_caps(NULL, until)));
 	if ((now = pair_now()) == -1)
-		return (pair_error(req, 503, "temporarily_unavailable"));
+		return (NULL);
 	pair_sweep(now);
 	if (!http_request_header(req, "authorization", &v) ||
 	    strncmp(v, "Bearer arcm_", 12) != 0 || !pair_hex(v + 12) ||
 	    (p = pair_by_secret(PAIR_GRANT, v + 12)) == NULL ||
 	    !sbind_ok(&p->browser) ||
 	    !deck_allowed(p, &p->browser.who, p->tenant))
+		return (NULL);
+	return (p);
+}
+
+#define DECK_WARNING "start-enabled-jail-service"
+
+/* Only the loop touches grants. A worker owns its copy until completion. */
+struct deck_call {
+	struct task task;
+	struct pairing scope;
+	const char *op;
+	const char *outcome;
+};
+
+static bool
+deck_hex(const char *s)
+{
+	return (s != NULL && strlen(s) == 32 &&
+	    strspn(s, "0123456789abcdef") == 32);
+}
+
+static bool
+deck_endpoint(const char *uri, const char *peer, uint8_t *digest)
+{
+	char *key;
+	int n;
+	bool ok;
+
+	if (uri == NULL || (n = asprintf(&key, "%s%c%s", uri, 0,
+	    peer ? peer : "")) < 0)
+		return (false);
+	ok = EVP_Digest(key, n, digest, NULL, EVP_sha256(), NULL) == 1;
+	free(key);
+	return (ok);
+}
+
+static bool
+deck_current(const struct pairing *p, const struct principal *who)
+{
+	struct principal parent = { .kind = P_RTOKEN };
+	uint8_t endpoint[PAIR_HASH_SIZE];
+	char *uri, *peer;
+	bool ok;
+
+	strlcpy(parent.name, p->parent, sizeof(parent.name));
+	if (!principal_host_endpoint(&parent, p->host, ROLE_VIEWER, &uri, &peer))
+		return (false);
+	free(uri);
+	free(peer);
+	if (!principal_host_endpoint(who, p->host, ROLE_ADMIN, &uri, &peer))
+		return (false);
+	ok = deck_endpoint(uri, peer, endpoint) &&
+	    memcmp(endpoint, p->endpoint, sizeof(endpoint)) == 0;
+	free(uri);
+	free(peer);
+	return (ok && time(NULL) < p->until && pair_now() < p->expires);
+}
+
+static int
+deck_run(struct task *task)
+{
+	struct deck_call *w = (struct deck_call *)task;
+	struct pairing *p = &w->scope;
+	struct deck_review *r = &p->start;
+	struct arcana_services_reviewed_start_input in = {
+	    .operation = w->op, .owner_id = p->owner, .tenant = p->tenant,
+	    .host = p->host, .jail = p->jail, .service = p->service,
+	    .submission_id = r->id };
+	struct arcana_services_reviewed_start_output out = { 0 };
+	const struct cbl_ynode *rpc;
+	cbl_yarena *a;
+	cbl_conn *conn;
+	cbl_tls *tls;
+	char *uri, *peer, why[160];
+	uint8_t endpoint[PAIR_HASH_SIZE];
+	int error, status = 502;
+	bool preview = strcmp(w->op, "preview") == 0;
+	bool submit = strcmp(w->op, "submit") == 0;
+
+	if (preview || submit) {
+		in.has_expires = true;
+		in.expires = submit ? r->expires : p->until;
+	}
+	if (submit) {
+		in.review = r->code;
+		in.has_generation = in.has_jid = true;
+		in.generation = r->generation;
+		in.jid = r->jid;
+		in.accept = DECK_WARNING;
+	}
+	if ((rpc = yq_top("arcana-services", "reviewed-start")) == NULL ||
+	    !principal_host_endpoint(&task->who, p->host, ROLE_ADMIN, &uri, &peer))
+		return (403);
+	if (!deck_endpoint(uri, peer, endpoint) ||
+	    memcmp(endpoint, p->endpoint, sizeof(endpoint)) != 0 ||
+	    !deck_current(p, &task->who) || (a = cbl_yarena_new()) == NULL)
+		goto done;
+	if (hosts_connect(uri, peer, &conn, &tls) != NULL)
+		goto arena;
+	if (!deck_current(p, &task->who)) {
+		hosts_release(uri, peer, conn, tls, true);
+		status = 403;
+		goto arena;
+	}
+	error = yq_call_wait(conn, NULL, NULL, rpc, &in, &out, a, 55000,
+	    why, sizeof(why));
+	hosts_release(uri, peer, conn, tls, error == 0);
+	if (error != 0 || out.outcome == NULL) {
+		if (!submit && (error == ESTALE || error == EALREADY))
+			status = 409;
+		goto arena;
+	}
+	if (preview) {
+		if (strcmp(out.outcome, "enabled-stopped") != 0 ||
+		    !deck_hex(out.review) || out.warning == NULL ||
+		    strcmp(out.warning, DECK_WARNING) != 0 ||
+		    !out.has_jid || !out.jid || !out.has_generation ||
+		    !out.generation || !out.has_expires ||
+		    out.expires > in.expires || out.expires <= (uint64_t)time(NULL))
+			goto arena;
+		strlcpy(r->code, out.review, sizeof(r->code));
+		r->generation = out.generation;
+		r->jid = out.jid;
+		r->expires = out.expires;
+		w->outcome = "enabled-stopped";
+	} else if (strcmp(out.outcome, "acknowledged") == 0)
+		w->outcome = "acknowledged";
+	else if (strcmp(out.outcome, "refused") == 0)
+		w->outcome = "refused";
+	else if (!submit && strcmp(out.outcome, "not-found") == 0)
+		w->outcome = "not-found";
+	else
+		w->outcome = "unknown";
+	status = 0;
+arena:
+	cbl_yarena_free(a);
+done:
+	free(uri);
+	free(peer);
+	return (status);
+}
+
+void
+api_device_service_free(struct http_request *req)
+{
+	struct deck_call *w = req->hdlr_extra;
+
+	if (w != NULL && task_finished(&w->task)) {
+		task_destroy(&w->task);
+		explicit_bzero(w, sizeof(*w));
+		free(w);
+		req->hdlr_extra = NULL;
+	}
+}
+
+static int
+deck_result(struct http_request *req, struct pairing *p, struct deck_call *w)
+{
+	struct deck_review *r = &w->scope.start;
+	ucl_object_t *out;
+	char generation[24];
+
+	if (!task_finished(&w->task))
+		return (WEB_RETRY);
+	if (w->task.result != 0) {
+		if (strcmp(w->op, "submit") == 0)
+			return (pair_error(req, 502, "lookup_required"));
+		if (w->task.result == 409)
+			return (pair_error(req, 409, "review_unavailable"));
+		return (pair_error(req, 503, "temporarily_unavailable"));
+	}
+	out = ucl_object_typed_new(UCL_OBJECT);
+	if (strcmp(w->op, "preview") == 0) {
+		p->start = *r;
+		snprintf(generation, sizeof(generation), "%ju",
+		    (uintmax_t)r->generation);
+		pair_put(out, "review", ucl_object_fromstring(r->code));
+		pair_put(out, "generation", ucl_object_fromstring(generation));
+		pair_put(out, "jid", ucl_object_fromint(r->jid));
+		pair_put(out, "expires", ucl_object_fromint(r->expires));
+		pair_put(out, "warning", ucl_object_fromstring(DECK_WARNING));
+	}
+	pair_put(out, "submission_id", ucl_object_fromstring(r->id));
+	pair_put(out, "outcome", ucl_object_fromstring(w->outcome));
+	return (reply_json(req, 200, out));
+}
+
+static bool
+deck_accept(const struct deck_review *r, const ucl_object_t *in,
+    const char *id)
+{
+	const ucl_object_t *jid, *expires, *approve;
+	const char *code, *accept, *gen;
+	char generation[24];
+
+	snprintf(generation, sizeof(generation), "%ju", (uintmax_t)r->generation);
+	jid = ucl_object_lookup(in, "jid");
+	expires = ucl_object_lookup(in, "expires");
+	approve = ucl_object_lookup(in, "approve");
+	code = pair_string(in, "review");
+	accept = pair_string(in, "accept");
+	gen = pair_string(in, "generation");
+	return (in->len == 7 && *r->code && strcmp(id, r->id) == 0 &&
+	    deck_hex(code) && timingsafe_bcmp(code, r->code, 32) == 0 &&
+	    accept && strcmp(accept, DECK_WARNING) == 0 &&
+	    gen && strcmp(gen, generation) == 0 &&
+	    jid && ucl_object_type(jid) == UCL_INT && ucl_object_toint(jid) == r->jid &&
+	    expires && ucl_object_type(expires) == UCL_INT &&
+	    ucl_object_toint(expires) == r->expires && time(NULL) < r->expires &&
+	    approve && ucl_object_type(approve) == UCL_BOOLEAN &&
+	    ucl_object_toboolean(approve));
+}
+
+int
+api_device_service(struct http_request *req)
+{
+	struct deck_call *w = req->hdlr_extra;
+	struct pairing *p;
+	ucl_object_t *in;
+	const char *op, *id;
+
+	if (cluster_on())
+		return (pair_error(req, 404, "unsupported"));
+	config_refresh();
+	if ((p = deck_auth(req)) == NULL)
+		return (pair_error(req, 401, "invalid_token"));
+	if (w != NULL)
+		return (deck_result(req, p, w));
+	if ((in = pair_input(req)) == NULL)
+		return (pair_error(req, 400, "invalid_request"));
+	op = strrchr(req->path, '/') + 1;
+	id = pair_string(in, "submission_id");
+	if (!deck_hex(id) || (strcmp(op, "submit") != 0 && in->len != 1)) {
+		ucl_object_unref(in);
+		return (pair_error(req, 400, "invalid_request"));
+	}
+	if ((strcmp(op, "preview") == 0 && *p->start.id) ||
+	    (strcmp(op, "submit") == 0 && !deck_accept(&p->start, in, id))) {
+		ucl_object_unref(in);
+		return (pair_error(req, 409, "review_required"));
+	}
+	w = xcalloc(1, sizeof(*w));
+	w->op = strcmp(op, "preview") == 0 ? "preview" :
+	    strcmp(op, "submit") == 0 ? "submit" : "lookup";
+	w->scope = *p;
+	strlcpy(w->scope.start.id, id, sizeof(w->scope.start.id));
+	ucl_object_unref(in);
+	/* One preview and one dispatch per grant, even on lost replies. */
+	if (strcmp(op, "preview") == 0)
+		p->start = w->scope.start;
+	if (strcmp(op, "submit") == 0)
+		explicit_bzero(p->start.code, sizeof(p->start.code));
+	req->hdlr_extra = w;
+	task_create(&w->task, deck_run);
+	task_bind_request(&w->task, req);
+	task_bind_principal(&w->task, &p->browser.who);
+	http_request_sleep(req);
+	task_run_host(&w->task);
+	return (WEB_RETRY);
+}
+
+
+int
+api_device_capabilities(struct http_request *req)
+{
+	struct pairing *p;
+	char id[17], owner[USER_ID_LEN];
+	int64_t until;
+
+	if (cluster_on())
+		return (pair_error(req, 404, "unsupported"));
+	config_refresh();
+	if (token_deck(req, id, owner, &until))
+		return (reply_json(req, 200, deck_caps(NULL, until)));
+	if ((p = deck_auth(req)) == NULL)
 		return (pair_error(req, 401, "invalid_token"));
 	return (reply_json(req, 200, deck_caps(p, p->until)));
 }
@@ -799,7 +1087,7 @@ pair_page(struct http_request *req, int status, const char *message,
 			pair_escape(f, p->browser.who.name);
 			fprintf(f, "</dd><dt>Expires in</dt><dd>%jd seconds"
 			    "</dd></dl><p class=\"note\">Separate from read access. "
-			    "Execution is disabled on this version. Signing out or "
+			    "Allows one Start after confirmation on Deck. Signing out or "
 			    "revoking the paired token ends this grant.</p>",
 			    (intmax_t)MAX(0, p->until - time(NULL)));
 		} else if (p->client == PAIR_DECK) {
@@ -995,6 +1283,14 @@ api_pair(struct http_request *req)
 			return (pair_page(req, 400, "Check the code on your device."
 			    " If the console restarted, start a new pairing there.",
 			    NULL, NULL, NULL));
+		if (p->client == PAIR_MANAGE) {
+			const struct server *s = server_find(p->host);
+
+			if (s == NULL || !deck_endpoint(s->uri, s->peer_name,
+			    p->endpoint))
+				return (pair_page(req, 403, "Service access unavailable.",
+				    NULL, NULL, NULL));
+		}
 		if (p->client == PAIR_MANAGE &&
 		    !deck_allowed(p, &browser.who, tenant))
 			return (pair_page(req, 403, "Service access unavailable.",

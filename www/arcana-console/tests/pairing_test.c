@@ -198,7 +198,7 @@ pair_review(const struct device *d, const char *item, const char *choice,
 		ATF_CHECK(strstr(r.body, "<dd>0123ac01</dd>") != NULL);
 		ATF_CHECK(strstr(r.body, "<dd>gw</dd>") != NULL);
 		ATF_CHECK(strstr(r.body, "<dd>deckprobe</dd>") != NULL);
-		ATF_CHECK(strstr(r.body, "Execution is disabled") != NULL);
+		ATF_CHECK(strstr(r.body, "Allows one Start") != NULL);
 	}
 	pair_no_camera(&r);
 	ATF_CHECK(strstr(r.body, "<dt>Console origin</dt><dd>" ORIGIN) != NULL);
@@ -365,7 +365,7 @@ ATF_TC_BODY(deck, tc)
 }
 
 PAIR_TC(management, "A separate owner review binds a short-lived service "
-    "grant to the original Deck without enabling dispatch")
+    "grant to the original Deck with a fixed Start target")
 ATF_TC_BODY(management, tc)
 {
 	static const char request[] = "{\"client\":\"deck-management\","
@@ -452,9 +452,33 @@ ATF_TC_BODY(management, tc)
 	ATF_CHECK_STREQ("deckprobe", jstr(&r, "service"));
 	ATF_CHECK_STREQ("start", jstr(&r, "action"));
 	ATF_CHECK_STREQ("false", jstr(&r, "fleet_read"));
-	ATF_CHECK_STREQ("false", jstr(&r, "preview"));
+	ATF_CHECK_STREQ("true", jstr(&r, "preview"));
 	ATF_CHECK_STREQ("false", jstr(&r, "submit"));
 	ATF_CHECK(strstr(r.body, grant) == NULL);
+	ATF_CHECK_STREQ("true", jstr(&r, "lookup"));
+	resp_free(&r);
+	static const char *const ops[] = { "preview", "submit", "lookup" };
+	static const char id[] =
+	    "{\"submission_id\":\"0123456789abcdef0123456789abcdef\"}";
+
+	for (size_t i = 0; i < nitems(ops); i++) {
+		snprintf(path, sizeof(path), DEVICE "%s", ops[i]);
+		http_bearer("POST", path, parent, id, &r);
+		ATF_CHECK_EQ(401, r.status);
+		resp_free(&r);
+		http_bearer("POST", path, grant, "{\"host\":\"0123ac02\"}", &r);
+		ATF_CHECK_EQ(400, r.status);
+		resp_free(&r);
+	}
+	http_bearer("POST", DEVICE "submit", grant, id, &r);
+	ATF_CHECK_EQ(409, r.status);
+	resp_free(&r);
+	http_bearer("POST", DEVICE "preview", grant, id, &r);
+	ATF_CHECK_EQ(503, r.status);
+	ATF_CHECK_STREQ("temporarily_unavailable", jstr(&r, "error"));
+	resp_free(&r);
+	http_bearer("POST", DEVICE "preview", grant, id, &r);
+	ATF_CHECK_EQ(409, r.status);
 	resp_free(&r);
 	for (size_t i = 0; i < 2; i++) {
 		snprintf(path, sizeof(path), FLEET "/host=0123ac01/"
@@ -650,7 +674,8 @@ PAIR_TC(cluster, "A configured cluster refuses both device clients before "
     "allocating a challenge")
 ATF_TC_BODY(cluster, tc)
 {
-	static const char *const verbs[] = { "start", "poll", "cancel" };
+	static const char *const verbs[] = { "start", "poll", "cancel",
+	    "preview", "submit", "lookup" };
 	static const char *const clients[] = {
 		"{\"client\":\"deck-management\"}",
 		"{\"client\":\"deck\"}",

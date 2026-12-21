@@ -52,18 +52,19 @@ pidfile and no matching process. Interpreted services and nested service
 jails are excluded. The existing service job interface is unchanged.
 Deck execution remains disabled pending durable submission and integration.
 
-## Console 0.495.65
+## Console 0.495.66 and agent 0.352.72
 
 ### Deck service approval and capability discovery
 
 Standalone consoles can review a separate grant to start one service in
-one named jail. Existing Deck tokens remain read-only. **Execution is
-disabled** while server-side state comparison and duplicate submission
-handling are pending. Configured clusters return HTTP 404 for these routes.
+one named jail. Existing Deck tokens remain read-only. Configured clusters
+return HTTP 404 for these routes. Deploy the agent first. Discovery
+reports the grant's permissions. Preview must also succeed on the
+selected agent before the Deck can offer Start.
 
 1. Send the paired read bearer to `GET /api/auth/device/capabilities`.
    The response gives `scope` (read), `expires` (Unix seconds) and the
-   booleans `fleet_read`, `preview` and `submit`. Keep actions disabled if
+   booleans `fleet_read`, `preview`, `submit` and `lookup`. Keep actions disabled if
    discovery fails or the required capability is absent or false.
 2. To request separate review, send the same bearer to
    `POST /api/auth/device/start` with a JSON body like
@@ -74,10 +75,34 @@ handling are pending. Configured clusters return HTTP 404 for these routes.
 3. Use `deck-management` and the device code in the existing poll or cancel
    request body. Polling also requires the original read bearer. Approval
    can be redeemed once. Keep both credentials out of URLs and logs.
-4. The separate bearer supports discovery only. It returns scope
-   `service-start`, the tenant (empty for the console fleet), host ID,
-   jail, service, action and expiry. All three booleans are false. Continue
-   using the read bearer for Fleet. Neither bearer can submit a job.
+4. Use the separate bearer for discovery and the following JSON POSTs
+   under `/api/auth/device/`. Check `scope` is `service-start`, plus the
+   tenant (empty for the console fleet), host ID, jail, service, action
+   and expiry. Continue using the read bearer for Fleet. Neither bearer
+   authorizes general jobs.
+5. Persist a fresh random 128-bit submission ID as 32 lowercase hex digits
+   before sending `preview` with only `{"submission_id":"…"}`. One preview
+   attempt consumes that permission, even if disconnected. Require
+   `outcome` equal to `enabled-stopped`. Show the target, JID, agent
+   generation, expiry and warning. The warning `start-enabled-jail-service`
+   means starting an enabled, stopped daemon in the selected jail. The
+   daemon may expose network services. There is no automatic rollback.
+6. After explicit confirmation, send `submit` once. Echo `submission_id`,
+   `review`, `generation` (decimal string), `jid` and `expires` (integers)
+   from preview. Add `"accept":"start-enabled-jail-service"` and
+   `"approve":true`. Never put review data in a URL or log. The agent
+   checks its generation, the original jail descriptor, service state,
+   pidfile and absence of a matching process again. Only supported native
+   daemons with unambiguous status qualify. The agent serializes its own
+   changes. Keep independent service controllers idle during the review.
+7. On a lost response, `lookup_required` or any uncertainty, send
+   `lookup` with only the original submission ID. Reauthorize the same
+   scope if needed. Receipts are local to the agent and scoped to the
+   same console, tenant, owner, host and target. Never retry Start
+   automatically, including for `unknown` or `not-found`. A pending
+   submission may still complete. `refused` records a failed guard.
+   `acknowledged` records a successful command. Check the actual process,
+   JID and service status independently. Review restoration separately.
 
 The grant ends at most five minutes after the request. It also requires
 the approving browser session, host administrator rights, matching tenant

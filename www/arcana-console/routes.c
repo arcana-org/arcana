@@ -17,6 +17,12 @@
 const struct route routes[] = {
 	{ "/api/auth/device/capabilities", api_device_capabilities, NULL,
 	    HTTP_METHOD_GET },
+	{ "/api/auth/device/preview", api_device_service, api_device_service_free,
+	    HTTP_METHOD_POST },
+	{ "/api/auth/device/submit", api_device_service, api_device_service_free,
+	    HTTP_METHOD_POST },
+	{ "/api/auth/device/lookup", api_device_service, api_device_service_free,
+	    HTTP_METHOD_POST },
 	{ "/api/auth/device/start", api_device_start, NULL, HTTP_METHOD_POST },
 	{ "/api/auth/device/poll", api_device_poll, api_device_poll_free,
 	    HTTP_METHOD_POST },
