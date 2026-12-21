@@ -28,14 +28,14 @@ LDFLAGS.unused_test+=	-Wl,--gc-sections
 
 # A single-use review, with jail and service calls confined to the fixture.
 ATF_TESTS_C+=	service_guard_test
-SRCS.service_guard_test= service_guard_test.c service_guard.c services.c work.c
-.for _s in service_guard_test.c service_guard.c services.c
+SRCS.service_guard_test= service_guard_test.c service_guard.c service_receipt.c services.c work.c
+.for _s in service_guard_test.c service_guard.c service_receipt.c services.c
 CFLAGS.${_s}+=	-I${.CURDIR}/.. -I${.OBJDIR}/.. \
 		-I${.CURDIR}/../../../lib/libvarconf ${UCL_CFLAGS} \
 		-ffunction-sections -fdata-sections
 .endfor
 LDFLAGS.service_guard_test+= -Wl,--gc-sections
-LDADD.service_guard_test+= ${UCL_LIBS} -lpthread -ljail
+LDADD.service_guard_test+= ${UCL_LIBS} -lpthread -ljail -lcrypto
 
 # Verify the named IPsec control guard against synthetic kernel snapshots.
 ATF_TESTS_C+=	ipsec_guard_test

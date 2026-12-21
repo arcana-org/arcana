@@ -12,6 +12,16 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Agent 0.352.70
+
+The internal service guard now supports durable Start receipts in a
+private host directory. Only the first submission of an ID within the
+same console, tenant, owner and host can run. Later submissions with
+different review data conflict. An interrupted submission stays unknown
+until independent inspection. Never delete its receipt to force a retry.
+An acknowledgement records the command result. It does not establish
+that the daemon is running. Deck dispatch remains disabled.
+
 ## Agent 0.352.69
 
 The agent now includes the internal guard for a reviewed Start in one

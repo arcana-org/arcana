@@ -7,6 +7,6 @@
 #ifndef _AGENT_VERSION_H_
 #define _AGENT_VERSION_H_
 
-#define	ARCANA_AGENT_VERSION	"0.352.69"
+#define	ARCANA_AGENT_VERSION	"0.352.70"
 
 #endif /* !_AGENT_VERSION_H_ */

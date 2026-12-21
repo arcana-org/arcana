@@ -8,6 +8,8 @@
 #include <sys/proc.h>
 #include <sys/uio.h>
 #include <sys/user.h>
+#include <sys/wait.h>
+#include <dirent.h>
 
 #include <atf-c.h>
 #include <errno.h>
@@ -174,7 +176,7 @@ int
 run_exec(struct work *w __unused, char *const argv[], struct execres *r)
 {
 	command(argv, "start");
-	(*calls)++;
+	__atomic_fetch_add(calls, 1, __ATOMIC_RELAXED);
 	if (fault == LOST)
 		_exit(1);
 	memset(r, 0, sizeof(*r));
@@ -265,8 +267,187 @@ ATF_TC_BODY(drift, tc)
 	ATF_CHECK_EQ(0, *calls);
 }
 
+static const struct service_submission submission = {
+	.console = "console1", .tenant = "", .owner = "owner1",
+	.host = "1234abcd", .id = "abcdef0123456789abcdef0123456789"
+};
+
+static int
+journal(void)
+{
+	int fd;
+
+	ATF_REQUIRE(mkdir("claims", 0700) == 0);
+	fd = open("claims", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	ATF_REQUIRE(fd >= 0);
+	return (fd);
+}
+
+ATF_TC_WITHOUT_HEAD(reconcile);
+ATF_TC_BODY(reconcile, tc)
+{
+	struct service_review r = fixture();
+	struct service_submission s = submission;
+	struct service_guard *g = NULL;
+	enum service_outcome result;
+	int dfd = journal();
+
+	ATF_REQUIRE_EQ(ENOENT, service_lookup(dfd, &s, r.jail, r.service, &result));
+	ATF_REQUIRE_EQ(0, service_guard_open(&g, &r));
+	ATF_REQUIRE_EQ(0, service_submit(dfd, &s, &g, &r, &result));
+	ATF_REQUIRE_EQ(SERVICE_ACKNOWLEDGED, result);
+	ATF_REQUIRE(g == NULL);
+	close(dfd);
+	dfd = open("claims", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	ATF_REQUIRE(dfd >= 0);
+	ATF_REQUIRE_EQ(0, service_lookup(dfd, &s, r.jail, r.service, &result));
+	ATF_CHECK_EQ(SERVICE_ACKNOWLEDGED, result);
+	ATF_REQUIRE_EQ(0, service_guard_open(&g, &r));
+	ATF_REQUIRE_EQ(0, service_submit(dfd, &s, &g, &r, &result));
+	ATF_CHECK_EQ(SERVICE_ACKNOWLEDGED, result);
+	ATF_CHECK(g == NULL);
+	ATF_CHECK_EQ(1, *calls);
+	ATF_CHECK_EQ(ENOENT, service_lookup(dfd, &s, "other", r.service, &result));
+	ATF_CHECK_EQ(ENOENT, service_lookup(dfd, &s, r.jail, "other", &result));
+	s.owner = "owner2";
+	ATF_CHECK_EQ(ENOENT, service_lookup(dfd, &s, r.jail, r.service, &result));
+	s = submission;
+	s.tenant = "other";
+	ATF_CHECK_EQ(ENOENT, service_lookup(dfd, &s, r.jail, r.service, &result));
+	s = submission;
+	s.host = "1234abce";
+	ATF_CHECK_EQ(ENOENT, service_lookup(dfd, &s, r.jail, r.service, &result));
+	s = submission;
+	s.id = "../not-an-id";
+	ATF_CHECK_EQ(EINVAL, service_lookup(dfd, &s, r.jail, r.service, &result));
+	s = submission;
+	r.warnings = "changed";
+	ATF_REQUIRE_EQ(0, service_guard_open(&g, &r));
+	ATF_CHECK_EQ(EEXIST, service_submit(dfd, &s, &g, &r, &result));
+	ATF_CHECK(g == NULL);
+	ATF_CHECK_EQ(1, *calls);
+	close(dfd);
+}
+
+ATF_TC_WITHOUT_HEAD(uncertain);
+ATF_TC_BODY(uncertain, tc)
+{
+	struct service_review r = fixture();
+	struct service_submission s = submission;
+	struct service_guard *g = NULL;
+	enum service_outcome result;
+	int dfd = journal(), status;
+	pid_t pid;
+
+	ATF_REQUIRE((pid = fork()) != -1);
+	if (pid == 0) {
+		if (service_guard_open(&g, &r) != 0)
+			_exit(1);
+		fault = LOST;
+		_exit(service_submit(dfd, &s, &g, &r, &result) == 0 &&
+		    result == SERVICE_UNKNOWN ? 0 : 1);
+	}
+	ATF_REQUIRE_EQ(pid, waitpid(pid, &status, 0));
+	ATF_REQUIRE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	ATF_REQUIRE_EQ(1, *calls);
+	ATF_REQUIRE_EQ(0, service_lookup(dfd, &s, r.jail, r.service, &result));
+	ATF_CHECK_EQ(SERVICE_UNKNOWN, result);
+	ATF_REQUIRE_EQ(0, service_guard_open(&g, &r));
+	ATF_REQUIRE_EQ(0, service_submit(dfd, &s, &g, &r, &result));
+	ATF_CHECK_EQ(SERVICE_UNKNOWN, result);
+	ATF_CHECK_EQ(1, *calls);
+	s.id = "11111111111111111111111111111111";
+	ATF_REQUIRE_EQ(0, service_guard_open(&g, &r));
+	fault = RUNNING;
+	ATF_REQUIRE_EQ(0, service_submit(dfd, &s, &g, &r, &result));
+	ATF_CHECK_EQ(SERVICE_REFUSED, result);
+	ATF_REQUIRE_EQ(0, service_lookup(dfd, &s, r.jail, r.service, &result));
+	ATF_CHECK_EQ(SERVICE_REFUSED, result);
+	ATF_CHECK_EQ(1, *calls);
+	close(dfd);
+}
+
+ATF_TC_WITHOUT_HEAD(damaged);
+ATF_TC_BODY(damaged, tc)
+{
+	struct service_review r = fixture();
+	struct service_guard *g = NULL;
+	enum service_outcome result;
+	int dfd = journal(), fd;
+	struct dirent *de;
+	DIR *d;
+
+	ATF_REQUIRE_EQ(0, service_guard_open(&g, &r));
+	ATF_REQUIRE_EQ(0, service_submit(dfd, &submission, &g, &r, &result));
+	ATF_REQUIRE((d = opendir("claims")) != NULL);
+	while ((de = readdir(d)) != NULL && de->d_name[0] == '.')
+		continue;
+	ATF_REQUIRE(de != NULL);
+	fd = openat(dfd, de->d_name, O_WRONLY | O_NOFOLLOW);
+	ATF_REQUIRE(fd >= 0);
+	ATF_REQUIRE_EQ(0, ftruncate(fd, 2));
+	close(fd);
+	closedir(d);
+	ATF_REQUIRE_EQ(0, service_guard_open(&g, &r));
+	ATF_CHECK_EQ(EIO, service_submit(dfd, &submission, &g, &r, &result));
+	ATF_CHECK_EQ(SERVICE_UNKNOWN, result);
+	ATF_CHECK_EQ(1, *calls);
+	ATF_REQUIRE_EQ(0, fchmod(dfd, 0755));
+	ATF_REQUIRE_EQ(0, service_guard_open(&g, &r));
+	ATF_CHECK_EQ(EACCES, service_submit(dfd, &submission, &g, &r, &result));
+	ATF_CHECK(g == NULL);
+	ATF_CHECK_EQ(1, *calls);
+	close(dfd);
+}
+
+ATF_TC_WITHOUT_HEAD(concurrent);
+ATF_TC_BODY(concurrent, tc)
+{
+	struct service_review r = fixture();
+	struct service_guard *g = NULL;
+	enum service_outcome result;
+	int dfd = journal(), gate[2], ready[2], status;
+	pid_t pids[8];
+	char byte;
+
+	ATF_REQUIRE(pipe(gate) == 0);
+	ATF_REQUIRE(pipe(ready) == 0);
+	for (size_t i = 0; i < nitems(pids); i++) {
+		ATF_REQUIRE((pids[i] = fork()) != -1);
+		if (pids[i] == 0) {
+			close(ready[0]);
+			close(gate[1]);
+			if (service_guard_open(&g, &r) != 0 ||
+			    write(ready[1], "x", 1) != 1 ||
+			    read(gate[0], &byte, 1) != 0)
+				_exit(1);
+			_exit(service_submit(dfd, &submission, &g, &r,
+			    &result) == 0 && g == NULL ? 0 : 1);
+		}
+	}
+	close(ready[1]);
+	close(gate[0]);
+	for (size_t i = 0; i < nitems(pids); i++)
+		ATF_REQUIRE_EQ(1, read(ready[0], &byte, 1));
+	close(ready[0]);
+	close(gate[1]);
+	for (size_t i = 0; i < nitems(pids); i++) {
+		ATF_REQUIRE_EQ(pids[i], waitpid(pids[i], &status, 0));
+		ATF_REQUIRE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	}
+	ATF_CHECK_EQ(1, *calls);
+	ATF_REQUIRE_EQ(0, service_lookup(dfd, &submission, r.jail, r.service,
+	    &result));
+	ATF_CHECK_EQ(SERVICE_ACKNOWLEDGED, result);
+	close(dfd);
+}
+
 ATF_TP_ADD_TCS(tp)
 {
+	ATF_TP_ADD_TC(tp, concurrent);
+	ATF_TP_ADD_TC(tp, reconcile);
+	ATF_TP_ADD_TC(tp, uncertain);
+	ATF_TP_ADD_TC(tp, damaged);
 	ATF_TP_ADD_TC(tp, once);
 	ATF_TP_ADD_TC(tp, drift);
 	return (atf_no_error());
