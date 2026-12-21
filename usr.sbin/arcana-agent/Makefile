@@ -22,7 +22,7 @@ SRCS+=		bird.c birdwatch.c ipsec.c ipsec_route.c ipsec_watch.c \
 		ybird.c ybuilder.c
 # Ira: action and execution.
 SRCS+=		build.c exec.c jail.c jails.c jailwatch.c jobs.c lifecycle.c jailmake.c jailallow.c packages.c pkgbase.c \
-		services.c update.c zprog.c yflat.c ystream.c live.c terminal.c yjailedit.c yjails.c yjf.c yjobs.c \
+		services.c service_guard.c update.c zprog.c yflat.c ystream.c live.c terminal.c yjailedit.c yjails.c yjf.c yjobs.c \
 		ypackages.c yservices.c ysvcedit.c testprofile.c netperf.c
 # Acedia: storage.  Avaritia: resources.  Gula: observation.
 SRCS+=		record.c \

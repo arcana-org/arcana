@@ -12,6 +12,16 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Agent 0.352.69
+
+The agent now includes the internal guard for a reviewed Start in one
+jail. It holds a non-owning FreeBSD jail descriptor and consumes a review
+even when the check fails or a child exits unexpectedly. The first case
+requires an enabled native daemon named for its rc.d script, an absent
+pidfile and no matching process. Interpreted services and nested service
+jails are excluded. The existing service job interface is unchanged.
+Deck execution remains disabled pending durable submission and integration.
+
 ## Console 0.495.65
 
 ### Deck service approval and capability discovery

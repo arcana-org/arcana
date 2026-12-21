@@ -87,6 +87,7 @@
 
 #include <sys/param.h>
 #include <sys/event.h>
+#include <sys/proc.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
@@ -679,7 +680,7 @@ static const char rc_probe[] =
  * (jexec(8)): its paths are the jail's.  False when it has no pidfile.
  */
 static bool
-svc_rcproc(struct work *w, const char *path, struct rcproc *rp)
+svc_rcproc_read(struct work *w, const char *path, struct rcproc *rp, bool strict)
 {
 	struct execres	 res;
 	char		*argv[7], *out, *f[4];
@@ -693,12 +694,15 @@ svc_rcproc(struct work *w, const char *path, struct rcproc *rp)
 	argv[5] = (char *)(uintptr_t)(w->jail != NULL ? "/etc/rc.subr" :
 	    opts.rc_subr);
 	argv[6] = NULL;
-	if (run_read(w, scope_jexec(w, argv), &res) != 0 || res.outlen == 0)
+	if (run_read(w, scope_jexec(w, argv), &res) != 0 || res.outlen == 0 ||
+	    (strict && (res.errlen != 0 || res.timedout || res.cancelled ||
+	    res.truncated || res.stalled || memchr(res.out, '\0', res.outlen))))
 		return (false);
 	out = wstrndup(w, res.out, res.outlen);
 	for (i = 0; i < 4; i++)
 		f[i] = strsep(&out, "\n");
-	if (f[3] == NULL || f[0][0] != '/' || f[1][0] == '\0')
+	if (f[3] == NULL || f[0][0] != '/' || f[1][0] == '\0' ||
+	    (strict && (out == NULL || *out != '\0' || *f[2] || *f[3])))
 		return (false);
 	rp->pidfile = f[0];
 	rp->procname = f[1];
@@ -711,6 +715,66 @@ svc_rcproc(struct work *w, const char *path, struct rcproc *rp)
 	    jail_getid(f[3])) < 0)
 		rp->jid = 0;
 	return (true);
+}
+
+static bool
+svc_rcproc(struct work *w, const char *path, struct rcproc *rp)
+{
+
+	return (svc_rcproc_read(w, path, rp, false));
+}
+
+/*
+ * Start reviews support only a native daemon named for its rc.d script.
+ * Inside the attached child, require an absent pidfile and a complete
+ * process snapshot that includes this child in the expected jail. Even
+ * one possible match is enough to refuse, regardless of its pidfile.
+ */
+bool
+service_process_absent(struct work *w, const char *name)
+{
+	struct kinfo_proc *kp;
+	struct rcproc rp;
+	struct stat st;
+	struct script *scripts;
+	const char *path = NULL, *base;
+	size_t n;
+	int count;
+	bool self = false;
+
+	if (w->jail != NULL || strlen(name) > MAXCOMLEN)
+		return (false);
+	scan_scripts(w, &scripts, &n);
+	for (size_t i = 0; i < n; i++) {
+		if (strcmp(scripts[i].name, name) != 0)
+			continue;
+		if (path != NULL)
+			return (false);
+		path = scripts[i].path;
+	}
+	if (path == NULL || w->oom)
+		return (false);
+	exec_set_limit(JAIL_READ_SEC);
+	if (!svc_rcproc_read(w, path, &rp, true) || w->oom ||
+	    rp.procname[0] != '/' || (base = strrchr(rp.procname, '/')) == NULL ||
+	    strcmp(base + 1, name) != 0 ||
+	    lstat(rp.pidfile, &st) != -1 || errno != ENOENT)
+		return (false);
+	if ((kp = kinfo_getallproc(&count)) == NULL)
+		return (false);
+	for (int i = 0; i < count; i++) {
+		/* kern_proc.c reports our own jail as zero inside it. */
+		if (kp[i].ki_jid != 0 || (kp[i].ki_flag & P_JAILED) == 0)
+			continue;
+		if (kp[i].ki_pid == getpid())
+			self = true;
+		if (strcmp(kp[i].ki_comm, name) == 0) {
+			self = false;
+			break;
+		}
+	}
+	free(kp);
+	return (self);
 }
 
 /* A regular file as the service's jail sees it. */
