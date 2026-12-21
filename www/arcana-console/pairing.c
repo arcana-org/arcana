@@ -5,7 +5,7 @@
 /*
  * A device asks on this console and an owner approves in a browser.
  * Pending requests belong to the HTTP loop and do not outlive its process.
- * Once redeemed, only the normal token or enrolment store retains a grant.
+ * Management grants stay on this loop too, separate from API tokens.
  */
 
 #include <sys/param.h>
@@ -32,7 +32,7 @@
 #define	PAIR_SECRET_SIZE	65
 #define	PAIR_CODE_SIZE	10
 
-enum pair_client { PAIR_NONE, PAIR_DECK, PAIR_AGENT };
+enum pair_client { PAIR_NONE, PAIR_DECK, PAIR_AGENT, PAIR_MANAGE, PAIR_GRANT };
 enum pair_status { PAIR_PENDING, PAIR_APPROVED, PAIR_DENIED };
 
 struct pairing {
@@ -42,6 +42,11 @@ struct pairing {
 	time_t			next_poll;
 	int			interval;
 	uint8_t			device_hash[PAIR_HASH_SIZE];
+	char			parent[17];
+	char			owner[USER_ID_LEN];
+	char			jail[65];
+	char			service[65];
+	int64_t			until;
 	char			code[PAIR_CODE_SIZE];
 	char			peer[80];
 	char			name[65];
@@ -298,9 +303,137 @@ pair_client(const ucl_object_t *o)
 	s = pair_string(o, "client");
 	if (s != NULL && strcmp(s, "deck") == 0)
 		return (PAIR_DECK);
+	if (s != NULL && strcmp(s, "deck-management") == 0)
+		return (PAIR_MANAGE);
 	if (s != NULL && strcmp(s, "agent") == 0)
 		return (PAIR_AGENT);
 	return (PAIR_NONE);
+}
+
+/* The first contract covers only Start in one named jail. */
+static bool
+deck_name(const char *s)
+{
+	static const char chars[] =
+	    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.";
+
+	return (s != NULL && *s != '\0' && *s != '-' && *s != '.' &&
+	    strlen(s) <= 64 && s[strspn(s, chars)] == '\0' &&
+	    strspn(s, "0123456789") != strlen(s));
+}
+
+static bool
+deck_request(struct http_request *req, const ucl_object_t *in, struct pairing *p)
+{
+	const char *host, *jail, *service, *action;
+
+	host = pair_string(in, "host");
+	jail = pair_string(in, "jail");
+	service = pair_string(in, "service");
+	action = pair_string(in, "action");
+	if (in->len != 5 || host == NULL || strlen(host) != 8 ||
+	    strspn(host, "0123456789abcdef") != 8 || !deck_name(jail) ||
+	    !deck_name(service) || action == NULL || strcmp(action, "start") != 0)
+		return (false);
+	strlcpy(p->host, host, sizeof(p->host));
+	strlcpy(p->jail, jail, sizeof(p->jail));
+	strlcpy(p->service, service, sizeof(p->service));
+	config_refresh();
+	return (token_deck(req, p->parent, p->owner, &p->until));
+}
+
+static bool
+deck_allowed(const struct pairing *p, const struct principal *who,
+    const char *tenant)
+{
+	const struct server *s;
+	const char *maker, *uid;
+
+	s = server_find(p->host);
+	return (s != NULL && strcmp(s->tenant != NULL ? s->tenant : "",
+	    tenant) == 0 && strcmp(who->uid, p->owner) == 0 &&
+	    token_maker_of(p->parent, &maker, &uid) == TOKEN_READ &&
+	    strcmp(uid, p->owner) == 0 && strcmp(who->name, maker) == 0 &&
+	    user_console(maker) == CROLE_OWNER &&
+	    strcmp(user_tenant(maker), tenant) == 0 &&
+	    principal_host(who, p->host) == ROLE_ADMIN &&
+	    time(NULL) < p->until);
+}
+
+static ucl_object_t *
+deck_caps(const struct pairing *p, int64_t until)
+{
+	ucl_object_t *out;
+
+	out = ucl_object_typed_new(UCL_OBJECT);
+	pair_put(out, "client", ucl_object_fromstring(p ? "deck-management" :
+	    "deck"));
+	pair_put(out, "scope", ucl_object_fromstring(p ? "service-start" :
+	    "read"));
+	pair_put(out, "expires", ucl_object_fromint(until));
+	pair_put(out, "fleet_read", ucl_object_frombool(p == NULL));
+	pair_put(out, "preview", ucl_object_frombool(false));
+	pair_put(out, "submit", ucl_object_frombool(false));
+	if (p != NULL) {
+		pair_put(out, "tenant", ucl_object_fromstring(p->tenant));
+		pair_put(out, "host", ucl_object_fromstring(p->host));
+		pair_put(out, "jail", ucl_object_fromstring(p->jail));
+		pair_put(out, "service", ucl_object_fromstring(p->service));
+		pair_put(out, "action", ucl_object_fromstring("start"));
+	}
+	return (out);
+}
+
+int
+api_device_capabilities(struct http_request *req)
+{
+	struct pairing *p;
+	const char *v;
+	char id[17], owner[USER_ID_LEN];
+	int64_t until;
+	time_t now;
+
+	if (cluster_on())
+		return (pair_error(req, 404, "unsupported"));
+	config_refresh();
+	if (token_deck(req, id, owner, &until))
+		return (reply_json(req, 200, deck_caps(NULL, until)));
+	if ((now = pair_now()) == -1)
+		return (pair_error(req, 503, "temporarily_unavailable"));
+	pair_sweep(now);
+	if (!http_request_header(req, "authorization", &v) ||
+	    strncmp(v, "Bearer arcm_", 12) != 0 || !pair_hex(v + 12) ||
+	    (p = pair_by_secret(PAIR_GRANT, v + 12)) == NULL ||
+	    !sbind_ok(&p->browser) ||
+	    !deck_allowed(p, &p->browser.who, p->tenant))
+		return (pair_error(req, 401, "invalid_token"));
+	return (reply_json(req, 200, deck_caps(p, p->until)));
+}
+
+/*
+ * Replace a consumed challenge with a fresh hash in a disjoint namespace.
+ * Its original deadline never slides on redemption or discovery.
+ */
+static int
+deck_grant(struct http_request *req, struct pairing *slot, struct pairing *p)
+{
+	ucl_object_t *out;
+	char token[70] = "arcm_";
+
+	if (!deck_allowed(p, &p->browser.who, p->tenant))
+		return (pair_error(req, 400, "access_denied"));
+	if (!pair_secret(token + 5, p->device_hash)) {
+		explicit_bzero(token, sizeof(token));
+		return (pair_error(req, 503, "temporarily_unavailable"));
+	}
+	p->client = PAIR_GRANT;
+	explicit_bzero(p->code, sizeof(p->code));
+	*slot = *p;
+	out = deck_caps(p, p->until);
+	pair_put(out, "access_token", ucl_object_fromstring(token));
+	explicit_bzero(token, sizeof(token));
+	pair_put(out, "token_type", ucl_object_fromstring("Bearer"));
+	return (reply_json(req, 200, out));
 }
 
 int
@@ -338,6 +471,12 @@ api_device_start(struct http_request *req)
 		strlcpy(pending.name, name, sizeof(pending.name));
 		strlcpy(pending.host, host, sizeof(pending.host));
 		pending.port = ucl_object_toint(port);
+	} else if (pending.client == PAIR_MANAGE) {
+		if (!deck_request(req, in, &pending)) {
+			ucl_object_unref(in);
+			return (pair_error(req, 400, "invalid_request"));
+		}
+		pending.until = MIN(pending.until, time(NULL) + PAIR_TTL);
 	} else if (pending.client != PAIR_DECK || in->len != 1) {
 		ucl_object_unref(in);
 		return (pair_error(req, 400, "invalid_request"));
@@ -492,6 +631,15 @@ api_device_poll(struct http_request *req)
 	ucl_object_unref(in);
 	if (p == NULL)
 		return (pair_error(req, 400, "expired_token"));
+	if (client == PAIR_MANAGE) {
+		char id[17], owner[USER_ID_LEN];
+		int64_t until;
+
+		config_refresh();
+		if (!token_deck(req, id, owner, &until) ||
+		    strcmp(p->parent, id) != 0 || strcmp(p->owner, owner) != 0)
+			return (pair_error(req, 400, "access_denied"));
+	}
 	if (p->status == PAIR_DENIED)
 		return (pair_error(req, 400, "access_denied"));
 	if (now < p->next_poll) {
@@ -512,6 +660,8 @@ api_device_poll(struct http_request *req)
 	    user_console(approved.browser.who.name) != CROLE_OWNER ||
 	    strcmp(user_tenant(approved.browser.who.name), approved.tenant) != 0)
 		return (pair_error(req, 400, "access_denied"));
+	if (approved.client == PAIR_MANAGE)
+		return (deck_grant(req, p, &approved));
 	if (approved.client == PAIR_AGENT)
 		return (pair_agent(req, &approved));
 
@@ -621,7 +771,8 @@ pair_page(struct http_request *req, int status, const char *message,
 		    "<a class=\"secondary\" href=\"/pair\">Pair another device</a>", f);
 	} else if (p != NULL) {
 		fputs("<h1 id=\"title\">", f);
-		fputs(p->client == PAIR_DECK ? "Pair Arcana Deck?" :
+		fputs(p->client == PAIR_MANAGE ? "Review Deck service access" :
+		    p->client == PAIR_DECK ? "Pair Arcana Deck?" :
 		    "Enroll this FreeBSD host?", f);
 		fputs("</h1><p>Check that the console and code match your device. "
 		    "Deny this request if you didn’t start it.</p>"
@@ -631,7 +782,27 @@ pair_page(struct http_request *req, int status, const char *message,
 		pair_escape(f, p->code);
 		fputs("</strong></dd></dl><dl class=\"details\">"
 		    "<dt>Requested access</dt><dd>", f);
-		if (p->client == PAIR_DECK) {
+		if (p->client == PAIR_MANAGE) {
+			const struct server *s = server_find(p->host);
+
+			fputs("Start one jail service</dd><dt>Tenant</dt><dd>", f);
+			pair_escape(f, *p->tenant ? p->tenant : "Console fleet");
+			fputs("</dd><dt>Host</dt><dd>", f);
+			pair_escape(f, s->name);
+			fputs("</dd><dt>Host ID</dt><dd>", f);
+			pair_escape(f, p->host);
+			fputs("</dd><dt>Jail</dt><dd>", f);
+			pair_escape(f, p->jail);
+			fputs("</dd><dt>Service</dt><dd>", f);
+			pair_escape(f, p->service);
+			fputs("</dd><dt>Signed-in owner</dt><dd>", f);
+			pair_escape(f, p->browser.who.name);
+			fprintf(f, "</dd><dt>Expires in</dt><dd>%jd seconds"
+			    "</dd></dl><p class=\"note\">Separate from read access. "
+			    "Execution is disabled on this version. Signing out or "
+			    "revoking the paired token ends this grant.</p>",
+			    (intmax_t)MAX(0, p->until - time(NULL)));
+		} else if (p->client == PAIR_DECK) {
 			fputs("Read-only access to your hosts for 8 hours</dd>"
 			    "<dt>Tenant</dt><dd>", f);
 			pair_escape(f, p->tenant[0] != '\0' ? p->tenant :
@@ -824,6 +995,10 @@ api_pair(struct http_request *req)
 			return (pair_page(req, 400, "Check the code on your device."
 			    " If the console restarted, start a new pairing there.",
 			    NULL, NULL, NULL));
+		if (p->client == PAIR_MANAGE &&
+		    !deck_allowed(p, &browser.who, tenant))
+			return (pair_page(req, 403, "Service access unavailable.",
+			    NULL, NULL, NULL));
 		if (p->client == PAIR_AGENT && !enrol_pair_enabled())
 			return (pair_page(req, 409, "CA enrollment is unavailable.",
 			    NULL, NULL, NULL));
@@ -845,10 +1020,19 @@ api_pair(struct http_request *req)
 	    browser.who.uid) != 0 || strcmp(p->tenant, tenant) != 0)
 		return (pair_page(req, 400, "Compare the code again before deciding.",
 		    NULL, NULL, NULL));
+	if (approve && p->client == PAIR_MANAGE &&
+	    !deck_allowed(p, &browser.who, tenant))
+		return (pair_page(req, 403, "Service access unavailable.",
+		    NULL, NULL, NULL));
 	p->reviewed = false;
 	explicit_bzero(p->review_hash, sizeof(p->review_hash));
 	p->status = approve ? PAIR_APPROVED : PAIR_DENIED;
-	if (p->client == PAIR_DECK)
+	if (p->client == PAIR_MANAGE)
+		audit_add("device-pairing", approve ? "approve" : "deny",
+		    "deck-service-start", "browser", PAIR_URI, browser.who.name,
+		    "Tenant %s host %s jail %s service %s until %jd",
+		    p->tenant, p->host, p->jail, p->service, (intmax_t)p->until);
+	else if (p->client == PAIR_DECK)
 		audit_add("device-pairing", approve ? "approve" : "deny",
 		    "deck-read", "browser", PAIR_URI, browser.who.name,
 		    "Tenant: %s", p->tenant[0] != '\0' ? p->tenant : "console fleet");

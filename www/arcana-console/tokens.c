@@ -300,6 +300,22 @@ token_of(struct http_request *req)
 	return (NULL);
 }
 
+/* Only a current, owner-paired Deck read grant can sponsor a review. */
+bool
+token_deck(struct http_request *req, char id[17], char owner[USER_ID_LEN],
+    int64_t *expires)
+{
+	struct token *t;
+
+	if ((t = token_of(req)) == NULL || !t->paired || t->write)
+		return (false);
+	strlcpy(id, t->id, 17);
+	strlcpy(owner, t->maker_id, USER_ID_LEN);
+	*expires = t->expires;
+	token_used(t, false);
+	return (true);
+}
+
 /*
  * What the request's bearer token may do: TOKEN_NONE (no token of
  * ours), TOKEN_READ or TOKEN_WRITE.  Its use is noted.

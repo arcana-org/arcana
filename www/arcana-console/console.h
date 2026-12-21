@@ -310,6 +310,9 @@ void		 signin_failed(const char *, const char *);
 bool		 setup_throttled(const char *);
 void		 setup_failed(const char *);
 #define	DEVICE_PAIR_BODY_MAX	2048
+int		 api_device_capabilities(struct http_request *);
+bool		 token_deck(struct http_request *, char [17], char [USER_ID_LEN],
+		    int64_t *);
 int		 api_device_start(struct http_request *);
 int		 api_device_poll(struct http_request *);
 void		 api_device_poll_free(struct http_request *);

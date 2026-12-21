@@ -15,6 +15,8 @@
 #include "console.h"
 
 const struct route routes[] = {
+	{ "/api/auth/device/capabilities", api_device_capabilities, NULL,
+	    HTTP_METHOD_GET },
 	{ "/api/auth/device/start", api_device_start, NULL, HTTP_METHOD_POST },
 	{ "/api/auth/device/poll", api_device_poll, api_device_poll_free,
 	    HTTP_METHOD_POST },

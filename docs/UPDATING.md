@@ -12,6 +12,38 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Console 0.495.65
+
+### Deck service approval and capability discovery
+
+Standalone consoles can review a separate grant to start one service in
+one named jail. Existing Deck tokens remain read-only. **Execution is
+disabled** while server-side state comparison and duplicate submission
+handling are pending. Configured clusters return HTTP 404 for these routes.
+
+1. Send the paired read bearer to `GET /api/auth/device/capabilities`.
+   The response gives `scope` (read), `expires` (Unix seconds) and the
+   booleans `fleet_read`, `preview` and `submit`. Keep actions disabled if
+   discovery fails or the required capability is absent or false.
+2. To request separate review, send the same bearer to
+   `POST /api/auth/device/start` with a JSON body like
+   `{"client":"deck-management","host":"0123ac01","jail":"gw","service":"deckprobe","action":"start"}`.
+   The console derives the tenant. The original owner must compare the
+   console and code at `/pair`, verify the host name and ID, jail, service
+   and remaining lifetime, then approve or deny.
+3. Use `deck-management` and the device code in the existing poll or cancel
+   request body. Polling also requires the original read bearer. Approval
+   can be redeemed once. Keep both credentials out of URLs and logs.
+4. The separate bearer supports discovery only. It returns scope
+   `service-start`, the tenant (empty for the console fleet), host ID,
+   jail, service, action and expiry. All three booleans are false. Continue
+   using the read bearer for Fleet. Neither bearer can submit a job.
+
+The grant ends at most five minutes after the request. It also requires
+the approving browser session, host administrator rights, matching tenant
+and a live parent token. Sign out, revoke the paired token in Settings or
+restart the console to invalidate the grant. No migration is required.
+
 ## Agent 0.352.68
 
 A service preview treats the standard FreeBSD stopped response as a

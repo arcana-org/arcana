@@ -68,6 +68,11 @@ pair_config(const atf_tc_t *tc, bool clustered, const char *origin)
 		    "cluster { self = \"a\"; listen = \"unix:%s/cl.sock\"; "
 		    "nodes { a { uri = \"unix:%s/cl.sock\"; } } }\n", cwd, cwd);
 	}
+	if (strcmp(atf_tc_get_ident(tc), "management") == 0)
+		put("data/servers.json", "{\"servers\":[{\"id\":\"0123ac01\","
+		    "\"name\":\"lab\",\"uri\":\"unix:/nonexistent/arcana.sock\"},"
+		    "{\"id\":\"0123ac02\",\"tenant\":\"other\",\"name\":\"lab2\","
+		    "\"uri\":\"unix:/nonexistent/other.sock\"}]}");
 	put("web.conf", conf);
 	pair_spawn(tc);
 	if (!clustered)
@@ -105,13 +110,17 @@ pair_owner(void)
 }
 
 static void
-pair_device(struct device *d, const char *request, const char *client)
+pair_begin(struct device *d, const char *request, const char *client,
+    const char *token)
 {
 	struct resp	 r;
 	const char	*secret, *code;
 	char		 complete[40];
 
-	http("POST", DEVICE "start", request, &r);
+	if (token == NULL)
+		http("POST", DEVICE "start", request, &r);
+	else
+		http_bearer("POST", DEVICE "start", token, request, &r);
 	ATF_REQUIRE_EQ(200, r.status);
 	secret = jstr(&r, "device_code");
 	code = jstr(&r, "user_code");
@@ -128,6 +137,13 @@ pair_device(struct device *d, const char *request, const char *client)
 	ATF_CHECK_STREQ(complete, jstr(&r, "verification_uri_complete"));
 	ATF_CHECK(strcasestr(r.head, "cache-control: no-store") != NULL);
 	resp_free(&r);
+}
+
+static void
+pair_device(struct device *d, const char *request, const char *client)
+{
+
+	pair_begin(d, request, client, NULL);
 }
 
 static void
@@ -177,6 +193,13 @@ pair_review(const struct device *d, const char *item, const char *choice,
 	http("GET", path, NULL, &r);
 	EXPECT(&r, 200);
 	ATF_CHECK(strstr(r.body, item) != NULL);
+	if (strcmp(item, "Start one jail service") == 0) {
+		ATF_CHECK(strstr(r.body, "<dd>lab</dd>") != NULL);
+		ATF_CHECK(strstr(r.body, "<dd>0123ac01</dd>") != NULL);
+		ATF_CHECK(strstr(r.body, "<dd>gw</dd>") != NULL);
+		ATF_CHECK(strstr(r.body, "<dd>deckprobe</dd>") != NULL);
+		ATF_CHECK(strstr(r.body, "Execution is disabled") != NULL);
+	}
 	pair_no_camera(&r);
 	ATF_CHECK(strstr(r.body, "<dt>Console origin</dt><dd>" ORIGIN) != NULL);
 	snprintf(shown, sizeof(shown),
@@ -339,6 +362,129 @@ ATF_TC_BODY(deck, tc)
 	resp_free(&r);
 	explicit_bzero(token, sizeof(token));
 	explicit_bzero(d.body, sizeof(d.body));
+}
+
+PAIR_TC(management, "A separate owner review binds a short-lived service "
+    "grant to the original Deck without enabling dispatch")
+ATF_TC_BODY(management, tc)
+{
+	static const char request[] = "{\"client\":\"deck-management\","
+	    "\"host\":\"0123ac01\",\"jail\":\"gw\",\"service\":\"deckprobe\","
+	    "\"action\":\"start\"}";
+	struct device d;
+	struct resp r;
+	char form[160], parent[70], grant[70], path[160];
+	const char *value;
+	time_t before;
+
+	pair_console(tc);
+	pair_owner();
+	http("POST", DEVICE "start", request, &r);
+	ATF_REQUIRE_EQ(400, r.status);
+	resp_free(&r);
+	pair_device(&d, "{\"client\":\"deck\"}", "deck");
+	pair_review(&d, "Read-only access", "approve", form, sizeof(form));
+	http_with("POST", "/pair", FORM, form, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	pair_interval();
+	http("POST", DEVICE "poll", d.body, &r);
+	ATF_REQUIRE_EQ(200, r.status);
+	ATF_REQUIRE((value = jstr(&r, "access_token")) != NULL);
+	strlcpy(parent, value, sizeof(parent));
+	resp_free(&r);
+	http_bearer("GET", DEVICE "capabilities", parent, NULL, &r);
+	ATF_REQUIRE_EQ(200, r.status);
+	ATF_CHECK_STREQ("read", jstr(&r, "scope"));
+	ATF_CHECK_STREQ("false", jstr(&r, "submit"));
+	resp_free(&r);
+	http_bearer("POST", DEVICE "start", parent,
+	    "{\"client\":\"deck-management\",\"host\":\"0123ac01\","
+	    "\"jail\":\"gw\",\"service\":\"deckprobe\",\"action\":\"stop\"}", &r);
+	ATF_REQUIRE_EQ(400, r.status);
+	resp_free(&r);
+
+	pair_begin(&d, "{\"client\":\"deck-management\",\"host\":\"0123ac02\","
+	    "\"jail\":\"gw\",\"service\":\"deckprobe\",\"action\":\"start\"}",
+	    "deck-management", parent);
+	snprintf(path, sizeof(path), "/pair?compare=%s", d.code);
+	http("GET", path, NULL, &r);
+	ATF_REQUIRE_EQ(403, r.status);
+	ATF_CHECK(strstr(r.body, "lab2") == NULL);
+	resp_free(&r);
+	http("POST", DEVICE "cancel", d.body, &r);
+	ATF_REQUIRE_EQ(200, r.status);
+	resp_free(&r);
+	pair_poll(&d, "expired_token");
+	pair_begin(&d, request, "deck-management", parent);
+	pair_review(&d, "Start one jail service", "deny", form, sizeof(form));
+	http_with("POST", "/pair", FORM, form, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	http_bearer("POST", DEVICE "poll", parent, d.body, &r);
+	ATF_REQUIRE_EQ(400, r.status);
+	ATF_CHECK_STREQ("access_denied", jstr(&r, "error"));
+	resp_free(&r);
+	before = time(NULL);
+	pair_begin(&d, request, "deck-management", parent);
+	pair_review(&d, "Start one jail service", "approve", form, sizeof(form));
+	http_with("POST", "/pair", FORM, form, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	pair_interval();
+	pair_poll(&d, "access_denied");
+	http_bearer("POST", DEVICE "poll", parent, d.body, &r);
+	ATF_REQUIRE_EQ(200, r.status);
+	ATF_REQUIRE((value = jstr(&r, "access_token")) != NULL &&
+	    strncmp(value, "arcm_", 5) == 0 && strlen(value) == 69);
+	strlcpy(grant, value, sizeof(grant));
+	ATF_REQUIRE(jstr(&r, "expires") != NULL);
+	ATF_CHECK(atoll(jstr(&r, "expires")) >= before + 300);
+	ATF_CHECK(atoll(jstr(&r, "expires")) <= time(NULL) + 300);
+	resp_free(&r);
+	pair_poll(&d, "expired_token");
+	http_bearer("GET", DEVICE "capabilities", grant, NULL, &r);
+	ATF_REQUIRE_EQ(200, r.status);
+	ATF_CHECK_STREQ("service-start", jstr(&r, "scope"));
+	ATF_CHECK_STREQ("", jstr(&r, "tenant"));
+	ATF_CHECK_STREQ("0123ac01", jstr(&r, "host"));
+	ATF_CHECK_STREQ("gw", jstr(&r, "jail"));
+	ATF_CHECK_STREQ("deckprobe", jstr(&r, "service"));
+	ATF_CHECK_STREQ("start", jstr(&r, "action"));
+	ATF_CHECK_STREQ("false", jstr(&r, "fleet_read"));
+	ATF_CHECK_STREQ("false", jstr(&r, "preview"));
+	ATF_CHECK_STREQ("false", jstr(&r, "submit"));
+	ATF_CHECK(strstr(r.body, grant) == NULL);
+	resp_free(&r);
+	for (size_t i = 0; i < 2; i++) {
+		snprintf(path, sizeof(path), FLEET "/host=0123ac01/"
+		    "arcana-jobs:%s", i == 0 ? "dry-run" : "submit");
+		http_bearer("POST", path, grant, "{}", &r);
+		ATF_CHECK(r.status == 401 || r.status == 403);
+		resp_free(&r);
+		http_bearer("POST", path, parent, "{}", &r);
+		ATF_CHECK(r.status == 401 || r.status == 403);
+		resp_free(&r);
+	}
+	http_bearer("GET", FLEET, grant, NULL, &r);
+	ATF_CHECK(r.status == 401 || r.status == 403);
+	resp_free(&r);
+	http_bearer("GET", DEVICE "capabilities", parent, NULL, &r);
+	ATF_REQUIRE_EQ(200, r.status);
+	ATF_CHECK_STREQ("read", jstr(&r, "scope"));
+	resp_free(&r);
+	http("GET", TOKENS, NULL, &r);
+	EXPECT(&r, 200);
+	value = jstr(&r, "arcana-console:tokens.token.0.id");
+	ATF_REQUIRE(value != NULL);
+	snprintf(path, sizeof(path), TOKENS "/token=%s", value);
+	resp_free(&r);
+	http("DELETE", path, NULL, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	http_bearer("GET", DEVICE "capabilities", grant, NULL, &r);
+	ATF_REQUIRE_EQ(401, r.status);
+	resp_free(&r);
 }
 
 PAIR_TC(limits, "Invalid, denied, cancelled and throttled requests remain "
@@ -506,9 +652,10 @@ ATF_TC_BODY(cluster, tc)
 {
 	static const char *const verbs[] = { "start", "poll", "cancel" };
 	static const char *const clients[] = {
+		"{\"client\":\"deck-management\"}",
 		"{\"client\":\"deck\"}",
-		"{\"client\":\"agent\",\"name\":\"test\",\"host\":\"192.0.2.17\","
-		    "\"port\":4311}",
+		("{\"client\":\"agent\",\"name\":\"test\",\"host\":\"192.0.2.17\","
+		    "\"port\":4311}"),
 	};
 	struct resp	 r;
 	char		 path[40];
@@ -517,6 +664,9 @@ ATF_TC_BODY(cluster, tc)
 	atf_tc_skip("console build has no cluster support");
 #endif
 	pair_config(tc, true, ORIGIN);
+	http("GET", DEVICE "capabilities", NULL, &r);
+	ATF_REQUIRE_EQ(404, r.status);
+	resp_free(&r);
 	for (size_t i = 0; i < nitems(verbs); i++) {
 		snprintf(path, sizeof(path), DEVICE "%s", verbs[i]);
 		for (size_t j = 0; j < nitems(clients); j++) {
@@ -539,6 +689,7 @@ ATF_TP_ADD_TCS(tp)
 {
 
 	ATF_TP_ADD_TC(tp, deck);
+	ATF_TP_ADD_TC(tp, management);
 	ATF_TP_ADD_TC(tp, limits);
 	ATF_TP_ADD_TC(tp, agent);
 	ATF_TP_ADD_TC(tp, browser_restart);
