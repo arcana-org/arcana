@@ -12,6 +12,14 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Agent 0.352.71
+
+The service review child closes inherited host descriptors before
+attaching to the jail. FreeBSD refuses attachment with an open host
+directory, including the private submission directory. The parent keeps
+its receipt directory and jail descriptor. This change does not enable
+Deck dispatch.
+
 ## Agent 0.352.70
 
 The internal service guard now supports durable Start receipts in a

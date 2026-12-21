@@ -109,9 +109,16 @@ inspect(const struct service_guard *g, bool start)
 	if ((pid = fork()) == -1)
 		return (errno);
 	if (pid == 0) {
-		if (jail_attach_jd(g->fd) == -1 || chdir("/") == -1)
+		/*
+		 * pwd_chroot_chdir() refuses even a close-on-exec host
+		 * directory. Leave only stdio and the jail descriptor.
+		 */
+		if (g->fd > 3 && close_range(3, g->fd - 1, 0) == -1)
 			_exit(ESTALE);
-		closefrom(3);
+		closefrom(g->fd + 1);
+		if (jail_attach_jd(g->fd) == -1 || close(g->fd) == -1 ||
+		    chdir("/") == -1)
+			_exit(ESTALE);
 		_exit(check(g, start));
 	}
 	do {

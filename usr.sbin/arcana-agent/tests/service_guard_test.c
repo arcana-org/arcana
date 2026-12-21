@@ -27,7 +27,7 @@ static enum {
 	OK, DEAD, RENAMED, ATTACH_FAIL, DISABLED, RUNNING, GARBAGE, STDERR_OUT,
 	TIMED_OUT, TRUNCATED, PROCESS, UNJAILED, NO_SNAPSHOT, BAD_PROBE, LOST
 } fault;
-static int descriptor, opens;
+static int descriptor, opens, hostdir = -1;
 static bool attached;
 static int *calls;
 static char dir[MAXPATHLEN], metadata[2 * MAXPATHLEN];
@@ -84,6 +84,9 @@ jail_get(struct iovec *iov, unsigned int n, int flags)
 int
 jail_attach_jd(int fd)
 {
+	/* FreeBSD refuses attachment with a host directory still open. */
+	if (hostdir >= 0 && fcntl(hostdir, F_GETFD) != -1)
+		return (-1);
 	if (fd != descriptor || fcntl(fd, F_GETFD) != FD_CLOEXEC)
 		_exit(99);
 	attached = true;
@@ -280,6 +283,7 @@ journal(void)
 	ATF_REQUIRE(mkdir("claims", 0700) == 0);
 	fd = open("claims", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	ATF_REQUIRE(fd >= 0);
+	hostdir = fd;
 	return (fd);
 }
 
