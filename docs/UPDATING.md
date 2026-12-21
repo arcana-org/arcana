@@ -12,6 +12,13 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Agent 0.352.68
+
+A service preview treats the standard FreeBSD stopped response as a
+successful status check. The step still records exit code 1. The requested
+start remains unexecuted. Unexpected output or errors still fail the
+check. Preview results do not grant permission to submit a job.
+
 ## Console 0.495.64
 
 ### API token expiration and Settings navigation

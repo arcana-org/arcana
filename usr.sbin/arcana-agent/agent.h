@@ -443,6 +443,8 @@ struct execres {
 
 int		 run_exec(struct work *, char *const [], struct execres *);
 int		 run_read(struct work *, char *const [], struct execres *);
+int		 run_read_expect_one(struct work *, char *const [],
+		    struct execres *, const char *);
 int		 run_read_private(struct work *, char *const [], struct execres *);
 int		 run_read_max(struct work *, char *const [],
 		    struct execres *, size_t);

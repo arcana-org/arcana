@@ -475,6 +475,11 @@ svc_run(struct work *w, const char *name, const char *verb,
 		argv[i++] = (char *)(uintptr_t)name;
 	argv[i++] = (char *)(uintptr_t)verb;
 	argv[i] = NULL;
+	/* A preview did not start the service. An exact rc.subr stopped
+	 * response is an observation, not a failed status query. */
+	if (w->dry && name != NULL && strcmp(verb, "status") == 0)
+		return (run_read_expect_one(w, argv, res,
+		    wfmt(w, "%s is not running.\n", name)));
 	/* What only asks is run in a dry run too. */
 	if (strcmp(verb, "status") == 0 || strcmp(verb, "rcvar") == 0 ||
 	    strcmp(verb, "enabled") == 0 || strcmp(verb, "describe") == 0 ||

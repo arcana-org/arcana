@@ -65,7 +65,7 @@ struct window {
 };
 
 static int	run_exec_capture(struct work *, char *const [],
-		    struct execres *, size_t, bool, size_t);
+		    struct execres *, size_t, bool, size_t, const char *);
 
 static void
 window_put(struct window *win, const char *p, size_t len)
@@ -517,7 +517,22 @@ run_exec_max(struct work *w, char *const argv[], struct execres *res,
     size_t max)
 {
 
-	return (run_exec_capture(w, argv, res, max, false, SIZE_MAX));
+	return (run_exec_capture(w, argv, res, max, false, SIZE_MAX, NULL));
+}
+
+/*
+ * A status query may answer negatively with exit 1. Only that exact
+ * answer completes the read step successfully. Keep the raw exit code
+ * both in the trace and for the caller.
+ */
+int
+run_read_expect_one(struct work *w, char *const argv[], struct execres *res,
+    const char *answer)
+{
+
+	exec_reads = true;
+	return (run_exec_capture(w, argv, res, ARC_MAX_OUTPUT, false,
+	    SIZE_MAX, answer));
 }
 
 /* Keep both dependency checks and the compiler's final diagnostics. */
@@ -525,7 +540,8 @@ int
 run_exec_build(struct work *w, char *const argv[], struct execres *res)
 {
 
-	return (run_exec_capture(w, argv, res, ARC_MAX_OUTPUT, true, SIZE_MAX));
+	return (run_exec_capture(w, argv, res, ARC_MAX_OUTPUT, true,
+	    SIZE_MAX, NULL));
 }
 
 /* Keep the executable and the specified leading arguments in the trace. */
@@ -534,12 +550,13 @@ run_exec_redacted(struct work *w, char *const argv[], struct execres *res,
     size_t visible)
 {
 
-	return (run_exec_capture(w, argv, res, ARC_MAX_OUTPUT, false, visible));
+	return (run_exec_capture(w, argv, res, ARC_MAX_OUTPUT, false,
+	    visible, NULL));
 }
 
 static int
 run_exec_capture(struct work *w, char *const argv[], struct execres *res,
-    size_t max, bool build, size_t visible)
+    size_t max, bool build, size_t visible, const char *answer)
 {
 	posix_spawn_file_actions_t	 fa;
 	posix_spawnattr_t		 sa;
@@ -882,6 +899,14 @@ run_exec_capture(struct work *w, char *const argv[], struct execres *res,
 	else
 		step_exec(w, step, targv, rc, res->out, MIN(res->outlen,
 		    (size_t)ARC_MAX_OUTPUT), res->err, res->errlen);
+	if (answer != NULL && rc == 1 && !w->oom && !res->timedout &&
+	    !res->cancelled && res->stalled == 0 && !out.truncated &&
+	    !eout.truncated && res->errlen == 0 && res->outlen == strlen(answer) &&
+	    memcmp(res->out, answer, res->outlen) == 0) {
+		step_end(w, step, true, "exit status 1, %.*s",
+		    (int)strcspn(answer, "\n"), answer);
+		return (rc);
+	}
 	step_end(w, step, rc == 0, "exit status %d%s%s", rc,
 	    out.truncated || eout.truncated ? ", output truncated" : "",
 	    res->timedout ? ", killed: out of time" : res->cancelled ?

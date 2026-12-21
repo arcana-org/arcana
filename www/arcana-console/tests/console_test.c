@@ -13027,6 +13027,71 @@ ATF_TC_BODY(neighbour_rename, tc)
 	    "rc.conf && ! grep -q '^static_ndp_old=' rc.conf") == 0);
 }
 
+CONSOLE_TC(service_preview, "A dry start observes a stopped jail service "
+    "without running it or hiding a status error")
+ATF_TC_BODY(service_preview, tc)
+{
+	static const char *const bad[] = {
+		"exit 1", "echo 'another is not running.'; exit 1",
+		"echo 'deckprobe is not running.'; echo error >&2; exit 1",
+		"echo 'deckprobe is not running.'; exit 2",
+		"echo 'deckprobe is not running.'; echo extra; exit 1"
+	};
+	struct authn	 a;
+	struct resp	 r;
+	char		 id[16], script[320];
+	const char	*start_body = "\"change\":[{\"service-action\":{"
+	    "\"jail\":\"gw\",\"service\":\"deckprobe\",\"action\":\"start\"}}]";
+
+	start(tc, 0, NULL);
+	enrol(&a);
+	r3_host("synthetic", "jgd.sock", id, sizeof(id));
+	ATF_REQUIRE(mkdir("jroot/etc/rc.d", 0755) == 0);
+	put("jroot/etc/rc.d/deckprobe", "#!/bin/sh\nexit 1\n");
+	ATF_REQUIRE(chmod("jroot/etc/rc.d/deckprobe", 0755) == 0);
+	put("jroot/etc/rc.conf", "hostname=\"gw\"\ndeckprobe_enable=\"YES\"\n");
+	r3_act(id, "/arcana-jobs:dry-run", start_body, &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE(strstr(r.body, "fake-service -j 4 deckprobe start") != NULL);
+	ATF_CHECK(strstr(r.body, "not run: a dry run") != NULL);
+	ATF_REQUIRE_STREQ("exec", jstr(&r, "step.4.kind"));
+	ATF_REQUIRE(jstr(&r, "step.4.label") != NULL);
+	ATF_REQUIRE(strstr(jstr(&r, "step.4.label"),
+	    "fake-service -j 4 deckprobe status") != NULL);
+	ATF_CHECK_STREQ("exit status 1, deckprobe is not running.",
+	    jstr(&r, "step.4.detail"));
+	ATF_CHECK_STREQ("1", jstr(&r, "step.4.exit"));
+	ATF_CHECK_STREQ("ok", jstr(&r, "step.4.status"));
+	ATF_CHECK(strstr(r.body, "\"status\":\"failed\"") == NULL);
+	ATF_CHECK(jstr(&r, "step.5.kind") == NULL);
+	resp_free(&r);
+	ATF_CHECK(access("jroot/running.deckprobe", F_OK) == -1);
+	ATF_CHECK(access("running.deckprobe", F_OK) == -1);
+
+	put("jroot/running.deckprobe", "");
+	r3_act(id, "/arcana-jobs:dry-run", "\"change\":[{\"service-action\":{"
+	    "\"jail\":\"gw\",\"service\":\"deckprobe\",\"action\":\"stop\"}}]", &r);
+	EXPECT(&r, 200);
+	ATF_CHECK_STREQ("0", jstr(&r, "step.4.exit"));
+	ATF_CHECK_STREQ("ok", jstr(&r, "step.4.status"));
+	ATF_CHECK(access("jroot/running.deckprobe", F_OK) == 0);
+	resp_free(&r);
+	ATF_REQUIRE(unlink("jroot/running.deckprobe") == 0);
+	ATF_REQUIRE(rename("fake-service", "service.saved") == 0);
+	for (size_t i = 0; i < nitems(bad); i++) {
+		snprintf(script, sizeof(script), "#!/bin/sh\n"
+		    "if [ \"$4\" = status ]; then %s; fi\n"
+		    "exec ./service.saved \"$@\"\n", bad[i]);
+		put("fake-service", script);
+		ATF_REQUIRE(chmod("fake-service", 0755) == 0);
+		r3_act(id, "/arcana-jobs:dry-run", start_body, &r);
+		EXPECT(&r, 200);
+		ATF_CHECK_STREQ("failed", jstr(&r, "step.4.status"));
+		ATF_CHECK(access("jroot/running.deckprobe", F_OK) == -1);
+		resp_free(&r);
+	}
+}
+
 CONSOLE_TC(services, "Services listed, acted on and configured through "
     "arcana-services: a GET, its actions, its configuration committed with "
     "the warnings accepted")
@@ -40144,6 +40209,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, restconf_keyed_get);
 	ATF_TP_ADD_TC(tp, route_rename);
 	ATF_TP_ADD_TC(tp, neighbour_rename);
+	ATF_TP_ADD_TC(tp, service_preview);
 	ATF_TP_ADD_TC(tp, services);
 	ATF_TP_ADD_TC(tp, agent_update);
 	ATF_TP_ADD_TC(tp, agent_health_probe);
