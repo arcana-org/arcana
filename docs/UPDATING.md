@@ -12,6 +12,20 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Console 0.495.61
+
+### Scan a pairing code in the PWA
+
+Update the Console and web assets together, including `pair.js`. On the
+configured HTTPS origin, an owner can choose **Pair a device → Scan QR
+code** if the browser supports camera access and native QR detection.
+The browser reads frames locally. Scanning fills the short code only.
+Compare both the code and the console address before approving.
+
+If the scanner is unavailable, enter the code or open the pairing link
+with the phone's camera app. The camera stops on cancellation, after a
+successful scan, when the page is hidden, or after one minute.
+
 ## Console 0.495.60
 
 ### Discover forwarding jails in Troubleshoot

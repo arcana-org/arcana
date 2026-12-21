@@ -141,6 +141,17 @@ pair_poll(const struct device *d, const char *error)
 	resp_free(&r);
 }
 
+/* Only the signed-in owner's entry form may use the camera. */
+static void
+pair_no_camera(const struct resp *r)
+{
+
+	ATF_CHECK(strcasestr(r->head, "camera=()") != NULL);
+	ATF_CHECK(strcasestr(r->head, "camera=(self)") == NULL);
+	ATF_CHECK(strstr(r->body, "/pair.js") == NULL);
+	ATF_CHECK(strstr(r->body, "<video") == NULL);
+}
+
 static void
 pair_review(const struct device *d, const char *item, const char *choice,
     char *out, size_t cap)
@@ -155,11 +166,18 @@ pair_review(const struct device *d, const char *item, const char *choice,
 	ATF_CHECK(strstr(r.body, d->code) != NULL);
 	ATF_CHECK(strstr(r.body, "name=\"review\"") == NULL);
 	ATF_CHECK(strcasestr(r.head, "referrer-policy: no-referrer") != NULL);
+	ATF_CHECK(strcasestr(r.head, "camera=(self)") != NULL);
+	ATF_CHECK(strcasestr(r.head, "camera=()") == NULL);
+	ATF_CHECK(strcasestr(r.head, "microphone=()") != NULL);
+	ATF_CHECK(strcasestr(r.head, "script-src 'self'") != NULL);
+	ATF_CHECK(strstr(r.body, "src=\"/pair.js\" data-origin=\"" ORIGIN) != NULL);
+	ATF_CHECK(strstr(r.body, "Scan QR code") != NULL);
 	resp_free(&r);
 	snprintf(path, sizeof(path), "/pair?compare=%s", d->code);
 	http("GET", path, NULL, &r);
 	EXPECT(&r, 200);
 	ATF_CHECK(strstr(r.body, item) != NULL);
+	pair_no_camera(&r);
 	ATF_CHECK(strstr(r.body, "<dt>Console origin</dt><dd>" ORIGIN) != NULL);
 	snprintf(shown, sizeof(shown),
 	    "<dt>Short code to compare</dt><dd><strong>%s</strong></dd>",
@@ -214,6 +232,7 @@ ATF_TC_BODY(deck, tc)
 	http("GET", "/pair", NULL, &r);
 	EXPECT(&r, 401);
 	ATF_CHECK(strstr(r.body, "Sign in to Arcana") != NULL);
+	pair_no_camera(&r);
 	resp_free(&r);
 	http("POST", DEVICE "start", "{\"client\":\"deck\",\"scope\":\"write\"}",
 	    &r);
@@ -284,6 +303,7 @@ ATF_TC_BODY(deck, tc)
 	resp_free(&r);
 	http_bearer("GET", "/pair", token, NULL, &r);
 	EXPECT(&r, 401);
+	pair_no_camera(&r);
 	resp_free(&r);
 	http("GET", TOKENS, NULL, &r);
 	EXPECT(&r, 200);
@@ -401,6 +421,11 @@ ATF_TC_BODY(agent, tc)
 	pair_device(&d, "{\"client\":\"agent\",\"name\":\"scope<&>\","
 	    "\"host\":\"192.0.2.17\",\"port\":4311}", "agent");
 	pair_owner();
+	http("GET", "/pair", NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK(strstr(r.body, "data-origin=\"" ORIGIN
+	    "/&lt;&amp;&gt;\"") != NULL);
+	resp_free(&r);
 	snprintf(path, sizeof(path), "/pair?compare=%s", d.code);
 	http("GET", path, NULL, &r);
 	EXPECT(&r, 200);
@@ -504,6 +529,7 @@ ATF_TC_BODY(cluster, tc)
 	}
 	http("GET", "/pair", NULL, &r);
 	EXPECT(&r, 404);
+	pair_no_camera(&r);
 	ATF_CHECK(strstr(r.body, "unavailable on a clustered console") != NULL);
 	resp_free(&r);
 	ATF_CHECK(access("data/tokens.json", F_OK) == -1);

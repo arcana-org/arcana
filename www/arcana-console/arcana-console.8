@@ -2,7 +2,7 @@
 .\"
 .\" Copyright (c) 2026 Pouria Mousavizadeh Tehrani <pouria@FreeBSD.org>
 .\"
-.Dd October 25, 2026
+.Dd December 22, 2026
 .Dt ARCANA-CONSOLE 8
 .Os
 .Sh NAME
@@ -450,6 +450,12 @@ in the browser account menu.
 Open
 .Pa /pair
 on the console named by the device and enter the device's short code.
+On the configured HTTPS origin, browsers with camera access and native
+QR detection also offer
+.Dq Scan QR code .
+The browser reads the code locally and fills the same field.
+The camera stops when the scan succeeds, the owner cancels, the page
+is hidden, or one minute elapses.
 Verify that the console origin and short code on the review page match
 those shown on the device, then review the requested access before choosing
 .Dq Approve pairing

@@ -83,7 +83,7 @@ FONTS=		jetbrains-mono-latin-400-normal.woff2 \
 ICONS=		icon.svg icon-192.png icon-512.png icon-maskable-512.png
 # xterm.js and its fit addon, for a host's terminal (vendor/README).
 XTERM=		xterm.js xterm.css addon-fit.js
-STATIC=		index.html style.css pair.css manifest.webmanifest fx.js
+STATIC=		index.html style.css pair.css pair.js manifest.webmanifest fx.js
 
 # Objects by their full path, so none is picked up from the source
 # directory through .PATH.  Each with the headers it read, as the native

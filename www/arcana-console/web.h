@@ -174,6 +174,7 @@ struct http_request {
 	uint8_t			*resp;
 	size_t			 resp_len, resp_off;
 	bool			 headers_sent;
+	bool			 pair_scanner;	/* owner code entry only */
 	bool			 chunked;	/* a stream over HTTP/1.1: framed */
 	struct buf		*stream;	/* a reply that does not end: what
 						 * waits to be written */

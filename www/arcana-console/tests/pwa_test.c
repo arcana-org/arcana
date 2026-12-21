@@ -17458,6 +17458,81 @@ ATF_TC_CLEANUP(pwa_flows_sdwan, tc)
 	browser_stop();
 }
 
+/* Exercise getUserMedia with Chromium's synthetic camera. Supply only the
+ * decoder result, since this browser may lack a native QR detector. */
+ATF_TC_WITH_CLEANUP(pwa_pair_camera);
+ATF_TC_HEAD(pwa_pair_camera, tc)
+{
+	atf_tc_set_md_var(tc, "descr", "Scan a same-console pairing code, "
+	    "reject other links and stop the camera before review");
+	atf_tc_set_md_var(tc, "timeout", "120");
+}
+ATF_TC_BODY(pwa_pair_camera, tc)
+{
+	ucl_object_t	*v;
+	struct resp	 r;
+	char		 script[128];
+
+	browser_flags = ",\"--use-fake-device-for-media-stream\","
+	    "\"--use-fake-ui-for-media-stream\"";
+	prologue(tc, 0);
+	phone(true);
+	v = wd("POST", "/session/goog/cdp/execute", "{\"cmd\":\"Page."
+	    "addScriptToEvaluateOnNewDocument\",\"params\":{\"source\":\""
+	    "window.BarcodeDetector = class { static async getSupportedFormats() "
+	    "{ return ['qr_code']; } async detect(video) { "
+	    "window.track = video.srcObject.getVideoTracks()[0]; "
+	    "return [{rawValue:window.result || 'https://other.invalid/pair?"
+	    "code=ABCD-2345'}]; } };\"}}");
+	ATF_REQUIRE(v != NULL);
+	ucl_object_unref(v);
+	go("/pair");
+	wait_js("document.querySelector('#scan')?.hidden === false", 10);
+	shot("scan-entry");
+	click_when("#scan", 5);
+	wait_js("window.track?.readyState === 'live' && document."
+	    "querySelector('#guide').textContent.includes('this console')", 15);
+	ATF_CHECK(js_true("!document.querySelector('#code').value && "
+	    "document.querySelector('dialog').open && "
+	    "document.documentElement.scrollWidth <= innerWidth"));
+	shot("scan-preview");
+	click_when("#cancel", 5);
+	wait_js("track.readyState === 'ended' && !document."
+	    "querySelector('video').srcObject", 5);
+
+	http("POST", "/api/auth/device/start", "{\"client\":\"deck\"}", &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE(jstr(&r, "user_code") != NULL);
+	snprintf(script, sizeof(script), "window.result = location.origin + "
+	    "'/pair?code=%s';", jstr(&r, "user_code"));
+	resp_free(&r);
+	run(script);
+	click_when("#scan", 5);
+	wait_js("document.querySelector('#code').value.length === 9 && "
+	    "track.readyState === 'ended' && !document.querySelector('dialog').open"
+	    " && !document.querySelector('video').srcObject", 15);
+	ATF_CHECK(js_true("location.pathname === '/pair' && !location.search && "
+	    "!document.querySelector('[name=review]')"));
+	click_when("button.primary", 5);
+	wait_js("document.querySelector('form.decision')", 10);
+	ATF_CHECK(js_true("!document.querySelector('#scan, video, script')"));
+	click_when("button.deny", 5);
+	wait_js("document.querySelector('h1').textContent === 'Pairing denied'", 10);
+
+	go("/pair");
+	wait_js("document.querySelector('#scan')?.hidden === false", 10);
+	run("navigator.mediaDevices.getUserMedia = async () => { throw "
+	    "new DOMException('Denied', 'NotAllowedError'); }");
+	click_when("#scan", 5);
+	wait_js("document.querySelector('#scan-status').textContent."
+	    "includes('denied') && !document.querySelector('dialog').open && "
+	    "document.querySelector('#code').disabled === false", 5);
+}
+ATF_TC_CLEANUP(pwa_pair_camera, tc)
+{
+	browser_stop();
+}
+
 ATF_TC_WITH_CLEANUP(pwa_pair_device);
 ATF_TC_HEAD(pwa_pair_device, tc)
 {
@@ -21191,6 +21266,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pwa_storage_mail);
 	ATF_TP_ADD_TC(tp, pwa_flows_netstore);
 	ATF_TP_ADD_TC(tp, pwa_map_draw);
+	ATF_TP_ADD_TC(tp, pwa_pair_camera);
 	ATF_TP_ADD_TC(tp, pwa_pair_device);
 	ATF_TP_ADD_TC(tp, pwa_flows_trouble);
 	ATF_TP_ADD_TC(tp, pwa_pad);

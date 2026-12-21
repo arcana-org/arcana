@@ -1369,8 +1369,10 @@ static const struct {
 	{ "pdf", "application/pdf" },
 };
 
-static int	sec_add(struct lws *, const char *, bool, unsigned char **,
-		    unsigned char *);
+enum page_policy { PAGE_APP, PAGE_PAIR, PAGE_SCAN };
+
+static int	sec_add(struct lws *, const char *, enum page_policy,
+		    unsigned char **, unsigned char *);
 static int	hsts_max_age = 365 * 86400;
 
 /* A file of the web root; 0 when it is being sent, -1 for none. */
@@ -1413,7 +1415,7 @@ serve_file(struct lws *wsi, const char *path)
 		(void)lws_hdr_copy(wsi, ua, sizeof(ua),
 		    WSI_TOKEN_HTTP_USER_AGENT);
 	p = hdrs;
-	if (sec_add(wsi, ua, false, &p, hdrs + sizeof(hdrs) - 1) != 0)
+	if (sec_add(wsi, ua, PAGE_APP, &p, hdrs + sizeof(hdrs) - 1) != 0)
 		return (-2);
 	/* lws_serve_http_file also inspects the extra headers as a string. */
 	*p = '\0';
@@ -1496,7 +1498,8 @@ done(struct lws *wsi, const char *why)
  * <script> of another origin), nor is one read as other than its type
  * says; no window of another site shares the page's; nothing of the
  * address is sent on; and of the browser's features only those the page
- * uses: passkeys, fullscreen, the clipboard and the screen wake lock (a
+ * uses: the camera for pairing, passkeys, fullscreen, the clipboard
+ * and the screen wake lock (a
  * plugin's ambient screen, kept on when asked).  The page's WebAssembly
  * runs under 'wasm-unsafe-eval'; browsers before Chrome 97, Firefox 102
  * and Safari 16 do not know it and drop it, refusing the wasm then, so
@@ -1517,13 +1520,6 @@ static const struct {
 	  (const unsigned char *)"nosniff" },
 	{ (const unsigned char *)"referrer-policy:",
 	  (const unsigned char *)"no-referrer" },
-	{ (const unsigned char *)"permissions-policy:",
-	  (const unsigned char *)"publickey-credentials-get=(self), "
-	  "publickey-credentials-create=(self), fullscreen=(self), "
-	  "clipboard-write=(self), camera=(), microphone=(), geolocation=(), "
-	  "payment=(), usb=(), serial=(), bluetooth=(), hid=(), midi=(), "
-	  "display-capture=(), screen-wake-lock=(self), xr-spatial-tracking=(), "
-	  "browsing-topics=()" },
 };
 
 void
@@ -1534,6 +1530,14 @@ web_hsts(int seconds)
 }
 
 /* The policy, its script-src's eval word left to csp_add(). */
+#define	PAIR_CSP	"default-src 'none'; style-src 'self'; font-src 'self'; " \
+	"form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+#define	PERMISSIONS(camera) \
+	"publickey-credentials-get=(self), publickey-credentials-create=(self), " \
+	"fullscreen=(self), clipboard-write=(self), camera=" camera ", " \
+	"microphone=(), geolocation=(), payment=(), usb=(), serial=(), " \
+	"bluetooth=(), hid=(), midi=(), display-capture=(), " \
+	"screen-wake-lock=(self), xr-spatial-tracking=(), browsing-topics=()"
 #define	CSP_HEAD	"default-src 'self'; script-src 'self' "
 #define	CSP_TAIL	"; style-src 'self' 'unsafe-inline'; img-src 'self' " \
 	"data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; " \
@@ -1584,16 +1588,16 @@ ua_wasm_eval(const char *ua)
  * HTTP/2 libwebsockets has the request's headers no more.
  */
 static int
-csp_add(struct lws *wsi, const char *ua, bool pairing,
+csp_add(struct lws *wsi, const char *ua, enum page_policy page,
     unsigned char **pp, unsigned char *end)
 {
 	const char *v;
 
-	/* Policies intersect. The standalone form must not also receive
-	 * the application's form-action 'none'. It runs no scripts. */
-	if (pairing)
-		v = "default-src 'none'; style-src 'self'; font-src 'self'; "
-		    "form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+	/* Review and approval remain script-free. */
+	if (page == PAGE_SCAN)
+		v = PAIR_CSP "; script-src 'self'; media-src 'self'";
+	else if (page == PAGE_PAIR)
+		v = PAIR_CSP;
 	else
 		v = ua != NULL && ua_wasm_eval(ua) ?
 		    CSP_HEAD "'wasm-unsafe-eval'" CSP_TAIL :
@@ -1606,14 +1610,21 @@ csp_add(struct lws *wsi, const char *ua, bool pairing,
 /* The policy, sec_headers, and over TLS the browser's keeping to it
  * for the days the settings say (none for 0), at *pp. */
 static int
-sec_add(struct lws *wsi, const char *ua, bool pairing,
+sec_add(struct lws *wsi, const char *ua, enum page_policy page,
     unsigned char **pp, unsigned char *end)
 {
 	const char	*w;
 	size_t		 i;
 	int		 rc;
 
-	rc = csp_add(wsi, ua, pairing, pp, end);
+	rc = csp_add(wsi, ua, page, pp, end);
+	if (rc == 0) {
+		w = page == PAGE_SCAN ? PERMISSIONS("(self)") :
+		    PERMISSIONS("()");
+		rc = lws_add_http_header_by_name(wsi, (const unsigned char *)
+		    "permissions-policy:", (const unsigned char *)w,
+		    (int)strlen(w), pp, end);
+	}
 	for (i = 0; rc == 0 && i < nitems(sec_headers); i++)
 		rc = lws_add_http_header_by_name(wsi, sec_headers[i].name,
 		    sec_headers[i].value,
@@ -1682,10 +1693,12 @@ req_write(struct lws *wsi, struct pss *pss)
 		/* The browser's User-Agent as it came (req_new()). */
 		if (rc == 0) {
 			const char	*ua = NULL;
+			enum page_policy page = PAGE_APP;
 
 			(void)http_request_header(req, "user-agent", &ua);
-			rc = sec_add(wsi, ua, req->rt != NULL &&
-			    req->rt->handler == api_pair, &p, end);
+			if (req->rt != NULL && req->rt->handler == api_pair)
+				page = req->pair_scanner ? PAGE_SCAN : PAGE_PAIR;
+			rc = sec_add(wsi, ua, page, &p, end);
 		}
 		/*
 		 * A stream's length is not known: it goes until it ends,

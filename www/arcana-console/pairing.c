@@ -578,7 +578,10 @@ pair_page(struct http_request *req, int status, const char *message,
 	FILE		*f;
 	char		*body = NULL;
 	size_t		 len;
+	bool		 scan;
 
+	scan = req->method == HTTP_METHOD_GET && p == NULL &&
+	    ((status == 200 && message == NULL) || status == 400);
 	if ((f = open_memstream(&body, &len)) == NULL) {
 		http_response(req, 503, NULL, 0);
 		return (WEB_OK);
@@ -591,6 +594,11 @@ pair_page(struct http_request *req, int status, const char *message,
 	 * only the origin on the review page, never its path or query. */
 	if (p != NULL)
 		fputs("<meta name=\"referrer\" content=\"strict-origin\">", f);
+	if (scan) {
+		fputs("<script defer src=\"/pair.js\" data-origin=\"", f);
+		pair_escape(f, cfg.origin);
+		fputs("\"></script>", f);
+	}
 	fputs("<link rel=\"stylesheet\" href=\"/pair.css\">"
 	    "</head><body><main><a class=\"brand\" href=\"/\" "
 	    "aria-label=\"Arcana console\"><svg viewBox=\"0 0 24 24\" "
@@ -676,9 +684,26 @@ pair_page(struct http_request *req, int status, const char *message,
 			}
 			fputs("\">Continue after signing in</a>", f);
 		} else if (status == 200 || status == 400) {
-			fputs("<p>Enter the code shown on Arcana Deck or in "
-			    "<code>arcana-enrol</code> to review the request.</p>"
-			    "<form action=\"" PAIR_URI "\" method=\"get\">"
+			fputs("<p>Use the code shown on Arcana Deck or in "
+			    "<code>arcana-enrol</code> to review the request.</p>", f);
+			if (scan)
+				fputs("<button type=\"button\" id=\"scan\" hidden "
+				    "aria-haspopup=\"dialog\"><svg viewBox=\"0 0 24 24\" "
+				    "aria-hidden=\"true\"><path d=\"M3 8V3h5m8 0h5v5"
+				    "M3 16v5h5m8 0h5v-5M7 7h3v3H7zM14 7h3v3h-3z"
+				    "M7 14h3v3H7zM14 14h3v3h-3z\"/></svg>"
+				    "Scan QR code</button>"
+				    "<p id=\"scan-status\" role=\"status\"></p>"
+				    "<dialog aria-labelledby=\"scan-title\">"
+				    "<h2 id=\"scan-title\">Scan QR code</h2>"
+				    "<div class=\"preview\"><video muted playsinline "
+				    "aria-hidden=\"true\"></video></div>"
+				    "<p id=\"guide\" role=\"status\"></p>"
+				    "<button type=\"button\" id=\"torch\" hidden "
+				    "aria-pressed=\"false\">Flashlight</button>"
+				    "<button type=\"button\" id=\"cancel\" autofocus>"
+				    "Cancel</button></dialog>", f);
+			fputs("<form action=\"" PAIR_URI "\" method=\"get\">"
 			    "<label for=\"code\">Device code</label>"
 			    "<input id=\"code\" name=\"compare\" placeholder=\"ABCD-EFGH\""
 			    " maxlength=\"9\" autocapitalize=\"characters\" autocomplete=\"off\""
@@ -701,6 +726,7 @@ pair_page(struct http_request *req, int status, const char *message,
 		http_response(req, 503, NULL, 0);
 		return (WEB_OK);
 	}
+	req->pair_scanner = scan;
 	http_response_header(req, "content-type", "text/html; charset=utf-8");
 	http_response_header(req, "cache-control", "no-store");
 	http_response(req, status, body, len);
