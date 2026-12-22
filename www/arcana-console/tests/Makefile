@@ -33,7 +33,9 @@ CFLAGS.console_test.c+=	${CONSOLE_TEST_OPT:U}
 CFLAGS.console_test.c+=	-I${.OBJDIR}/..
 SRCS.profile_test=	profile_test.c harness.c
 SRCS.pairing_test=	pairing_test.c harness.c
-SRCS.pwa_test=		pwa_test.c harness.c
+SRCS.pwa_test=		pwa_test.c harness.c qrcodegen.c
+.PATH:			${.CURDIR}/../../arcana-ui/vendor/qrcodegen
+CFLAGS.pwa_test.c+=	-I${.CURDIR}/../../arcana-ui/vendor/qrcodegen
 # The cluster's Raft (craft.c), built WITH_CLUSTER alone: without it the
 # cluster's cases skip, and arcana-console:cluster says the build has
 # none.

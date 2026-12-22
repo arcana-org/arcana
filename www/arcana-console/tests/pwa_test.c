@@ -36,6 +36,7 @@
 #include <unistd.h>
 
 #include "harness.h"
+#include "qrcodegen.h"
 
 static int	wd_port;
 static char	wd_sid[128];
@@ -17670,6 +17671,76 @@ ATF_TC_CLEANUP(pwa_pair_camera, tc)
 	browser_stop();
 }
 
+/* Feed a small Deck QR through the video element. Model a detector that
+ * misses the full frame and only reads a magnified, intact symbol. */
+ATF_TC_WITH_CLEANUP(pwa_pair_crop);
+ATF_TC_HEAD(pwa_pair_crop, tc)
+{
+	atf_tc_set_md_var(tc, "descr", "Retry a missed camera frame with "
+	    "the centered QR intact and stop before approval");
+	atf_tc_set_md_var(tc, "timeout", "90");
+}
+ATF_TC_BODY(pwa_pair_crop, tc)
+{
+	uint8_t buf[qrcodegen_BUFFER_LEN_FOR_VERSION(6)], qr[sizeof(buf)];
+	char bits[41 * 41 + 1], url[128], script[4096];
+	ucl_object_t *v;
+	int n;
+
+	prologue(tc, 0);
+	phone(true);
+	snprintf(url, sizeof(url), "%s/pair?code=ABCD-2345", harness_origin);
+	ATF_REQUIRE(qrcodegen_encodeText(url, buf, qr, qrcodegen_Ecc_MEDIUM,
+	    1, 6, qrcodegen_Mask_AUTO, true));
+	n = qrcodegen_getSize(qr);
+	for (int y = 0; y < n; y++)
+		for (int x = 0; x < n; x++)
+			bits[y * n + x] = qrcodegen_getModule(qr, x, y) ? '1' : '0';
+	bits[n * n] = '\0';
+	v = wd("POST", "/session/goog/cdp/execute", "{\"cmd\":\"Page."
+	    "addScriptToEvaluateOnNewDocument\",\"params\":{\"source\":\""
+	    "window.BarcodeDetector = class { detect(image) { return "
+	    "window.checkFrame(image); } };\"}}");
+	ATF_REQUIRE(v != NULL);
+	ucl_object_unref(v);
+	go("/pair");
+	wait_js("document.querySelector('#scan')?.hidden === false", 10);
+	snprintf(script, sizeof(script),
+	    "const src = document.createElement('canvas'), n = %d, bits = '%s';"
+	    "src.width = 1280; src.height = 720;"
+	    "const ctx = src.getContext('2d');"
+	    "navigator.mediaDevices.getUserMedia = async opts => {"
+	    " window.opts = opts; const stream = src.captureStream(10);"
+	    " window.track = stream.getVideoTracks()[0];"
+	    " ctx.fillStyle = 'white'; ctx.fillRect(0,0,1280,720);"
+	    " ctx.fillStyle = 'black';"
+	    " for (let i=0; i<bits.length; i++) if (bits[i] === '1')"
+	    " ctx.fillRect(640-2*n+4*(i%%n),360-2*n+4*Math.floor(i/n),4,4);"
+	    " return stream; };"
+	    "window.checkFrame = image => {"
+	    " if (image instanceof HTMLVideoElement) { window.missed=true; return []; }"
+	    " const w=image.width, c=image.getContext('2d');"
+	    " if (w !== image.height || w < 540) return [];"
+	    " const pixels=c.getImageData(0,0,w,w).data;"
+	    " const at=i => Math.floor(w/2+(i-(n-1)/2)*4*w/360);"
+	    " for (let i=0;i<bits.length;i++) if ("
+	    " (pixels[4*(at(Math.floor(i/n))*w+at(i%%n))] < 128)"
+	    " !== (bits[i] === '1')) return [];"
+	    " return [{rawValue:'%s'}]; };", n, bits, url);
+	run(script);
+	click_when("#scan", 5);
+	wait_js("window.missed && document.querySelector('#code').value "
+	    "=== 'ABCD-2345'", 8);
+	ATF_CHECK(js_true("track.readyState === 'ended' && !document."
+	    "querySelector('video').srcObject && !document.querySelector("
+	    "'dialog').open && !location.search && opts.audio === false && "
+	    "opts.video.facingMode.ideal === 'environment'"));
+}
+ATF_TC_CLEANUP(pwa_pair_crop, tc)
+{
+	browser_stop();
+}
+
 ATF_TC_WITH_CLEANUP(pwa_pair_device);
 ATF_TC_HEAD(pwa_pair_device, tc)
 {
@@ -21406,6 +21477,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pwa_flows_netstore);
 	ATF_TP_ADD_TC(tp, pwa_map_draw);
 	ATF_TP_ADD_TC(tp, pwa_pair_camera);
+	ATF_TP_ADD_TC(tp, pwa_pair_crop);
 	ATF_TP_ADD_TC(tp, pwa_pair_device);
 	ATF_TP_ADD_TC(tp, pwa_flows_trouble);
 	ATF_TP_ADD_TC(tp, pwa_pad);

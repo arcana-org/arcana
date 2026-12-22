@@ -36,12 +36,34 @@
 		return /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/.test(value) ? value : null;
 	}
 
+	// The square preview uses object-fit: cover. After a miss, alternate
+	// between that visible square and its middle half for small screen codes.
+	function crop(session) {
+		const w = video.videoWidth, h = video.videoHeight;
+		const side = Math.min(w, h) * (session.closeUp ? 0.5 : 1);
+		session.closeUp = !session.closeUp;
+		const frame = session.frame;
+		const size = Math.min(960, Math.max(640, Math.floor(side)));
+		if (frame.width !== size)
+			frame.width = frame.height = size;
+		const ctx = frame.getContext("2d", { alpha: false });
+		ctx.drawImage(video, (w - side) / 2, (h - side) / 2,
+		    side, side, 0, 0, size, size);
+		return frame;
+	}
+
 	async function read(session) {
 		if (active !== session)
 			return;
 		try {
-			if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
-				const hits = await session.reader.detect(video);
+			if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+			    video.videoWidth && video.videoHeight) {
+				let hits = await session.reader.detect(video);
+				if (active !== session)
+					return;
+				// Never crop away an extra or foreign code the detector saw.
+				if (!hits.length)
+					hits = await session.reader.detect(crop(session));
 				if (active !== session)
 					return;
 				const value = hits.length === 1 && pairingCode(hits[0].rawValue);
@@ -53,6 +75,8 @@
 				}
 				if (hits.length)
 					guide.textContent = "Show one pairing QR code for this console.";
+				else if (++session.misses === 10)
+					guide.textContent = "Keep the whole QR code inside the square. Move back if it looks blurry.";
 			}
 			session.timer = setTimeout(() => read(session), 180);
 		} catch {
@@ -64,7 +88,7 @@
 	async function start() {
 		if (active || document.hidden || location.origin !== origin)
 			return;
-		const session = {};
+		const session = { frame: document.createElement("canvas"), misses: 0 };
 		active = session;
 		status.textContent = "";
 		guide.textContent = "Allow camera access to scan on this device.";
@@ -76,7 +100,11 @@
 			}, 60000);
 			session.reader = new BarcodeDetector({ formats: ["qr_code"] });
 			const stream = await navigator.mediaDevices.getUserMedia({
-				audio: false, video: { facingMode: { ideal: "environment" } }
+				audio: false,
+				video: {
+					facingMode: { ideal: "environment" },
+					width: { ideal: 1920 }, height: { ideal: 1080 }
+				}
 			});
 			// Permission can arrive after Cancel, even during a new scan.
 			if (active !== session) {
@@ -93,7 +121,11 @@
 			await video.play();
 			if (active !== session)
 				return;
-			torch.hidden = !track.applyConstraints || !track.getCapabilities?.()?.torch;
+			const caps = track.getCapabilities?.();
+			torch.hidden = !track.applyConstraints || !caps?.torch;
+			if (caps?.focusMode?.includes("continuous") && track.applyConstraints)
+				track.applyConstraints({ advanced: [{ focusMode: "continuous" }] })
+				    .catch(() => {}); // Focus is optional. Keep scanning.
 			guide.textContent = "Center the device’s QR code in the frame.";
 			read(session);
 		} catch (error) {
