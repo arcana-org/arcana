@@ -17680,7 +17680,10 @@ ATF_TC_HEAD(pwa_pair_crop, tc)
 	    "the centered QR intact and stop before approval");
 	atf_tc_set_md_var(tc, "timeout", "90");
 }
-ATF_TC_BODY(pwa_pair_crop, tc)
+enum pair_scan { SCAN_CROP, SCAN_LOCAL, SCAN_FOREIGN, SCAN_ABSENT, SCAN_ERROR };
+
+static void
+pair_frame(const atf_tc_t *tc, enum pair_scan mode)
 {
 	uint8_t buf[qrcodegen_BUFFER_LEN_FOR_VERSION(6)], qr[sizeof(buf)];
 	char bits[41 * 41 + 1], url[128], script[4096];
@@ -17689,7 +17692,8 @@ ATF_TC_BODY(pwa_pair_crop, tc)
 
 	prologue(tc, 0);
 	phone(true);
-	snprintf(url, sizeof(url), "%s/pair?code=ABCD-2345", harness_origin);
+	snprintf(url, sizeof(url), "%s/pair?code=ABCD-2345",
+	    mode == SCAN_FOREIGN ? "https://other.invalid" : harness_origin);
 	ATF_REQUIRE(qrcodegen_encodeText(url, buf, qr, qrcodegen_Ecc_MEDIUM,
 	    1, 6, qrcodegen_Mask_AUTO, true));
 	n = qrcodegen_getSize(qr);
@@ -17703,7 +17707,22 @@ ATF_TC_BODY(pwa_pair_crop, tc)
 	    "window.checkFrame(image); } };\"}}");
 	ATF_REQUIRE(v != NULL);
 	ucl_object_unref(v);
-	go("/pair");
+	if (mode == SCAN_FOREIGN) {
+		go("/");
+		wait_js("!!navigator.serviceWorker.controller", 15);
+		run("caches.match('/jsQR.js').then(r => window.cachedQR = !!r?.ok)");
+		wait_js("window.cachedQR", 5);
+	}
+	if (mode == SCAN_ABSENT) {
+		v = wd("POST", "/session/goog/cdp/execute", "{\"cmd\":\"Page."
+		    "addScriptToEvaluateOnNewDocument\",\"params\":{\"source\":\""
+		    "window.BarcodeDetector=undefined;\"}}");
+		ATF_REQUIRE(v != NULL);
+		ucl_object_unref(v);
+	}
+	go(mode == SCAN_ABSENT ? "/pair#native-test" :
+	    mode == SCAN_ERROR ? "/pair#scan-debug" : "/pair");
+	ATF_CHECK(js_true("!document.querySelector('#scan-report')"));
 	wait_js("document.querySelector('#scan')?.hidden === false", 10);
 	snprintf(script, sizeof(script),
 	    "const src = document.createElement('canvas'), n = %d, bits = '%s';"
@@ -17728,15 +17747,101 @@ ATF_TC_BODY(pwa_pair_crop, tc)
 	    " !== (bits[i] === '1')) return [];"
 	    " return [{rawValue:'%s'}]; };", n, bits, url);
 	run(script);
+	if (mode == SCAN_ERROR)
+		run("window.checkFrame = () => { window.missed=true; throw Error(); };");
+	else if (mode != SCAN_CROP)
+		run("window.checkFrame = () => { window.missed=true; return []; };");
 	click_when("#scan", 5);
-	wait_js("window.missed && document.querySelector('#code').value "
-	    "=== 'ABCD-2345'", 8);
+	if (mode == SCAN_FOREIGN) {
+		wait_js("document.querySelector('#guide').textContent."
+		    "includes('this console')", 8);
+		ATF_CHECK(js_true("!document.querySelector('#code').value && "
+		    "document.querySelector('dialog').open"));
+		click_when("#cancel", 5);
+	} else {
+		wait_js("document.querySelector('#code').value === 'ABCD-2345'", 8);
+		ATF_CHECK(js_true(mode == SCAN_ABSENT ?
+		    "!window.BarcodeDetector && !window.missed" : "window.missed"));
+	}
+	ATF_CHECK(js_true(mode != SCAN_CROP ? "typeof window.jsQR === 'function'" :
+	    "typeof window.jsQR === 'undefined'"));
+	ATF_CHECK(js_true("location.pathname === '/pair' && "
+	    "!document.querySelector('[name=review]')"));
 	ATF_CHECK(js_true("track.readyState === 'ended' && !document."
 	    "querySelector('video').srcObject && !document.querySelector("
 	    "'dialog').open && !location.search && opts.audio === false && "
 	    "opts.video.facingMode.ideal === 'environment'"));
 }
+
+ATF_TC_BODY(pwa_pair_crop, tc)
+{
+	pair_frame(tc, SCAN_CROP);
+}
 ATF_TC_CLEANUP(pwa_pair_crop, tc)
+{
+	browser_stop();
+}
+
+ATF_TC_WITH_CLEANUP(pwa_pair_fallback);
+ATF_TC_HEAD(pwa_pair_fallback, tc)
+{
+	atf_tc_set_md_var(tc, "descr", "Decode real QR pixels locally when "
+	    "the browser detector never returns a result");
+	atf_tc_set_md_var(tc, "timeout", "90");
+}
+ATF_TC_BODY(pwa_pair_fallback, tc)
+{
+	pair_frame(tc, SCAN_LOCAL);
+}
+ATF_TC_CLEANUP(pwa_pair_fallback, tc)
+{
+	browser_stop();
+}
+
+ATF_TC_WITH_CLEANUP(pwa_pair_absent);
+ATF_TC_HEAD(pwa_pair_absent, tc)
+{
+	atf_tc_set_md_var(tc, "descr", "Decode real QR pixels locally when "
+	    "the browser detector is unavailable");
+	atf_tc_set_md_var(tc, "timeout", "90");
+}
+ATF_TC_BODY(pwa_pair_absent, tc)
+{
+	pair_frame(tc, SCAN_ABSENT);
+}
+ATF_TC_CLEANUP(pwa_pair_absent, tc)
+{
+	browser_stop();
+}
+
+ATF_TC_WITH_CLEANUP(pwa_pair_error);
+ATF_TC_HEAD(pwa_pair_error, tc)
+{
+	atf_tc_set_md_var(tc, "descr", "Decode real QR pixels locally when "
+	    "the browser detector throws an exception");
+	atf_tc_set_md_var(tc, "timeout", "90");
+}
+ATF_TC_BODY(pwa_pair_error, tc)
+{
+	pair_frame(tc, SCAN_ERROR);
+}
+ATF_TC_CLEANUP(pwa_pair_error, tc)
+{
+	browser_stop();
+}
+
+ATF_TC_WITH_CLEANUP(pwa_pair_foreign);
+ATF_TC_HEAD(pwa_pair_foreign, tc)
+{
+	atf_tc_set_md_var(tc, "descr", "Reject a foreign pairing QR with the "
+	    "cached local decoder");
+	atf_tc_set_md_var(tc, "timeout", "90");
+}
+ATF_TC_BODY(pwa_pair_foreign, tc)
+{
+	pair_frame(tc, SCAN_FOREIGN);
+}
+ATF_TC_CLEANUP(pwa_pair_foreign, tc)
 {
 	browser_stop();
 }
@@ -21478,6 +21583,10 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pwa_map_draw);
 	ATF_TP_ADD_TC(tp, pwa_pair_camera);
 	ATF_TP_ADD_TC(tp, pwa_pair_crop);
+	ATF_TP_ADD_TC(tp, pwa_pair_fallback);
+	ATF_TP_ADD_TC(tp, pwa_pair_absent);
+	ATF_TP_ADD_TC(tp, pwa_pair_error);
+	ATF_TP_ADD_TC(tp, pwa_pair_foreign);
 	ATF_TP_ADD_TC(tp, pwa_pair_device);
 	ATF_TP_ADD_TC(tp, pwa_flows_trouble);
 	ATF_TP_ADD_TC(tp, pwa_pad);

@@ -52,18 +52,55 @@
 		return frame;
 	}
 
+	// Prefer native detection. Some devices advertise QR support but
+	// return empty results even on clear frames. Every fifth miss lets
+	// the local decoder try alternating crop sizes without a pixel read
+	// on every frame. Neither decoder sends images to the console.
+	async function detect(session) {
+		if (session.reader) {
+			try {
+				let hits = await session.reader.detect(video);
+				if (active !== session || hits.length)
+					return hits;
+				// Never crop away a foreign or extra code already seen.
+				hits = await session.reader.detect(crop(session));
+				if (active !== session || hits.length)
+					return hits;
+				if (++session.misses % 5 || session.nativeOnly)
+					return [];
+			} catch {
+				if (active !== session)
+					return [];
+				session.reader = null;
+			}
+		}
+		if (!session.reader)
+			crop(session);
+		try {
+			await import("/jsQR.js");
+		} catch (error) {
+			if (!session.reader)
+				throw error;
+			// A partial asset update must not break native scanning.
+			session.nativeOnly = true;
+			return [];
+		}
+		if (active !== session)
+			return [];
+		const frame = session.frame;
+		const pixels = frame.getContext("2d").getImageData(0, 0,
+		    frame.width, frame.height);
+		const hit = window.jsQR(pixels.data, frame.width, frame.height);
+		return hit ? [{ rawValue: hit.data }] : [];
+	}
+
 	async function read(session) {
 		if (active !== session)
 			return;
 		try {
 			if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
 			    video.videoWidth && video.videoHeight) {
-				let hits = await session.reader.detect(video);
-				if (active !== session)
-					return;
-				// Never crop away an extra or foreign code the detector saw.
-				if (!hits.length)
-					hits = await session.reader.detect(crop(session));
+				const hits = await detect(session);
 				if (active !== session)
 					return;
 				const value = hits.length === 1 && pairingCode(hits[0].rawValue);
@@ -75,8 +112,8 @@
 				}
 				if (hits.length)
 					guide.textContent = "Show one pairing QR code for this console.";
-				else if (++session.misses === 10)
-					guide.textContent = "Keep the whole QR code inside the square. Move back if it looks blurry.";
+				else if (session.misses === 10)
+					guide.textContent = "Center the whole QR code and hold still.";
 			}
 			session.timer = setTimeout(() => read(session), 180);
 		} catch {
@@ -98,7 +135,13 @@
 				if (active === session)
 					stop("Scan timed out. Try again or enter the code.");
 			}, 60000);
-			session.reader = new BarcodeDetector({ formats: ["qr_code"] });
+			if (window.BarcodeDetector) {
+				try {
+					session.reader = new BarcodeDetector({ formats: ["qr_code"] });
+				} catch {
+					// Native QR detection is optional.
+				}
+			}
 			const stream = await navigator.mediaDevices.getUserMedia({
 				audio: false,
 				video: {
@@ -163,21 +206,15 @@
 			stop();
 	});
 
-	async function init() {
+	function init() {
 		if (location.protocol !== "https:" || location.origin !== origin) {
 			status.textContent = "Open the HTTPS console shown below to scan.";
 			return;
 		}
-		try {
-			if (navigator.mediaDevices?.getUserMedia && dialog.showModal &&
-			    window.BarcodeDetector && (!BarcodeDetector.getSupportedFormats ||
-			    (await BarcodeDetector.getSupportedFormats()).includes("qr_code"))) {
-				scan.onclick = start;
-				scan.hidden = false;
-				return;
-			}
-		} catch {
-			// The manual form works without QR detection.
+		if (navigator.mediaDevices?.getUserMedia && dialog.showModal) {
+			scan.onclick = start;
+			scan.hidden = false;
+			return;
 		}
 		status.textContent = "This browser can’t scan here. Enter the code or use your phone’s camera app to open the pairing link.";
 	}

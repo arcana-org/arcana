@@ -37,6 +37,8 @@ share/man/man8/arcana-agent.8.gz
 %%CONSOLE%%%%WWWDIR%%/arcana.js
 %%CONSOLE%%%%WWWDIR%%/arcana.wasm
 %%CONSOLE%%%%WWWDIR%%/jobs.json
+%%CONSOLE%%%%WWWDIR%%/jsQR.js
+%%CONSOLE%%%%WWWDIR%%/jsQR-LICENSE.txt
 %%CONSOLE%%%%WWWDIR%%/manifest.webmanifest
 %%CONSOLE%%%%WWWDIR%%/morphdom-umd.min.js
 %%CONSOLE%%%%WWWDIR%%/pair.css

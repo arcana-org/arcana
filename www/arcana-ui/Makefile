@@ -234,6 +234,7 @@ check-yang: .PHONY
 	    echo "www/arcana-ui: yang/ is what make regen-yang makes"
 
 SHELL_FILES=	${STATIC:S,^,${DIST}/,} ${DIST}/arcana.js \
+		${DIST}/jsQR.js ${DIST}/jsQR-LICENSE.txt \
 		${DIST}/yang.json ${DIST}/jobs.json \
 		${DIST}/morphdom-umd.min.js ${FONTS:S,^,${DIST}/fonts/,} \
 		${ICONS:S,^,${DIST}/icons/,} ${XTERM:S,^,${DIST}/,} ${DIST}/arcana.wasm
@@ -243,6 +244,12 @@ ${DIST}/${_f}: ${.CURDIR}/web/${_f}
 	mkdir -p ${DIST}
 	cp ${.ALLSRC} ${.TARGET}
 .endfor
+${DIST}/jsQR.js: ${.CURDIR}/vendor/jsqr/jsQR.js
+	mkdir -p ${DIST}
+	cp ${.ALLSRC} ${.TARGET}
+${DIST}/jsQR-LICENSE.txt: ${.CURDIR}/vendor/jsqr/LICENSE
+	mkdir -p ${DIST}
+	cp ${.ALLSRC} ${.TARGET}
 ${DIST}/morphdom-umd.min.js: ${.CURDIR}/vendor/morphdom/morphdom-umd.min.js
 	mkdir -p ${DIST}
 	cp ${.ALLSRC} ${.TARGET}
