@@ -47,6 +47,7 @@ struct deck_review {
 };
 
 struct pairing {
+	struct deck_access deck;
 	struct deck_review start;
 	uint8_t endpoint[PAIR_HASH_SIZE];
 	enum pair_client	client;
@@ -80,6 +81,7 @@ struct pair_rate {
 struct pair_issue {
 	struct task	 task;
 	struct principal owner;
+	struct deck_access deck;
 	char		 tenant[USER_NAME_LEN];
 	time_t		 deadline;
 	ucl_object_t	*output;
@@ -352,7 +354,8 @@ deck_request(struct http_request *req, const ucl_object_t *in, struct pairing *p
 	strlcpy(p->jail, jail, sizeof(p->jail));
 	strlcpy(p->service, service, sizeof(p->service));
 	config_refresh();
-	return (token_deck(req, p->parent, p->owner, &p->until));
+	return (token_deck_kind(req, p->parent, p->owner, &p->until, NULL) ==
+	    TOKEN_READ);
 }
 
 static bool deck_endpoint(const char *, const char *, uint8_t *);
@@ -379,7 +382,7 @@ deck_allowed(const struct pairing *p, const struct principal *who,
 }
 
 static ucl_object_t *
-deck_caps(const struct pairing *p, int64_t until)
+deck_caps(const struct pairing *p, int64_t until, bool write)
 {
 	ucl_object_t *out;
 
@@ -387,7 +390,7 @@ deck_caps(const struct pairing *p, int64_t until)
 	pair_put(out, "client", ucl_object_fromstring(p ? "deck-management" :
 	    "deck"));
 	pair_put(out, "scope", ucl_object_fromstring(p ? "service-start" :
-	    "read"));
+	    write ? "write" : "read"));
 	pair_put(out, "expires", ucl_object_fromint(until));
 	pair_put(out, "fleet_read", ucl_object_frombool(p == NULL));
 	pair_put(out, "preview", ucl_object_frombool(p && !*p->start.id));
@@ -685,17 +688,27 @@ int
 api_device_capabilities(struct http_request *req)
 {
 	struct pairing *p;
+	struct deck_access access;
+	ucl_object_t *out;
 	char id[17], owner[USER_ID_LEN];
 	int64_t until;
 
 	if (cluster_on())
 		return (pair_error(req, 404, "unsupported"));
 	config_refresh();
-	if (token_deck(req, id, owner, &until))
-		return (reply_json(req, 200, deck_caps(NULL, until)));
+	if (token_deck_kind(req, id, owner, &until, &access) != TOKEN_NONE) {
+		out = deck_caps(NULL, until, access.write);
+		if (access.v1) {
+			pair_put(out, "remember_version", ucl_object_fromint(1));
+			pair_put(out, "device_id", ucl_object_fromstring(id));
+			pair_put(out, "remembered", ucl_object_frombool(access.days != 0));
+			pair_put(out, "jobs_write", ucl_object_frombool(access.write));
+		}
+		return (reply_json(req, 200, out));
+	}
 	if ((p = deck_auth(req)) == NULL)
 		return (pair_error(req, 401, "invalid_token"));
-	return (reply_json(req, 200, deck_caps(p, p->until)));
+	return (reply_json(req, 200, deck_caps(p, p->until, false)));
 }
 
 /*
@@ -717,7 +730,7 @@ deck_grant(struct http_request *req, struct pairing *slot, struct pairing *p)
 	p->client = PAIR_GRANT;
 	explicit_bzero(p->code, sizeof(p->code));
 	*slot = *p;
-	out = deck_caps(p, p->until);
+	out = deck_caps(p, p->until, false);
 	pair_put(out, "access_token", ucl_object_fromstring(token));
 	explicit_bzero(token, sizeof(token));
 	pair_put(out, "token_type", ucl_object_fromstring("Bearer"));
@@ -765,6 +778,16 @@ api_device_start(struct http_request *req)
 			return (pair_error(req, 400, "invalid_request"));
 		}
 		pending.until = MIN(pending.until, time(NULL) + PAIR_TTL);
+	} else if (pending.client == PAIR_DECK && in->len == 2) {
+		const ucl_object_t *v = ucl_object_lookup(in, "remember_version");
+
+		if (v == NULL || ucl_object_type(v) != UCL_INT ||
+		    ucl_object_toint(v) != 1 || cfg.origin == NULL ||
+		    strncmp(cfg.origin, "https://", 8) != 0) {
+			ucl_object_unref(in);
+			return (pair_error(req, 400, "invalid_request"));
+		}
+		pending.deck.v1 = true;
 	} else if (pending.client != PAIR_DECK || in->len != 1) {
 		ucl_object_unref(in);
 		return (pair_error(req, 400, "invalid_request"));
@@ -800,6 +823,8 @@ api_device_start(struct http_request *req)
 	out = ucl_object_typed_new(UCL_OBJECT);
 	pair_put(out, "device_code", ucl_object_fromstring(secret));
 	explicit_bzero(secret, sizeof(secret));
+	if (p->client == PAIR_DECK && p->deck.v1)
+		pair_put(out, "remember_version", ucl_object_fromint(1));
 	pair_put(out, "user_code", ucl_object_fromstring(p->code));
 	pair_put(out, "verification_uri", ucl_object_fromstring(PAIR_URI));
 	snprintf(uri, sizeof(uri), PAIR_URI "?code=%s", p->code);
@@ -840,7 +865,7 @@ pair_issue_run(struct task *task)
 	char			 why[256];
 
 	return (tokens_pair_create(&issue->owner, issue->tenant,
-	    issue->deadline, &issue->output, why, sizeof(why)));
+	    issue->deadline, &issue->deck, &issue->output, why, sizeof(why)));
 }
 
 void
@@ -875,7 +900,18 @@ pair_issue_result(struct http_request *req, struct pair_issue *issue)
 	pair_put(out, "access_token", ucl_object_fromstring(ucl_str(issue->output,
 	    "token")));
 	pair_put(out, "token_type", ucl_object_fromstring("Bearer"));
-	pair_put(out, "scope", ucl_object_fromstring("read"));
+	pair_put(out, "scope", ucl_object_fromstring(issue->deck.write ?
+	    "write" : "read"));
+	if (issue->deck.v1) {
+		pair_put(out, "remember_version", ucl_object_fromint(1));
+		pair_put(out, "remembered", ucl_object_frombool(issue->deck.days != 0));
+		pair_put(out, "device_id", ucl_object_fromstring(ucl_str(
+		    issue->output, "id")));
+		pair_put(out, "expires", ucl_object_ref(ucl_object_lookup(
+		    issue->output, "expires")));
+		pair_put(out, "expires_in", ucl_object_ref(ucl_object_lookup(
+		    issue->output, "expires_in")));
+	}
 	return (reply_json(req, 200, out));
 }
 
@@ -924,7 +960,7 @@ api_device_poll(struct http_request *req)
 		int64_t until;
 
 		config_refresh();
-		if (!token_deck(req, id, owner, &until) ||
+		if (token_deck_kind(req, id, owner, &until, NULL) != TOKEN_READ ||
 		    strcmp(p->parent, id) != 0 || strcmp(p->owner, owner) != 0)
 			return (pair_error(req, 400, "access_denied"));
 	}
@@ -955,6 +991,7 @@ api_device_poll(struct http_request *req)
 
 	issue = xcalloc(1, sizeof(*issue));
 	issue->owner = approved.browser.who;
+	issue->deck = approved.deck;
 	strlcpy(issue->tenant, approved.tenant, sizeof(issue->tenant));
 	issue->deadline = approved.expires;
 	req->hdlr_extra = issue;
@@ -1091,14 +1128,19 @@ pair_page(struct http_request *req, int status, const char *message,
 			    "revoking the paired token ends this grant.</p>",
 			    (intmax_t)MAX(0, p->until - time(NULL)));
 		} else if (p->client == PAIR_DECK) {
-			fputs("Read-only access to your hosts for 8 hours</dd>"
-			    "<dt>Tenant</dt><dd>", f);
+			fputs(p->deck.v1 ? "Arcana Deck" :
+			    "Read-only access to your hosts for 8 hours", f);
+			fputs("</dd><dt>Tenant</dt><dd>", f);
 			pair_escape(f, p->tenant[0] != '\0' ? p->tenant :
 			    "Console fleet");
 			fputs("</dd><dt>Signed-in owner</dt><dd>", f);
 			pair_escape(f, p->browser.who.name);
-			fputs("</dd></dl><p class=\"note\">Revoke access in "
-			    "Settings → API tokens → Paired Arcana Deck.</p>", f);
+			if (p->deck.v1)
+				fputs("</dd></dl><p class=\"note\">Remember only a Deck "
+				    "you trust. Revoke it in Settings → API tokens.</p>", f);
+			else
+				fputs("</dd></dl><p class=\"note\">Revoke access in "
+				    "Settings → API tokens → Paired Arcana Deck.</p>", f);
 		} else {
 			fputs("One-time CA enrollment</dd><dt>Host name</dt><dd>", f);
 			pair_escape(f, p->name);
@@ -1109,12 +1151,31 @@ pair_page(struct http_request *req, int status, const char *message,
 		}
 		fprintf(f, "<form class=\"decision\" action=\"" PAIR_URI "\" method=\"post\">"
 		    "<input type=\"hidden\" name=\"code\" value=\"%s\">"
-		    "<input type=\"hidden\" name=\"review\" value=\"%s\">"
-		    "<button class=\"deny\" name=\"decision\" value=\"deny\">"
+		    "<input type=\"hidden\" name=\"review\" value=\"%s\">",
+		    p->code, nonce);
+		if (p->client == PAIR_DECK && p->deck.v1)
+			fputs("<label class=\"remember\">Access"
+			    "<select name=\"scope\" autocomplete=\"off\" "
+			    "aria-describedby=\"write-warning\">"
+			    "<option value=\"read\" selected>Read only</option>"
+			    "<option value=\"write\">Read and write</option>"
+			    "</select></label>"
+			    "<span class=\"remember\" id=\"write-warning\">"
+			    "<strong>Read and write</strong> lets anyone with the "
+			    "token sign in and run jobs on your hosts within your "
+			    "permissions without further approval.</span>"
+			    "<label class=\"remember\">Remember this Deck"
+			    "<select name=\"days\" autocomplete=\"off\">"
+			    "<option value=\"0\" selected>No — temporary (8 hours)</option>"
+			    "<option value=\"1\">For 1 day</option>"
+			    "<option value=\"7\">For 7 days</option>"
+			    "<option value=\"30\">For 30 days</option>"
+			    "</select></label>", f);
+		fputs("<button class=\"deny\" name=\"decision\" value=\"deny\">"
 		    "Deny pairing</button><button class=\"primary\" name=\"decision\" "
 		    "value=\"approve\">Approve pairing</button></form>"
 		    "<a class=\"secondary\" href=\"" PAIR_URI "\">Enter another code</a>",
-		    p->code, nonce);
+		    f);
 	} else {
 		fputs("<svg class=\"devices\" viewBox=\"0 0 184 64\" aria-hidden=\"true\">"
 		    "<rect x=\"7\" y=\"11\" width=\"61\" height=\"38\" rx=\"6\"/>"
@@ -1193,11 +1254,12 @@ pair_page(struct http_request *req, int status, const char *message,
 	return (WEB_OK);
 }
 
-/* Only the exact three unreserved fields emitted by pair_page are used. */
+/* Only unreserved fields emitted by the owner review form are accepted. */
 static bool
-pair_form(struct http_request *req, char *code, uint8_t *hash, bool *approve)
+pair_form(struct http_request *req, char *code, uint8_t *hash, bool *approve,
+    int *days, int *scope)
 {
-	char		 buf[128], *fields, *field;
+	char		 buf[160], *fields, *field;
 	const char	*type;
 	bool		 have_code = false, have_nonce = false, have_decision = false;
 	size_t		 len;
@@ -1220,6 +1282,24 @@ pair_form(struct http_request *req, char *code, uint8_t *hash, bool *approve)
 			if (!pair_hex(field + 7) || !pair_hash(field + 7, hash))
 				return (false);
 			have_nonce = true;
+		} else if (*scope == TOKEN_NONE && strncmp(field, "scope=", 6) == 0) {
+			if (strcmp(field + 6, "read") == 0)
+				*scope = TOKEN_READ;
+			else if (strcmp(field + 6, "write") == 0)
+				*scope = TOKEN_WRITE;
+			else
+				return (false);
+		} else if (*days == -1 && strncmp(field, "days=", 5) == 0) {
+			if (strcmp(field + 5, "0") == 0)
+				*days = 0;
+			else if (strcmp(field + 5, "1") == 0)
+				*days = 1;
+			else if (strcmp(field + 5, "7") == 0)
+				*days = 7;
+			else if (strcmp(field + 5, "30") == 0)
+				*days = 30;
+			else
+				return (false);
 		} else if (!have_decision &&
 		    strncmp(field, "decision=", 9) == 0) {
 			*approve = strcmp(field + 9, "approve") == 0;
@@ -1242,6 +1322,7 @@ api_pair(struct http_request *req)
 	uint8_t		 hash[PAIR_HASH_SIZE];
 	time_t		 now;
 	bool		 approve, mutate;
+	int		 days = -1, scope = TOKEN_NONE;
 
 	if (cluster_on())
 		return (pair_page(req, 404,
@@ -1308,8 +1389,10 @@ api_pair(struct http_request *req)
 		explicit_bzero(secret, sizeof(secret));
 		return (WEB_OK);
 	}
-	if (!pair_form(req, code, hash, &approve) ||
+	if (!pair_form(req, code, hash, &approve, &days, &scope) ||
+	    (days >= 0) != (scope != TOKEN_NONE) ||
 	    (p = pair_by_code(code)) == NULL || p->status != PAIR_PENDING ||
+	    (days >= 0) != (p->client == PAIR_DECK && p->deck.v1) ||
 	    !p->reviewed || timingsafe_bcmp(p->review_hash, hash, sizeof(hash)) !=
 	    0 || timingsafe_bcmp(p->browser.hash, browser.hash,
 	    sizeof(browser.hash)) != 0 || strcmp(p->browser.who.uid,
@@ -1323,6 +1406,10 @@ api_pair(struct http_request *req)
 	p->reviewed = false;
 	explicit_bzero(p->review_hash, sizeof(p->review_hash));
 	p->status = approve ? PAIR_APPROVED : PAIR_DENIED;
+	if (approve && days >= 0) {
+		p->deck.days = days;
+		p->deck.write = scope == TOKEN_WRITE;
+	}
 	if (p->client == PAIR_MANAGE)
 		audit_add("device-pairing", approve ? "approve" : "deny",
 		    "deck-service-start", "browser", PAIR_URI, browser.who.name,
@@ -1330,8 +1417,10 @@ api_pair(struct http_request *req)
 		    p->tenant, p->host, p->jail, p->service, (intmax_t)p->until);
 	else if (p->client == PAIR_DECK)
 		audit_add("device-pairing", approve ? "approve" : "deny",
-		    "deck-read", "browser", PAIR_URI, browser.who.name,
-		    "Tenant: %s", p->tenant[0] != '\0' ? p->tenant : "console fleet");
+		    p->deck.write ? "deck-write" : "deck-read", "browser",
+		    PAIR_URI, browser.who.name,
+		    "Tenant: %s, remembered days: %d",
+		    p->tenant[0] != '\0' ? p->tenant : "console fleet", p->deck.days);
 	else
 		audit_add("device-pairing", approve ? "approve" : "deny",
 		    "agent-enrollment", "browser", PAIR_URI, browser.who.name,

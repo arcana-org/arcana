@@ -761,7 +761,7 @@ token_now(const char *id, const char **makerp, const char **midp)
 		    strcmp(user_id(*makerp), *midp) != 0 ||
 		    strcmp(user_tenant(*makerp), tenant) != 0)
 			return (TOKEN_NONE);
-		return (TOKEN_READ);
+		/* tokens_acl() supplies the owner-approved paired scope. */
 	}
 	return (strcmp(k, "write") == 0 ? TOKEN_WRITE : TOKEN_READ);
 }

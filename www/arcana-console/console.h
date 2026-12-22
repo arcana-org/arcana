@@ -313,8 +313,13 @@ void		 setup_failed(const char *);
 int		 api_device_service(struct http_request *);
 void		 api_device_service_free(struct http_request *);
 int		 api_device_capabilities(struct http_request *);
-bool		 token_deck(struct http_request *, char [17], char [USER_ID_LEN],
-		    int64_t *);
+struct deck_access {
+	bool	v1;		/* owner chooses lifetime and scope */
+	bool	write;		/* explicit full write approval */
+	int	days;		/* zero for temporary access */
+};
+int		 token_deck_kind(struct http_request *, char [17],
+		    char [USER_ID_LEN], int64_t *, struct deck_access *);
 int		 api_device_start(struct http_request *);
 int		 api_device_poll(struct http_request *);
 void		 api_device_poll_free(struct http_request *);
@@ -858,7 +863,7 @@ int		 tokens_yang_changes(struct http_request *, const ucl_object_t *,
 ucl_object_t	*tokens_yang_create(struct http_request *, const ucl_object_t *);
 int		 tokens_create(const ucl_object_t *, ucl_object_t **, char *, size_t);
 int		 tokens_pair_create(const struct principal *, const char *,
-		    time_t, ucl_object_t **, char *, size_t);
+		    time_t, const struct deck_access *, ucl_object_t **, char *, size_t);
 int		 tokens_save(const ucl_object_t *, char *, size_t);
 void		 tokens_refresh(void);
 void		 tokens_saved(void);

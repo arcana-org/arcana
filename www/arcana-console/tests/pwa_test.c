@@ -17846,6 +17846,45 @@ ATF_TC_CLEANUP(pwa_pair_foreign, tc)
 	browser_stop();
 }
 
+ATF_TC_WITH_CLEANUP(pwa_pair_remember);
+ATF_TC_HEAD(pwa_pair_remember, tc)
+{
+	atf_tc_set_md_var(tc, "descr", "Owner review defaults to temporary read "
+	    "and permits explicit remembered write on a phone");
+	atf_tc_set_md_var(tc, "timeout", "90");
+}
+ATF_TC_BODY(pwa_pair_remember, tc)
+{
+	struct resp r;
+	char path[64];
+
+	harness_origin_tls = true;
+	prologue(tc, 0);
+	phone(true);
+	http("POST", "/api/auth/device/start",
+	    "{\"client\":\"deck\",\"remember_version\":1}", &r);
+	EXPECT(&r, 200);
+	ATF_REQUIRE(jstr(&r, "user_code") != NULL);
+	snprintf(path, sizeof(path), "/pair?compare=%s", jstr(&r, "user_code"));
+	resp_free(&r);
+	go(path);
+	wait_js("document.querySelector('form.decision select[name=days]')", 10);
+	ATF_CHECK(js_true("document.querySelector('[name=days]').value==='0' && "
+	    "document.querySelector('[name=scope]').value==='read' && "
+	    "document.querySelector('#write-warning').innerText.includes("
+	    "'without further approval') && !document.querySelector('video,script')"
+	    " && document.documentElement.scrollWidth<=innerWidth"));
+	run("document.querySelector('[name=scope]').value='write';"
+	    "document.querySelector('[name=days]').value='30'");
+	click_when("button[value=approve]", 5);
+	wait_js("document.querySelector('h1').textContent==='Pairing approved' "
+	    "&& !document.querySelector('form')", 10);
+}
+ATF_TC_CLEANUP(pwa_pair_remember, tc)
+{
+	browser_stop();
+}
+
 ATF_TC_WITH_CLEANUP(pwa_pair_device);
 ATF_TC_HEAD(pwa_pair_device, tc)
 {
@@ -21588,6 +21627,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pwa_pair_error);
 	ATF_TP_ADD_TC(tp, pwa_pair_foreign);
 	ATF_TP_ADD_TC(tp, pwa_pair_device);
+	ATF_TP_ADD_TC(tp, pwa_pair_remember);
 	ATF_TP_ADD_TC(tp, pwa_flows_trouble);
 	ATF_TP_ADD_TC(tp, pwa_pad);
 	ATF_TP_ADD_TC(tp, pwa_rail_keys);

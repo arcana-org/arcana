@@ -12,6 +12,14 @@ turns that off. It does not replace itself, since it runs unprivileged:
 
 Certificates stay valid across updates.
 
+## Console 0.495.67
+
+[Remember this Deck v1](DECK-REMEMBER.md) adds optional owner-selected
+durations and full write access. Update the Console and its pairing
+stylesheet together. Read-only, temporary access remains the default.
+Existing clients keep the original response format. A client must opt
+in to v1 and verify the returned scope before saving any grant.
+
 ## Agent 0.352.72
 
 The reviewed-start RPC requires a named administrator. A preview lasts

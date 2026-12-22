@@ -15,6 +15,7 @@
 #include "harness.h"
 
 #define	DEVICE	"/api/auth/device/"
+#define	REMEMBER	"{\"client\":\"deck\",\"remember_version\":1}"
 #define	FORM	"Content-Type: application/x-www-form-urlencoded\r\n"
 #define	TOKENS	"/restconf/data/arcana-console:tokens"
 #define	FLEET	"/restconf/data/arcana-fleet:fleet"
@@ -68,7 +69,8 @@ pair_config(const atf_tc_t *tc, bool clustered, const char *origin)
 		    "cluster { self = \"a\"; listen = \"unix:%s/cl.sock\"; "
 		    "nodes { a { uri = \"unix:%s/cl.sock\"; } } }\n", cwd, cwd);
 	}
-	if (strcmp(atf_tc_get_ident(tc), "management") == 0)
+	if (strcmp(atf_tc_get_ident(tc), "management") == 0 ||
+	    strcmp(atf_tc_get_ident(tc), "remember") == 0)
 		put("data/servers.json", "{\"servers\":[{\"id\":\"0123ac01\","
 		    "\"name\":\"lab\",\"uri\":\"unix:/nonexistent/arcana.sock\"},"
 		    "{\"id\":\"0123ac02\",\"tenant\":\"other\",\"name\":\"lab2\","
@@ -130,6 +132,10 @@ pair_begin(struct device *d, const char *request, const char *client,
 	strlcpy(d->code, code, sizeof(d->code));
 	snprintf(d->body, sizeof(d->body), "{\"client\":\"%s\","
 	    "\"device_code\":\"%s\"}", client, secret);
+	if (strstr(request, "remember_version") != NULL)
+		ATF_CHECK_STREQ("1", jstr(&r, "remember_version"));
+	else
+		ATF_CHECK(jstr(&r, "remember_version") == NULL);
 	ATF_CHECK_STREQ("300", jstr(&r, "expires_in"));
 	ATF_CHECK_STREQ("5", jstr(&r, "interval"));
 	ATF_CHECK_STREQ("/pair", jstr(&r, "verification_uri"));
@@ -175,6 +181,8 @@ pair_review(const struct device *d, const char *item, const char *choice,
 	struct resp	 r;
 	const char	*nonce;
 	char		 path[40], shown[80];
+	const char	*base = strncmp(origin_hdr, "https:", 6) == 0 ?
+	    "https://localhost:8443" : ORIGIN;
 
 	snprintf(path, sizeof(path), "/pair?code=%s", d->code);
 	http("GET", path, NULL, &r);
@@ -186,13 +194,22 @@ pair_review(const struct device *d, const char *item, const char *choice,
 	ATF_CHECK(strcasestr(r.head, "camera=()") == NULL);
 	ATF_CHECK(strcasestr(r.head, "microphone=()") != NULL);
 	ATF_CHECK(strcasestr(r.head, "script-src 'self'") != NULL);
-	ATF_CHECK(strstr(r.body, "src=\"/pair.js\" data-origin=\"" ORIGIN) != NULL);
+	snprintf(shown, sizeof(shown), "src=\"/pair.js\" data-origin=\"%s", base);
+	ATF_CHECK(strstr(r.body, shown) != NULL);
 	ATF_CHECK(strstr(r.body, "Scan QR code") != NULL);
 	resp_free(&r);
 	snprintf(path, sizeof(path), "/pair?compare=%s", d->code);
 	http("GET", path, NULL, &r);
 	EXPECT(&r, 200);
 	ATF_CHECK(strstr(r.body, item) != NULL);
+	if (strcmp(item, "Remember this Deck") == 0) {
+		ATF_CHECK(strstr(r.body, "value=\"read\" selected") != NULL);
+		ATF_CHECK(strstr(r.body, "value=\"0\" selected") != NULL);
+		ATF_CHECK(strstr(r.body, "without further approval") != NULL);
+	} else {
+		ATF_CHECK(strstr(r.body, "name=\"scope\"") == NULL);
+		ATF_CHECK(strstr(r.body, "name=\"days\"") == NULL);
+	}
 	if (strcmp(item, "Start one jail service") == 0) {
 		ATF_CHECK(strstr(r.body, "<dd>lab</dd>") != NULL);
 		ATF_CHECK(strstr(r.body, "<dd>0123ac01</dd>") != NULL);
@@ -201,7 +218,8 @@ pair_review(const struct device *d, const char *item, const char *choice,
 		ATF_CHECK(strstr(r.body, "Allows one Start") != NULL);
 	}
 	pair_no_camera(&r);
-	ATF_CHECK(strstr(r.body, "<dt>Console origin</dt><dd>" ORIGIN) != NULL);
+	snprintf(shown, sizeof(shown), "<dt>Console origin</dt><dd>%s", base);
+	ATF_CHECK(strstr(r.body, shown) != NULL);
 	snprintf(shown, sizeof(shown),
 	    "<dt>Short code to compare</dt><dd><strong>%s</strong></dd>",
 	    d->code);
@@ -252,6 +270,10 @@ ATF_TC_BODY(deck, tc)
 	time_t			 now;
 
 	pair_console(tc);
+	/* The ordinary fixture is HTTP. Only legacy pairing may use it. */
+	http("POST", DEVICE "start", REMEMBER, &r);
+	ATF_REQUIRE_EQ(400, r.status);
+	resp_free(&r);
 	http("GET", "/pair", NULL, &r);
 	EXPECT(&r, 401);
 	ATF_CHECK(strstr(r.body, "Sign in to Arcana") != NULL);
@@ -272,6 +294,10 @@ ATF_TC_BODY(deck, tc)
 	pair_owner();
 	pair_review(&d, "Read-only access", "approve", form, sizeof(form));
 
+	snprintf(path, sizeof(path), "%s&scope=write&days=30", form);
+	http_with("POST", "/pair", FORM, path, &r);
+	EXPECT(&r, 400);
+	resp_free(&r);
 	send_xjg = false;
 	origin_hdr = "https://other.invalid";
 	http_with("POST", "/pair", FORM, form, &r);
@@ -293,6 +319,8 @@ ATF_TC_BODY(deck, tc)
 	pair_interval();
 	http("POST", DEVICE "poll", d.body, &r);
 	ATF_REQUIRE_EQ(200, r.status);
+	ATF_CHECK(jstr(&r, "remember_version") == NULL);
+	ATF_CHECK(jstr(&r, "remembered") == NULL);
 	ATF_CHECK_STREQ("deck", jstr(&r, "client"));
 	ATF_CHECK_STREQ("Bearer", jstr(&r, "token_type"));
 	ATF_CHECK_STREQ("read", jstr(&r, "scope"));
@@ -364,6 +392,248 @@ ATF_TC_BODY(deck, tc)
 	explicit_bzero(d.body, sizeof(d.body));
 }
 
+PAIR_TC(remember, "Only the owner selects the Deck scope and fixed lifetime; "
+    "discovery survives restart and revocation ends write sessions")
+ATF_TC_BODY(remember, tc)
+{
+	static const char dry[] = FLEET "/host=0123ac01/arcana-jobs:dry-run";
+	static const char preview[] = "{\"arcana-jobs:input\":{\"change\":["
+	    "{\"service-action\":{\"jail\":\"gw\",\"service\":\"deckprobe\","
+	    "\"action\":\"start\"}}]}}";
+	static const char *const invalid[] = {
+		"{\"client\":\"deck\",\"remember_version\":2}",
+		"{\"client\":\"deck\",\"remember_version\":\"1\"}",
+		"{\"client\":\"deck\",\"remember_version\":1,\"days\":30}",
+		"{\"client\":\"deck\",\"remember_version\":1,\"scope\":\"write\"}"
+	};
+	static const char *const bad[] = {
+		"", "&scope=write", "&days=7", "&scope=admin&days=1",
+		"&scope=read&days=31", "&scope=read&scope=write&days=1",
+		"&scope=write&days=0&days=1"
+	};
+	static const int days[] = { 0, 1, 7, 30 };
+	struct device d[nitems(days)];
+	char token[nitems(days)][70], id[nitems(days)][17];
+	int64_t expires[nitems(days)];
+	char form[160], body[200], path[160];
+	char owner[sizeof(cookie)], login[sizeof(cookie)];
+	int unavailable;
+	struct resp r;
+	const char *v, *scope;
+	time_t before;
+
+	pair_config(tc, false, "https://localhost:8443");
+	pair_owner();
+	for (size_t i = 0; i < nitems(invalid); i++) {
+		http("POST", DEVICE "start", invalid[i], &r);
+		ATF_REQUIRE_EQ(400, r.status);
+		resp_free(&r);
+	}
+	pair_device(&d[0], REMEMBER, "deck");
+	pair_review(&d[0], "Remember this Deck", "deny", form, sizeof(form));
+	strlcat(form, "&days=30&scope=write", sizeof(form));
+	http_with("POST", "/pair", FORM, form, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	pair_poll(&d[0], "access_denied");
+	/* Denied requests retain their slot until cancellation or expiry. */
+	http("POST", DEVICE "cancel", d[0].body, &r);
+	ATF_REQUIRE_EQ(200, r.status);
+	resp_free(&r);
+	pair_poll(&d[0], "expired_token");
+	for (size_t i = 0; i < nitems(days); i++) {
+		pair_device(&d[i], REMEMBER, "deck");
+		pair_review(&d[i], "Remember this Deck", "approve", form, sizeof(form));
+		if (i == 0) {
+			for (size_t j = 0; j < nitems(bad); j++) {
+				snprintf(body, sizeof(body), "%s%s", form, bad[j]);
+				http_with("POST", "/pair", FORM, body, &r);
+				ATF_REQUIRE_EQ(400, r.status);
+				resp_free(&r);
+			}
+		}
+		scope = i % 2 ? "write" : "read";
+		snprintf(body, sizeof(body), "%s&scope=%s&days=%d", form, scope, days[i]);
+		http_with("POST", "/pair", FORM, body, &r);
+		EXPECT(&r, 200);
+		resp_free(&r);
+	}
+	pair_interval();
+	before = time(NULL);
+	for (size_t i = 0; i < nitems(days); i++) {
+		int ttl = days[i] ? days[i] * 86400 : 8 * 3600;
+
+		http("POST", DEVICE "poll", d[i].body, &r);
+		ATF_REQUIRE_EQ(200, r.status);
+		ATF_CHECK_STREQ("1", jstr(&r, "remember_version"));
+		ATF_CHECK_STREQ(days[i] ? "true" : "false", jstr(&r, "remembered"));
+		ATF_CHECK_STREQ(i % 2 ? "write" : "read", jstr(&r, "scope"));
+		v = jstr(&r, "device_id");
+		ATF_REQUIRE(v != NULL && strlen(v) == 16 &&
+		    strspn(v, "0123456789abcdef") == 16);
+		strlcpy(id[i], v, sizeof(id[i]));
+		v = jstr(&r, "access_token");
+		ATF_REQUIRE(v != NULL && strlen(v) == 69 &&
+		    strncmp(v, i % 2 ? "arcw_" : "arcr_", 5) == 0);
+		strlcpy(token[i], v, sizeof(token[i]));
+		ATF_REQUIRE((v = jstr(&r, "expires_in")) != NULL);
+		ATF_CHECK_EQ(atoi(v), ttl);
+		ATF_REQUIRE((v = jstr(&r, "expires")) != NULL);
+		expires[i] = atoll(v);
+		ATF_CHECK(expires[i] >= before + ttl && expires[i] <= time(NULL) + ttl);
+		resp_free(&r);
+		pair_poll(&d[i], "expired_token");
+	}
+	console_stop();
+	pair_spawn(tc);
+	cookie[0] = '\0';
+	for (size_t i = 0; i < nitems(days); i++) {
+		http_bearer("GET", DEVICE "capabilities", token[i], NULL, &r);
+		ATF_REQUIRE_EQ(200, r.status);
+		ATF_CHECK_STREQ("1", jstr(&r, "remember_version"));
+		ATF_CHECK_STREQ(id[i], jstr(&r, "device_id"));
+		ATF_CHECK_STREQ(days[i] ? "true" : "false", jstr(&r, "remembered"));
+		ATF_CHECK_STREQ(i % 2 ? "write" : "read", jstr(&r, "scope"));
+		ATF_CHECK_STREQ(i % 2 ? "true" : "false", jstr(&r, "jobs_write"));
+		ATF_CHECK_STREQ("true", jstr(&r, "fleet_read"));
+		ATF_CHECK_STREQ("false", jstr(&r, "preview"));
+		ATF_CHECK_STREQ("false", jstr(&r, "submit"));
+		ATF_CHECK_STREQ("false", jstr(&r, "lookup"));
+		ATF_REQUIRE((v = jstr(&r, "expires")) != NULL);
+		ATF_CHECK_EQ(atoll(v), expires[i]);
+		ATF_CHECK(strstr(r.body, token[i]) == NULL);
+		resp_free(&r);
+		http_bearer("GET", FLEET, token[i], NULL, &r);
+		EXPECT(&r, 200);
+		resp_free(&r);
+		http_bearer("POST", DEVICE "preview", token[i], "{}", &r);
+		ATF_CHECK_EQ(401, r.status);
+		resp_free(&r);
+	}
+	http_bearer("POST", DEVICE "start", token[3],
+	    "{\"client\":\"deck-management\",\"host\":\"0123ac01\","
+	    "\"jail\":\"gw\",\"service\":\"deckprobe\",\"action\":\"start\"}", &r);
+	ATF_CHECK_EQ(400, r.status);
+	resp_free(&r);
+	http("POST", "/api/auth/login/password", "{\"user\":\"owner\","
+	    "\"password\":\"a synthetic test password\"}", &r);
+	ATF_REQUIRE_EQ(200, r.status);
+	resp_free(&r);
+	/* The synthetic host has no agent. Only a writer may reach it. */
+	http("POST", dry, preview, &r);
+	ATF_REQUIRE_MSG(r.status == 502 || r.status == 503,
+	    "unreachable fixture returned %d", r.status);
+	unavailable = r.status;
+	resp_free(&r);
+	http_bearer("POST", dry, token[2], preview, &r);
+	ATF_CHECK(r.status == 401 || r.status == 403);
+	resp_free(&r);
+	http_bearer("POST", dry, token[3], preview, &r);
+	ATF_CHECK_EQ(unavailable, r.status);
+	resp_free(&r);
+	strlcpy(owner, cookie, sizeof(owner));
+	http("GET", TOKENS, NULL, &r);
+	EXPECT(&r, 200);
+	ATF_CHECK(strstr(r.body, "Remembered Arcana Deck") != NULL);
+	ATF_CHECK(strstr(r.body, id[3]) != NULL && strstr(r.body, token[3]) == NULL);
+	resp_free(&r);
+	for (size_t i = 2; i < 4; i++) {
+		cookie[0] = '\0';
+		snprintf(body, sizeof(body), "{\"token\":\"%s\"}", token[i]);
+		http("POST", "/api/auth/login/token", body, &r);
+		ATF_REQUIRE_EQ(i == 3 ? 200 : 401, r.status);
+		resp_free(&r);
+	}
+	strlcpy(login, cookie, sizeof(login));
+	http("GET", FLEET, NULL, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	strlcpy(cookie, owner, sizeof(cookie));
+	snprintf(path, sizeof(path), TOKENS "/token=%s", id[3]);
+	http("DELETE", path, NULL, &r);
+	EXPECT(&r, 204);
+	resp_free(&r);
+	strlcpy(cookie, login, sizeof(cookie));
+	http("GET", FLEET, NULL, &r);
+	ATF_CHECK_EQ(401, r.status);
+	resp_free(&r);
+	http_bearer("GET", DEVICE "capabilities", token[3], NULL, &r);
+	ATF_CHECK_EQ(401, r.status);
+	ATF_CHECK_STREQ("invalid_token", jstr(&r, "error"));
+	resp_free(&r);
+	http_bearer("GET", DEVICE "capabilities", token[1], NULL, &r);
+	ATF_CHECK_EQ(200, r.status);
+	resp_free(&r);
+	explicit_bzero(token, sizeof(token));
+}
+
+PAIR_TC(remember_binding, "A remembered write grant fails closed on changed "
+    "origin, owner identity, tenant or expiration")
+ATF_TC_BODY(remember_binding, tc)
+{
+	static const char *const keys[] = {
+		"paired-origin", "maker_id", "paired-tenant", "expires"
+	};
+	struct ucl_parser *parser;
+	ucl_object_t *doc, *entry;
+	struct resp r;
+	struct device d;
+	const char *v;
+	unsigned char *json;
+	char form[160], token[70];
+
+	pair_config(tc, false, "https://localhost:8443");
+	pair_owner();
+	pair_device(&d, REMEMBER, "deck");
+	pair_review(&d, "Remember this Deck", "approve", form, sizeof(form));
+	strlcat(form, "&days=7&scope=write", sizeof(form));
+	http_with("POST", "/pair", FORM, form, &r);
+	EXPECT(&r, 200);
+	resp_free(&r);
+	pair_interval();
+	http("POST", DEVICE "poll", d.body, &r);
+	ATF_REQUIRE_EQ(200, r.status);
+	ATF_REQUIRE((v = jstr(&r, "access_token")) != NULL);
+	strlcpy(token, v, sizeof(token));
+	resp_free(&r);
+	console_stop();
+	ATF_REQUIRE(rename("data/tokens.json", "original.json") == 0);
+	for (size_t i = 0; i < nitems(keys); i++) {
+		ATF_REQUIRE((parser = ucl_parser_new(0)) != NULL);
+		ATF_REQUIRE(ucl_parser_add_file(parser, "original.json"));
+		doc = ucl_parser_get_object(parser);
+		ucl_parser_free(parser);
+		entry = (ucl_object_t *)(uintptr_t)ucl_array_find_index(
+		    ucl_object_lookup(doc, "tokens"), 0);
+		ATF_REQUIRE(entry != NULL);
+		if (strcmp(keys[i], "expires") == 0) {
+			time_t past = time(NULL) - 1;
+
+			ATF_REQUIRE(ucl_object_replace_key(entry,
+			    ucl_object_fromint(past - 7 * 86400), "created", 0, false));
+			ATF_REQUIRE(ucl_object_replace_key(entry,
+			    ucl_object_fromint(past), "expires", 0, false));
+		} else
+			ATF_REQUIRE(ucl_object_replace_key(entry,
+			    ucl_object_fromstring("other"), keys[i], 0, false));
+		json = ucl_object_emit(doc, UCL_EMIT_JSON_COMPACT);
+		ATF_REQUIRE(json != NULL);
+		ATF_CHECK(strstr((const char *)json, token) == NULL);
+		put("data/tokens.json", (const char *)json);
+		free(json);
+		ucl_object_unref(doc);
+		pair_spawn(tc);
+		http_bearer("GET", DEVICE "capabilities", token, NULL, &r);
+		ATF_CHECK_EQ(401, r.status);
+		resp_free(&r);
+		http_bearer("GET", FLEET, token, NULL, &r);
+		ATF_CHECK_EQ(401, r.status);
+		resp_free(&r);
+		console_stop();
+	}
+	explicit_bzero(token, sizeof(token));
+}
+
 PAIR_TC(management, "A separate owner review binds a short-lived service "
     "grant to the original Deck with a fixed Start target")
 ATF_TC_BODY(management, tc)
@@ -396,6 +666,8 @@ ATF_TC_BODY(management, tc)
 	http_bearer("GET", DEVICE "capabilities", parent, NULL, &r);
 	ATF_REQUIRE_EQ(200, r.status);
 	ATF_CHECK_STREQ("read", jstr(&r, "scope"));
+	ATF_CHECK(jstr(&r, "jobs_write") == NULL);
+	ATF_CHECK(jstr(&r, "remember_version") == NULL);
 	ATF_CHECK_STREQ("false", jstr(&r, "submit"));
 	resp_free(&r);
 	http_bearer("POST", DEVICE "start", parent,
@@ -677,6 +949,7 @@ ATF_TC_BODY(cluster, tc)
 	static const char *const verbs[] = { "start", "poll", "cancel",
 	    "preview", "submit", "lookup" };
 	static const char *const clients[] = {
+		REMEMBER,
 		"{\"client\":\"deck-management\"}",
 		"{\"client\":\"deck\"}",
 		("{\"client\":\"agent\",\"name\":\"test\",\"host\":\"192.0.2.17\","
@@ -714,6 +987,8 @@ ATF_TP_ADD_TCS(tp)
 {
 
 	ATF_TP_ADD_TC(tp, deck);
+	ATF_TP_ADD_TC(tp, remember);
+	ATF_TP_ADD_TC(tp, remember_binding);
 	ATF_TP_ADD_TC(tp, management);
 	ATF_TP_ADD_TC(tp, limits);
 	ATF_TP_ADD_TC(tp, agent);

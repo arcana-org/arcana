@@ -62,6 +62,7 @@ struct token {
 	time_t		written;
 	int64_t		expires;
 	bool		paired;
+	bool		deck_v1;
 	bool		write;
 	char		tenant[USER_NAME_LEN];
 	char		maker[USER_NAME_LEN];	/* "": the built-in owner */
@@ -116,6 +117,30 @@ hex(const uint8_t *b, size_t n, char *out)
 
 	for (i = 0; i < n; i++)
 		snprintf(out + 2 * i, 3, "%02x", b[i]);
+}
+
+static bool
+deck_valid(const ucl_object_t *e)
+{
+	const char *origin;
+	int64_t created, expires, ttl;
+
+	/* Never downgrade an installation-key draft to bearer-only access. */
+	if (ucl_object_lookup(e, "paired-device") != NULL)
+		return (false);
+	if (ucl_object_lookup(e, "paired-origin") == NULL)
+		return (ucl_object_lookup(e, "paired-tenant") == NULL ||
+		    !ucl_flag(e, "write"));
+	origin = ucl_str(e, "paired-origin");
+	created = ucl_object_toint(ucl_object_lookup(e, "created"));
+	expires = ucl_object_toint(ucl_object_lookup(e, "expires"));
+	if (ucl_str(e, "paired-tenant") == NULL || origin == NULL ||
+	    cfg.origin == NULL || strcmp(origin, cfg.origin) != 0 ||
+	    created <= 0 || expires <= created)
+		return (false);
+	ttl = expires - created;
+	return (ttl == TOKEN_PAIR_TTL || ttl == 86400 || ttl == 7 * 86400 ||
+	    ttl == 30 * 86400);
 }
 
 static int
@@ -193,14 +218,17 @@ tokens_refresh(void)
 		if (!valid_deadline(e))
 			continue;
 		tokens[ntokens].expires = ucl_object_toint(expires);
+		if (!deck_valid(e))
+			continue;
+		tokens[ntokens].deck_v1 = ucl_object_lookup(e,
+		    "paired-origin") != NULL;
 		tokens[ntokens].tenant[0] = '\0';
 		if (tokens[ntokens].paired &&
 		    ((n = ucl_str(e, "paired-tenant")) == NULL ||
 		    !name_copy(tokens[ntokens].tenant,
 		    sizeof(tokens[ntokens].tenant), n)))
 			continue;
-		tokens[ntokens].write = !tokens[ntokens].paired &&
-		    ucl_flag(e, "write");
+		tokens[ntokens].write = ucl_flag(e, "write");
 		/* A maker whose name or id would not fit is no one: the
 		 * token then reaches nothing (users.c). */
 		tokens[ntokens].maker[0] = tokens[ntokens].maker_id[0] = '\0';
@@ -295,25 +323,32 @@ token_of(struct http_request *req)
 	digest(v, h);
 	for (i = 0; i < ntokens; i++)
 		if (timingsafe_bcmp(tokens[i].hash, h, sizeof(h)) == 0 &&
-		    token_live(&tokens[i]))
+		    tokens[i].write == (strncmp(v, TOKEN_WPREFIX,
+		    strlen(TOKEN_WPREFIX)) == 0) && token_live(&tokens[i]))
 			return (&tokens[i]);
 	return (NULL);
 }
 
-/* Only a current, owner-paired Deck read grant can sponsor a review. */
-bool
-token_deck(struct http_request *req, char id[17], char owner[USER_ID_LEN],
-    int64_t *expires)
+/* Discovery accepts both paired kinds. Only TOKEN_READ sponsors a review. */
+int
+token_deck_kind(struct http_request *req, char id[17], char owner[USER_ID_LEN],
+    int64_t *expires, struct deck_access *access)
 {
 	struct token *t;
 
-	if ((t = token_of(req)) == NULL || !t->paired || t->write)
-		return (false);
+	if ((t = token_of(req)) == NULL || !t->paired)
+		return (TOKEN_NONE);
 	strlcpy(id, t->id, 17);
 	strlcpy(owner, t->maker_id, USER_ID_LEN);
 	*expires = t->expires;
+	if (access != NULL) {
+		access->v1 = t->deck_v1;
+		access->write = t->write;
+		/* Only validated v1 lifetimes have a remembered duration. */
+		access->days = t->deck_v1 ? (t->expires - t->created) / 86400 : 0;
+	}
 	token_used(t, false);
-	return (true);
+	return (t->write ? TOKEN_WRITE : TOKEN_READ);
 }
 
 /*
@@ -444,8 +479,8 @@ token_write_kept(const char *id)
 
 	doc = store_load(TOKENS_FILE);
 	e = stored_token(doc, id);
-	found = ucl_flag(e, "write") && valid_deadline(e) &&
-	    ucl_object_lookup(e, "paired-tenant") == NULL;
+	found = ucl_flag(e, "write") && valid_deadline(e) && deck_valid(e) &&
+	    (!cluster_on() || ucl_object_lookup(e, "paired-tenant") == NULL);
 	ucl_object_unref(doc);
 	return (found);
 }
@@ -573,14 +608,15 @@ tokens_prune(ucl_object_t *doc)
 
 static int
 tokens_issue(const ucl_object_t *change, const char *tenant,
-    time_t deadline, ucl_object_t **out, char *why, size_t len)
+    time_t deadline, const struct deck_access *deck, ucl_object_t **out,
+    char *why, size_t len)
 {
 	struct store_lock	 lock;
 	struct principal	 maker;
 	struct timespec		 now;
 	ucl_object_t		*doc, *e, *list;
 	const char		*name, *kind;
-	char			 value[TOKEN_LEN], hash[65];
+	char			 value[TOKEN_LEN], hash[65], label[65];
 	uint8_t			 raw[32];
 	bool			 write;
 	int			 rc;
@@ -622,8 +658,8 @@ tokens_issue(const ucl_object_t *change, const char *tenant,
 		    TOKENS_MAX);
 		rc = 409;
 	} else {
-		write = tenant == NULL && kind != NULL &&
-		    strcmp(kind, "write") == 0;
+		write = deck != NULL ? deck->write :
+		    kind != NULL && strcmp(kind, "write") == 0;
 		arc4random_buf(raw, sizeof(raw));
 		memcpy(value, write ? TOKEN_WPREFIX : TOKEN_PREFIX,
 		    strlen(TOKEN_PREFIX));
@@ -634,6 +670,11 @@ tokens_issue(const ucl_object_t *change, const char *tenant,
 
 		e = ucl_object_typed_new(UCL_OBJECT);
 		put(e, "hash", ucl_object_fromstring(hash));
+		if (deck != NULL && deck->v1) {
+			snprintf(label, sizeof(label), "%s Arcana Deck · %.16s",
+			    deck->days ? "Remembered" : "Paired", hash);
+			name = label;
+		}
 		put(e, "name", ucl_object_fromstring(name));
 		created = time(NULL);
 		put(e, "created", ucl_object_fromint(created));
@@ -642,8 +683,11 @@ tokens_issue(const ucl_object_t *change, const char *tenant,
 		put(e, "maker", ucl_object_fromstring(maker.name));
 		put(e, "maker_id", ucl_object_fromstring(maker.uid));
 		if (tenant != NULL) {
-			put(e, "expires", ucl_object_fromint(created +
-			    TOKEN_PAIR_TTL));
+			expires = created + (deck->days ? deck->days * 86400 :
+			    TOKEN_PAIR_TTL);
+			put(e, "expires", ucl_object_fromint(expires));
+			if (deck->v1)
+				put(e, "paired-origin", ucl_object_fromstring(cfg.origin));
 			put(e, "paired-tenant", ucl_object_fromstring(tenant));
 		} else if (ttl != NULL) {
 			expires = created + ucl_object_toint(ttl);
@@ -658,7 +702,10 @@ tokens_issue(const ucl_object_t *change, const char *tenant,
 			*out = ucl_object_typed_new(UCL_OBJECT);
 			put(*out, "id", ucl_object_fromlstring(hash, 16));
 			put(*out, "token", ucl_object_fromstring(value));
-			if (expires != 0)
+			if (deck != NULL) {
+				put(*out, "expires", ucl_object_fromint(expires));
+				put(*out, "expires_in", ucl_object_fromint(expires - created));
+			} else if (expires != 0)
 				put(*out, "expires", yang_time(expires));
 		}
 		explicit_bzero(value, sizeof(value));
@@ -673,21 +720,27 @@ tokens_create(const ucl_object_t *change, ucl_object_t **out, char *why,
     size_t len)
 {
 
-	return (tokens_issue(change, NULL, 0, out, why, len));
+	return (tokens_issue(change, NULL, 0, NULL, out, why, len));
 }
 
 int
 tokens_pair_create(const struct principal *owner, const char *tenant,
-    time_t deadline, ucl_object_t **out, char *why, size_t len)
+    time_t deadline, const struct deck_access *deck, ucl_object_t **out,
+    char *why, size_t len)
 {
 	ucl_object_t	*change;
 	int		 rc;
 
+	if (tenant == NULL || deck == NULL || (!deck->v1 && deck->write) ||
+	    (deck->days != 0 &&
+	    (!deck->v1 || (deck->days != 1 && deck->days != 7 &&
+	    deck->days != 30))))
+		return (400);
 	change = ucl_object_typed_new(UCL_OBJECT);
 	put(change, "author", principal_record(owner));
 	put(change, "name", ucl_object_fromstring("Paired Arcana Deck"));
-	put(change, "kind", ucl_object_fromstring("read"));
-	rc = tokens_issue(change, tenant, deadline, out, why, len);
+	put(change, "kind", ucl_object_fromstring(deck->write ? "write" : "read"));
+	rc = tokens_issue(change, tenant, deadline, deck, out, why, len);
 	ucl_object_unref(change);
 	return (rc);
 }
